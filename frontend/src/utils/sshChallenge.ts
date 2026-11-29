@@ -9,7 +9,13 @@ export interface SaveFeedbackPayload {
 
 export type SSHChallengeOutcome<T> =
   | { ok: true; value: T }
-  | { ok: false; aborted?: boolean; canceled?: boolean; error?: AppError }
+  | {
+      ok: false
+      aborted?: boolean
+      canceled?: boolean
+      failedStage?: 'trust_host_key' | 'target_changed_before_retry'
+      error?: AppError
+    }
 
 export function buildHostKeyConfirmOptions(ch: SSHHostKeyChallenge): ConfirmOptions {
   if (ch.mismatch) {
@@ -56,10 +62,13 @@ export function handleSaveFeedback(
  * Shared interactive SSH TOFU host-key confirmation + runtime password/passphrase retry loop.
  * Interactive modals always await OUTSIDE backend lifecycle serialization chains and re-verify
  * isStillCurrent() before and after every prompt so concurrent disconnect/delete never deadlocks.
+ * When `canRetry` is provided, it is checked ONLY before issuing a retry round (after a pre-tx
+ * SSH challenge) so already-sent RPCs still receive their real response/error receipt.
  */
 export async function runWithSSHChallenges<T extends SaveFeedbackPayload>(opts: {
   run: (secret?: SSHSecretSubmission) => Promise<T | null>
   isStillCurrent: () => boolean
+  canRetry?: () => boolean
   onTrustHostKey: (hostPort: string, algorithm: string, fingerprint: string) => Promise<void>
   onCredentialSaved?: () => void
   maxRounds?: number
@@ -71,6 +80,9 @@ export async function runWithSSHChallenges<T extends SaveFeedbackPayload>(opts: 
   for (let round = 0; round <= maxRounds; round++) {
     if (!opts.isStillCurrent()) {
       return { ok: false, aborted: true }
+    }
+    if (round > 0 && opts.canRetry && !opts.canRetry()) {
+      return { ok: false, failedStage: 'target_changed_before_retry' }
     }
     try {
       const value = await opts.run(pendingSecret)
@@ -101,13 +113,19 @@ export async function runWithSSHChallenges<T extends SaveFeedbackPayload>(opts: 
         if (!confirmed) {
           return { ok: false, canceled: true }
         }
+        if (opts.canRetry && !opts.canRetry()) {
+          return { ok: false, failedStage: 'target_changed_before_retry' }
+        }
         try {
           await opts.onTrustHostKey(ch.hostPort, ch.algorithm, ch.fingerprint)
         } catch (trustErr) {
-          return { ok: false, error: parseAppError(trustErr) }
+          return { ok: false, failedStage: 'trust_host_key', error: parseAppError(trustErr) }
         }
         if (!opts.isStillCurrent()) {
           return { ok: false, aborted: true }
+        }
+        if (opts.canRetry && !opts.canRetry()) {
+          return { ok: false, failedStage: 'target_changed_before_retry' }
         }
         continue
       }
@@ -119,6 +137,9 @@ export async function runWithSSHChallenges<T extends SaveFeedbackPayload>(opts: 
         }
         if (!submission) {
           return { ok: false, canceled: true }
+        }
+        if (opts.canRetry && !opts.canRetry()) {
+          return { ok: false, failedStage: 'target_changed_before_retry' }
         }
         pendingSecret = submission.secret === '' && !submission.saveSecret ? undefined : submission
         continue
