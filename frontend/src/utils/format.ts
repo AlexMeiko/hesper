@@ -275,7 +275,7 @@ export function rowsToCSV(columns: ColumnMeta[], rows: (CellValue[] | null)[]): 
 
 export function rowsToJSON(columns: ColumnMeta[], rows: (CellValue[] | null)[]): string {
   const objs = rows.map((row) => {
-    const rec: Record<string, string | boolean | null> = {}
+    const rec: Record<string, string | boolean | null> = Object.create(null)
     columns.forEach((col, i) => {
       const cell = row?.[i]
       if (!cell || cell.kind === ValueKind.KindNull) {
@@ -292,6 +292,57 @@ export function rowsToJSON(columns: ColumnMeta[], rows: (CellValue[] | null)[]):
   return JSON.stringify(objs, null, 2)
 }
 
+/**
+ * Formats a SQL string literal safely for the target dialect:
+ * - PostgreSQL / SQLite: standard SQL single-quote doubling (`'...'`).
+ * - MySQL / MariaDB: when text contains no backslash (`\`) or NUL (`\0`), emits standard
+ *   single-quoted `'...'` with `''` quote doubling (valid under both default mode and
+ *   `NO_BACKSLASH_ESCAPES`). When text contains `\` or `\0`, encodes those code points as
+ *   `CHAR(... USING utf8mb4)` (joined via `CONCAT(...)` when mixed with text segments) so zero
+ *   backslashes appear inside quoted string literals and replay stores identical bytes regardless
+ *   of whether `NO_BACKSLASH_ESCAPES` is enabled or disabled.
+ */
+export function formatSqlStringLiteral(text: string, dialect?: EngineType): string {
+  const isMySQLFamily = dialect === EngineType.EngineMySQL || dialect === EngineType.EngineMariaDB
+  if (!isMySQLFamily || (!text.includes('\\') && !text.includes('\0'))) {
+    return `'${text.replace(/'/g, "''")}'`
+  }
+
+  const parts: string[] = []
+  let literalBuf = ''
+  let charCodes: number[] = []
+
+  const flushLiteral = () => {
+    if (literalBuf.length > 0) {
+      parts.push(`'${literalBuf.replace(/'/g, "''")}'`)
+      literalBuf = ''
+    }
+  }
+  const flushCharCodes = () => {
+    if (charCodes.length > 0) {
+      parts.push(`CHAR(${charCodes.join(', ')} USING utf8mb4)`)
+      charCodes = []
+    }
+  }
+
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i)
+    if (code === 92 || code === 0) {
+      flushLiteral()
+      charCodes.push(code)
+    } else {
+      flushCharCodes()
+      literalBuf += text[i]
+    }
+  }
+  flushLiteral()
+  flushCharCodes()
+
+  if (parts.length === 0) return "''"
+  if (parts.length === 1) return parts[0]
+  return `CONCAT(${parts.join(', ')})`
+}
+
 export interface InsertSQLOptions {
   /** Per-row, per-column mask where `true` omits that column from the row's INSERT statement. */
   omitMask?: boolean[][]
@@ -302,7 +353,8 @@ export interface InsertSQLOptions {
 /**
  * Generates dialect-aware INSERT SQL statements:
  * - Quotes table & column identifiers using `"` for PostgreSQL/SQLite and `` ` `` for MySQL/MariaDB.
- * - Formats NULL, numeric literals, booleans, and escaped strings faithfully.
+ * - Formats NULL, numeric literals, booleans, and dialect-safe string literals faithfully
+ *   (MySQL/MariaDB strings with `\` or `\0` use `NO_BACKSLASH_ESCAPES`-independent `CHAR(... USING utf8mb4)`).
  * - Omits per-row DEFAULT / generated / non-insertable columns when specified via `opts.omitMask`
  *   instead of writing placeholder cells as SQL NULL.
  * - Quotes user-typed draft literals (and SQLite `storageClass === 'text'` cells) as SQL string literals
@@ -349,8 +401,7 @@ export function rowsToInsertSQL(
           continue
         }
       }
-      const escaped = (cell.text ?? '').replace(/'/g, "''")
-      rowVals.push(`'${escaped}'`)
+      rowVals.push(formatSqlStringLiteral(cell.text ?? '', dialect))
     }
     if (rowCols.length === 0) {
       if (dialect === EngineType.EngineMySQL || dialect === EngineType.EngineMariaDB) {
