@@ -21,6 +21,7 @@ import {
 import ChangePlanModal from '@/components/ChangePlanModal.vue'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import ConnectionModal from '@/components/ConnectionModal.vue'
+import ExplorerSidebar from '@/components/ExplorerSidebar.vue'
 import SettingsModal from '@/components/SettingsModal.vue'
 import SSHSecretModal from '@/components/SSHSecretModal.vue'
 import TableBrowseView from '@/components/TableBrowseView.vue'
@@ -2435,5 +2436,254 @@ describe('Grid Inline Editing & Transactional Change Plan', () => {
     expect(sshOutcome).toEqual({ ok: false, failedStage: 'target_changed_before_retry' })
     expect(confirmSpy).not.toHaveBeenCalled()
   })
+
+  it('suppresses native F5 reload while ChangePlanModal is open (submitting/unknown) and while filter input is focused', async () => {
+    const connStore = useConnectionsStore()
+    const wsStore = useWorkspaceStore()
+    const gridEdit = useGridEditStore()
+    const uiStore = useUiStore()
+
+    connStore.connections = [makeConn({ id: 'c-f5-modal', envColor: 'green' })]
+    connStore.activeMap['c-f5-modal'] = makeConnectResult({ connectionId: 'c-f5-modal' })
+    const browseSpy = vi.spyOn(api, 'browseTable').mockResolvedValue(makeBrowseResp())
+    vi.spyOn(api, 'getTableDetail').mockResolvedValue(makeTableDetail())
+    vi.spyOn(api, 'previewGridChanges').mockResolvedValue(makePreviewResp({ planId: 'plan-f5-modal' }))
+    let resolveApply!: (v: {
+      planId: string
+      outcome: GridApplyOutcome
+      appliedCount: number
+      deleteCount: number
+      updateCount: number
+      insertCount: number
+    }) => void
+    vi.spyOn(api, 'applyGridChanges').mockImplementationOnce(() => new Promise((r) => (resolveApply = r)))
+
+    const tab = await wsStore.openTableBrowse('c-f5-modal', 'app_db', '', 'users')
+    gridEdit.setExistingCell(tab.id, 0, 'val', tab.response!.rows![0]![2], {
+      mode: CellInputMode.CellInputLiteral,
+      text: '42',
+    })
+
+    const wrapper = mount(
+      {
+        components: { TableBrowseView, ChangePlanModal },
+        setup: () => {
+          useShortcuts()
+          return { tab }
+        },
+        template: '<div><TableBrowseView :tab="tab" /><ChangePlanModal /></div>',
+      },
+      { attachTo: document.body },
+    )
+    try {
+      // 1. Open actual ChangePlanModal and start an in-flight Apply (uiStore.hasOpenModal === true!)
+      uiStore.openChangePlanModal(tab.id)
+      await flushPromises()
+      expect(uiStore.hasOpenModal).toBe(true)
+
+      const submitP = wrapper.find('[data-testid="change-plan-submit-btn"]').trigger('click')
+      await flushPromises()
+      expect(gridEdit.isSubmitting(tab.id)).toBe(true)
+
+      browseSpy.mockClear()
+      const f5WhileSubmitting = new KeyboardEvent('keydown', { key: 'F5', bubbles: true, cancelable: true })
+      window.dispatchEvent(f5WhileSubmitting)
+      expect(f5WhileSubmitting.defaultPrevented).toBe(true)
+      expect(browseSpy).not.toHaveBeenCalled()
+
+      // Finish Apply as unknown while ChangePlanModal remains open -> F5 MUST still suppress native reload!
+      resolveApply({
+        planId: 'plan-f5-modal',
+        outcome: GridApplyOutcome.GridApplyUnknown,
+        appliedCount: 0,
+        deleteCount: 0,
+        updateCount: 1,
+        insertCount: 0,
+      })
+      await submitP
+      await flushPromises()
+      expect(gridEdit.isCommitUnknown(tab.id)).toBe(true)
+      expect(uiStore.changePlanTabId).toBe(tab.id)
+
+      const f5WhileUnknownModal = new KeyboardEvent('keydown', { key: 'F5', bubbles: true, cancelable: true })
+      window.dispatchEvent(f5WhileUnknownModal)
+      expect(f5WhileUnknownModal.defaultPrevented).toBe(true)
+      expect(browseSpy).not.toHaveBeenCalled()
+
+      // 2. Close modal, resolve unknown, and press F5 while focus is inside filter <input>:
+      // MUST suppress native page reload WITHOUT triggering table refresh!
+      uiStore.closeChangePlanModal()
+      gridEdit.resolveCommitUnknown(tab.id)
+      await nextTick()
+      const filterEl = wrapper.find('[data-testid="browse-filter-input"]').element as HTMLInputElement
+      const f5InInput = new KeyboardEvent('keydown', { key: 'F5', bubbles: true, cancelable: true })
+      filterEl.dispatchEvent(f5InInput)
+      expect(f5InInput.defaultPrevented).toBe(true)
+      expect(browseSpy).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('aborts ChangePlanModal confirmResolveUnknown when saveConnection closes the modal while confirmation is pending', async () => {
+    const connStore = useConnectionsStore()
+    const wsStore = useWorkspaceStore()
+    const gridEdit = useGridEditStore()
+    const uiStore = useUiStore()
+
+    const baseSqlite = makeSqliteConn('c-modal-ack')
+    connStore.connections = [{ ...baseSqlite, params: { ...baseSqlite.params, filePath: '/tmp/old.db' } }]
+    connStore.activeMap['c-modal-ack'] = makeSqliteConnectResult('c-modal-ack')
+
+    vi.spyOn(api, 'browseTable').mockResolvedValue(makeBrowseResp())
+    vi.spyOn(api, 'getTableDetail').mockResolvedValue(makeTableDetail())
+    vi.spyOn(api, 'listConnections').mockResolvedValue([
+      { ...baseSqlite, params: { ...baseSqlite.params, filePath: '/tmp/new.db' } },
+    ])
+    vi.spyOn(api, 'saveConnection').mockResolvedValue({
+      ...baseSqlite,
+      params: { ...baseSqlite.params, filePath: '/tmp/new.db' },
+    })
+
+    const tab = await wsStore.openTableBrowse('c-modal-ack', 'main', '', 'users')
+    gridEdit.setCommitUnknown(tab.id, {
+      error: { code: ErrorCode.ErrCommitOutcomeUnknown, message: 'commit ack lost', retrySafe: false },
+      planId: 'plan-modal-ack',
+      connEpoch: connStore.getConnectionEpoch('c-modal-ack'),
+      connectionId: 'c-modal-ack',
+      connectionName: 'local-sqlite',
+      targetSummary: 'sqlite:///tmp/old.db · users',
+      database: 'main',
+      schema: '',
+      table: 'users',
+      deleteCount: 0,
+      updateCount: 1,
+      insertCount: 0,
+      stepsPreview: ['UPDATE users SET val = 77 WHERE id = 1'],
+      refreshedOnSameTarget: false,
+    })
+
+    const wrapper = mount({
+      components: { ChangePlanModal, ConfirmDialog },
+      template: '<div><ChangePlanModal /><ConfirmDialog /></div>',
+    })
+    try {
+      uiStore.openChangePlanModal(tab.id)
+      await flushPromises()
+
+      // Click ack button inside ChangePlanModal -> ConfirmDialog opens with same-target copy
+      const ackP = wrapper.find('[data-testid="change-plan-ack-unknown-btn"]').trigger('click')
+      await nextTick()
+      expect(uiStore.confirmDialog).not.toBeNull()
+      expect(uiStore.changePlanTabId).toBe(tab.id)
+
+      // Connection save completes while ConfirmDialog is waiting: bumps connEpoch AND closes ChangePlanModal!
+      await connStore.saveConnection({
+        id: 'c-modal-ack',
+        name: 'local-sqlite',
+        driver: EngineType.EngineSQLite,
+        envColor: 'green',
+        readOnly: false,
+        params: { ...baseSqlite.params, filePath: '/tmp/new.db' },
+        password: '',
+        updatePassword: false,
+      })
+      await flushPromises()
+      expect(uiStore.changePlanTabId).toBeNull()
+
+      // Clicking Confirm on the outdated dialog MUST abort and preserve commitUnknown & frozen summary!
+      await wrapper.find('[data-testid="confirm-dialog-confirm-btn"]').trigger('click')
+      await ackP
+      await flushPromises()
+
+      expect(gridEdit.isCommitUnknown(tab.id)).toBe(true)
+      expect(gridEdit.getDraft(tab.id)?.commitUnknown?.stepsPreview).toEqual(['UPDATE users SET val = 77 WHERE id = 1'])
+      expect(uiStore.toasts.some((t) => t.message.includes('目标状态已变化'))).toBe(true)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('explicitly warns about potential DB commit and losing frozen verification summary when disconnecting or deleting a connection with commitUnknown batches', async () => {
+    const connStore = useConnectionsStore()
+    const wsStore = useWorkspaceStore()
+    const gridEdit = useGridEditStore()
+    const uiStore = useUiStore()
+
+    const conn = makeConn({ id: 'c-side-u', name: 'prod-orders', envColor: 'red' })
+    connStore.connections = [conn]
+    connStore.activeMap['c-side-u'] = makeConnectResult({ connectionId: 'c-side-u' })
+    vi.spyOn(api, 'browseTable').mockResolvedValue(makeBrowseResp())
+    vi.spyOn(api, 'getTableDetail').mockResolvedValue(makeTableDetail())
+    vi.spyOn(api, 'listDatabases').mockResolvedValue([])
+    vi.spyOn(api, 'listSchemas').mockResolvedValue([])
+    vi.spyOn(api, 'listTables').mockResolvedValue([])
+    vi.spyOn(api, 'listViews').mockResolvedValue([])
+    vi.spyOn(api, 'listSequences').mockResolvedValue([])
+    const disconnectSpy = vi.spyOn(api, 'disconnect').mockResolvedValue()
+    const deleteSpy = vi.spyOn(api, 'deleteConnection').mockResolvedValue()
+    vi.spyOn(api, 'listConnections').mockResolvedValue([])
+
+    const tab = await wsStore.openTableBrowse('c-side-u', 'app_db', '', 'users')
+    const markUnknown = () => {
+      gridEdit.setCommitUnknown(tab.id, {
+        error: { code: ErrorCode.ErrCommitOutcomeUnknown, message: 'commit ack lost', retrySafe: false },
+        planId: 'plan-side-u',
+        connEpoch: connStore.getConnectionEpoch('c-side-u'),
+        connectionId: 'c-side-u',
+        connectionName: 'prod-orders',
+        targetSummary: 'postgres://127.0.0.1:5432 · app_db.users',
+        database: 'app_db',
+        schema: '',
+        table: 'users',
+        deleteCount: 0,
+        updateCount: 1,
+        insertCount: 0,
+        stepsPreview: ['UPDATE users SET val = 88 WHERE id = 1'],
+        refreshedOnSameTarget: false,
+      })
+    }
+    markUnknown()
+
+    const wrapper = mount({
+      components: { ExplorerSidebar, ConfirmDialog },
+      template: '<div><ExplorerSidebar /><ConfirmDialog /></div>',
+    })
+    try {
+      await nextTick()
+
+      // 1. Disconnect while unknown batch exists: MUST warn that DB may have committed and frozen summary will be lost
+      const discP = wrapper.find('button[title="断开连接"]').trigger('click')
+      await nextTick()
+      expect(uiStore.confirmDialog).not.toBeNull()
+      expect(uiStore.confirmDialog?.tone).toBe('danger')
+      expect(uiStore.confirmDialog?.message).toContain('数据库可能已提交')
+      expect(uiStore.confirmDialog?.message).toContain('丢失本地冻结的核对摘要')
+
+      // Canceling keeps connection and unknown summary intact
+      await wrapper.find('[data-testid="confirm-dialog-cancel-btn"]').trigger('click')
+      await discP
+      await flushPromises()
+      expect(disconnectSpy).not.toHaveBeenCalled()
+      expect(gridEdit.isCommitUnknown(tab.id)).toBe(true)
+
+      // 2. Delete while offline (keeping tab with unknown batch): MUST also warn about DB commit & summary loss, and allow proceeding once confirmed
+      delete connStore.activeMap['c-side-u']
+      await nextTick()
+      const delP = wrapper.find('button[title="删除连接"]').trigger('click')
+      await nextTick()
+      expect(uiStore.confirmDialog).not.toBeNull()
+      expect(uiStore.confirmDialog?.message).toContain('数据库可能已提交')
+      expect(uiStore.confirmDialog?.message).toContain('丢失本地冻结的核对摘要')
+      await wrapper.find('[data-testid="confirm-dialog-confirm-btn"]').trigger('click')
+      await delP
+      await flushPromises()
+      expect(deleteSpy).toHaveBeenCalledWith('c-side-u')
+      expect(wsStore.findBrowseTab(tab.id)).toBeUndefined()
+    } finally {
+      wrapper.unmount()
+    }
+  })
 })
+
 
