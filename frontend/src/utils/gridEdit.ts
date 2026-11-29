@@ -60,8 +60,40 @@ export function formatConnectionTargetSummary(
   return `${endpoint} · ${tablePath}`
 }
 
+/**
+ * Creates a null-prototype dictionary keyed by database column name so columns named
+ * `__proto__`, `constructor`, or `toString` never collide with `Object.prototype`.
+ */
+export function createColDict<T>(): Record<string, T> {
+  return Object.create(null) as Record<string, T>
+}
+
+/**
+ * Reads an own property value from a column-keyed dictionary via `Object.getOwnPropertyDescriptor`,
+ * bypassing both `Object.prototype` lookups AND Vue reactive Proxy reserved-key traps
+ * (`__v_isReactive`, `__v_isReadonly`, `__v_isShallow`, `__v_raw`, `__v_skip`).
+ */
+export function getOwnColValue<T>(dict: Record<string, T> | undefined, key: string): T | undefined {
+  if (!dict) return undefined
+  return Object.getOwnPropertyDescriptor(dict, key)?.value as T | undefined
+}
+
+/**
+ * Enumerates own `[colName, value]` pairs from a column-keyed dictionary (including Vue reactive proxies)
+ * without triggering Vue's reserved-key `get` trap on keys like `__v_isReactive` or `__v_isShallow`.
+ */
+export function ownColEntries<T>(dict: Record<string, T> | undefined): [string, T][] {
+  if (!dict) return []
+  const out: [string, T][] = []
+  for (const key of Object.keys(dict)) {
+    const desc = Object.getOwnPropertyDescriptor(dict, key)
+    if (desc) out.push([key, desc.value as T])
+  }
+  return out
+}
+
 export function buildColumnDetailMap(tableDetail: TableDetail | null | undefined): Record<string, ColumnDetail> {
-  const map: Record<string, ColumnDetail> = Object.create(null)
+  const map = createColDict<ColumnDetail>()
   for (const col of tableDetail?.columns ?? []) {
     map[col.name] = col
   }
@@ -72,11 +104,10 @@ export function lookupColumnDetail(
   columnMap: Record<string, ColumnDetail>,
   colName: string,
 ): ColumnDetail | undefined {
-  if (Object.prototype.hasOwnProperty.call(columnMap, colName)) {
-    return columnMap[colName]
-  }
+  const exact = getOwnColValue(columnMap, colName)
+  if (exact) return exact
   const lower = colName.toLowerCase()
-  for (const [k, v] of Object.entries(columnMap)) {
+  for (const [k, v] of ownColEntries(columnMap)) {
     if (k.toLowerCase() === lower) return v
   }
   return undefined

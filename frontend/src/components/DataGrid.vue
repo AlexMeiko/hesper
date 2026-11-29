@@ -33,6 +33,7 @@ import {
   existingRowKey,
   getCellEditGuard,
   getNonInsertableCellLabel,
+  getOwnColValue,
   getRowMutationGuard,
   lookupColumnDetail,
   newCellValueToDisplayCell,
@@ -118,11 +119,6 @@ let savedScrollLeft = 0
 const colWidths = ref<Record<number, number>>({})
 const lastColSig = ref('')
 const widthsSeededFromRows = ref(false)
-
-function getOwnCell<T>(dict: Record<string, T> | undefined, key: string): T | undefined {
-  if (!dict) return undefined
-  return Object.prototype.hasOwnProperty.call(dict, key) ? dict[key] : undefined
-}
 
 // Selection state anchored by stable rowKey (survives top/bottom draft insert reordering cleanly)
 interface CellCoord {
@@ -346,6 +342,9 @@ interface EffectiveCellView {
 }
 
 function getEffectiveCellView(dRow: DisplayRow, colIdx: number): EffectiveCellView {
+  // Explicitly depend on draftVersion so Vue re-renders cells when drafts change even though
+  // getOwnColValue reads own property descriptors directly to bypass Vue's reserved-key get traps.
+  void activeDraft.value?.draftVersion
   const col = props.columns[colIdx]
   if (!col) {
     return {
@@ -366,7 +365,7 @@ function getEffectiveCellView(dRow: DisplayRow, colIdx: number): EffectiveCellVi
         nonInsertableLabel: getNonInsertableCellLabel(colDetail),
       }
     }
-    const nv = getOwnCell(dRow.insertRow?.values, col.name)
+    const nv = getOwnColValue(dRow.insertRow?.values, col.name)
     if (!nv || nv.mode === CellInputMode.CellInputDefault) {
       return {
         displayCell: { kind: ValueKind.KindNull },
@@ -394,7 +393,7 @@ function getEffectiveCellView(dRow: DisplayRow, colIdx: number): EffectiveCellVi
     }
   }
 
-  const upd = getOwnCell(activeDraft.value?.updates[dRow.existingIdx], col.name)
+  const upd = getOwnColValue(activeDraft.value?.updates[dRow.existingIdx], col.name)
   if (upd) {
     return {
       displayCell: newCellValueToDisplayCell(upd, col),
@@ -578,12 +577,12 @@ function openCellEditorOrInspect(displayRowIdx: number, colIdx: number, surface:
   // Seed shared NewCellValue buffer from existing draft first, else untouched raw original cell!
   let draftValue: NewCellValue
   if (dRow.kind === 'insert') {
-    const existingVal = getOwnCell(dRow.insertRow?.values, col.name)
+    const existingVal = getOwnColValue(dRow.insertRow?.values, col.name)
     draftValue = existingVal
       ? { mode: existingVal.mode, text: existingVal.text }
       : { mode: CellInputMode.CellInputDefault }
   } else {
-    const existingUpd = getOwnCell(activeDraft.value?.updates[dRow.existingIdx], col.name)
+    const existingUpd = getOwnColValue(activeDraft.value?.updates[dRow.existingIdx], col.name)
     if (existingUpd) {
       draftValue = { mode: existingUpd.mode, text: existingUpd.text }
     } else if (info.origCell.kind === ValueKind.KindNull) {

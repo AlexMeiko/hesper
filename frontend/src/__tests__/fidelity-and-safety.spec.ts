@@ -12,6 +12,7 @@ import {
   cellToPlainText,
   estimateColumnWidth,
   formatExportCaveat,
+  formatSqlStringLiteral,
   inspectExportFidelity,
   rowsToInsertSQL,
   rowsToJSON,
@@ -211,6 +212,47 @@ describe('DataGrid fidelity, virtualization, scroll & export (Criterion 3)', () 
     const adhocSql = rowsToInsertSQL(null, sampleCols, sampleRows, EngineType.EnginePostgres)
     expect(adhocSql).toContain('-- 注意：当前结果来自自定义 SQL')
     expect(adhocSql).toContain('INSERT INTO "table_name"')
+  })
+
+  it('encodes backslashes and NUL bytes in MySQL/MariaDB INSERT SQL independently of NO_BACKSLASH_ESCAPES and preserves __proto__ in JSON export', () => {
+    // Plain strings without backslashes keep concise single-quoted form in all dialects
+    for (const d of [EngineType.EngineMySQL, EngineType.EngineMariaDB, EngineType.EnginePostgres, EngineType.EngineSQLite]) {
+      expect(formatSqlStringLiteral("O'Brien", d)).toBe("'O''Brien'")
+    }
+
+    // MySQL & MariaDB encode \ and \0 via CHAR(... USING utf8mb4) so zero backslashes appear inside quoted strings
+    for (const d of [EngineType.EngineMySQL, EngineType.EngineMariaDB]) {
+      expect(formatSqlStringLiteral('C:\\tmp', d)).toBe("CONCAT('C:', CHAR(92 USING utf8mb4), 'tmp')")
+      expect(formatSqlStringLiteral('\\n', d)).toBe("CONCAT(CHAR(92 USING utf8mb4), 'n')")
+      expect(formatSqlStringLiteral('\\', d)).toBe('CHAR(92 USING utf8mb4)')
+      expect(formatSqlStringLiteral('\\\\', d)).toBe('CHAR(92, 92 USING utf8mb4)')
+      expect(formatSqlStringLiteral('a\\\\b', d)).toBe("CONCAT('a', CHAR(92, 92 USING utf8mb4), 'b')")
+      expect(formatSqlStringLiteral("O'Brien\\t\\", d)).toBe(
+        "CONCAT('O''Brien', CHAR(92 USING utf8mb4), 't', CHAR(92 USING utf8mb4))",
+      )
+      expect(formatSqlStringLiteral('a\0b', d)).toBe("CONCAT('a', CHAR(0 USING utf8mb4), 'b')")
+      expect(formatSqlStringLiteral('C:\\tmp\\n', d)).not.toContain('\\')
+    }
+
+    // PostgreSQL & SQLite treat backslashes literally under standard SQL strings
+    for (const d of [EngineType.EnginePostgres, EngineType.EngineSQLite]) {
+      expect(formatSqlStringLiteral('C:\\tmp\\n', d)).toBe("'C:\\tmp\\n'")
+    }
+
+    // MariaDB full INSERT SQL with forceStringMask preserves backslashes cleanly
+    const cols: ColumnMeta[] = [{ name: 'p', databaseType: 'VARCHAR(64)', kind: ValueKind.KindString, nullable: true }]
+    const mariaSql = rowsToInsertSQL(
+      { table: 'files' },
+      cols,
+      [[{ kind: ValueKind.KindString, text: 'C:\\tmp\\a' }]],
+      EngineType.EngineMariaDB,
+      { forceStringMask: [[true]] },
+    )
+    expect(mariaSql).toBe("INSERT INTO `files` (`p`) VALUES (CONCAT('C:', CHAR(92 USING utf8mb4), 'tmp', CHAR(92 USING utf8mb4), 'a'));")
+
+    // rowsToJSON preserves __proto__ column without prototype collision
+    const protoCols: ColumnMeta[] = [{ name: '__proto__', databaseType: 'TEXT', kind: ValueKind.KindString, nullable: true }]
+    expect(rowsToJSON(protoCols, [[{ kind: ValueKind.KindString, text: 'safe' }]])).toContain('"__proto__": "safe"')
   })
 
   it('opens scrollable floating ValueInspector modal via uiStore and shows full multiline text', () => {
