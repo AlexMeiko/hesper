@@ -3773,6 +3773,127 @@ describe('Grid Inline Editing & Transactional Change Plan', () => {
       wrapper.unmount()
     }
   })
+
+  it('commits outgoing drawer draft when openTableBrowse switches back to an earlier tab and reseeds drawer when Undo reverts a same-text SQLite explicit literal draft', async () => {
+    const connStore = useConnectionsStore()
+    const wsStore = useWorkspaceStore()
+    const gridEdit = useGridEditStore()
+    const settings = useSettingsStore()
+
+    settings.setGridEditSurface('drawer')
+    connStore.connections = [makeSqliteConn('c-sq-r3')]
+    connStore.activeMap['c-sq-r3'] = makeSqliteConnectResult('c-sq-r3')
+
+    const strictCols: ColumnMeta[] = [
+      { name: 'id', databaseType: 'INTEGER', kind: ValueKind.KindInt, nullable: false, isPrimaryKey: true },
+      { name: 'payload', databaseType: 'ANY', kind: ValueKind.KindInt, nullable: true },
+    ]
+    const strictRows: CellValue[][] = [
+      [
+        { kind: ValueKind.KindInt, text: '1', storageClass: 'integer' },
+        { kind: ValueKind.KindInt, text: '42', storageClass: 'integer' },
+      ],
+    ]
+    const strictDetail = makeTableDetail({
+      columns: [
+        { ...BASE_COLUMN_DETAILS[0], name: 'id', dataType: 'integer', columnType: 'INTEGER', ordinalPos: 1 },
+        { ...BASE_COLUMN_DETAILS[2], name: 'payload', dataType: 'any', columnType: 'ANY', ordinalPos: 2 },
+      ],
+    })
+
+    vi.spyOn(api, 'browseTable').mockImplementation(async (req) =>
+      req.table === 'items_a' ? makeBrowseResp(strictRows, { columns: strictCols }) : makeBrowseResp(),
+    )
+    vi.spyOn(api, 'getTableDetail').mockImplementation(async (_connId, _db, _schema, table) =>
+      table === 'items_a' ? strictDetail : makeTableDetail(),
+    )
+
+    // Tab A comes BEFORE Tab B in wsStore.tabs (matching App.vue v-for order!)
+    const tabA = await wsStore.openTableBrowse('c-sq-r3', 'main', '', 'items_a')
+    const tabB = await wsStore.openTableBrowse('c-sq-r3', 'main', '', 'items_b')
+    wsStore.setActiveTab(tabA.id)
+
+    const wrapper = mount(
+      {
+        components: { TableBrowseView },
+        setup: () => ({ wsStore }),
+        template: `
+          <div class="flex flex-col h-[600px]">
+            <div v-for="t in wsStore.tabs" :key="t.id" v-show="wsStore.activeTabId === t.id" class="flex-1 flex flex-col">
+              <TableBrowseView v-if="t.kind === 'browse'" :tab="t" :active="wsStore.activeTabId === t.id" />
+            </div>
+          </div>
+        `,
+      },
+      { attachTo: document.body },
+    )
+
+    try {
+      await nextTick()
+      await nextTick()
+
+      const views = wrapper.findAllComponents(TableBrowseView)
+      expect(views).toHaveLength(2)
+      const viewA = views[0]
+      const viewB = views[1]
+
+      // 1. On Tab A (SQLite STRICT ANY cell with DB integer 42):
+      //    explicitly commit literal "42" draft -> type "43" (touched) -> click toolbar Undo;
+      //    even though DB seed "42" has identical mode/text as explicit draft "42", seed origin changed
+      //    (draft -> DB) so drawer MUST resync to "42" with touched === false!
+      await viewA.find('[data-row-key="row-1"][data-cell-col="1"]').trigger('dblclick')
+      await nextTick()
+      await nextTick()
+      await viewA.find('[data-testid="drawer-mode-literal-btn"]').trigger('click')
+      await nextTick()
+      await viewA.find('[data-testid="drawer-apply-btn"]').trigger('click')
+      await nextTick()
+      await nextTick()
+      expect(gridEdit.getDraft(tabA.id)?.updates[0]?.payload).toEqual({
+        mode: CellInputMode.CellInputLiteral,
+        text: '42',
+      })
+      expect(gridEdit.activeEditor?.initialSeedFromDraft).toBe(true)
+
+      const aInput = viewA.find('[data-testid="drawer-input"]').element as HTMLInputElement
+      aInput.value = '43'
+      aInput.dispatchEvent(new Event('input', { bubbles: true }))
+      await nextTick()
+      expect(gridEdit.activeEditor?.touched).toBe(true)
+
+      await viewA.find('[data-testid="browse-undo-btn"]').trigger('click')
+      await nextTick()
+      await nextTick()
+      expect(gridEdit.getDraft(tabA.id)?.updates[0]?.payload).toBeUndefined()
+      expect(gridEdit.activeEditor?.touched).toBe(false)
+      expect(gridEdit.activeEditor?.initialSeedFromDraft).toBe(false)
+      expect((viewA.find('[data-testid="drawer-input"]').element as HTMLInputElement).value).toBe('42')
+
+      // 2. Switch to Tab B (later in v-for), type unapplied drawer input on Tab B, then reopen EARLIER Tab A
+      //    via openTableBrowse -> Tab B's touched drawer input MUST be committed before Tab A syncs its drawer!
+      wsStore.setActiveTab(tabB.id)
+      await nextTick()
+      await nextTick()
+      await viewB.find('[data-row-key="row-1"][data-cell-col="1"]').trigger('dblclick')
+      await nextTick()
+      await nextTick()
+      const bInput = viewB.find('[data-testid="drawer-input"]').element as HTMLInputElement
+      bInput.value = 'alice-saved-before-reopen-a'
+      bInput.dispatchEvent(new Event('input', { bubbles: true }))
+      await nextTick()
+      expect(gridEdit.activeEditor?.tabId).toBe(tabB.id)
+      expect(gridEdit.activeEditor?.touched).toBe(true)
+
+      await wsStore.openTableBrowse('c-sq-r3', 'main', '', 'items_a')
+      await nextTick()
+      await nextTick()
+      expect(wsStore.activeTabId).toBe(tabA.id)
+      expect(gridEdit.getDraft(tabB.id)?.updates[0]?.name?.text).toBe('alice-saved-before-reopen-a')
+      expect(gridEdit.activeEditor?.tabId).toBe(tabA.id)
+    } finally {
+      wrapper.unmount()
+    }
+  })
 })
 
 

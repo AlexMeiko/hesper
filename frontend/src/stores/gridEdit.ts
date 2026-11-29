@@ -69,6 +69,7 @@ export interface ActiveCellEditor {
   surface: ActiveEditorSurface
   draftValue: NewCellValue
   initialDraftValue?: NewCellValue
+  initialSeedFromDraft?: boolean
   touched?: boolean
   focusSeq?: number
   allowNull: boolean
@@ -577,6 +578,7 @@ export const useGridEditStore = defineStore('gridEdit', () => {
       ...editor,
       draftValue: normalizedDraft,
       initialDraftValue: normalizedInitial,
+      initialSeedFromDraft: Boolean(editor.initialSeedFromDraft),
       touched: Boolean(editor.touched),
       focusSeq: nextFocusSeq,
     }

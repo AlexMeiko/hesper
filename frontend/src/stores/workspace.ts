@@ -342,7 +342,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         t.table === table,
     )
     if (existing) {
-      activeTabId.value = existing.id
+      setActiveTab(existing.id)
       return existing
     }
 
@@ -370,7 +370,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       error: null,
     })
     tabs.value.push(tab)
-    activeTabId.value = tab.id
+    setActiveTab(tab.id)
     await loadBrowsePage(tab.id, {}, { force: true, reloadDetail: true })
     return tab
   }
@@ -717,7 +717,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       history: [],
     })
     tabs.value.push(tab)
-    activeTabId.value = tab.id
+    setActiveTab(tab.id)
 
     const abortPendingTab = (closeBackend: boolean) => {
       if (closeBackend) {

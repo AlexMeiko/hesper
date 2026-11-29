@@ -590,25 +590,25 @@ function preferredEditSurface(): 'popover' | 'drawer' {
   return isDrawerMode.value ? 'drawer' : 'popover'
 }
 
-function seedDraftValueForCell(
+function seedDraftForCell(
   dRow: DisplayRow,
   col: ColumnMeta,
   info: NonNullable<ReturnType<typeof getGuardForCell>>,
-): NewCellValue {
+): { value: NewCellValue; fromDraft: boolean } {
   if (dRow.kind === 'insert') {
     const existingVal = getOwnColValue(dRow.insertRow?.values, col.name)
     return existingVal
-      ? { mode: existingVal.mode, text: existingVal.text }
-      : { mode: CellInputMode.CellInputDefault }
+      ? { value: { mode: existingVal.mode, text: existingVal.text }, fromDraft: true }
+      : { value: { mode: CellInputMode.CellInputDefault }, fromDraft: false }
   }
   const existingUpd = getOwnColValue(activeDraft.value?.updates[dRow.existingIdx], col.name)
   if (existingUpd) {
-    return { mode: existingUpd.mode, text: existingUpd.text }
+    return { value: { mode: existingUpd.mode, text: existingUpd.text }, fromDraft: true }
   }
   if (info.origCell.kind === ValueKind.KindNull) {
-    return { mode: CellInputMode.CellInputNull }
+    return { value: { mode: CellInputMode.CellInputNull }, fromDraft: false }
   }
-  return { mode: CellInputMode.CellInputLiteral, text: info.origCell.text ?? '' }
+  return { value: { mode: CellInputMode.CellInputLiteral, text: info.origCell.text ?? '' }, fromDraft: false }
 }
 
 function sameNewCellValue(a?: NewCellValue, b?: NewCellValue): boolean {
@@ -642,7 +642,7 @@ function syncDrawerToCell(
     return
   }
 
-  const nextSeed = seedDraftValueForCell(dRow, col, info)
+  const nextSeed = seedDraftForCell(dRow, col, info)
   const existingEd = gridEdit.activeEditor
   const isSameCellTouched = Boolean(
     existingEd &&
@@ -657,7 +657,11 @@ function syncDrawerToCell(
       gridEdit.setActiveEditorSurface('drawer', { focus: true })
       return
     }
-    if (opts?.preserveUnchangedTouched && sameNewCellValue(existingEd.initialDraftValue, nextSeed)) {
+    if (
+      opts?.preserveUnchangedTouched &&
+      sameNewCellValue(existingEd.initialDraftValue, nextSeed.value) &&
+      Boolean(existingEd.initialSeedFromDraft) === nextSeed.fromDraft
+    ) {
       if (existingEd.rowLabel !== dRow.label) {
         existingEd.rowLabel = dRow.label
         existingEd.title = `${dRow.label} · ${col.name}`
@@ -681,7 +685,8 @@ function syncDrawerToCell(
       title: `${dRow.label} · ${col.name}`,
       typeLabel: info.colDetail?.columnType || col.databaseType || col.kind,
       surface: 'drawer',
-      draftValue: nextSeed,
+      draftValue: nextSeed.value,
+      initialSeedFromDraft: nextSeed.fromDraft,
       allowNull: info.guard.allowNull,
       allowDefault: info.guard.allowDefault,
       isMultiline: info.guard.isMultiline,
@@ -911,7 +916,7 @@ function openCellEditorOrInspect(displayRowIdx: number, colIdx: number, surface:
   commitDrawerIfDifferentCell(dRow.rowKey, colIdx)
 
   // Seed shared NewCellValue buffer from existing draft first, else untouched raw original cell!
-  const draftValue = seedDraftValueForCell(dRow, col, info)
+  const seed = seedDraftForCell(dRow, col, info)
 
   gridEdit.openCellEditor(
     {
@@ -928,7 +933,8 @@ function openCellEditorOrInspect(displayRowIdx: number, colIdx: number, surface:
       title: `${dRow.label} · ${col.name}`,
       typeLabel: info.colDetail?.columnType || col.databaseType || col.kind,
       surface,
-      draftValue,
+      draftValue: seed.value,
+      initialSeedFromDraft: seed.fromDraft,
       allowNull: info.guard.allowNull,
       allowDefault: info.guard.allowDefault,
       isMultiline: info.guard.isMultiline,
