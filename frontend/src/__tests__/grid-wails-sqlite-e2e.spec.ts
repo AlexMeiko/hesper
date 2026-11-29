@@ -68,98 +68,105 @@ describe.runIf(Boolean(E2E_URL && E2E_SQLITE))('Gate 2 Real Frontend -> Wails ->
     const gridEdit = useGridEditStore()
     const uiStore = useUiStore()
 
-    // 1. Save & connect real SQLite file through real ConnectionBinding
-    const saved = await connStore.saveConnection({
-      name: 'gate2-e2e-sqlite',
-      driver: EngineType.EngineSQLite,
-      envColor: 'green',
-      readOnly: false,
-      params: {
-        host: '',
-        port: 0,
-        username: '',
-        defaultDatabase: '',
-        filePath: E2E_SQLITE,
-        tls: { mode: 'disable' },
-        connectTimeoutS: 10,
-      },
-      password: '',
-      updatePassword: false,
-    })
-
-    const connRes = await connStore.connect(saved.id)
-    expect(connRes).not.toBeNull()
-    expect(connRes?.detectedType).toBe(EngineType.EngineSQLite)
-
-    // 2. Open live table browse through real QueryBinding.BrowseTable + SchemaBinding.GetTableDetail
-    const tab = await wsStore.openTableBrowse(saved.id, connRes!.currentDb || 'main', '', 'users')
-    expect(tab.error).toBeNull()
-    expect(tab.tableDetailError).toBe('')
-    expect(tab.response?.rows).toHaveLength(2)
-    expect(tab.response?.rows?.[0]?.[1]?.text).toBe('alice')
-    expect(tab.response?.rows?.[0]?.[2]?.text).toBe('10')
-    expect(tab.response?.rows?.[0]?.[3]?.text).toBe('{"id":9007199254740993}')
-
-    // 3. Stage real UPDATE + DELETE + INSERT via useGridEditStore
-    gridEdit.setExistingCell(tab.id, 0, 'score', tab.response!.rows![0]![2], {
-      mode: CellInputMode.CellInputLiteral,
-      text: '20',
-    })
-    gridEdit.toggleDeleteExistingRow(tab.id, 1)
-    const insKey = gridEdit.addInsertRow(tab.id)!
-    gridEdit.setInsertCell(tab.id, insKey, 'name', { mode: CellInputMode.CellInputLiteral, text: 'carol' })
-    gridEdit.setInsertCell(tab.id, insKey, 'score', { mode: CellInputMode.CellInputLiteral, text: '30' })
-
-    const wrapper = mount({
-      components: { TableBrowseView, ChangePlanModal },
-      setup: () => ({ tab }),
-      template: '<div><TableBrowseView :tab="tab" /><ChangePlanModal /></div>',
-    })
-
-    // 4. Open ChangePlanModal -> triggers real ChangeBinding.PreviewGridChanges -> confirm -> real ChangeBinding.ApplyGridChanges
-    uiStore.openChangePlanModal(tab.id)
-    await flushPromises()
-    // Wait briefly for real HTTP round-trip
-    for (let i = 0; i < 20 && wrapper.find('[data-testid="change-plan-loading"]').exists(); i++) {
-      await new Promise((r) => setTimeout(r, 25))
-      await flushPromises()
-    }
-
-    const steps = wrapper.findAll('[data-testid="change-plan-step"]')
-    expect(steps).toHaveLength(3)
-    expect(steps[0].text().toLowerCase()).toContain('delete')
-    expect(steps[1].text().toLowerCase()).toContain('update')
-    expect(steps[2].text().toLowerCase()).toContain('insert')
-
-    await wrapper.find('[data-testid="change-plan-submit-btn"]').trigger('click')
-    for (let i = 0; i < 40 && (uiStore.changePlanTabId !== null || tab.loading); i++) {
-      await new Promise((r) => setTimeout(r, 25))
-      await flushPromises()
-    }
-
-    // 5. Verify committed data persisted in real SQLite and refreshed cleanly into the BrowseTab
-    expect(uiStore.changePlanTabId).toBeNull()
-    expect(gridEdit.hasChanges(tab.id)).toBe(false)
-    expect(gridEdit.hasPostCommitRefreshError(tab.id)).toBe(false)
-    expect(tab.response?.rows).toHaveLength(2)
-    expect(tab.response?.rows?.[0]?.[1]?.text).toBe('alice')
-    expect(tab.response?.rows?.[0]?.[2]?.text).toBe('20')
-    expect(tab.response?.rows?.[0]?.[3]?.text).toBe('{"id":9007199254740993}')
-    expect(tab.response?.rows?.[1]?.[1]?.text).toBe('carol')
-    expect(tab.response?.rows?.[1]?.[2]?.text).toBe('30')
-
-    // 6. Real Wails 3.1.0 Error.cause verification: non-existent planId MUST parse as ERR_PLAN_INVALIDATED (NOT unknown / ERR_INTERNAL)
-    let caught: unknown = null
+    let savedId = ''
+    let wrapper: ReturnType<typeof mount> | null = null
     try {
-      await api.applyGridChanges({ connectionId: saved.id, planId: 'plan-does-not-exist-gate2' })
-    } catch (err) {
-      caught = err
-    }
-    expect(caught).not.toBeNull()
-    expect((caught as { code?: string }).code).toBe(ErrorCode.ErrPlanInvalidated)
+      // 1. Save & connect real SQLite file through real ConnectionBinding
+      const saved = await connStore.saveConnection({
+        name: 'gate2-e2e-sqlite',
+        driver: EngineType.EngineSQLite,
+        envColor: 'green',
+        readOnly: false,
+        params: {
+          host: '',
+          port: 0,
+          username: '',
+          defaultDatabase: '',
+          filePath: E2E_SQLITE,
+          tls: { mode: 'disable' },
+          connectTimeoutS: 10,
+        },
+        password: '',
+        updatePassword: false,
+      })
+      savedId = saved.id
 
-    // Clean up connection cleanly
-    await connStore.disconnect(saved.id)
-    wrapper.unmount()
+      const connRes = await connStore.connect(saved.id)
+      expect(connRes).not.toBeNull()
+      expect(connRes?.detectedType).toBe(EngineType.EngineSQLite)
+
+      // 2. Open live table browse through real QueryBinding.BrowseTable + SchemaBinding.GetTableDetail
+      const tab = await wsStore.openTableBrowse(saved.id, connRes!.currentDb || 'main', '', 'users')
+      expect(tab.error).toBeNull()
+      expect(tab.tableDetailError).toBe('')
+      expect(tab.response?.rows).toHaveLength(2)
+      expect(tab.response?.rows?.[0]?.[1]?.text).toBe('alice')
+      expect(tab.response?.rows?.[0]?.[2]?.text).toBe('10')
+      expect(tab.response?.rows?.[0]?.[3]?.text).toBe('{"id":9007199254740993}')
+
+      // 3. Stage real UPDATE + DELETE + INSERT via useGridEditStore
+      gridEdit.setExistingCell(tab.id, 0, 'score', tab.response!.rows![0]![2], {
+        mode: CellInputMode.CellInputLiteral,
+        text: '20',
+      })
+      gridEdit.toggleDeleteExistingRow(tab.id, 1)
+      const insKey = gridEdit.addInsertRow(tab.id)!
+      gridEdit.setInsertCell(tab.id, insKey, 'name', { mode: CellInputMode.CellInputLiteral, text: 'carol' })
+      gridEdit.setInsertCell(tab.id, insKey, 'score', { mode: CellInputMode.CellInputLiteral, text: '30' })
+
+      wrapper = mount({
+        components: { TableBrowseView, ChangePlanModal },
+        setup: () => ({ tab }),
+        template: '<div><TableBrowseView :tab="tab" /><ChangePlanModal /></div>',
+      })
+
+      // 4. Open ChangePlanModal -> triggers real ChangeBinding.PreviewGridChanges -> confirm -> real ChangeBinding.ApplyGridChanges
+      uiStore.openChangePlanModal(tab.id)
+      await flushPromises()
+      // Wait briefly for real HTTP round-trip
+      for (let i = 0; i < 20 && wrapper.find('[data-testid="change-plan-loading"]').exists(); i++) {
+        await new Promise((r) => setTimeout(r, 25))
+        await flushPromises()
+      }
+
+      const steps = wrapper.findAll('[data-testid="change-plan-step"]')
+      expect(steps).toHaveLength(3)
+      expect(steps[0].text().toLowerCase()).toContain('delete')
+      expect(steps[1].text().toLowerCase()).toContain('update')
+      expect(steps[2].text().toLowerCase()).toContain('insert')
+
+      await wrapper.find('[data-testid="change-plan-submit-btn"]').trigger('click')
+      for (let i = 0; i < 40 && (uiStore.changePlanTabId !== null || tab.loading); i++) {
+        await new Promise((r) => setTimeout(r, 25))
+        await flushPromises()
+      }
+
+      // 5. Verify committed data persisted in real SQLite and refreshed cleanly into the BrowseTab
+      expect(uiStore.changePlanTabId).toBeNull()
+      expect(gridEdit.hasChanges(tab.id)).toBe(false)
+      expect(gridEdit.hasPostCommitRefreshError(tab.id)).toBe(false)
+      expect(tab.response?.rows).toHaveLength(2)
+      expect(tab.response?.rows?.[0]?.[1]?.text).toBe('alice')
+      expect(tab.response?.rows?.[0]?.[2]?.text).toBe('20')
+      expect(tab.response?.rows?.[0]?.[3]?.text).toBe('{"id":9007199254740993}')
+      expect(tab.response?.rows?.[1]?.[1]?.text).toBe('carol')
+      expect(tab.response?.rows?.[1]?.[2]?.text).toBe('30')
+
+      // 6. Real Wails 3.1.0 Error.cause verification: non-existent planId MUST parse as ERR_PLAN_INVALIDATED (NOT unknown / ERR_INTERNAL)
+      let caught: unknown = null
+      try {
+        await api.applyGridChanges({ connectionId: saved.id, planId: 'plan-does-not-exist-gate2' })
+      } catch (err) {
+        caught = err
+      }
+      expect(caught).not.toBeNull()
+      expect((caught as { code?: string }).code).toBe(ErrorCode.ErrPlanInvalidated)
+    } finally {
+      wrapper?.unmount()
+      if (savedId) {
+        await connStore.disconnect(savedId).catch(() => {})
+        await connStore.deleteConnection(savedId).catch(() => {})
+      }
+    }
   })
 })

@@ -32,7 +32,9 @@ import { useSettingsStore } from '@/stores/settings'
 import { useUiStore } from '@/stores/ui'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { rowsToInsertSQL } from '@/utils/format'
+import { getCellEditGuard, getTableWriteCapabilities } from '@/utils/gridEdit'
 import { formatJsonLossless, minifyJsonLossless } from '@/utils/jsonFormat'
+import { runWithSSHChallenges } from '@/utils/sshChallenge'
 import { makeConn, makeConnectResult, makeSqliteConn, makeSqliteConnectResult, mockVirtualViewport } from './testHelpers'
 
 const BASE_COLUMNS: ColumnMeta[] = [
@@ -324,6 +326,10 @@ describe('Grid Inline Editing & Transactional Change Plan', () => {
     // Distinguish NULL vs empty string "" on row 1
     gridEdit.setExistingCell('tab-1', 1, 'amount', rows[1][2], { mode: CellInputMode.CellInputLiteral, text: '' })
     expect(gridEdit.hasChanges('tab-1')).toBe(true)
+    expect(gridEdit.getDraft('tab-1')?.updates[1]?.amount).toEqual({
+      mode: CellInputMode.CellInputLiteral,
+      text: '',
+    })
     // Setting NULL back folds to no-op
     gridEdit.setExistingCell('tab-1', 1, 'amount', rows[1][2], { mode: CellInputMode.CellInputNull })
     expect(gridEdit.getDraft('tab-1')?.updates[1]).toBeUndefined()
@@ -1900,4 +1906,534 @@ describe('Grid Inline Editing & Transactional Change Plan', () => {
     expect(clipboardWrites[1]).toBe(`INSERT INTO "public"."users" ("name") VALUES ('alice');`)
     pgWrapper.unmount()
   })
+
+  it('ignores IME composition Enter/Escape/Tab in CellPopoverEditor and global shortcuts while committing normal Enter and restoring grid focus', async () => {
+    const connStore = useConnectionsStore()
+    const wsStore = useWorkspaceStore()
+    const gridEdit = useGridEditStore()
+
+    connStore.connections = [makeConn({ id: 'c-ime', envColor: 'green' })]
+    connStore.activeMap['c-ime'] = makeConnectResult({ connectionId: 'c-ime' })
+    vi.spyOn(api, 'browseTable').mockResolvedValue(makeBrowseResp())
+    vi.spyOn(api, 'getTableDetail').mockResolvedValue(makeTableDetail())
+
+    const tab = await wsStore.openTableBrowse('c-ime', 'app_db', '', 'users')
+    const wrapper = mount(
+      {
+        components: { TableBrowseView },
+        setup: () => {
+          useShortcuts()
+          return { tab }
+        },
+        template: '<TableBrowseView :tab="tab" />',
+      },
+      { attachTo: document.body },
+    )
+    try {
+      await wrapper.find('[data-row-key="row-1"][data-cell-col="1"]').trigger('dblclick')
+      await nextTick()
+      await nextTick()
+
+      const inputEl = document.body.querySelector<HTMLInputElement>('[data-testid="popover-input"]')!
+      expect(inputEl).not.toBeNull()
+      inputEl.value = '中文候选'
+      inputEl.dispatchEvent(new Event('input', { bubbles: true }))
+      await nextTick()
+
+      // Composing Enter, Escape, and keyCode 229 Tab MUST all be ignored (neither commit nor close popover)
+      const compEnter = new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true, cancelable: true })
+      inputEl.dispatchEvent(compEnter)
+      const compEsc = new KeyboardEvent('keydown', { key: 'Escape', isComposing: true, bubbles: true, cancelable: true })
+      inputEl.dispatchEvent(compEsc)
+      const compTab = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true })
+      Object.defineProperty(compTab, 'keyCode', { value: 229 })
+      inputEl.dispatchEvent(compTab)
+      await nextTick()
+
+      expect(gridEdit.activeEditor).not.toBeNull()
+      expect(gridEdit.hasChanges(tab.id)).toBe(false)
+
+      // Non-composing Enter commits draft, closes popover, and restores focus to DataGrid root
+      inputEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+      await nextTick()
+      await nextTick()
+
+      expect(gridEdit.activeEditor).toBeNull()
+      expect(gridEdit.getDraft(tab.id)?.updates[0]?.name).toEqual({
+        mode: CellInputMode.CellInputLiteral,
+        text: '中文候选',
+      })
+      const gridRoot = wrapper.find('[data-testid="data-grid-root"]').element as HTMLElement
+      expect(document.activeElement).toBe(gridRoot)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('anchors DataGrid selection by rowKey across draftInsertPosition toggles, clears selection when a selected draft row is removed, and restores focus on Tab boundary', async () => {
+    const connStore = useConnectionsStore()
+    const wsStore = useWorkspaceStore()
+    const gridEdit = useGridEditStore()
+    const settings = useSettingsStore()
+
+    connStore.connections = [makeConn({ id: 'c-sel', envColor: 'green' })]
+    connStore.activeMap['c-sel'] = makeConnectResult({ connectionId: 'c-sel' })
+
+    const cols: ColumnMeta[] = [
+      { name: 'id', databaseType: 'BIGINT', kind: ValueKind.KindBigInt, nullable: false, isPrimaryKey: true },
+      { name: 'name', databaseType: 'VARCHAR(64)', kind: ValueKind.KindString, nullable: false },
+    ]
+    const details: ColumnDetail[] = [
+      { ...BASE_COLUMN_DETAILS[0], name: 'id', ordinalPos: 1 },
+      { ...BASE_COLUMN_DETAILS[1], name: 'name', ordinalPos: 2 },
+    ]
+    const rows: CellValue[][] = [
+      [
+        { kind: ValueKind.KindBigInt, text: '1' },
+        { kind: ValueKind.KindString, text: 'alice' },
+      ],
+      [
+        { kind: ValueKind.KindBigInt, text: '2' },
+        { kind: ValueKind.KindString, text: 'bob' },
+      ],
+    ]
+    vi.spyOn(api, 'browseTable').mockResolvedValue(makeBrowseResp(rows, { columns: cols }))
+    vi.spyOn(api, 'getTableDetail').mockResolvedValue(makeTableDetail({ columns: details }))
+
+    const tab = await wsStore.openTableBrowse('c-sel', 'app_db', '', 'users')
+    const wrapper = mount(
+      {
+        components: { TableBrowseView },
+        setup: () => ({ tab }),
+        template: '<TableBrowseView :tab="tab" />',
+      },
+      { attachTo: document.body },
+    )
+    try {
+      await nextTick()
+
+      // Add draft row at top (default) -> auto-focuses insert-1, col 1 (the LAST writable column)
+      await wrapper.find('[data-testid="browse-add-row-btn"]').trigger('click')
+      await nextTick()
+      await nextTick()
+      const popInput = document.body.querySelector<HTMLInputElement>('[data-testid="popover-input"]')!
+      expect(popInput).not.toBeNull()
+
+      // Pressing Tab on the last editable column commits/closes popover and restores focus to DataGrid root
+      popInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }))
+      await nextTick()
+      await nextTick()
+      expect(gridEdit.activeEditor).toBeNull()
+      expect(document.activeElement).toBe(wrapper.find('[data-testid="data-grid-root"]').element)
+      expect(wrapper.find('[data-testid="browse-delete-row-btn"]').text()).toContain('移除新增行')
+
+      // Toggle draftInsertPosition top -> bottom: selection MUST follow insert-1 (NOT jump to row-1!)
+      settings.setDraftInsertPosition('bottom')
+      await nextTick()
+      expect(wrapper.find('[data-testid="browse-delete-row-btn"]').text()).toContain('移除新增行')
+
+      // Toggle back to top and remove the selected draft row: selection MUST clear cleanly instead of falling onto row-1!
+      settings.setDraftInsertPosition('top')
+      await nextTick()
+      await wrapper.find('[data-testid="browse-delete-row-btn"]').trigger('click')
+      await nextTick()
+      expect(gridEdit.getDraft(tab.id)?.inserts).toHaveLength(0)
+      expect((wrapper.find('[data-testid="browse-delete-row-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('suppresses native F5 reload on locked browse tabs, blocks Mod+K behind ChangePlanModal, and closes z-50 CommandPalette before underlying cell popover on Esc', async () => {
+    const connStore = useConnectionsStore()
+    const wsStore = useWorkspaceStore()
+    const gridEdit = useGridEditStore()
+    const uiStore = useUiStore()
+
+    connStore.connections = [makeConn({ id: 'c-key', envColor: 'green' })]
+    connStore.activeMap['c-key'] = makeConnectResult({ connectionId: 'c-key' })
+    const browseSpy = vi.spyOn(api, 'browseTable').mockResolvedValue(makeBrowseResp())
+    vi.spyOn(api, 'getTableDetail').mockResolvedValue(makeTableDetail())
+    vi.spyOn(api, 'previewGridChanges').mockResolvedValue(makePreviewResp({ planId: 'plan-k' }))
+
+    const tab = await wsStore.openTableBrowse('c-key', 'app_db', '', 'users')
+    const wrapper = mount({
+      setup: () => {
+        useShortcuts()
+        return {}
+      },
+      template: '<div />',
+    })
+    try {
+      // 1. F5 while commitUnknown is active: MUST preventDefault (no webview reload) AND NOT refresh table
+      gridEdit.setCommitUnknown(tab.id, {
+        error: { code: ErrorCode.ErrCommitOutcomeUnknown, message: 'lost ack', retrySafe: false },
+        planId: 'plan-f5',
+        connEpoch: connStore.getConnectionEpoch('c-key'),
+        connectionId: 'c-key',
+        connectionName: 'prod-pg',
+        targetSummary: 'postgres://127.0.0.1:5432 · app_db.users',
+        database: 'app_db',
+        schema: '',
+        table: 'users',
+        deleteCount: 0,
+        updateCount: 1,
+        insertCount: 0,
+        stepsPreview: ['UPDATE users SET val = 2 WHERE id = 1'],
+        refreshedOnSameTarget: false,
+      })
+      browseSpy.mockClear()
+      const f5Unknown = new KeyboardEvent('keydown', { key: 'F5', cancelable: true })
+      window.dispatchEvent(f5Unknown)
+      expect(f5Unknown.defaultPrevented).toBe(true)
+      expect(browseSpy).not.toHaveBeenCalled()
+      gridEdit.resolveCommitUnknown(tab.id)
+
+      // 2. F5 while submitting: MUST preventDefault AND NOT refresh table
+      gridEdit.beginSubmitting(tab.id, 'plan-sub')
+      const f5Sub = new KeyboardEvent('keydown', { key: 'F5', cancelable: true })
+      window.dispatchEvent(f5Sub)
+      expect(f5Sub.defaultPrevented).toBe(true)
+      expect(browseSpy).not.toHaveBeenCalled()
+      gridEdit.finishSubmittingIdle(tab.id)
+
+      // 3. Mod+K MUST be blocked while ChangePlanModal is open
+      uiStore.openChangePlanModal(tab.id)
+      const modK = new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, cancelable: true })
+      window.dispatchEvent(modK)
+      expect(uiStore.commandPaletteOpen).toBe(false)
+      uiStore.closeChangePlanModal()
+
+      // 4. Esc stack order: when z-50 CommandPalette is open above z-45 cell popover, first Esc closes CommandPalette ONLY; second Esc closes popover
+      gridEdit.openCellEditor({
+        tabId: tab.id,
+        rowKey: 'row-1',
+        colIdx: 1,
+        isInsertRow: false,
+        existingRowIdx: 0,
+        colName: 'name',
+        column: BASE_COLUMNS[1],
+        origCell: { kind: ValueKind.KindString, text: 'alice' },
+        rowIndex: 0,
+        rowLabel: '1',
+        title: '1 · name',
+        typeLabel: 'VARCHAR(64)',
+        surface: 'popover',
+        draftValue: { mode: CellInputMode.CellInputLiteral, text: 'alice' },
+        allowNull: false,
+        allowDefault: false,
+        isMultiline: false,
+        isJson: false,
+      })
+      uiStore.openCommandPalette()
+      expect(uiStore.commandPaletteOpen).toBe(true)
+      expect(gridEdit.activeEditor).not.toBeNull()
+
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }))
+      expect(uiStore.commandPaletteOpen).toBe(false)
+      expect(gridEdit.activeEditor).not.toBeNull()
+
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }))
+      expect(gridEdit.activeEditor).toBeNull()
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('blocks forUnknownVerify during in-flight saveConnection, aborts ack if target changes during confirm, and keeps unrefreshed tab stale after ack', async () => {
+    const connStore = useConnectionsStore()
+    const wsStore = useWorkspaceStore()
+    const gridEdit = useGridEditStore()
+    const uiStore = useUiStore()
+
+    const baseSqlite = makeSqliteConn('c-u')
+    connStore.connections = [{ ...baseSqlite, params: { ...baseSqlite.params, filePath: '/tmp/a.db' } }]
+    connStore.activeMap['c-u'] = makeSqliteConnectResult('c-u')
+
+    const browseSpy = vi.spyOn(api, 'browseTable').mockResolvedValue(makeBrowseResp())
+    vi.spyOn(api, 'getTableDetail').mockResolvedValue(makeTableDetail())
+
+    const tab = await wsStore.openTableBrowse('c-u', 'main', '', 'users')
+    const setUnknown = () => {
+      gridEdit.setCommitUnknown(tab.id, {
+        error: { code: ErrorCode.ErrCommitOutcomeUnknown, message: 'commit ack lost', retrySafe: false },
+        planId: 'plan-u-race',
+        connEpoch: connStore.getConnectionEpoch('c-u'),
+        connectionId: 'c-u',
+        connectionName: 'local-sqlite',
+        targetSummary: 'sqlite:///tmp/a.db · users',
+        database: 'main',
+        schema: '',
+        table: 'users',
+        deleteCount: 0,
+        updateCount: 1,
+        insertCount: 0,
+        stepsPreview: ['UPDATE users SET val = 99 WHERE id = 1'],
+        refreshedOnSameTarget: false,
+      })
+    }
+    setUnknown()
+
+    const wrapper = mount({
+      components: { TableBrowseView, ConfirmDialog },
+      setup: () => ({ tab }),
+      template: '<div><TableBrowseView :tab="tab" /><ConfirmDialog /></div>',
+    })
+    try {
+      await nextTick()
+
+      // Part A: saveConnection already in flight -> refresh-unknown button disabled & direct call rejected without browseTable
+      let rejectSave!: (err: unknown) => void
+      vi.spyOn(api, 'saveConnection').mockImplementationOnce(
+        () => new Promise((_res, rej) => (rejectSave = rej)),
+      )
+      const savePromiseA = connStore.saveConnection({
+        id: 'c-u',
+        name: 'local-sqlite',
+        driver: EngineType.EngineSQLite,
+        envColor: 'green',
+        readOnly: false,
+        params: { ...connStore.connections[0].params, filePath: '/tmp/b.db' },
+        password: '',
+        updatePassword: false,
+      })
+      await nextTick()
+      expect(
+        (wrapper.find('[data-testid="browse-refresh-unknown-btn"]').element as HTMLButtonElement).disabled,
+      ).toBe(true)
+      browseSpy.mockClear()
+      expect(await wsStore.refreshBrowseForUnknownVerify(tab.id)).toBe(false)
+      expect(browseSpy).not.toHaveBeenCalled()
+      rejectSave(new Error('save aborted'))
+      await savePromiseA.catch(() => {})
+      await flushPromises()
+
+      // Part B: refreshBrowseForUnknownVerify starts FIRST, then saveConnection starts BEFORE browseTable resolves ->
+      // response MUST be discarded and refreshedOnSameTarget stays false!
+      let resolveDeferredBrowse!: (v: BrowseTableResponse) => void
+      browseSpy.mockImplementationOnce(() => new Promise((r) => (resolveDeferredBrowse = r)))
+      const verifyPromise = wsStore.refreshBrowseForUnknownVerify(tab.id)
+      await nextTick()
+      // Ack button is also disabled while verify refresh is in flight
+      expect((wrapper.find('[data-testid="browse-ack-unknown-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+
+      let rejectSaveB!: (err: unknown) => void
+      vi.spyOn(api, 'saveConnection').mockImplementationOnce(
+        () => new Promise((_res, rej) => (rejectSaveB = rej)),
+      )
+      const savePromiseB = connStore.saveConnection({
+        id: 'c-u',
+        name: 'local-sqlite',
+        driver: EngineType.EngineSQLite,
+        envColor: 'green',
+        readOnly: false,
+        params: { ...connStore.connections[0].params, filePath: '/tmp/b.db' },
+        password: '',
+        updatePassword: false,
+      })
+      await nextTick()
+      resolveDeferredBrowse(makeBrowseResp())
+      expect(await verifyPromise).toBe(false)
+      expect(gridEdit.getDraft(tab.id)?.commitUnknown?.refreshedOnSameTarget).toBe(false)
+      rejectSaveB(new Error('save aborted b'))
+      await savePromiseB.catch(() => {})
+      await flushPromises()
+
+      // Part C: Target changes while ack confirm dialog is open -> confirm MUST abort without resolving commitUnknown!
+      const ackPromiseC = wrapper.find('[data-testid="browse-ack-unknown-btn"]').trigger('click')
+      await nextTick()
+      expect(uiStore.confirmDialog).not.toBeNull()
+      gridEdit.invalidateCommitUnknownTarget(tab.id, '数据库已被删除')
+      await wrapper.find('[data-testid="confirm-dialog-confirm-btn"]').trigger('click')
+      await ackPromiseC
+      await flushPromises()
+      expect(gridEdit.isCommitUnknown(tab.id)).toBe(true)
+      expect(uiStore.toasts.some((t) => t.message.includes('目标状态已变化'))).toBe(true)
+
+      // Part D: Resolve unknown WITHOUT a completed same-target readback -> clears unknown BUT marks tab stale so pre-Apply rows stay locked!
+      setUnknown()
+      await nextTick()
+      const ackPromiseD = wrapper.find('[data-testid="browse-ack-unknown-btn"]').trigger('click')
+      await nextTick()
+      await wrapper.find('[data-testid="confirm-dialog-confirm-btn"]').trigger('click')
+      await ackPromiseD
+      await flushPromises()
+      expect(gridEdit.isCommitUnknown(tab.id)).toBe(false)
+      expect(wsStore.isBrowseTabStale(tab)).toBe(true)
+      expect(wrapper.find('[data-testid="browse-stale-conn-banner"]').exists()).toBe(true)
+
+      // Part E: After reloading + another unknown + COMPLETED same-target readback -> ack unlocks cleanly (NOT stale)
+      browseSpy.mockResolvedValue(makeBrowseResp())
+      await wsStore.refreshBrowseTab(tab.id, { force: true, reloadDetail: true })
+      setUnknown()
+      expect(await wsStore.refreshBrowseForUnknownVerify(tab.id)).toBe(true)
+      expect(gridEdit.getDraft(tab.id)?.commitUnknown?.refreshedOnSameTarget).toBe(true)
+      await nextTick()
+      const ackPromiseE = wrapper.find('[data-testid="browse-ack-unknown-btn"]').trigger('click')
+      await nextTick()
+      await wrapper.find('[data-testid="confirm-dialog-confirm-btn"]').trigger('click')
+      await ackPromiseE
+      await flushPromises()
+      expect(gridEdit.isCommitUnknown(tab.id)).toBe(false)
+      expect(wsStore.isBrowseTabStale(tab)).toBe(false)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('handles __proto__/constructor columns safely, keeps MySQL ENUM(text,binary) editable, preserves filterInput during load, and skips SSH prompt when canRetry is already false', async () => {
+    const connStore = useConnectionsStore()
+    const wsStore = useWorkspaceStore()
+    const gridEdit = useGridEditStore()
+    const uiStore = useUiStore()
+
+    connStore.connections = [makeConn({ id: 'c-proto', driver: EngineType.EngineMySQL, envColor: 'green' })]
+    connStore.activeMap['c-proto'] = makeConnectResult({
+      connectionId: 'c-proto',
+      detectedType: EngineType.EngineMySQL,
+    })
+
+    const cols: ColumnMeta[] = [
+      { name: '__proto__', databaseType: 'INT', kind: ValueKind.KindInt, nullable: false, isPrimaryKey: true },
+      { name: 'constructor', databaseType: 'VARCHAR(64)', kind: ValueKind.KindString, nullable: true },
+      { name: 'mode_enum', databaseType: 'ENUM', kind: ValueKind.KindString, nullable: false },
+    ]
+    const details: ColumnDetail[] = [
+      {
+        ...BASE_COLUMN_DETAILS[0],
+        name: '__proto__',
+        dataType: 'int',
+        columnType: 'INT',
+        ordinalPos: 1,
+      },
+      {
+        ...BASE_COLUMN_DETAILS[1],
+        name: 'constructor',
+        dataType: 'varchar',
+        columnType: 'VARCHAR(64)',
+        nullable: true,
+        ordinalPos: 2,
+      },
+      {
+        ...BASE_COLUMN_DETAILS[1],
+        name: 'mode_enum',
+        dataType: 'enum',
+        columnType: "enum('text','binary')",
+        nullable: false,
+        ordinalPos: 3,
+      },
+    ]
+    const editability = {
+      canWrite: true,
+      rowIdentity: RowIdentityKind.RowIdentityPrimaryKey,
+      keyColumns: ['__proto__'],
+      batchTransactional: true,
+      reasons: [],
+    }
+    const rows: CellValue[][] = [
+      [
+        { kind: ValueKind.KindInt, text: '1' },
+        { kind: ValueKind.KindString, text: 'orig-ctor' },
+        { kind: ValueKind.KindString, text: 'text' },
+      ],
+      [
+        { kind: ValueKind.KindInt, text: '2' },
+        { kind: ValueKind.KindString, text: 'to-delete' },
+        { kind: ValueKind.KindString, text: 'binary' },
+      ],
+    ]
+    const tableDetail = makeTableDetail({ columns: details, editability })
+    const browseSpy = vi.spyOn(api, 'browseTable').mockResolvedValue(
+      makeBrowseResp(rows, { columns: cols, editability }),
+    )
+    vi.spyOn(api, 'getTableDetail').mockResolvedValue(tableDetail)
+
+    // 1. MySQL ENUM('text','binary') MUST stay editable (base type is 'enum', NOT binary!)
+    const caps = getTableWriteCapabilities(editability, tableDetail, false)
+    const enumGuard = getCellEditGuard({
+      colMeta: cols[2],
+      colDetail: details[2],
+      origCell: rows[0][2],
+      effectiveText: 'text',
+      isInsertRow: false,
+      isRowDeleted: false,
+      caps,
+      rowGuard: { canMutate: true, reason: '' },
+    })
+    expect(enumGuard.editable).toBe(true)
+
+    // 2. __proto__ & constructor columns work across update, delete, insert, and JSON serialization with zero prototype pollution
+    const tab = await wsStore.openTableBrowse('c-proto', 'app_db', '', 'proto_tbl')
+    gridEdit.setExistingCell(tab.id, 0, 'constructor', rows[0][1], {
+      mode: CellInputMode.CellInputLiteral,
+      text: 'new-ctor',
+    })
+    gridEdit.setExistingCell(tab.id, 0, '__proto__', rows[0][0], {
+      mode: CellInputMode.CellInputLiteral,
+      text: '10',
+    })
+    gridEdit.toggleDeleteExistingRow(tab.id, 1)
+    const insKey = gridEdit.addInsertRow(tab.id)!
+    gridEdit.setInsertCell(tab.id, insKey, '__proto__', { mode: CellInputMode.CellInputLiteral, text: '99' })
+    gridEdit.setInsertCell(tab.id, insKey, 'constructor', { mode: CellInputMode.CellInputLiteral, text: 'ins-ctor' })
+
+    expect(({} as Record<string, unknown>).mode).toBeUndefined()
+
+    const req = gridEdit.buildPreviewRequest({
+      tabId: tab.id,
+      connectionId: 'c-proto',
+      database: 'app_db',
+      schema: '',
+      table: 'proto_tbl',
+      rowNumberOffset: 0,
+      columns: cols,
+      rows,
+      editability,
+      tableDetail,
+    })
+    const serialized = JSON.stringify(req)
+    expect(serialized).toContain('"__proto__":{"kind":"int","text":"2"}')
+    expect(serialized).toContain('"__proto__":{"mode":"literal","text":"10"}')
+    expect(serialized).toContain('"constructor":{"mode":"literal","text":"new-ctor"}')
+    expect(serialized).toContain('"__proto__":{"mode":"literal","text":"99"}')
+    expect(serialized).toContain('"constructor":{"mode":"literal","text":"ins-ctor"}')
+
+    // 3. loadBrowsePage preserves user typing in filterInput started while loading is in flight
+    gridEdit.discardDrafts(tab.id)
+    let resolveBrowse!: (v: BrowseTableResponse) => void
+    browseSpy.mockImplementationOnce(() => new Promise((r) => (resolveBrowse = r)))
+    const refreshP = wsStore.refreshBrowseTab(tab.id, { force: true })
+    await nextTick()
+    wsStore.setBrowseFilterInput(tab.id, 'id > 99')
+    resolveBrowse(makeBrowseResp(rows, { columns: cols, editability }))
+    expect(await refreshP).toBe(true)
+    expect(tab.filterInput).toBe('id > 99')
+    expect(tab.appliedFilterWhere).toBe('')
+
+    // 4. SSH challenge helper checks canRetry BEFORE opening host-key confirmation dialog
+    const confirmSpy = vi.spyOn(uiStore, 'requestConfirm')
+    let targetStillValid = true
+    const sshOutcome = await runWithSSHChallenges({
+      run: async () => {
+        targetStillValid = false
+        throw {
+          code: ErrorCode.ErrTunnelFailed,
+          message: 'host key unknown',
+          retrySafe: true,
+          hostKeyChallenge: {
+            hostPort: 'bastion:22',
+            algorithm: 'ssh-ed25519',
+            fingerprint: 'SHA256:abc',
+            mismatch: false,
+          },
+        }
+      },
+      isStillCurrent: () => true,
+      canRetry: () => targetStillValid,
+      onTrustHostKey: vi.fn(async () => {}),
+    })
+    expect(sshOutcome).toEqual({ ok: false, failedStage: 'target_changed_before_retry' })
+    expect(confirmSpy).not.toHaveBeenCalled()
+  })
 })
+
