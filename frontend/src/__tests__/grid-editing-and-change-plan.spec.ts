@@ -2510,10 +2510,44 @@ describe('Grid Inline Editing & Transactional Change Plan', () => {
       expect(f5WhileUnknownModal.defaultPrevented).toBe(true)
       expect(browseSpy).not.toHaveBeenCalled()
 
-      // 2. Close modal, resolve unknown, and press F5 while focus is inside filter <input>:
-      // MUST suppress native page reload WITHOUT triggering table refresh!
+      // 2. Close ChangePlanModal WITHOUT clearing unknown on browse tab A, switch to SQL query tab B, and press F5:
+      // MUST suppress native page reload, NOT call browseTable, and keep A's frozen summary intact!
+      vi.spyOn(api, 'openTabSession').mockResolvedValue({
+        tabId: 'q-f5-bg',
+        connectionId: 'c-f5-modal',
+        currentDb: 'app_db',
+        currentSchema: '',
+        sessionState: SessionState.SessionAliveIdle,
+        sessionEpoch: 1,
+        readOnly: false,
+      })
+      vi.spyOn(api, 'listSchemas').mockResolvedValue([])
+      vi.spyOn(api, 'listDatabases').mockResolvedValue([])
+      vi.spyOn(api, 'fetchCompletionCatalog').mockResolvedValue(null)
+      vi.spyOn(api, 'listHistory').mockResolvedValue([])
+
       uiStore.closeChangePlanModal()
+      const qTab = await wsStore.openQueryTab('c-f5-modal', 'app_db', '')
+      expect(wsStore.activeTab?.id).toBe(qTab?.id)
+      expect(wsStore.activeTab?.kind).toBe('query')
+      expect(uiStore.changePlanTabId).toBeNull()
+
+      const f5OnSqlWithBgUnknown = new KeyboardEvent('keydown', { key: 'F5', bubbles: true, cancelable: true })
+      window.dispatchEvent(f5OnSqlWithBgUnknown)
+      expect(f5OnSqlWithBgUnknown.defaultPrevented).toBe(true)
+      expect(browseSpy).not.toHaveBeenCalled()
+      expect(gridEdit.isCommitUnknown(tab.id)).toBe(true)
+      expect(gridEdit.getDraft(tab.id)?.commitUnknown?.stepsPreview.length).toBeGreaterThan(0)
+
+      // 3. Once A's unknown is resolved (no drafts/unknown/submitting left on any browse tab), SQL tab B F5 is not intercepted
       gridEdit.resolveCommitUnknown(tab.id)
+      const f5OnSqlClean = new KeyboardEvent('keydown', { key: 'F5', bubbles: true, cancelable: true })
+      window.dispatchEvent(f5OnSqlClean)
+      expect(f5OnSqlClean.defaultPrevented).toBe(false)
+
+      // 4. Switch back to browse tab A and press F5 while focus is inside filter <input>:
+      // MUST suppress native page reload WITHOUT triggering table refresh!
+      wsStore.setActiveTab(tab.id)
       await nextTick()
       const filterEl = wrapper.find('[data-testid="browse-filter-input"]').element as HTMLInputElement
       const f5InInput = new KeyboardEvent('keydown', { key: 'F5', bubbles: true, cancelable: true })

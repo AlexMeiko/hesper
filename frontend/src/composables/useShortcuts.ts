@@ -88,13 +88,17 @@ export function useShortcuts() {
       return
     }
 
-    // 4. F5: Always suppress native webview/browser page reload on active browse tabs (even while a modal
-    // such as ChangePlanModal is open or an input is focused) so in-memory drafts & unknown summaries are never lost.
-    // Only trigger a live table refresh when no modal is open, focus is outside form controls, and no commit lock is active.
+    // 4. F5: Always suppress native webview/browser page reload on active browse tabs OR whenever ANY background
+    // browse tab has uncommitted drafts, in-flight Apply, or an unresolved commit-unknown summary.
+    // Only trigger a live table refresh on the active browse tab when no modal is open, focus is outside form controls,
+    // and no commit lock is active.
     if (ev.key === 'F5' && !mod && !ev.altKey) {
       const tab = wsStore.activeTab
       const browseTab = tab && tab.kind === 'browse' ? tab : null
-      if (browseTab || Boolean(uiStore.changePlanTabId)) {
+      const hasProtectedBrowseState =
+        wsStore.hasSubmittingTabs() ||
+        wsStore.tabs.some((t) => t.kind === 'browse' && wsStore.isBrowseTabDirty(t))
+      if (browseTab || Boolean(uiStore.changePlanTabId) || hasProtectedBrowseState) {
         ev.preventDefault()
         if (
           browseTab &&
