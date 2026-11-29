@@ -2718,6 +2718,197 @@ describe('Grid Inline Editing & Transactional Change Plan', () => {
       wrapper.unmount()
     }
   })
+
+  it('handles Vue Proxy reserved column names (__v_isReactive, __v_isReadonly, __v_isShallow, __v_raw, __v_skip) across store, DataGrid reactivity, popover seeding, undo/redo, and preview request', async () => {
+    const connStore = useConnectionsStore()
+    const wsStore = useWorkspaceStore()
+    const gridEdit = useGridEditStore()
+
+    connStore.connections = [makeConn({ id: 'c-vue-keys', driver: EngineType.EnginePostgres, envColor: 'green' })]
+    connStore.activeMap['c-vue-keys'] = makeConnectResult({
+      connectionId: 'c-vue-keys',
+      detectedType: EngineType.EnginePostgres,
+    })
+
+    const reservedNames = ['__v_isReactive', '__v_isReadonly', '__v_isShallow', '__v_raw', '__v_skip']
+    const cols: ColumnMeta[] = [
+      { name: 'id', databaseType: 'INT', kind: ValueKind.KindInt, nullable: false, isPrimaryKey: true },
+      ...reservedNames.map((name) => ({
+        name,
+        databaseType: 'VARCHAR(64)',
+        kind: ValueKind.KindString,
+        nullable: true,
+      })),
+    ]
+    const details: ColumnDetail[] = [
+      { ...BASE_COLUMN_DETAILS[0], name: 'id', dataType: 'int4', columnType: 'INT', ordinalPos: 1 },
+      ...reservedNames.map((name, idx) => ({
+        ...BASE_COLUMN_DETAILS[1],
+        name,
+        dataType: 'varchar',
+        columnType: 'VARCHAR(64)',
+        nullable: true,
+        ordinalPos: idx + 2,
+      })),
+    ]
+    const editability = {
+      canWrite: true,
+      rowIdentity: RowIdentityKind.RowIdentityPrimaryKey,
+      keyColumns: ['id'],
+      batchTransactional: true,
+      reasons: [],
+    }
+    const rows: CellValue[][] = [
+      [
+        { kind: ValueKind.KindInt, text: '1' },
+        ...reservedNames.map((name) => ({ kind: ValueKind.KindString, text: `orig-${name}` })),
+      ],
+    ]
+    const tableDetail = makeTableDetail({ columns: details, editability })
+    vi.spyOn(api, 'browseTable').mockResolvedValue(makeBrowseResp(rows, { columns: cols, editability }))
+    vi.spyOn(api, 'getTableDetail').mockResolvedValue(tableDetail)
+
+    const tab = await wsStore.openTableBrowse('c-vue-keys', 'app_db', 'public', 'vue_reserved_tbl')
+    const wrapper = mount(
+      {
+        components: { TableBrowseView },
+        setup: () => ({ tab }),
+        template: '<TableBrowseView :tab="tab" />',
+      },
+      { attachTo: document.body },
+    )
+    try {
+      await nextTick()
+
+      // 1. Update every reserved-key column on existing row 0 and verify DataGrid reactively renders the new text!
+      for (let i = 0; i < reservedNames.length; i++) {
+        const colName = reservedNames[i]
+        gridEdit.setExistingCell(tab.id, 0, colName, rows[0][i + 1], {
+          mode: CellInputMode.CellInputLiteral,
+          text: `upd-${colName}`,
+        })
+      }
+      await nextTick()
+
+      const reactiveCell = wrapper.find('[data-row-key="row-1"][data-cell-col="1"]')
+      expect(reactiveCell.attributes('data-cell-modified')).toBe('true')
+      expect(reactiveCell.text()).toContain('upd-__v_isReactive')
+
+      const shallowCell = wrapper.find('[data-row-key="row-1"][data-cell-col="3"]')
+      expect(shallowCell.attributes('data-cell-modified')).toBe('true')
+      expect(shallowCell.text()).toContain('upd-__v_isShallow')
+
+      // Double-clicking __v_isReactive cell MUST seed popover input with 'upd-__v_isReactive' (never boolean true!)
+      await reactiveCell.trigger('dblclick')
+      await nextTick()
+      await nextTick()
+      const popInput = document.body.querySelector<HTMLInputElement>('[data-testid="popover-input"]')!
+      expect(popInput).not.toBeNull()
+      expect(popInput.value).toBe('upd-__v_isReactive')
+      gridEdit.closeCellEditor(tab.id)
+
+      // 2. Stage an insert row setting EVERY reserved-key column, plus test undo/redo round-trip!
+      const insKey = gridEdit.addInsertRow(tab.id)!
+      for (const colName of reservedNames) {
+        gridEdit.setInsertCell(tab.id, insKey, colName, {
+          mode: CellInputMode.CellInputLiteral,
+          text: `ins-${colName}`,
+        })
+      }
+      await nextTick()
+      const insReactiveCell = wrapper.find(`[data-row-key="${insKey}"][data-cell-col="1"]`)
+      expect(insReactiveCell.text()).toContain('ins-__v_isReactive')
+
+      // Undo & redo last insert edit and revert/undo existing row to verify cloneRowMap / cloneInsertRow!
+      expect(gridEdit.undo(tab.id)).toBe(true)
+      expect(gridEdit.redo(tab.id)).toBe(true)
+      gridEdit.revertExistingRow(tab.id, 0)
+      expect(gridEdit.undo(tab.id)).toBe(true)
+
+      // 3. buildPreviewRequest MUST serialize exact { mode: 'literal', text } for ALL 5 reserved keys in both updates & inserts!
+      const req = gridEdit.buildPreviewRequest({
+        tabId: tab.id,
+        connectionId: 'c-vue-keys',
+        database: 'app_db',
+        schema: 'public',
+        table: 'vue_reserved_tbl',
+        rowNumberOffset: 0,
+        columns: cols,
+        rows,
+        editability,
+        tableDetail,
+      })
+      const serialized = JSON.stringify(req)
+      for (const colName of reservedNames) {
+        expect(serialized).toContain(`"${colName}":{"mode":"literal","text":"upd-${colName}"}`)
+        expect(serialized).toContain(`"${colName}":{"mode":"literal","text":"ins-${colName}"}`)
+      }
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('exports MySQL/MariaDB draft literals containing backslashes using NO_BACKSLASH_ESCAPES-independent CHAR(92 USING utf8mb4)', async () => {
+    const connStore = useConnectionsStore()
+    const wsStore = useWorkspaceStore()
+    const gridEdit = useGridEditStore()
+
+    connStore.connections = [makeConn({ id: 'c-my-esc', driver: EngineType.EngineMySQL, envColor: 'green' })]
+    connStore.activeMap['c-my-esc'] = makeConnectResult({
+      connectionId: 'c-my-esc',
+      detectedType: EngineType.EngineMySQL,
+    })
+
+    const cols: ColumnMeta[] = [
+      { name: 'id', databaseType: 'INT', kind: ValueKind.KindInt, nullable: false, isPrimaryKey: true },
+      { name: 'path', databaseType: 'VARCHAR(255)', kind: ValueKind.KindString, nullable: true },
+    ]
+    const details: ColumnDetail[] = [
+      { ...BASE_COLUMN_DETAILS[0], name: 'id', dataType: 'int', columnType: 'INT', ordinalPos: 1 },
+      { ...BASE_COLUMN_DETAILS[1], name: 'path', dataType: 'varchar', columnType: 'VARCHAR(255)', nullable: true, ordinalPos: 2 },
+    ]
+    vi.spyOn(api, 'browseTable').mockResolvedValue(makeBrowseResp([], { columns: cols }))
+    vi.spyOn(api, 'getTableDetail').mockResolvedValue(makeTableDetail({ columns: details }))
+
+    const clipboardWrites: string[] = []
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: vi.fn(async (txt: string) => {
+          clipboardWrites.push(txt)
+        }),
+      },
+    })
+
+    const tab = await wsStore.openTableBrowse('c-my-esc', 'app_db', '', 'paths')
+    const insKey = gridEdit.addInsertRow(tab.id)!
+    gridEdit.setInsertCell(tab.id, insKey, 'path', {
+      mode: CellInputMode.CellInputLiteral,
+      text: "C:\\tmp\\O'Brien\\n",
+    })
+
+    const wrapper = mount({
+      components: { TableBrowseView },
+      setup: () => ({ tab }),
+      template: '<TableBrowseView :tab="tab" />',
+    })
+    try {
+      await nextTick()
+      await wrapper.find('[data-testid="grid-copy-menu-btn"]').trigger('click')
+      await nextTick()
+      await wrapper.findAll('button').find((b) => b.text().includes('INSERT SQL'))!.trigger('click')
+      await flushPromises()
+
+      expect(clipboardWrites).toHaveLength(1)
+      expect(clipboardWrites[0]).toBe(
+        "INSERT INTO `paths` (`path`) VALUES (CONCAT('C:', CHAR(92 USING utf8mb4), 'tmp', CHAR(92 USING utf8mb4), 'O''Brien', CHAR(92 USING utf8mb4), 'n'));",
+      )
+      expect(clipboardWrites[0]).not.toContain('\\')
+    } finally {
+      wrapper.unmount()
+    }
+  })
 })
+
 
 
