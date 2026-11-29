@@ -2843,6 +2843,32 @@ describe('Grid Inline Editing & Transactional Change Plan', () => {
         expect(serialized).toContain(`"${colName}":{"mode":"literal","text":"upd-${colName}"}`)
         expect(serialized).toContain(`"${colName}":{"mode":"literal","text":"ins-${colName}"}`)
       }
+
+      // 4. Standalone __v_raw column ONLY (without __v_isReadonly / __v_isShallow on the same row):
+      // reverting the row and undoing MUST preserve key '__v_raw' instead of Vue toRaw() unwrapping it into ['mode', 'text']!
+      gridEdit.discardDrafts(tab.id)
+      gridEdit.setExistingCell(tab.id, 0, '__v_raw', rows[0][4], {
+        mode: CellInputMode.CellInputLiteral,
+        text: 'solo-raw',
+      })
+      gridEdit.revertExistingRow(tab.id, 0)
+      expect(gridEdit.undo(tab.id)).toBe(true)
+      expect(Object.keys(gridEdit.getDraft(tab.id)?.updates[0] ?? {})).toEqual(['__v_raw'])
+
+      const soloReq = gridEdit.buildPreviewRequest({
+        tabId: tab.id,
+        connectionId: 'c-vue-keys',
+        database: 'app_db',
+        schema: 'public',
+        table: 'vue_reserved_tbl',
+        rowNumberOffset: 0,
+        columns: cols,
+        rows,
+        editability,
+        tableDetail,
+      })
+      expect(JSON.stringify(soloReq)).toContain('"__v_raw":{"mode":"literal","text":"solo-raw"}')
+      expect(Object.keys(soloReq.updates![0].newValues!)).toEqual(['__v_raw'])
     } finally {
       wrapper.unmount()
     }

@@ -268,11 +268,12 @@ function applyPatch(draft: TabGridState, patch: DraftPatch, direction: 'undo' | 
     }
     case 'revert-row': {
       if (direction === 'undo') {
+        delete draft.updates[patch.rowIdx]
         const restored = cloneRowMap(patch.beforeUpdates)
         if (restored) {
-          draft.updates[patch.rowIdx] = restored
-        } else {
-          delete draft.updates[patch.rowIdx]
+          for (const [colName, nv] of ownColEntries(restored)) {
+            setRowCellRaw(draft.updates, patch.rowIdx, colName, nv)
+          }
         }
         setRowDeletedRaw(draft.deletedRows, patch.rowIdx, patch.beforeDeleted)
       } else {
