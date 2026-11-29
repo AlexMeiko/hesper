@@ -260,6 +260,20 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
   }
 
+  /**
+   * Marks one browse tab stale and cancels any in-flight browse readback so the user
+   * must explicitly reload fresh table rows before editing (e.g. after resolving an
+   * unknown batch without a completed same-target readback).
+   */
+  function markBrowseTabStale(tabId: string, notice: string) {
+    const tab = findBrowseTab(tabId)
+    if (!tab) return
+    browseLoadSeq[tabId] = (browseLoadSeq[tabId] ?? 0) + 1
+    tab.loading = false
+    tab.staleConnectionNotice = notice
+    useGridEditStore().closeCellEditor(tabId)
+  }
+
   async function confirmDiscardBrowseDrafts(tabId: string, actionLabel: string): Promise<boolean> {
     const gridEdit = useGridEditStore()
     const counts = gridEdit.getChangeCounts(tabId)
@@ -372,6 +386,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         uiStore.notify('warning', '上一批提交结果未知', '请先在顶部横幅刷新核对并显式确认结束该批草稿')
         return false
       }
+      if (connStore.isSavingConnection(initialTab.connectionId)) {
+        uiStore.notify('warning', '连接配置正在保存中', '请等待连接配置保存完成后再核对当前表')
+        return false
+      }
       const unknownCtx = gridEdit.getDraft(tabId)?.commitUnknown
       if (
         unknownCtx &&
@@ -403,6 +421,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const nextSortColumn = patch.sortColumn !== undefined ? patch.sortColumn : tab.sortColumn
     const nextSortDir = patch.sortDir !== undefined ? patch.sortDir : tab.sortDir
     const nextFilterWhere = patch.filterWhere !== undefined ? patch.filterWhere : tab.appliedFilterWhere
+    const capturedFilterInput = tab.filterInput
 
     const reqConnEpoch = connStore.getConnectionEpoch(tab.connectionId)
     const seq = (browseLoadSeq[tabId] ?? 0) + 1
@@ -450,7 +469,13 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       }
       if (opts?.forUnknownVerify) {
         const liveUnknown = gridEdit.getDraft(tabId)?.commitUnknown
-        if (!liveUnknown || liveUnknown.targetInvalidatedReason || curTab.droppedNotice) {
+        if (
+          !liveUnknown ||
+          liveUnknown.targetInvalidatedReason ||
+          curTab.droppedNotice ||
+          connStore.isSavingConnection(curTab.connectionId) ||
+          connStore.getConnectionEpoch(curTab.connectionId) !== liveUnknown.connEpoch
+        ) {
           return false
         }
       }
@@ -481,7 +506,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       curTab.sortColumn = nextSortColumn
       curTab.sortDir = nextSortDir
       curTab.appliedFilterWhere = nextFilterWhere
-      curTab.filterInput = nextFilterWhere
+      if (patch.filterWhere !== undefined && curTab.filterInput === capturedFilterInput) {
+        curTab.filterInput = nextFilterWhere
+      }
       curTab.response = browseRes.value ? markRaw(browseRes.value) : null
       curTab.loadedConnEpoch = reqConnEpoch
       curTab.droppedNotice = ''
@@ -1330,6 +1357,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     hasDirtyOrRunningTabs,
     setActiveTab,
     invalidateBrowseTabsForConnection,
+    markBrowseTabStale,
     applySessionStateEvent,
     openTableBrowse,
     refreshBrowseTab,

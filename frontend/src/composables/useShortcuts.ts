@@ -24,7 +24,7 @@ export function useShortcuts() {
   const connStore = useConnectionsStore()
 
   function handleKeydown(ev: KeyboardEvent) {
-    if (ev.defaultPrevented) return
+    if (ev.defaultPrevented || ev.isComposing || ev.keyCode === 229) return
 
     const mod = ev.ctrlKey || ev.metaKey
     const key = ev.key.toLowerCase()
@@ -43,9 +43,9 @@ export function useShortcuts() {
       return
     }
 
-    // 2. Mod+K: Command Palette (works even inside editor, unless confirm dialog or submitting blocks)
+    // 2. Mod+K: Command Palette (blocked while confirm / SSH secret / ChangePlanModal is active)
     if (mod && !ev.shiftKey && !ev.altKey && key === 'k') {
-      if (uiStore.confirmDialog) return
+      if (uiStore.confirmDialog || uiStore.sshSecretPrompt || uiStore.changePlanTabId) return
       ev.preventDefault()
       uiStore.toggleCommandPalette()
       return
@@ -144,12 +144,14 @@ export function useShortcuts() {
       return
     }
 
-    // 9. F5 : Refresh active live TableBrowse tab (when not typing in form controls)
+    // 9. F5 : Refresh active live TableBrowse tab (always suppress native webview reload on browse tabs!)
     if (ev.key === 'F5' && !mod && !ev.altKey && !isEditableTarget(ev.target)) {
       const tab = wsStore.activeTab
-      if (tab && tab.kind === 'browse' && !tab.loading && !gridEdit.isSubmitting(tab.id) && !gridEdit.isCommitUnknown(tab.id)) {
+      if (tab && tab.kind === 'browse') {
         ev.preventDefault()
-        void wsStore.refreshBrowseTab(tab.id)
+        if (!tab.loading && !gridEdit.isSubmitting(tab.id) && !gridEdit.isCommitUnknown(tab.id)) {
+          void wsStore.refreshBrowseTab(tab.id)
+        }
       }
     }
   }

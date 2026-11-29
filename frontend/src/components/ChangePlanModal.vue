@@ -233,7 +233,17 @@ async function loadPreview(activeTabId: string, seq: number) {
     previewDraftVersion.value = capturedDraftVersion
     if (outcome.value.isProduction) {
       await nextTick()
-      if (isStillCurrent()) {
+      if (
+        isStillCurrent() &&
+        !uiStore.confirmDialog &&
+        !uiStore.sshSecretPrompt &&
+        !uiStore.commandPaletteOpen &&
+        !uiStore.settingsModalOpen &&
+        !uiStore.connectionModalOpen &&
+        !uiStore.ddlTarget &&
+        !uiStore.inspectedCell &&
+        !gridEdit.activeEditor
+      ) {
         cancelBtnRef.value?.focus()
       }
     }
@@ -578,20 +588,22 @@ function closeAndLocateConflict() {
 }
 
 async function refreshForUnknownVerify() {
-  const activeId = tab.value?.id
+  const curTab = tab.value
+  if (!curTab || curTab.loading || isSavingConn.value) return
+  const activeId = curTab.id
   uiStore.closeChangePlanModal()
-  if (activeId) {
-    await wsStore.refreshBrowseForUnknownVerify(activeId)
-  }
+  await wsStore.refreshBrowseForUnknownVerify(activeId)
 }
 
 async function confirmResolveUnknown() {
   const curTab = tab.value
   const ctx = unknownCtx.value
-  if (!curTab || !ctx) return
+  if (!curTab || !ctx || curTab.loading) return
+  const capturedCtx = ctx
+  const wasConnChanged = isUnknownConnChanged.value
   const ok = await uiStore.requestConfirm({
     title: '确认已核对并结束未知批次',
-    message: isUnknownConnChanged.value
+    message: wasConnChanged
       ? `请确认你已在原目标 (${ctx.targetSummary}) 核实该批变更的实际结果。确认后将清除冻结摘要、旧草稿与旧计划并解除锁定。`
       : `请确认你已对照当前表数据核实该批变更的实际结果 (注意新增行可能不在当前页、已改行可能不满足当前筛选)。确认后将清除冻结摘要与旧草稿并解除锁定。`,
     tone: 'warning',
@@ -599,7 +611,17 @@ async function confirmResolveUnknown() {
     cancelLabel: '继续核对',
   })
   if (!ok) return
+  const latestTab = wsStore.findBrowseTab(curTab.id)
+  const latestCtx = gridEdit.getDraft(curTab.id)?.commitUnknown
+  if (!latestTab || !latestCtx || latestCtx !== capturedCtx || isUnknownConnChanged.value !== wasConnChanged) {
+    uiStore.notify('warning', '核对期间目标状态已变化，请按最新提示重新确认')
+    return
+  }
+  const needsReload = !latestCtx.refreshedOnSameTarget
   gridEdit.resolveCommitUnknown(curTab.id)
+  if (needsReload && !wsStore.isBrowseTabStale(latestTab)) {
+    wsStore.markBrowseTabStale(curTab.id, '未知批次已结束，当前页仍为提交前旧视图，请重新读取表数据后再编辑')
+  }
   uiStore.closeChangePlanModal()
 }
 
@@ -926,15 +948,17 @@ function handleClose() {
               type="button"
               data-testid="change-plan-refresh-verify-btn"
               class="btn"
+              :disabled="Boolean(tab?.loading) || isSavingConn"
               @click="refreshForUnknownVerify"
             >
-              <RefreshCw class="w-3.5 h-3.5" />
+              <RefreshCw class="w-3.5 h-3.5" :class="tab?.loading ? 'animate-spin' : ''" />
               刷新当前表以便核对
             </button>
             <button
               type="button"
               data-testid="change-plan-ack-unknown-btn"
               class="btn btn-danger"
+              :disabled="Boolean(tab?.loading)"
               @click="confirmResolveUnknown"
             >
               {{ isUnknownConnChanged ? '我已在原目标核对，结束这批草稿' : '已核对，结束这批草稿' }}

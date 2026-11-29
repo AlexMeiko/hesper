@@ -105,6 +105,9 @@ export async function runWithSSHChallenges<T extends SaveFeedbackPayload>(opts: 
       }
 
       if (round < maxRounds && appErr.code === ErrorCode.ErrTunnelFailed && appErr.hostKeyChallenge) {
+        if (opts.canRetry && !opts.canRetry()) {
+          return { ok: false, failedStage: 'target_changed_before_retry' }
+        }
         const ch = appErr.hostKeyChallenge
         const confirmed = await uiStore.requestConfirm(buildHostKeyConfirmOptions(ch))
         if (!opts.isStillCurrent()) {
@@ -131,6 +134,9 @@ export async function runWithSSHChallenges<T extends SaveFeedbackPayload>(opts: 
       }
 
       if (round < maxRounds && appErr.code === ErrorCode.ErrAuthFailed && appErr.sshAuthPrompt) {
+        if (opts.canRetry && !opts.canRetry()) {
+          return { ok: false, failedStage: 'target_changed_before_retry' }
+        }
         const submission = await uiStore.requestSSHSecret(appErr.sshAuthPrompt)
         if (!opts.isStillCurrent()) {
           return { ok: false, aborted: true }

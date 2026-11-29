@@ -242,7 +242,7 @@ export const useUiStore = defineStore('ui', () => {
       closeInspector()
       return true
     }
-    if (gridEdit.activeEditor) {
+    if (gridEdit.activeEditor?.surface === 'modal') {
       gridEdit.closeCellEditor()
       return true
     }
@@ -260,6 +260,10 @@ export const useUiStore = defineStore('ui', () => {
     }
     if (ddlTarget.value) {
       closeTableDdl()
+      return true
+    }
+    if (gridEdit.activeEditor) {
+      gridEdit.closeCellEditor()
       return true
     }
     return false

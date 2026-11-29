@@ -214,10 +214,12 @@ async function refreshUnknownForVerify() {
 
 async function confirmResolveUnknown() {
   const ctx = unknownCtx.value
-  if (!ctx) return
+  if (!ctx || props.tab.loading) return
+  const capturedCtx = ctx
+  const wasConnChanged = isUnknownConnChanged.value
   const ok = await uiStore.requestConfirm({
     title: '确认已核对并结束未知批次',
-    message: isUnknownConnChanged.value
+    message: wasConnChanged
       ? `请确认你已在原目标 (${ctx.targetSummary}) 核实该批变更的实际结果。确认后将清除冻结摘要、旧草稿与旧计划并解除锁定。`
       : `请确认你已对照数据库回读结果核实该批变更 (注意新增行可能不在当前页、已改行可能不再满足当前筛选)。确认后将清除冻结摘要、旧草稿与旧计划并解除锁定。`,
     tone: 'warning',
@@ -225,7 +227,16 @@ async function confirmResolveUnknown() {
     cancelLabel: '继续核对',
   })
   if (!ok) return
+  const latestCtx = gridEdit.getDraft(props.tab.id)?.commitUnknown
+  if (!latestCtx || latestCtx !== capturedCtx || isUnknownConnChanged.value !== wasConnChanged) {
+    uiStore.notify('warning', '核对期间目标状态已变化，请按最新提示重新确认')
+    return
+  }
+  const needsReload = !latestCtx.refreshedOnSameTarget
   gridEdit.resolveCommitUnknown(props.tab.id)
+  if (needsReload && !wsStore.isBrowseTabStale(props.tab)) {
+    wsStore.markBrowseTabStale(props.tab.id, '未知批次已结束，当前页仍为提交前旧视图，请重新读取表数据后再编辑')
+  }
 }
 
 async function reloadAfterPostCommitFailure() {
@@ -412,7 +423,7 @@ function onGridCopied(notice: GridCopyNotice) {
               type="button"
               data-testid="browse-refresh-unknown-btn"
               class="btn btn-sm"
-              :disabled="tab.loading"
+              :disabled="tab.loading || isSavingConn"
               @click="refreshUnknownForVerify"
             >
               <RefreshCw class="w-3.5 h-3.5" :class="tab.loading ? 'animate-spin' : ''" />
@@ -422,6 +433,7 @@ function onGridCopied(notice: GridCopyNotice) {
               type="button"
               data-testid="browse-ack-unknown-btn"
               class="btn btn-danger btn-sm"
+              :disabled="tab.loading"
               @click="confirmResolveUnknown"
             >
               {{ isUnknownConnChanged ? '我已在原目标核对，结束这批草稿' : '已核对，结束这批草稿' }}
