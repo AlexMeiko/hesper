@@ -241,9 +241,35 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   function setActiveTab(tabId: string) {
+    const gridEdit = useGridEditStore()
+    const ed = gridEdit.activeEditor
+    if (ed && ed.surface === 'drawer' && ed.tabId !== tabId) {
+      const sourceTab = findBrowseTab(ed.tabId)
+      const rowStillExists = ed.isInsertRow
+        ? Boolean(gridEdit.getDraft(ed.tabId)?.inserts.some((r) => r.rowKey === ed.rowKey))
+        : Boolean(
+            sourceTab?.response?.rows &&
+              ed.existingRowIdx >= 0 &&
+              ed.existingRowIdx < sourceTab.response.rows.length,
+          )
+      if (
+        ed.touched &&
+        sourceTab &&
+        rowStillExists &&
+        !sourceTab.loading &&
+        !isBrowseTabStale(sourceTab) &&
+        !gridEdit.isDraftLocked(ed.tabId)
+      ) {
+        gridEdit.commitActiveEditor(ed.tabId)
+      } else {
+        gridEdit.closeCellEditor(ed.tabId)
+      }
+    }
     activeTabId.value = tabId
     useUiStore().closeInspector()
-    useGridEditStore().closeCellEditor()
+    if (gridEdit.activeEditor && (gridEdit.activeEditor.tabId !== tabId || gridEdit.activeEditor.surface !== 'drawer')) {
+      gridEdit.closeCellEditor()
+    }
   }
 
   /**
@@ -316,7 +342,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         t.table === table,
     )
     if (existing) {
-      activeTabId.value = existing.id
+      setActiveTab(existing.id)
       return existing
     }
 
@@ -344,7 +370,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       error: null,
     })
     tabs.value.push(tab)
-    activeTabId.value = tab.id
+    setActiveTab(tab.id)
     await loadBrowsePage(tab.id, {}, { force: true, reloadDetail: true })
     return tab
   }
@@ -691,7 +717,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       history: [],
     })
     tabs.value.push(tab)
-    activeTabId.value = tab.id
+    setActiveTab(tab.id)
 
     const abortPendingTab = (closeBackend: boolean) => {
       if (closeBackend) {

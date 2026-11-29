@@ -2,6 +2,7 @@ import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import type { CellInputMode, CellValue, ColumnMeta, ConnectionDTO, NewCellValue, SSHAuthPrompt } from '@/api/types'
 import { useGridEditStore } from './gridEdit'
+import { useSettingsStore } from './settings'
 
 export interface ToastItem {
   id: number
@@ -217,10 +218,10 @@ export const useUiStore = defineStore('ui', () => {
   })
 
   /**
-   * Closes only the topmost open modal or active cell popover (matching visual z-order).
-   * Returns true if an overlay was closed so global shortcuts (e.g. Esc cancel query) never fire underneath.
+   * Closes only the topmost open modal, active cell popover, or active browse right drawer (matching visual z-order).
+   * Returns true if an overlay/drawer was closed so global shortcuts (e.g. Esc cancel query) never fire underneath.
    */
-  function closeTopModal(): boolean {
+  function closeTopModal(activeBrowseTabId?: string): boolean {
     const gridEdit = useGridEditStore()
     if (confirmDialog.value) {
       resolveConfirm(false)
@@ -262,7 +263,34 @@ export const useUiStore = defineStore('ui', () => {
       closeTableDdl()
       return true
     }
-    if (gridEdit.activeEditor) {
+    if (gridEdit.activeEditor?.surface === 'popover') {
+      gridEdit.closeCellEditor()
+      return true
+    }
+    if (activeBrowseTabId) {
+      const settings = useSettingsStore()
+      if (settings.gridEditSurface === 'drawer' && gridEdit.isDrawerOpen(activeBrowseTabId)) {
+        if (
+          gridEdit.activeEditor?.tabId === activeBrowseTabId &&
+          gridEdit.activeEditor.surface === 'drawer' &&
+          gridEdit.activeEditor.touched
+        ) {
+          gridEdit.revertActiveEditor(activeBrowseTabId)
+          return true
+        }
+        gridEdit.setDrawerOpen(activeBrowseTabId, false)
+        gridEdit.closeCellEditor(activeBrowseTabId)
+        return true
+      }
+    }
+    if (!activeBrowseTabId && gridEdit.activeEditor) {
+      if (gridEdit.activeEditor.surface === 'drawer') {
+        if (gridEdit.activeEditor.touched) {
+          gridEdit.revertActiveEditor()
+          return true
+        }
+        gridEdit.setDrawerOpen(gridEdit.activeEditor.tabId, false)
+      }
       gridEdit.closeCellEditor()
       return true
     }

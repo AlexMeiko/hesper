@@ -1,7 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { nextTick } from 'vue'
+import { nextTick, ref } from 'vue'
 import { api, parseAppError } from '@/api/client'
 import {
   CellInputMode,
@@ -2934,7 +2934,968 @@ describe('Grid Inline Editing & Transactional Change Plan', () => {
       wrapper.unmount()
     }
   })
+
+  it('persists gridEditSurface and cellDrawerWidth settings via SettingsModal and defaults safely to popover', async () => {
+    const settings = useSettingsStore()
+    const uiStore = useUiStore()
+
+    expect(settings.gridEditSurface).toBe('popover')
+    expect(settings.cellDrawerWidth).toBe(340)
+
+    uiStore.openSettingsModal()
+    const wrapper = mount(SettingsModal, { attachTo: document.body })
+    try {
+      await nextTick()
+      const popoverBtn = document.body.querySelector<HTMLButtonElement>('[data-testid="grid-edit-surface-popover"]')!
+      const drawerBtn = document.body.querySelector<HTMLButtonElement>('[data-testid="grid-edit-surface-drawer"]')!
+      expect(popoverBtn).not.toBeNull()
+      expect(drawerBtn).not.toBeNull()
+      expect(popoverBtn.getAttribute('aria-pressed')).toBe('true')
+      expect(drawerBtn.getAttribute('aria-pressed')).toBe('false')
+
+      drawerBtn.click()
+      await nextTick()
+      expect(settings.gridEditSurface).toBe('drawer')
+      expect(localStorage.getItem('sqlm:gridEditSurface')).toBe('drawer')
+      expect(drawerBtn.getAttribute('aria-pressed')).toBe('true')
+
+      settings.setCellDrawerWidth(120)
+      expect(settings.cellDrawerWidth).toBe(260)
+      settings.setCellDrawerWidth(900)
+      expect(settings.cellDrawerWidth).toBe(560)
+      settings.setCellDrawerWidth(410)
+      expect(settings.cellDrawerWidth).toBe(410)
+      expect(localStorage.getItem('sqlm:cellDrawerWidth')).toBe('410')
+
+      popoverBtn.click()
+      await nextTick()
+      expect(settings.gridEditSurface).toBe('popover')
+      expect(localStorage.getItem('sqlm:gridEditSurface')).toBe('popover')
+    } finally {
+      wrapper.unmount()
+    }
+
+    // Invalid persisted value safely falls back to default 'popover'
+    localStorage.setItem('sqlm:gridEditSurface', 'invalid-mode')
+    setActivePinia(createPinia())
+    const freshSettings = useSettingsStore()
+    expect(freshSettings.gridEditSurface).toBe('popover')
+  })
+
+  it('supports collapsible right-side CellEditorDrawer: live-tracks clicks without stealing focus, closes via button, stays closed on single-click, and re-opens on double-click (editable & read-only), Enter/F2, and + Add Row', async () => {
+    const connStore = useConnectionsStore()
+    const wsStore = useWorkspaceStore()
+    const gridEdit = useGridEditStore()
+    const settings = useSettingsStore()
+
+    settings.setGridEditSurface('drawer')
+    connStore.connections = [makeConn({ id: 'c-drawer-1', envColor: 'green' })]
+    connStore.activeMap['c-drawer-1'] = makeConnectResult({ connectionId: 'c-drawer-1' })
+
+    vi.spyOn(api, 'browseTable').mockResolvedValue(makeBrowseResp())
+    vi.spyOn(api, 'getTableDetail').mockResolvedValue(makeTableDetail())
+
+    const tab = await wsStore.openTableBrowse('c-drawer-1', 'app_db', 'public', 'users')
+    const wrapper = mount(
+      {
+        components: { TableBrowseView, ValueInspector },
+        setup: () => ({ tab }),
+        template: '<div class="flex flex-col h-[600px]"><TableBrowseView :tab="tab" /><ValueInspector /></div>',
+      },
+      { attachTo: document.body },
+    )
+
+    try {
+      await nextTick()
+      await nextTick()
+
+      // 1. Drawer starts open by default in drawer mode, showing empty state & toolbar toggle
+      expect(wrapper.find('[data-testid="cell-editor-drawer"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="drawer-empty-state"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="browse-toggle-drawer-btn"]').exists()).toBe(true)
+
+      // 2. Single-clicking a cell live-tracks into drawer WITHOUT stealing focus from DataGrid
+      const gridRoot = wrapper.find('[data-testid="data-grid-root"]').element as HTMLElement
+      gridRoot.focus()
+      await wrapper.find('[data-row-key="row-1"][data-cell-col="1"]').trigger('click')
+      await nextTick()
+      await nextTick()
+      const inputEl = wrapper.find('[data-testid="drawer-input"]').element as HTMLInputElement
+      expect(inputEl.value).toBe('alice')
+      expect(document.activeElement).toBe(gridRoot)
+      expect(document.body.querySelector('[data-testid="cell-popover-editor"]')).toBeNull()
+
+      // 3. Closing drawer via x hides it and restores focus to grid
+      await wrapper.find('[data-testid="drawer-close-btn"]').trigger('click')
+      await nextTick()
+      expect(wrapper.find('[data-testid="cell-editor-drawer"]').exists()).toBe(false)
+      expect(gridEdit.isDrawerOpen(tab.id)).toBe(false)
+
+      // 4. Single-clicking another cell while closed MUST NOT re-open the drawer
+      await wrapper.find('[data-row-key="row-2"][data-cell-col="1"]').trigger('click')
+      await nextTick()
+      expect(wrapper.find('[data-testid="cell-editor-drawer"]').exists()).toBe(false)
+
+      // 5. Double-clicking an editable cell while closed MUST re-open the drawer AND focus the input (never popover)
+      await wrapper.find('[data-row-key="row-2"][data-cell-col="1"]').trigger('dblclick')
+      await nextTick()
+      await nextTick()
+      expect(wrapper.find('[data-testid="cell-editor-drawer"]').exists()).toBe(true)
+      expect(document.body.querySelector('[data-testid="cell-popover-editor"]')).toBeNull()
+      const reopenedInput = wrapper.find('[data-testid="drawer-input"]').element as HTMLInputElement
+      expect(reopenedInput.value).toBe('bob')
+      expect(document.activeElement).toBe(reopenedInput)
+
+      // 6. Close again -> double-clicking a READ-ONLY generated column re-opens drawer in read-only mode
+      await wrapper.find('[data-testid="drawer-close-btn"]').trigger('click')
+      await nextTick()
+      expect(wrapper.find('[data-testid="cell-editor-drawer"]').exists()).toBe(false)
+
+      await wrapper.find('[data-row-key="row-1"][data-cell-col="5"]').trigger('dblclick')
+      await nextTick()
+      await nextTick()
+      expect(wrapper.find('[data-testid="cell-editor-drawer"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="drawer-readonly-banner"]').text()).toContain('GENERATED ALWAYS')
+      expect(wrapper.find('[data-testid="drawer-readonly-content"]').text()).toContain('alice-gen')
+      expect(wrapper.find('[data-testid="drawer-input"]').exists()).toBe(false)
+
+      // 7. Close again -> Enter on selected editable cell re-opens and focuses drawer
+      await wrapper.find('[data-testid="drawer-close-btn"]').trigger('click')
+      await nextTick()
+      await wrapper.find('[data-row-key="row-1"][data-cell-col="1"]').trigger('click')
+      await nextTick()
+      await wrapper.find('[data-testid="data-grid-root"]').trigger('keydown', { key: 'Enter' })
+      await nextTick()
+      await nextTick()
+      expect(wrapper.find('[data-testid="cell-editor-drawer"]').exists()).toBe(true)
+      expect(document.activeElement).toBe(wrapper.find('[data-testid="drawer-input"]').element)
+
+      // 8. Close via toolbar toggle -> clicking [+ 新增行] re-opens drawer on first writable column
+      await wrapper.find('[data-testid="browse-toggle-drawer-btn"]').trigger('click')
+      await nextTick()
+      expect(wrapper.find('[data-testid="cell-editor-drawer"]').exists()).toBe(false)
+
+      await wrapper.find('[data-testid="browse-add-row-btn"]').trigger('click')
+      await nextTick()
+      await nextTick()
+      expect(wrapper.find('[data-testid="cell-editor-drawer"]').exists()).toBe(true)
+      expect(gridEdit.activeEditor?.surface).toBe('drawer')
+      expect(gridEdit.activeEditor?.isInsertRow).toBe(true)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('handles right drawer editing workflows: auto-commit on cell switch, Tab navigation, IME Enter protection, lossless JSON + ValueInspector modal expansion, Undo/Redo re-sync, and popover<->drawer switching without losing unapplied text', async () => {
+    const connStore = useConnectionsStore()
+    const wsStore = useWorkspaceStore()
+    const gridEdit = useGridEditStore()
+    const settings = useSettingsStore()
+
+    settings.setGridEditSurface('drawer')
+    connStore.connections = [makeConn({ id: 'c-drawer-2', envColor: 'green' })]
+    connStore.activeMap['c-drawer-2'] = makeConnectResult({ connectionId: 'c-drawer-2' })
+
+    vi.spyOn(api, 'browseTable').mockResolvedValue(makeBrowseResp())
+    vi.spyOn(api, 'getTableDetail').mockResolvedValue(makeTableDetail())
+
+    const tab = await wsStore.openTableBrowse('c-drawer-2', 'app_db', 'public', 'users')
+    const wrapper = mount(
+      {
+        components: { TableBrowseView, ValueInspector },
+        setup: () => ({ tab }),
+        template: '<div class="flex flex-col h-[600px]"><TableBrowseView :tab="tab" /><ValueInspector /></div>',
+      },
+      { attachTo: document.body },
+    )
+
+    try {
+      await nextTick()
+      await nextTick()
+
+      // 1. Double-click row-1 name -> IME Enter MUST NOT commit; real Enter commits and keeps drawer open
+      await wrapper.find('[data-row-key="row-1"][data-cell-col="1"]').trigger('dblclick')
+      await nextTick()
+      await nextTick()
+      const nameInput = wrapper.find('[data-testid="drawer-input"]').element as HTMLInputElement
+      nameInput.value = 'alice-ime'
+      nameInput.dispatchEvent(new Event('input', { bubbles: true }))
+      await nextTick()
+      expect(wrapper.find('[data-testid="drawer-unsaved-badge"]').exists()).toBe(true)
+
+      nameInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true }))
+      await nextTick()
+      expect(gridEdit.hasChanges(tab.id)).toBe(false)
+      expect(gridEdit.activeEditor?.touched).toBe(true)
+
+      nameInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+      await nextTick()
+      await nextTick()
+      expect(gridEdit.hasChanges(tab.id)).toBe(true)
+      expect(gridEdit.getDraft(tab.id)?.updates[0]?.name?.text).toBe('alice-ime')
+      expect(wrapper.find('[data-testid="cell-editor-drawer"]').exists()).toBe(true)
+      expect(gridEdit.activeEditor?.touched).toBe(false)
+
+      // 2. Edit name again, then single-click another cell (val) -> auto-commits touched name to draft, zero spurious edit on untouched val
+      const nameInput2 = wrapper.find('[data-testid="drawer-input"]').element as HTMLInputElement
+      nameInput2.value = 'alice-auto'
+      nameInput2.dispatchEvent(new Event('input', { bubbles: true }))
+      await nextTick()
+
+      await wrapper.find('[data-row-key="row-1"][data-cell-col="2"]').trigger('click')
+      await nextTick()
+      await nextTick()
+      expect(gridEdit.getDraft(tab.id)?.updates[0]?.name?.text).toBe('alice-auto')
+      expect(gridEdit.getDraft(tab.id)?.updates[0]?.val).toBeUndefined()
+      expect((wrapper.find('[data-testid="drawer-input"]').element as HTMLInputElement).value).toBe('10')
+
+      // 3. Edit val and press Tab -> commits val and moves focus to next editable column (meta JSON)
+      await wrapper.find('[data-row-key="row-1"][data-cell-col="2"]').trigger('dblclick')
+      await nextTick()
+      await nextTick()
+      const valInput = wrapper.find('[data-testid="drawer-input"]').element as HTMLInputElement
+      valInput.value = '99'
+      valInput.dispatchEvent(new Event('input', { bubbles: true }))
+      await nextTick()
+      valInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }))
+      await nextTick()
+      await nextTick()
+      await nextTick()
+      expect(gridEdit.getDraft(tab.id)?.updates[0]?.val?.text).toBe('99')
+      expect(gridEdit.activeEditor?.colName).toBe('meta')
+
+      // 4. Lossless JSON format in drawer preserves 64-bit integer 9007199254740993, then expand to ValueInspector modal without losing unapplied text
+      await wrapper.find('[data-testid="drawer-format-json-btn"]').trigger('click')
+      await nextTick()
+      const jsonArea = wrapper.find('[data-testid="drawer-textarea"]').element as HTMLTextAreaElement
+      expect(jsonArea.value).toContain('9007199254740993')
+      expect(jsonArea.value).toContain('\n')
+
+      await wrapper.find('[data-testid="drawer-expand-modal-btn"]').trigger('click')
+      await nextTick()
+      expect(gridEdit.activeEditor?.surface).toBe('modal')
+      const modalArea = document.body.querySelector<HTMLTextAreaElement>('[data-testid="value-inspector-editor"]')!
+      expect(modalArea).not.toBeNull()
+      expect(modalArea.value).toContain('9007199254740993')
+
+      // Closing ValueInspector without saving re-syncs drawer cleanly (never blank)
+      gridEdit.closeCellEditor(tab.id)
+      await nextTick()
+      await nextTick()
+      expect(gridEdit.activeEditor?.surface).toBe('drawer')
+      expect(gridEdit.activeEditor?.colName).toBe('meta')
+
+      // 5. External Undo / Redo immediately updates open drawer content
+      await wrapper.find('[data-row-key="row-1"][data-cell-col="2"]').trigger('click')
+      await nextTick()
+      expect((wrapper.find('[data-testid="drawer-input"]').element as HTMLInputElement).value).toBe('99')
+      expect(gridEdit.undo(tab.id)).toBe(true)
+      await nextTick()
+      expect((wrapper.find('[data-testid="drawer-input"]').element as HTMLInputElement).value).toBe('10')
+      expect(gridEdit.redo(tab.id)).toBe(true)
+      await nextTick()
+      expect((wrapper.find('[data-testid="drawer-input"]').element as HTMLInputElement).value).toBe('99')
+
+      // 6. Switching drawer -> popover -> drawer while typing preserves unapplied touched input
+      const editVal = wrapper.find('[data-testid="drawer-input"]').element as HTMLInputElement
+      editVal.value = '123-mid-edit'
+      editVal.dispatchEvent(new Event('input', { bubbles: true }))
+      await nextTick()
+
+      settings.setGridEditSurface('popover')
+      await nextTick()
+      await nextTick()
+      expect(wrapper.find('[data-testid="cell-editor-drawer"]').exists()).toBe(false)
+      expect(gridEdit.activeEditor?.surface).toBe('popover')
+      expect(gridEdit.activeEditor?.draftValue.text).toBe('123-mid-edit')
+
+      settings.setGridEditSurface('drawer')
+      await nextTick()
+      await nextTick()
+      expect(wrapper.find('[data-testid="cell-editor-drawer"]').exists()).toBe(true)
+      expect(gridEdit.activeEditor?.surface).toBe('drawer')
+      expect((wrapper.find('[data-testid="drawer-input"]').element as HTMLInputElement).value).toBe('123-mid-edit')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('enforces right drawer safety invariants: pure DB readback lock during unknown state, Esc revert/close priority without intercepting background QueryTab cancellation, and Ctrl+S commit-before-preview', async () => {
+    const connStore = useConnectionsStore()
+    const wsStore = useWorkspaceStore()
+    const gridEdit = useGridEditStore()
+    const uiStore = useUiStore()
+    const settings = useSettingsStore()
+
+    settings.setGridEditSurface('drawer')
+    connStore.connections = [makeConn({ id: 'c-drawer-safe', envColor: 'green' })]
+    connStore.activeMap['c-drawer-safe'] = makeConnectResult({ connectionId: 'c-drawer-safe' })
+
+    vi.spyOn(api, 'browseTable').mockResolvedValue(makeBrowseResp())
+    vi.spyOn(api, 'getTableDetail').mockResolvedValue(makeTableDetail())
+    const previewSpy = vi
+      .spyOn(api, 'previewGridChanges')
+      .mockResolvedValue(makePreviewResp({ planId: 'plan-drawer-ctrl-s' }))
+    vi.spyOn(api, 'openTabSession').mockResolvedValue({
+      tabId: 'q-running-drawer-check',
+      connectionId: 'c-drawer-safe',
+      currentDb: 'app_db',
+      currentSchema: 'public',
+      sessionState: SessionState.SessionAliveIdle,
+      sessionEpoch: 1,
+      serverConnId: 'srv-1',
+      readOnly: false,
+    })
+    vi.spyOn(api, 'listHistory').mockResolvedValue([])
+    vi.spyOn(api, 'listSchemas').mockResolvedValue(['public'])
+    vi.spyOn(api, 'fetchCompletionCatalog').mockResolvedValue({ database: 'app_db', schema: 'public', tables: {} })
+    const cancelSpy = vi.spyOn(wsStore, 'cancelQuery').mockResolvedValue()
+
+    const browseTab = await wsStore.openTableBrowse('c-drawer-safe', 'app_db', 'public', 'users')
+    const activeBrowseRef = ref(true)
+
+    const Harness = {
+      components: { TableBrowseView, ChangePlanModal },
+      setup() {
+        useShortcuts()
+        return { browseTab, activeBrowseRef }
+      },
+      template:
+        '<div class="flex flex-col h-[600px]"><TableBrowseView :tab="browseTab" :active="activeBrowseRef" /><ChangePlanModal /></div>',
+    }
+    const wrapper = mount(Harness, { attachTo: document.body })
+
+    try {
+      await nextTick()
+      await nextTick()
+
+      // 1. Esc inside touched drawer input reverts unapplied text (keeps drawer open); second Esc closes drawer
+      await wrapper.find('[data-row-key="row-1"][data-cell-col="1"]').trigger('dblclick')
+      await nextTick()
+      await nextTick()
+      const inputEl = wrapper.find('[data-testid="drawer-input"]').element as HTMLInputElement
+      inputEl.value = 'alice-typo'
+      inputEl.dispatchEvent(new Event('input', { bubbles: true }))
+      await nextTick()
+      expect(gridEdit.activeEditor?.touched).toBe(true)
+
+      inputEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+      await nextTick()
+      await nextTick()
+      expect(wrapper.find('[data-testid="cell-editor-drawer"]').exists()).toBe(true)
+      expect((wrapper.find('[data-testid="drawer-input"]').element as HTMLInputElement).value).toBe('alice')
+      expect(gridEdit.hasChanges(browseTab.id)).toBe(false)
+
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+      await nextTick()
+      expect(wrapper.find('[data-testid="cell-editor-drawer"]').exists()).toBe(false)
+
+      // 2. Ctrl+S while focused inside drawer input commits unapplied text FIRST and opens ChangePlanModal
+      await wrapper.find('[data-row-key="row-1"][data-cell-col="1"]').trigger('dblclick')
+      await nextTick()
+      await nextTick()
+      const inputEl2 = wrapper.find('[data-testid="drawer-input"]').element as HTMLInputElement
+      inputEl2.value = 'alice-ctrl-s'
+      inputEl2.dispatchEvent(new Event('input', { bubbles: true }))
+      await nextTick()
+
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true, bubbles: true }))
+      await flushPromises()
+      await nextTick()
+      expect(gridEdit.getDraft(browseTab.id)?.updates[0]?.name?.text).toBe('alice-ctrl-s')
+      expect(uiStore.changePlanTabId).toBe(browseTab.id)
+      expect(previewSpy).toHaveBeenCalledTimes(1)
+
+      // Esc while ChangePlanModal is open closes ONLY ChangePlanModal, keeping drawer intact underneath
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+      await nextTick()
+      expect(uiStore.changePlanTabId).toBeNull()
+      expect(wrapper.find('[data-testid="cell-editor-drawer"]').exists()).toBe(true)
+
+      // 3. Background BrowseTab with open drawer MUST NOT swallow Esc on an active running QueryTab!
+      const qTab = await wsStore.openQueryTab('c-drawer-safe', 'app_db', 'public', 'SELECT SLEEP(10)', 'Running SQL')
+      expect(qTab).not.toBeNull()
+      qTab!.running = true
+      qTab!.activeExecId = 'exec-1'
+      activeBrowseRef.value = false
+      await nextTick()
+      expect(gridEdit.isDrawerOpen(browseTab.id)).toBe(true)
+
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+      await nextTick()
+      expect(cancelSpy).toHaveBeenCalledWith(qTab!.id)
+      expect(gridEdit.isDrawerOpen(browseTab.id)).toBe(true)
+
+      // 4. Switch back to BrowseTab and enter unknown state -> drawer MUST lock read-only and display pure DB value ('alice'), NOT frozen draft ('alice-ctrl-s')!
+      wsStore.activeTabId = browseTab.id
+      activeBrowseRef.value = true
+      await nextTick()
+
+      gridEdit.setCommitUnknown(browseTab.id, {
+        error: { code: ErrorCode.ErrCommitOutcomeUnknown, message: '连接在 COMMIT 后中断', retrySafe: false },
+        planId: 'plan-drawer-unknown',
+        connEpoch: connStore.getConnectionEpoch('c-drawer-safe'),
+        connectionId: 'c-drawer-safe',
+        connectionName: 'dev',
+        targetSummary: 'mysql://127.0.0.1:3306 · app_db.users',
+        database: 'app_db',
+        schema: 'public',
+        table: 'users',
+        deleteCount: 0,
+        updateCount: 1,
+        insertCount: 0,
+        stepsPreview: ['UPDATE users SET name = ? WHERE id = ?'],
+        refreshedOnSameTarget: false,
+      })
+      await nextTick()
+      await nextTick()
+
+      expect(wrapper.find('[data-testid="cell-editor-drawer"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="drawer-input"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="drawer-readonly-banner"]').text()).toContain('结果未知')
+      expect(wrapper.find('[data-testid="drawer-readonly-content"]').text()).toBe('alice')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('preserves drawer input focus past 96 chars, commits touched edits on + Add Row (drawer & popover), transfers touched drawer edits to ValueInspector via Space/context-menu/footer, safely preserves offscreen drawer->popover edits, and performs two-step Esc revert from drawer buttons', async () => {
+    const connStore = useConnectionsStore()
+    const wsStore = useWorkspaceStore()
+    const gridEdit = useGridEditStore()
+    const uiStore = useUiStore()
+    const settings = useSettingsStore()
+
+    settings.setGridEditSurface('drawer')
+    connStore.connections = [makeConn({ id: 'c-drawer-reg', envColor: 'green' })]
+    connStore.activeMap['c-drawer-reg'] = makeConnectResult({ connectionId: 'c-drawer-reg' })
+
+    vi.spyOn(api, 'browseTable').mockResolvedValue(makeBrowseResp())
+    vi.spyOn(api, 'getTableDetail').mockResolvedValue(makeTableDetail())
+    vi.spyOn(api, 'previewGridChanges').mockResolvedValue(makePreviewResp({ planId: 'plan-reg-esc' }))
+
+    const tab = await wsStore.openTableBrowse('c-drawer-reg', 'app_db', 'public', 'users')
+    const activeBrowseRef = ref(true)
+
+    const Harness = {
+      components: { TableBrowseView, ValueInspector, ChangePlanModal },
+      setup() {
+        useShortcuts()
+        return { tab, activeBrowseRef }
+      },
+      template:
+        '<div class="flex flex-col h-[600px]"><TableBrowseView :tab="tab" :active="activeBrowseRef" /><ValueInspector /><ChangePlanModal /></div>',
+    }
+    const wrapper = mount(Harness, { attachTo: document.body })
+
+    try {
+      await nextTick()
+      await nextTick()
+
+      // 1. Typing past 96 characters in single-line drawer input MUST NOT swap to <textarea> or drop focus;
+      //    clicking manual multiline toggle switches to <textarea> and keeps focus.
+      await wrapper.find('[data-row-key="row-1"][data-cell-col="1"]').trigger('dblclick')
+      await nextTick()
+      await nextTick()
+      const shortInput = wrapper.find('[data-testid="drawer-input"]').element as HTMLInputElement
+      expect(document.activeElement).toBe(shortInput)
+      const longText = 'x'.repeat(120)
+      shortInput.value = longText
+      shortInput.dispatchEvent(new Event('input', { bubbles: true }))
+      await nextTick()
+      expect(wrapper.find('[data-testid="drawer-input"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="drawer-input"]').element).toBe(shortInput)
+      expect(wrapper.find('[data-testid="drawer-textarea"]').exists()).toBe(false)
+      expect(document.activeElement).toBe(shortInput)
+      expect(shortInput.value).toBe(longText)
+
+      await wrapper.find('[data-testid="drawer-toggle-multiline-btn"]').trigger('click')
+      await nextTick()
+      await nextTick()
+      const manualArea = wrapper.find('[data-testid="drawer-textarea"]').element as HTMLTextAreaElement
+      expect(manualArea.value).toBe(longText)
+      expect(document.activeElement).toBe(manualArea)
+
+      // 2. Pressing Esc while focused on a button inside drawer (or outside drawer on window) MUST revert touched
+      //    draft first (keeping drawer open), then close drawer on 2nd Esc; higher ChangePlanModal still takes priority.
+      const applyBtn = wrapper.find('[data-testid="drawer-apply-btn"]').element as HTMLButtonElement
+      applyBtn.focus()
+      expect(document.activeElement).toBe(applyBtn)
+      applyBtn.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+      await nextTick()
+      await nextTick()
+      expect(wrapper.find('[data-testid="cell-editor-drawer"]').exists()).toBe(true)
+      expect(gridEdit.activeEditor?.touched).toBe(false)
+      expect(gridEdit.activeEditor?.draftValue.text).toBe('alice')
+      expect(gridEdit.hasChanges(tab.id)).toBe(false)
+
+      // Re-edit and press Esc on window (outside drawer) -> 1st Esc reverts via uiStore.closeTopModal, 2nd closes drawer
+      gridEdit.updateActiveEditorValue({ mode: CellInputMode.CellInputLiteral, text: 'alice-window-esc' })
+      await nextTick()
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+      await nextTick()
+      expect(wrapper.find('[data-testid="cell-editor-drawer"]').exists()).toBe(true)
+      expect(gridEdit.activeEditor?.touched).toBe(false)
+      expect(gridEdit.activeEditor?.draftValue.text).toBe('alice')
+
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+      await nextTick()
+      expect(wrapper.find('[data-testid="cell-editor-drawer"]').exists()).toBe(false)
+
+      // Higher modal priority: ChangePlanModal open + Escape dispatched on drawer button closes ONLY modal first
+      await wrapper.find('[data-row-key="row-1"][data-cell-col="1"]').trigger('dblclick')
+      await nextTick()
+      await nextTick()
+      gridEdit.setExistingCell(tab.id, 0, 'val', tab.response!.rows![0]![2], {
+        mode: CellInputMode.CellInputLiteral,
+        text: '77',
+      })
+      await nextTick()
+      uiStore.openChangePlanModal(tab.id)
+      await flushPromises()
+      const drawerApplyBtn2 = wrapper.find('[data-testid="drawer-apply-btn"]').element as HTMLButtonElement
+      drawerApplyBtn2.focus()
+      drawerApplyBtn2.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+      await nextTick()
+      expect(uiStore.changePlanTabId).toBeNull()
+      expect(wrapper.find('[data-testid="cell-editor-drawer"]').exists()).toBe(true)
+
+      // 3. Opening ValueInspector via Space, context menu, and footer button on SAME cell MUST preserve touched drawer text
+      await wrapper.find('[data-row-key="row-1"][data-cell-col="1"]').trigger('dblclick')
+      await nextTick()
+      await nextTick()
+      const nameIn = wrapper.find('[data-testid="drawer-input"]').element as HTMLInputElement
+      nameIn.value = 'alice-space-modal'
+      nameIn.dispatchEvent(new Event('input', { bubbles: true }))
+      await nextTick()
+
+      await wrapper.find('[data-testid="data-grid-root"]').trigger('keydown', { key: ' ' })
+      await nextTick()
+      expect(gridEdit.activeEditor?.surface).toBe('modal')
+      expect(document.body.querySelector<HTMLTextAreaElement>('[data-testid="value-inspector-editor"]')!.value).toBe(
+        'alice-space-modal',
+      )
+      gridEdit.closeCellEditor(tab.id)
+      await nextTick()
+      await nextTick()
+
+      // Via context menu "大窗编辑全文 (Space)"
+      const nameIn2 = wrapper.find('[data-testid="drawer-input"]').element as HTMLInputElement
+      nameIn2.value = 'alice-ctx-modal'
+      nameIn2.dispatchEvent(new Event('input', { bubbles: true }))
+      await nextTick()
+      await wrapper.find('[data-row-key="row-1"][data-cell-col="1"]').trigger('contextmenu')
+      await nextTick()
+      const ctxModalBtn = Array.from(
+        document.body.querySelectorAll<HTMLButtonElement>('[data-testid="grid-cell-context-menu"] button'),
+      ).find((b) => b.textContent?.includes('大窗编辑全文'))
+      expect(ctxModalBtn).toBeDefined()
+      ctxModalBtn!.click()
+      await nextTick()
+      expect(gridEdit.activeEditor?.surface).toBe('modal')
+      expect(document.body.querySelector<HTMLTextAreaElement>('[data-testid="value-inspector-editor"]')!.value).toBe(
+        'alice-ctx-modal',
+      )
+      gridEdit.closeCellEditor(tab.id)
+      await nextTick()
+      await nextTick()
+
+      // Via bottom status bar "查看全文" button
+      const nameIn3 = wrapper.find('[data-testid="drawer-input"]').element as HTMLInputElement
+      nameIn3.value = 'alice-footer-modal'
+      nameIn3.dispatchEvent(new Event('input', { bubbles: true }))
+      await nextTick()
+      const footerInspectBtn = wrapper.findAll('button').find((b) => b.text().includes('查看全文'))
+      expect(footerInspectBtn).toBeDefined()
+      await footerInspectBtn!.trigger('click')
+      await nextTick()
+      expect(gridEdit.activeEditor?.surface).toBe('modal')
+      expect(document.body.querySelector<HTMLTextAreaElement>('[data-testid="value-inspector-editor"]')!.value).toBe(
+        'alice-footer-modal',
+      )
+      gridEdit.closeCellEditor(tab.id)
+      await nextTick()
+      await nextTick()
+
+      // 4. Clicking [+ 新增行] while drawer has touched text MUST commit that cell before adding & focusing the insert row
+      const nameIn4 = wrapper.find('[data-testid="drawer-input"]').element as HTMLInputElement
+      nameIn4.value = 'alice-before-add-row'
+      nameIn4.dispatchEvent(new Event('input', { bubbles: true }))
+      await nextTick()
+      expect(gridEdit.activeEditor?.touched).toBe(true)
+
+      await wrapper.find('[data-testid="browse-add-row-btn"]').trigger('click')
+      await nextTick()
+      await nextTick()
+      expect(gridEdit.getDraft(tab.id)?.updates[0]?.name?.text).toBe('alice-before-add-row')
+      expect(gridEdit.getDraft(tab.id)?.inserts).toHaveLength(1)
+      expect(gridEdit.activeEditor?.isInsertRow).toBe(true)
+
+      // 5. Switching drawer -> popover when anchor cell is outside viewport MUST preserve unapplied touched text
+      //    (falling back to modal editor instead of letting CellPopoverEditor close & discard it)
+      await wrapper.find('[data-row-key="row-1"][data-cell-col="1"]').trigger('dblclick')
+      await nextTick()
+      await nextTick()
+      const nameIn5 = wrapper.find('[data-testid="drawer-input"]').element as HTMLInputElement
+      nameIn5.value = 'alice-offscreen-keep'
+      nameIn5.dispatchEvent(new Event('input', { bubbles: true }))
+      await nextTick()
+
+      const scrollEl = wrapper.find('[data-testid="data-grid-root"] > div').element as HTMLElement
+      const anchorCellEl = wrapper.find('[data-row-key="row-1"][data-cell-col="1"]').element as HTMLElement
+      const scrollRectSpy = vi.spyOn(scrollEl, 'getBoundingClientRect').mockReturnValue({
+        top: 0,
+        bottom: 300,
+        left: 0,
+        right: 600,
+        width: 600,
+        height: 300,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      } as DOMRect)
+      const cellRectSpy = vi.spyOn(anchorCellEl, 'getBoundingClientRect').mockReturnValue({
+        top: -200,
+        bottom: -160,
+        left: 0,
+        right: 120,
+        width: 120,
+        height: 40,
+        x: 0,
+        y: -200,
+        toJSON: () => ({}),
+      } as DOMRect)
+
+      settings.setGridEditSurface('popover')
+      await flushPromises()
+      await nextTick()
+
+      expect(gridEdit.activeEditor).not.toBeNull()
+      expect(gridEdit.activeEditor?.surface).toBe('modal')
+      expect(gridEdit.activeEditor?.draftValue.text).toBe('alice-offscreen-keep')
+      expect(document.body.querySelector<HTMLTextAreaElement>('[data-testid="value-inspector-editor"]')!.value).toBe(
+        'alice-offscreen-keep',
+      )
+
+      scrollRectSpy.mockRestore()
+      cellRectSpy.mockRestore()
+      gridEdit.closeCellEditor(tab.id)
+      await nextTick()
+
+      // Popover mode + Add Row preserves touched popover across mousedown (data-preserve-cell-editor) and commits before insert
+      await wrapper.find('[data-row-key="row-2"][data-cell-col="1"]').trigger('dblclick')
+      await nextTick()
+      await nextTick()
+      const popInput = document.body.querySelector<HTMLInputElement>('[data-testid="popover-input"]')!
+      expect(popInput).not.toBeNull()
+      popInput.value = 'bob-popover-add-row'
+      popInput.dispatchEvent(new Event('input', { bubbles: true }))
+      await nextTick()
+
+      const addRowBtn = wrapper.find('[data-testid="browse-add-row-btn"]')
+      addRowBtn.element.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))
+      await nextTick()
+      expect(gridEdit.activeEditor?.touched).toBe(true)
+      await addRowBtn.trigger('click')
+      await nextTick()
+      await nextTick()
+      expect(gridEdit.getDraft(tab.id)?.updates[1]?.name?.text).toBe('bob-popover-add-row')
+      expect(gridEdit.getDraft(tab.id)?.inserts).toHaveLength(2)
+
+      // Inactive tab with touched drawer buffer switching drawer -> popover commits cleanly to draft instead of popping over active tab
+      gridEdit.closeCellEditor(tab.id)
+      settings.setGridEditSurface('drawer')
+      await nextTick()
+      await nextTick()
+      await wrapper.find('[data-row-key="row-2"][data-cell-col="2"]').trigger('dblclick')
+      await nextTick()
+      await nextTick()
+      await wrapper.find('[data-testid="drawer-mode-literal-btn"]').trigger('click')
+      await nextTick()
+      const valIn = wrapper.find('[data-testid="drawer-input"]').element as HTMLInputElement
+      valIn.value = '222'
+      valIn.dispatchEvent(new Event('input', { bubbles: true }))
+      await nextTick()
+
+      activeBrowseRef.value = false
+      await nextTick()
+      settings.setGridEditSurface('popover')
+      await nextTick()
+      await nextTick()
+      expect(gridEdit.activeEditor).toBeNull()
+      expect(gridEdit.getDraft(tab.id)?.updates[1]?.val?.text).toBe('222')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('commits outgoing drawer edits on workspace.setActiveTab (while still closing popover/modal) and preserves unrelated touched drawer input during toolbar Undo/Redo', async () => {
+    const connStore = useConnectionsStore()
+    const wsStore = useWorkspaceStore()
+    const gridEdit = useGridEditStore()
+    const settings = useSettingsStore()
+
+    settings.setGridEditSurface('drawer')
+    connStore.connections = [makeConn({ id: 'c-drawer-r2', envColor: 'green' })]
+    connStore.activeMap['c-drawer-r2'] = makeConnectResult({ connectionId: 'c-drawer-r2' })
+
+    vi.spyOn(api, 'browseTable').mockResolvedValue(makeBrowseResp())
+    vi.spyOn(api, 'getTableDetail').mockResolvedValue(makeTableDetail())
+    vi.spyOn(api, 'openTabSession').mockResolvedValue({
+      tabId: 'q-switch-target',
+      connectionId: 'c-drawer-r2',
+      currentDb: 'app_db',
+      currentSchema: 'public',
+      sessionState: SessionState.SessionAliveIdle,
+      sessionEpoch: 1,
+      serverConnId: 'srv-2',
+      readOnly: false,
+    })
+    vi.spyOn(api, 'listHistory').mockResolvedValue([])
+    vi.spyOn(api, 'listSchemas').mockResolvedValue(['public'])
+    vi.spyOn(api, 'fetchCompletionCatalog').mockResolvedValue({ database: 'app_db', schema: 'public', tables: {} })
+
+    const browseTab = await wsStore.openTableBrowse('c-drawer-r2', 'app_db', 'public', 'users')
+    const queryTab = await wsStore.openQueryTab('c-drawer-r2', 'app_db', 'public', 'SELECT 1', 'SQL 2')
+    expect(queryTab).not.toBeNull()
+    wsStore.setActiveTab(browseTab.id)
+
+    const wrapper = mount(
+      {
+        components: { TableBrowseView },
+        setup: () => ({ browseTab, wsStore }),
+        template: '<div class="flex flex-col h-[600px]"><TableBrowseView :tab="browseTab" :active="wsStore.activeTabId === browseTab.id" /></div>',
+      },
+      { attachTo: document.body },
+    )
+
+    try {
+      await nextTick()
+      await nextTick()
+
+      // 1. Apply an edit on row-2, then start typing unapplied input on row-1 in drawer;
+      //    clicking toolbar Undo (which reverts row-2 only) MUST preserve row-1's touched input!
+      await wrapper.find('[data-row-key="row-2"][data-cell-col="1"]').trigger('dblclick')
+      await nextTick()
+      await nextTick()
+      const row2Input = wrapper.find('[data-testid="drawer-input"]').element as HTMLInputElement
+      row2Input.value = 'bob-applied'
+      row2Input.dispatchEvent(new Event('input', { bubbles: true }))
+      await nextTick()
+      await wrapper.find('[data-testid="drawer-apply-btn"]').trigger('click')
+      await nextTick()
+      await nextTick()
+      expect(gridEdit.getDraft(browseTab.id)?.updates[1]?.name?.text).toBe('bob-applied')
+
+      await wrapper.find('[data-row-key="row-1"][data-cell-col="1"]').trigger('dblclick')
+      await nextTick()
+      await nextTick()
+      const row1Input = wrapper.find('[data-testid="drawer-input"]').element as HTMLInputElement
+      row1Input.value = 'alice-in-progress'
+      row1Input.dispatchEvent(new Event('input', { bubbles: true }))
+      await nextTick()
+      expect(gridEdit.activeEditor?.touched).toBe(true)
+
+      // Click toolbar Undo button -> reverts row-2 ONLY; row-1's touched pending input MUST survive!
+      await wrapper.find('[data-testid="browse-undo-btn"]').trigger('click')
+      await nextTick()
+      await nextTick()
+      expect(gridEdit.getDraft(browseTab.id)?.updates[1]?.name).toBeUndefined()
+      expect(gridEdit.activeEditor?.rowKey).toBe('row-1')
+      expect(gridEdit.activeEditor?.touched).toBe(true)
+      expect(gridEdit.activeEditor?.draftValue.text).toBe('alice-in-progress')
+      expect((wrapper.find('[data-testid="drawer-input"]').element as HTMLInputElement).value).toBe('alice-in-progress')
+
+      // Redo row-2 back -> STILL preserves row-1's unrelated pending input
+      expect(gridEdit.redo(browseTab.id)).toBe(true)
+      await nextTick()
+      await nextTick()
+      expect(gridEdit.getDraft(browseTab.id)?.updates[1]?.name?.text).toBe('bob-applied')
+      expect(gridEdit.activeEditor?.touched).toBe(true)
+      expect(gridEdit.activeEditor?.draftValue.text).toBe('alice-in-progress')
+
+      // 2. Switching tabs through workspace.setActiveTab MUST commit outgoing touched drawer input as a local draft!
+      wsStore.setActiveTab(queryTab!.id)
+      await nextTick()
+      await nextTick()
+      expect(wsStore.activeTabId).toBe(queryTab!.id)
+      expect(gridEdit.activeEditor).toBeNull()
+      expect(gridEdit.getDraft(browseTab.id)?.updates[0]?.name?.text).toBe('alice-in-progress')
+
+      // 3. Switch back via setActiveTab -> drawer re-syncs to 'alice-in-progress' (untouched);
+      //    Undo on row-1 (now affecting the selected cell) MUST immediately reseed drawer back to 'alice'
+      wsStore.setActiveTab(browseTab.id)
+      await nextTick()
+      await nextTick()
+      expect((wrapper.find('[data-testid="drawer-input"]').element as HTMLInputElement).value).toBe('alice-in-progress')
+      expect(gridEdit.activeEditor?.touched).toBe(false)
+
+      await wrapper.find('[data-testid="browse-undo-btn"]').trigger('click')
+      await nextTick()
+      await nextTick()
+      expect((wrapper.find('[data-testid="drawer-input"]').element as HTMLInputElement).value).toBe('alice')
+
+      // Redo row-1 back to 'alice-in-progress', type further pending text, then Undo row-1 itself ->
+      // because row-1's own underlying draft changed, drawer reseeds to 'alice'
+      expect(gridEdit.redo(browseTab.id)).toBe(true)
+      await nextTick()
+      await nextTick()
+      const row1Again = wrapper.find('[data-testid="drawer-input"]').element as HTMLInputElement
+      expect(row1Again.value).toBe('alice-in-progress')
+      row1Again.value = 'alice-v2-pending'
+      row1Again.dispatchEvent(new Event('input', { bubbles: true }))
+      await nextTick()
+      expect(gridEdit.activeEditor?.touched).toBe(true)
+
+      await wrapper.find('[data-testid="browse-undo-btn"]').trigger('click')
+      await nextTick()
+      await nextTick()
+      expect((wrapper.find('[data-testid="drawer-input"]').element as HTMLInputElement).value).toBe('alice')
+      expect(gridEdit.activeEditor?.touched).toBe(false)
+
+      // 4. Popover surface still preserves existing close-without-commit behavior on setActiveTab
+      settings.setGridEditSurface('popover')
+      await nextTick()
+      await nextTick()
+      await wrapper.find('[data-row-key="row-1"][data-cell-col="1"]').trigger('dblclick')
+      await nextTick()
+      await nextTick()
+      const popIn = document.body.querySelector<HTMLInputElement>('[data-testid="popover-input"]')!
+      popIn.value = 'alice-popover-discarded'
+      popIn.dispatchEvent(new Event('input', { bubbles: true }))
+      await nextTick()
+
+      wsStore.setActiveTab(queryTab!.id)
+      await nextTick()
+      expect(gridEdit.activeEditor).toBeNull()
+      expect(gridEdit.getDraft(browseTab.id)?.updates[0]?.name).toBeUndefined()
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('commits outgoing drawer draft when openTableBrowse switches back to an earlier tab and reseeds drawer when Undo reverts a same-text SQLite explicit literal draft', async () => {
+    const connStore = useConnectionsStore()
+    const wsStore = useWorkspaceStore()
+    const gridEdit = useGridEditStore()
+    const settings = useSettingsStore()
+
+    settings.setGridEditSurface('drawer')
+    connStore.connections = [makeSqliteConn('c-sq-r3')]
+    connStore.activeMap['c-sq-r3'] = makeSqliteConnectResult('c-sq-r3')
+
+    const strictCols: ColumnMeta[] = [
+      { name: 'id', databaseType: 'INTEGER', kind: ValueKind.KindInt, nullable: false, isPrimaryKey: true },
+      { name: 'payload', databaseType: 'ANY', kind: ValueKind.KindInt, nullable: true },
+    ]
+    const strictRows: CellValue[][] = [
+      [
+        { kind: ValueKind.KindInt, text: '1', storageClass: 'integer' },
+        { kind: ValueKind.KindInt, text: '42', storageClass: 'integer' },
+      ],
+    ]
+    const strictDetail = makeTableDetail({
+      columns: [
+        { ...BASE_COLUMN_DETAILS[0], name: 'id', dataType: 'integer', columnType: 'INTEGER', ordinalPos: 1 },
+        { ...BASE_COLUMN_DETAILS[2], name: 'payload', dataType: 'any', columnType: 'ANY', ordinalPos: 2 },
+      ],
+    })
+
+    vi.spyOn(api, 'browseTable').mockImplementation(async (req) =>
+      req.table === 'items_a' ? makeBrowseResp(strictRows, { columns: strictCols }) : makeBrowseResp(),
+    )
+    vi.spyOn(api, 'getTableDetail').mockImplementation(async (_connId, _db, _schema, table) =>
+      table === 'items_a' ? strictDetail : makeTableDetail(),
+    )
+
+    // Tab A comes BEFORE Tab B in wsStore.tabs (matching App.vue v-for order!)
+    const tabA = await wsStore.openTableBrowse('c-sq-r3', 'main', '', 'items_a')
+    const tabB = await wsStore.openTableBrowse('c-sq-r3', 'main', '', 'items_b')
+    wsStore.setActiveTab(tabA.id)
+
+    const wrapper = mount(
+      {
+        components: { TableBrowseView },
+        setup: () => ({ wsStore }),
+        template: `
+          <div class="flex flex-col h-[600px]">
+            <div v-for="t in wsStore.tabs" :key="t.id" v-show="wsStore.activeTabId === t.id" class="flex-1 flex flex-col">
+              <TableBrowseView v-if="t.kind === 'browse'" :tab="t" :active="wsStore.activeTabId === t.id" />
+            </div>
+          </div>
+        `,
+      },
+      { attachTo: document.body },
+    )
+
+    try {
+      await nextTick()
+      await nextTick()
+
+      const views = wrapper.findAllComponents(TableBrowseView)
+      expect(views).toHaveLength(2)
+      const viewA = views[0]
+      const viewB = views[1]
+
+      // 1. On Tab A (SQLite STRICT ANY cell with DB integer 42):
+      //    explicitly commit literal "42" draft -> type "43" (touched) -> click toolbar Undo;
+      //    even though DB seed "42" has identical mode/text as explicit draft "42", seed origin changed
+      //    (draft -> DB) so drawer MUST resync to "42" with touched === false!
+      await viewA.find('[data-row-key="row-1"][data-cell-col="1"]').trigger('dblclick')
+      await nextTick()
+      await nextTick()
+      await viewA.find('[data-testid="drawer-mode-literal-btn"]').trigger('click')
+      await nextTick()
+      await viewA.find('[data-testid="drawer-apply-btn"]').trigger('click')
+      await nextTick()
+      await nextTick()
+      expect(gridEdit.getDraft(tabA.id)?.updates[0]?.payload).toEqual({
+        mode: CellInputMode.CellInputLiteral,
+        text: '42',
+      })
+      expect(gridEdit.activeEditor?.initialSeedFromDraft).toBe(true)
+
+      const aInput = viewA.find('[data-testid="drawer-input"]').element as HTMLInputElement
+      aInput.value = '43'
+      aInput.dispatchEvent(new Event('input', { bubbles: true }))
+      await nextTick()
+      expect(gridEdit.activeEditor?.touched).toBe(true)
+
+      await viewA.find('[data-testid="browse-undo-btn"]').trigger('click')
+      await nextTick()
+      await nextTick()
+      expect(gridEdit.getDraft(tabA.id)?.updates[0]?.payload).toBeUndefined()
+      expect(gridEdit.activeEditor?.touched).toBe(false)
+      expect(gridEdit.activeEditor?.initialSeedFromDraft).toBe(false)
+      expect((viewA.find('[data-testid="drawer-input"]').element as HTMLInputElement).value).toBe('42')
+
+      // 2. Switch to Tab B (later in v-for), type unapplied drawer input on Tab B, then reopen EARLIER Tab A
+      //    via openTableBrowse -> Tab B's touched drawer input MUST be committed before Tab A syncs its drawer!
+      wsStore.setActiveTab(tabB.id)
+      await nextTick()
+      await nextTick()
+      await viewB.find('[data-row-key="row-1"][data-cell-col="1"]').trigger('dblclick')
+      await nextTick()
+      await nextTick()
+      const bInput = viewB.find('[data-testid="drawer-input"]').element as HTMLInputElement
+      bInput.value = 'alice-saved-before-reopen-a'
+      bInput.dispatchEvent(new Event('input', { bubbles: true }))
+      await nextTick()
+      expect(gridEdit.activeEditor?.tabId).toBe(tabB.id)
+      expect(gridEdit.activeEditor?.touched).toBe(true)
+
+      await wsStore.openTableBrowse('c-sq-r3', 'main', '', 'items_a')
+      await nextTick()
+      await nextTick()
+      expect(wsStore.activeTabId).toBe(tabA.id)
+      expect(gridEdit.getDraft(tabB.id)?.updates[0]?.name?.text).toBe('alice-saved-before-reopen-a')
+      expect(gridEdit.activeEditor?.tabId).toBe(tabA.id)
+    } finally {
+      wrapper.unmount()
+    }
+  })
 })
+
 
 
 

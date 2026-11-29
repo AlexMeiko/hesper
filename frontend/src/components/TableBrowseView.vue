@@ -9,6 +9,7 @@ import {
   Filter,
   Info,
   MapPin,
+  PanelRight,
   Plus,
   Redo2,
   RefreshCw,
@@ -22,6 +23,7 @@ import {
 import { EngineType, RowIdentityKind } from '@/api/types'
 import { useConnectionsStore } from '@/stores/connections'
 import { useGridEditStore } from '@/stores/gridEdit'
+import { useSettingsStore } from '@/stores/settings'
 import { useUiStore } from '@/stores/ui'
 import { useWorkspaceStore, type BrowseTab } from '@/stores/workspace'
 import { formatDuration } from '@/utils/format'
@@ -45,9 +47,11 @@ const connStore = useConnectionsStore()
 const wsStore = useWorkspaceStore()
 const uiStore = useUiStore()
 const gridEdit = useGridEditStore()
+const settings = useSettingsStore()
 
 const gridRef = ref<InstanceType<typeof DataGrid> | null>(null)
 const selectedRow = ref<GridSelectedRow | null>(null)
+const isDrawerOpen = computed(() => gridEdit.isDrawerOpen(props.tab.id))
 
 const conn = computed(() => connStore.getConnection(props.tab.connectionId))
 const activeConn = computed(() => connStore.getActive(props.tab.connectionId))
@@ -157,6 +161,9 @@ watch(
 
 async function addDraftRow() {
   if (!writeCaps.value.canInsert) return
+  if (gridEdit.activeEditor?.tabId === props.tab.id && gridEdit.activeEditor.touched) {
+    gridEdit.commitActiveEditor(props.tab.id)
+  }
   const rowKey = gridEdit.addInsertRow(props.tab.id)
   if (!rowKey) return
   const firstCol = findFirstWritableColIndex(columns.value, writeCaps.value)
@@ -308,6 +315,7 @@ function onGridCopied(notice: GridCopyNotice) {
         <button
           type="button"
           data-testid="browse-add-row-btn"
+          data-preserve-cell-editor="true"
           class="btn"
           :disabled="!writeCaps.canInsert"
           :title="writeCaps.canInsert ? '新增一条未提交草稿行' : writeCaps.lockedReason"
@@ -377,6 +385,19 @@ function onGridCopied(notice: GridCopyNotice) {
         >
           <RefreshCw class="w-3.5 h-3.5" :class="tab.loading ? 'animate-spin' : ''" />
           刷新
+        </button>
+
+        <button
+          v-if="settings.gridEditSurface === 'drawer'"
+          type="button"
+          data-testid="browse-toggle-drawer-btn"
+          class="btn"
+          :class="isDrawerOpen ? 'btn-active' : ''"
+          :title="isDrawerOpen ? '收起右侧编辑面板' : '展开右侧编辑面板 (双击单元格也可打开)'"
+          @click="gridEdit.toggleDrawer(tab.id)"
+        >
+          <PanelRight class="w-3.5 h-3.5" />
+          编辑面板
         </button>
 
         <button
