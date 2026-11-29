@@ -11,6 +11,7 @@ import {
   type CellValue,
   type ColumnMeta,
   type ExecuteSQLResponse,
+  type TLSConfig,
 } from '@/api/types'
 import ChangePlanModal from '@/components/ChangePlanModal.vue'
 import TableBrowseView from '@/components/TableBrowseView.vue'
@@ -45,11 +46,49 @@ const MARIADB_PORT = Number(nodeEnv.HESPER_E2E_MARIADB_PORT || '13307')
 const MARIADB_USER = nodeEnv.HESPER_E2E_MARIADB_USER || 'sqlm_rw'
 const MARIADB_PASS = nodeEnv.HESPER_E2E_MARIADB_PASS || 'sqlm_rw_pw'
 
+const VALID_TLS_MODES = new Set(['disable', 'prefer', 'require', 'verify-ca', 'verify-full'])
+
+function isLoopbackHost(host: string): boolean {
+  const normalized = host.trim().toLowerCase().replace(/^\[|\]$/g, '')
+  return (
+    normalized === 'localhost' ||
+    normalized === '::1' ||
+    normalized === '127.0.0.1' ||
+    normalized.startsWith('127.')
+  )
+}
+
+function resolveE2ETlsConfig(host: string, engineEnvPrefix: string): TLSConfig {
+  const rawMode = (nodeEnv[`HESPER_E2E_${engineEnvPrefix}_TLS_MODE`] || nodeEnv.HESPER_E2E_TLS_MODE || '')
+    .trim()
+    .toLowerCase()
+  const mode = rawMode || (isLoopbackHost(host) ? 'disable' : 'require')
+  if (!VALID_TLS_MODES.has(mode)) {
+    throw new Error(`Invalid TLS mode "${mode}" for ${engineEnvPrefix} E2E`)
+  }
+  if (!isLoopbackHost(host) && mode === 'disable') {
+    throw new Error(
+      `Refusing plaintext TLS mode="disable" for non-loopback ${engineEnvPrefix} E2E host "${host}"; configure TLS via HESPER_E2E_${engineEnvPrefix}_TLS_MODE or HESPER_E2E_TLS_MODE`,
+    )
+  }
+  const caCertPath = (
+    nodeEnv[`HESPER_E2E_${engineEnvPrefix}_TLS_CA`] ||
+    nodeEnv.HESPER_E2E_TLS_CA ||
+    ''
+  ).trim()
+  return caCertPath ? { mode, caCertPath } : { mode }
+}
+
 function uniqueSuffix(): string {
   return `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`
 }
 
-async function waitUntil(predicate: () => boolean, maxAttempts = 120, intervalMs = 25): Promise<void> {
+async function waitUntil(
+  predicate: () => boolean,
+  checkpoint: string,
+  maxAttempts = 120,
+  intervalMs = 25,
+): Promise<void> {
   for (let i = 0; i < maxAttempts; i++) {
     await flushPromises()
     await nextTick()
@@ -57,6 +96,16 @@ async function waitUntil(predicate: () => boolean, maxAttempts = 120, intervalMs
     await new Promise((r) => setTimeout(r, intervalMs))
   }
   await flushPromises()
+  await nextTick()
+  if (!predicate()) {
+    throw new Error(`Timed out waiting for UI checkpoint: ${checkpoint}`)
+  }
+}
+
+async function selectExistingRow(wrapper: ReturnType<typeof mount>, rowKey = 'row-1'): Promise<void> {
+  const cell = wrapper.find(`[data-row-key="${rowKey}"][data-cell-col="0"]`)
+  expect(cell.exists()).toBe(true)
+  await cell.trigger('click')
   await nextTick()
 }
 
@@ -207,6 +256,7 @@ describe.runIf(RUN_MYSQL)('Gate 2 Real Frontend -> Wails -> MySQL 8.4 E2E', () =
       let savedId = ''
       let helperOpened = false
       let wrapper: ReturnType<typeof mount> | null = null
+      let testErr: unknown = null
 
       try {
         const saved = await connStore.saveConnection({
@@ -220,7 +270,7 @@ describe.runIf(RUN_MYSQL)('Gate 2 Real Frontend -> Wails -> MySQL 8.4 E2E', () =
             username: MYSQL_USER,
             defaultDatabase: 'sqlm_write_test',
             filePath: '',
-            tls: { mode: 'disable' },
+            tls: resolveE2ETlsConfig(MYSQL_HOST, 'MYSQL'),
             connectTimeoutS: 10,
           },
           password: MYSQL_PASS,
@@ -281,6 +331,12 @@ describe.runIf(RUN_MYSQL)('Gate 2 Real Frontend -> Wails -> MySQL 8.4 E2E', () =
         )
         await nextTick()
 
+        // Positive baseline: selecting an existing row on a keyed InnoDB table enables the delete button
+        await selectExistingRow(wrapper, 'row-1')
+        expect(
+          (wrapper.find('[data-testid="browse-delete-row-btn"]').element as HTMLButtonElement).disabled,
+        ).toBe(false)
+
         // 2. Edit row 0 note via real CellPopoverEditor with backslash + single quote
         const cols = tab.response!.columns!
         const noteColIdx = cols.findIndex((c) => c.name === 'note')
@@ -328,7 +384,10 @@ describe.runIf(RUN_MYSQL)('Gate 2 Real Frontend -> Wails -> MySQL 8.4 E2E', () =
 
         // 3. Click real [预览并提交] -> wait for PreviewGridChanges -> click Submit -> wait for ApplyGridChanges + auto-refresh
         await wrapper.find('[data-testid="browse-preview-commit-btn"]').trigger('click')
-        await waitUntil(() => !wrapper!.find('[data-testid="change-plan-loading"]').exists())
+        await waitUntil(
+          () => !wrapper!.find('[data-testid="change-plan-loading"]').exists(),
+          'MySQL ChangePlanModal preview finished',
+        )
 
         const steps = wrapper.findAll('[data-testid="change-plan-step"]')
         expect(steps).toHaveLength(3)
@@ -337,9 +396,13 @@ describe.runIf(RUN_MYSQL)('Gate 2 Real Frontend -> Wails -> MySQL 8.4 E2E', () =
         expect(steps[2].text().toLowerCase()).toContain('insert')
 
         await wrapper.find('[data-testid="change-plan-submit-btn"]').trigger('click')
-        await waitUntil(() => uiStore.changePlanTabId === null && !tab.loading)
+        await waitUntil(
+          () => uiStore.changePlanTabId === null && !tab.loading,
+          'MySQL ChangePlanModal commit and post-commit refresh finished',
+        )
 
         expect(uiStore.changePlanTabId).toBeNull()
+        expect(tab.loading).toBe(false)
         expect(gridEdit.hasChanges(tab.id)).toBe(false)
         expect(gridEdit.hasPostCommitRefreshError(tab.id)).toBe(false)
         expect(tab.response?.rows).toHaveLength(2)
@@ -399,7 +462,7 @@ describe.runIf(RUN_MYSQL)('Gate 2 Real Frontend -> Wails -> MySQL 8.4 E2E', () =
         expect(replayedRow?.[2]?.text).toBe("C:\\tmp\\tab'quote")
         expect(replayedRow?.[3]?.text?.replace(/\s+/g, '')).toBe('{"id":9007199254740993}')
 
-        // 5. Real Concurrency Conflict (ERR_CONCURRENCY_CONFLICT) UI flow
+        // 5. Real Concurrency Conflict (ERR_CONCURRENCY_CONFLICT) UI flow + DB rollback readback
         gridEdit.setExistingCell(tab.id, 0, 'name', r0[colIdx('name')], {
           mode: CellInputMode.CellInputLiteral,
           text: 'alice-from-ui',
@@ -416,14 +479,32 @@ describe.runIf(RUN_MYSQL)('Gate 2 Real Frontend -> Wails -> MySQL 8.4 E2E', () =
         )
 
         await wrapper.find('[data-testid="browse-preview-commit-btn"]').trigger('click')
-        await waitUntil(() => !wrapper!.find('[data-testid="change-plan-loading"]').exists())
+        await waitUntil(
+          () => !wrapper!.find('[data-testid="change-plan-loading"]').exists(),
+          'MySQL concurrency conflict preview finished',
+        )
         await wrapper.find('[data-testid="change-plan-submit-btn"]').trigger('click')
-        await waitUntil(() => wrapper!.find('[data-testid="change-plan-apply-error"]').exists())
+        await waitUntil(
+          () => wrapper!.find('[data-testid="change-plan-apply-error"]').exists(),
+          'MySQL concurrency conflict apply error rendered',
+        )
 
         expect(wrapper.find('[data-testid="change-plan-apply-error"]').exists()).toBe(true)
         expect(wrapper.find('[data-testid="change-plan-locate-conflict-btn"]').exists()).toBe(true)
         expect(gridEdit.hasChanges(tab.id)).toBe(true)
         expect(gridEdit.getDraft(tab.id)?.conflictRowKey).toBe('row-1')
+
+        // Read back the conflicting row directly from MySQL to prove rollback preserved the external update
+        const conflictReadback = await execHelperSQL(
+          helperTabId,
+          saved.id,
+          'sqlm_write_test',
+          '',
+          `SELECT name FROM \`${tbl}\` WHERE id = ${r0[colIdx('id')].text}`,
+        )
+        expect(conflictReadback.statements?.[0]?.rows?.[0]?.[0]?.text).toBe(
+          'alice-concurrent-other-session',
+        )
 
         await wrapper.find('[data-testid="change-plan-locate-conflict-btn"]').trigger('click')
         await nextTick()
@@ -448,14 +529,18 @@ describe.runIf(RUN_MYSQL)('Gate 2 Real Frontend -> Wails -> MySQL 8.4 E2E', () =
           { attachTo: document.body },
         )
         await nextTick()
+        await selectExistingRow(wrapper, 'row-1')
         expect(
           (wrapper.find('[data-testid="browse-add-row-btn"]').element as HTMLButtonElement).disabled,
+        ).toBe(true)
+        expect(
+          (wrapper.find('[data-testid="browse-delete-row-btn"]').element as HTMLButtonElement).disabled,
         ).toBe(true)
         expect(wrapper.find('[data-testid="browse-editability-summary"]').text()).toContain('MyISAM')
         wrapper.unmount()
         wrapper = null
 
-        // 7. Keyless InnoDB table UI guard (sqlm_demo.no_pk_notes) -> insert allowed, update/delete blocked
+        // 7. Keyless InnoDB table UI guard (sqlm_demo.no_pk_notes) -> insert allowed, update/delete blocked even with a row selected
         const noPkTab = await wsStore.openTableBrowse(saved.id, 'sqlm_demo', '', 'no_pk_notes')
         expect(noPkTab.error).toBeNull()
         expect(noPkTab.response?.editability?.rowIdentity).toBe('none')
@@ -469,6 +554,7 @@ describe.runIf(RUN_MYSQL)('Gate 2 Real Frontend -> Wails -> MySQL 8.4 E2E', () =
           { attachTo: document.body },
         )
         await nextTick()
+        await selectExistingRow(wrapper, 'row-1')
         expect(
           (wrapper.find('[data-testid="browse-add-row-btn"]').element as HTMLButtonElement).disabled,
         ).toBe(false)
@@ -487,21 +573,34 @@ describe.runIf(RUN_MYSQL)('Gate 2 Real Frontend -> Wails -> MySQL 8.4 E2E', () =
         }
         expect(caught).not.toBeNull()
         expect((caught as { code?: string }).code).toBe(ErrorCode.ErrPlanInvalidated)
+      } catch (err) {
+        testErr = err
+        throw err
       } finally {
+        let cleanupErr: unknown = null
         wrapper?.unmount()
         if (helperOpened && savedId) {
-          await execHelperSQL(
-            helperTabId,
-            savedId,
-            'sqlm_write_test',
-            '',
-            `DROP TABLE IF EXISTS \`${tbl}\`, \`${replayTbl}\``,
-          ).catch(() => {})
+          try {
+            await execHelperSQL(
+              helperTabId,
+              savedId,
+              'sqlm_write_test',
+              '',
+              `DROP TABLE IF EXISTS \`${tbl}\`, \`${replayTbl}\``,
+            )
+          } catch (err) {
+            cleanupErr = err
+          }
           await api.closeTab(helperTabId).catch(() => {})
         }
         if (savedId) {
           await connStore.disconnect(savedId).catch(() => {})
           await connStore.deleteConnection(savedId).catch(() => {})
+        }
+        if (!testErr && cleanupErr) {
+          throw new Error(
+            `Failed to drop MySQL E2E fixture tables (${tbl}, ${replayTbl}): ${cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)}`,
+          )
         }
       }
     },
@@ -537,6 +636,7 @@ describe.runIf(RUN_POSTGRES)('Gate 2 Real Frontend -> Wails -> PostgreSQL 16 E2E
       let savedId = ''
       let helperOpened = false
       let wrapper: ReturnType<typeof mount> | null = null
+      let testErr: unknown = null
 
       try {
         const saved = await connStore.saveConnection({
@@ -550,7 +650,7 @@ describe.runIf(RUN_POSTGRES)('Gate 2 Real Frontend -> Wails -> PostgreSQL 16 E2E
             username: PG_USER,
             defaultDatabase: 'sqlm_demo',
             filePath: '',
-            tls: { mode: 'disable' },
+            tls: resolveE2ETlsConfig(PG_HOST, 'PG'),
             connectTimeoutS: 10,
           },
           password: PG_PASS,
@@ -613,6 +713,12 @@ describe.runIf(RUN_POSTGRES)('Gate 2 Real Frontend -> Wails -> PostgreSQL 16 E2E
         )
         await nextTick()
 
+        // Positive baseline: selecting an existing row on a keyed PG table enables the delete button
+        await selectExistingRow(wrapper, 'row-1')
+        expect(
+          (wrapper.find('[data-testid="browse-delete-row-btn"]').element as HTMLButtonElement).disabled,
+        ).toBe(false)
+
         // 2. Edit row 0 via real CellPopoverEditor + stage UPDATE / DELETE / INSERT
         const cols = tab.response!.columns!
         const noteColIdx = cols.findIndex((c) => c.name === 'note')
@@ -656,7 +762,10 @@ describe.runIf(RUN_POSTGRES)('Gate 2 Real Frontend -> Wails -> PostgreSQL 16 E2E
 
         // 3. Preview & Commit through ChangePlanModal
         await wrapper.find('[data-testid="browse-preview-commit-btn"]').trigger('click')
-        await waitUntil(() => !wrapper!.find('[data-testid="change-plan-loading"]').exists())
+        await waitUntil(
+          () => !wrapper!.find('[data-testid="change-plan-loading"]').exists(),
+          'PostgreSQL ChangePlanModal preview finished',
+        )
 
         const steps = wrapper.findAll('[data-testid="change-plan-step"]')
         expect(steps).toHaveLength(3)
@@ -665,9 +774,13 @@ describe.runIf(RUN_POSTGRES)('Gate 2 Real Frontend -> Wails -> PostgreSQL 16 E2E
         expect(steps[2].text().toLowerCase()).toContain('insert')
 
         await wrapper.find('[data-testid="change-plan-submit-btn"]').trigger('click')
-        await waitUntil(() => uiStore.changePlanTabId === null && !tab.loading)
+        await waitUntil(
+          () => uiStore.changePlanTabId === null && !tab.loading,
+          'PostgreSQL ChangePlanModal commit and post-commit refresh finished',
+        )
 
         expect(uiStore.changePlanTabId).toBeNull()
+        expect(tab.loading).toBe(false)
         expect(gridEdit.hasChanges(tab.id)).toBe(false)
         expect(gridEdit.hasPostCommitRefreshError(tab.id)).toBe(false)
         expect(tab.response?.rows).toHaveLength(2)
@@ -690,7 +803,7 @@ describe.runIf(RUN_POSTGRES)('Gate 2 Real Frontend -> Wails -> PostgreSQL 16 E2E
         expect(r1[colIdx('meta')].kind).toBe(ValueKind.KindNull)
         expect(r1[colIdx('gen_tag')].text).toBe('carol:pg')
 
-        // 4. Real Concurrency Conflict UI flow on PostgreSQL
+        // 4. Real Concurrency Conflict UI flow + DB rollback readback on PostgreSQL
         gridEdit.setExistingCell(tab.id, 0, 'name', r0[colIdx('name')], {
           mode: CellInputMode.CellInputLiteral,
           text: 'alice-from-ui',
@@ -706,14 +819,30 @@ describe.runIf(RUN_POSTGRES)('Gate 2 Real Frontend -> Wails -> PostgreSQL 16 E2E
         )
 
         await wrapper.find('[data-testid="browse-preview-commit-btn"]').trigger('click')
-        await waitUntil(() => !wrapper!.find('[data-testid="change-plan-loading"]').exists())
+        await waitUntil(
+          () => !wrapper!.find('[data-testid="change-plan-loading"]').exists(),
+          'PostgreSQL concurrency conflict preview finished',
+        )
         await wrapper.find('[data-testid="change-plan-submit-btn"]').trigger('click')
-        await waitUntil(() => wrapper!.find('[data-testid="change-plan-apply-error"]').exists())
+        await waitUntil(
+          () => wrapper!.find('[data-testid="change-plan-apply-error"]').exists(),
+          'PostgreSQL concurrency conflict apply error rendered',
+        )
 
         expect(wrapper.find('[data-testid="change-plan-apply-error"]').exists()).toBe(true)
         expect(wrapper.find('[data-testid="change-plan-locate-conflict-btn"]').exists()).toBe(true)
         expect(gridEdit.hasChanges(tab.id)).toBe(true)
         expect(gridEdit.getDraft(tab.id)?.conflictRowKey).toBe('row-1')
+
+        // Read back the conflicting row directly from PostgreSQL to prove rollback preserved the external update
+        const conflictReadback = await execHelperSQL(
+          helperTabId,
+          saved.id,
+          'sqlm_demo',
+          'analytics',
+          `SELECT name FROM analytics."${tbl}" WHERE id = ${r0[colIdx('id')].text}`,
+        )
+        expect(conflictReadback.statements?.[0]?.rows?.[0]?.[0]?.text).toBe('alice-concurrent-pg')
 
         await wrapper.find('[data-testid="change-plan-locate-conflict-btn"]').trigger('click')
         await nextTick()
@@ -724,7 +853,7 @@ describe.runIf(RUN_POSTGRES)('Gate 2 Real Frontend -> Wails -> PostgreSQL 16 E2E
         wrapper.unmount()
         wrapper = null
 
-        // 5. Keyless PostgreSQL table -> UPDATE/DELETE blocked, INSERT allowed and committed via ChangePlanModal
+        // 5. Keyless PostgreSQL table -> UPDATE/DELETE blocked even with a row selected, INSERT allowed and committed via ChangePlanModal
         await execHelperSQL(
           helperTabId,
           saved.id,
@@ -748,6 +877,7 @@ describe.runIf(RUN_POSTGRES)('Gate 2 Real Frontend -> Wails -> PostgreSQL 16 E2E
           { attachTo: document.body },
         )
         await nextTick()
+        await selectExistingRow(wrapper, 'row-1')
 
         expect(
           (wrapper.find('[data-testid="browse-add-row-btn"]').element as HTMLButtonElement).disabled,
@@ -773,11 +903,18 @@ describe.runIf(RUN_POSTGRES)('Gate 2 Real Frontend -> Wails -> PostgreSQL 16 E2E
         await nextTick()
 
         await wrapper.find('[data-testid="browse-preview-commit-btn"]').trigger('click')
-        await waitUntil(() => !wrapper!.find('[data-testid="change-plan-loading"]').exists())
+        await waitUntil(
+          () => !wrapper!.find('[data-testid="change-plan-loading"]').exists(),
+          'PostgreSQL keyless INSERT preview finished',
+        )
         expect(wrapper.findAll('[data-testid="change-plan-step"]')).toHaveLength(1)
         await wrapper.find('[data-testid="change-plan-submit-btn"]').trigger('click')
-        await waitUntil(() => uiStore.changePlanTabId === null && !noPkTab.loading)
+        await waitUntil(
+          () => uiStore.changePlanTabId === null && !noPkTab.loading,
+          'PostgreSQL keyless INSERT commit and refresh finished',
+        )
 
+        expect(noPkTab.loading).toBe(false)
         expect(noPkTab.response?.rows).toHaveLength(2)
         expect(noPkTab.response?.rows?.some((r) => r?.[0]?.text === 'inserted-without-pk')).toBe(true)
         wrapper.unmount()
@@ -792,21 +929,34 @@ describe.runIf(RUN_POSTGRES)('Gate 2 Real Frontend -> Wails -> PostgreSQL 16 E2E
         }
         expect(caught).not.toBeNull()
         expect((caught as { code?: string }).code).toBe(ErrorCode.ErrPlanInvalidated)
+      } catch (err) {
+        testErr = err
+        throw err
       } finally {
+        let cleanupErr: unknown = null
         wrapper?.unmount()
         if (helperOpened && savedId) {
-          await execHelperSQL(
-            helperTabId,
-            savedId,
-            'sqlm_demo',
-            'analytics',
-            `DROP TABLE IF EXISTS analytics."${tbl}", analytics."${noPkTbl}"`,
-          ).catch(() => {})
+          try {
+            await execHelperSQL(
+              helperTabId,
+              savedId,
+              'sqlm_demo',
+              'analytics',
+              `DROP TABLE IF EXISTS analytics."${tbl}", analytics."${noPkTbl}"`,
+            )
+          } catch (err) {
+            cleanupErr = err
+          }
           await api.closeTab(helperTabId).catch(() => {})
         }
         if (savedId) {
           await connStore.disconnect(savedId).catch(() => {})
           await connStore.deleteConnection(savedId).catch(() => {})
+        }
+        if (!testErr && cleanupErr) {
+          throw new Error(
+            `Failed to drop PostgreSQL E2E fixture tables (${tbl}, ${noPkTbl}): ${cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)}`,
+          )
         }
       }
     },
@@ -842,6 +992,7 @@ describe.runIf(RUN_MARIADB)('Gate 2 Real Frontend -> Wails -> MariaDB 11.4 E2E',
       let savedId = ''
       let helperOpened = false
       let wrapper: ReturnType<typeof mount> | null = null
+      let testErr: unknown = null
 
       try {
         const saved = await connStore.saveConnection({
@@ -855,7 +1006,7 @@ describe.runIf(RUN_MARIADB)('Gate 2 Real Frontend -> Wails -> MariaDB 11.4 E2E',
             username: MARIADB_USER,
             defaultDatabase: 'sqlm_write_test',
             filePath: '',
-            tls: { mode: 'disable' },
+            tls: resolveE2ETlsConfig(MARIADB_HOST, 'MARIADB'),
             connectTimeoutS: 10,
           },
           password: MARIADB_PASS,
@@ -916,6 +1067,12 @@ describe.runIf(RUN_MARIADB)('Gate 2 Real Frontend -> Wails -> MariaDB 11.4 E2E',
         )
         await nextTick()
 
+        // Positive baseline: selecting an existing row on a keyed MariaDB InnoDB table enables the delete button
+        await selectExistingRow(wrapper, 'row-1')
+        expect(
+          (wrapper.find('[data-testid="browse-delete-row-btn"]').element as HTMLButtonElement).disabled,
+        ).toBe(false)
+
         // 2. Edit row 0 via real CellPopoverEditor + stage UPDATE / DELETE / INSERT
         const cols = tab.response!.columns!
         const noteColIdx = cols.findIndex((c) => c.name === 'note')
@@ -959,7 +1116,10 @@ describe.runIf(RUN_MARIADB)('Gate 2 Real Frontend -> Wails -> MariaDB 11.4 E2E',
 
         // 3. Preview & Commit via ChangePlanModal
         await wrapper.find('[data-testid="browse-preview-commit-btn"]').trigger('click')
-        await waitUntil(() => !wrapper!.find('[data-testid="change-plan-loading"]').exists())
+        await waitUntil(
+          () => !wrapper!.find('[data-testid="change-plan-loading"]').exists(),
+          'MariaDB ChangePlanModal preview finished',
+        )
 
         const steps = wrapper.findAll('[data-testid="change-plan-step"]')
         expect(steps).toHaveLength(3)
@@ -968,9 +1128,13 @@ describe.runIf(RUN_MARIADB)('Gate 2 Real Frontend -> Wails -> MariaDB 11.4 E2E',
         expect(steps[2].text().toLowerCase()).toContain('insert')
 
         await wrapper.find('[data-testid="change-plan-submit-btn"]').trigger('click')
-        await waitUntil(() => uiStore.changePlanTabId === null && !tab.loading)
+        await waitUntil(
+          () => uiStore.changePlanTabId === null && !tab.loading,
+          'MariaDB ChangePlanModal commit and post-commit refresh finished',
+        )
 
         expect(uiStore.changePlanTabId).toBeNull()
+        expect(tab.loading).toBe(false)
         expect(gridEdit.hasChanges(tab.id)).toBe(false)
         expect(gridEdit.hasPostCommitRefreshError(tab.id)).toBe(false)
         expect(tab.response?.rows).toHaveLength(2)
@@ -1030,7 +1194,7 @@ describe.runIf(RUN_MARIADB)('Gate 2 Real Frontend -> Wails -> MariaDB 11.4 E2E',
         expect(replayedRow?.[2]?.text).toBe("C:\\mariadb\\path'1")
         expect(replayedRow?.[3]?.text?.replace(/\s+/g, '')).toBe('{"id":9007199254740993}')
 
-        // 5. Real Concurrency Conflict UI flow on MariaDB
+        // 5. Real Concurrency Conflict UI flow + DB rollback readback on MariaDB
         gridEdit.setExistingCell(tab.id, 0, 'name', r0[colIdx('name')], {
           mode: CellInputMode.CellInputLiteral,
           text: 'alice-from-ui',
@@ -1046,14 +1210,30 @@ describe.runIf(RUN_MARIADB)('Gate 2 Real Frontend -> Wails -> MariaDB 11.4 E2E',
         )
 
         await wrapper.find('[data-testid="browse-preview-commit-btn"]').trigger('click')
-        await waitUntil(() => !wrapper!.find('[data-testid="change-plan-loading"]').exists())
+        await waitUntil(
+          () => !wrapper!.find('[data-testid="change-plan-loading"]').exists(),
+          'MariaDB concurrency conflict preview finished',
+        )
         await wrapper.find('[data-testid="change-plan-submit-btn"]').trigger('click')
-        await waitUntil(() => wrapper!.find('[data-testid="change-plan-apply-error"]').exists())
+        await waitUntil(
+          () => wrapper!.find('[data-testid="change-plan-apply-error"]').exists(),
+          'MariaDB concurrency conflict apply error rendered',
+        )
 
         expect(wrapper.find('[data-testid="change-plan-apply-error"]').exists()).toBe(true)
         expect(wrapper.find('[data-testid="change-plan-locate-conflict-btn"]').exists()).toBe(true)
         expect(gridEdit.hasChanges(tab.id)).toBe(true)
         expect(gridEdit.getDraft(tab.id)?.conflictRowKey).toBe('row-1')
+
+        // Read back the conflicting row directly from MariaDB to prove rollback preserved the external update
+        const conflictReadback = await execHelperSQL(
+          helperTabId,
+          saved.id,
+          'sqlm_write_test',
+          '',
+          `SELECT name FROM \`${tbl}\` WHERE id = ${r0[colIdx('id')].text}`,
+        )
+        expect(conflictReadback.statements?.[0]?.rows?.[0]?.[0]?.text).toBe('alice-concurrent-mdb')
 
         await wrapper.find('[data-testid="change-plan-locate-conflict-btn"]').trigger('click')
         await nextTick()
@@ -1077,8 +1257,12 @@ describe.runIf(RUN_MARIADB)('Gate 2 Real Frontend -> Wails -> MariaDB 11.4 E2E',
           { attachTo: document.body },
         )
         await nextTick()
+        await selectExistingRow(wrapper, 'row-1')
         expect(
           (wrapper.find('[data-testid="browse-add-row-btn"]').element as HTMLButtonElement).disabled,
+        ).toBe(true)
+        expect(
+          (wrapper.find('[data-testid="browse-delete-row-btn"]').element as HTMLButtonElement).disabled,
         ).toBe(true)
         expect(wrapper.find('[data-testid="browse-editability-summary"]').text()).toContain('MyISAM')
         wrapper.unmount()
@@ -1097,6 +1281,7 @@ describe.runIf(RUN_MARIADB)('Gate 2 Real Frontend -> Wails -> MariaDB 11.4 E2E',
           { attachTo: document.body },
         )
         await nextTick()
+        await selectExistingRow(wrapper, 'row-1')
         expect(
           (wrapper.find('[data-testid="browse-add-row-btn"]').element as HTMLButtonElement).disabled,
         ).toBe(false)
@@ -1115,21 +1300,34 @@ describe.runIf(RUN_MARIADB)('Gate 2 Real Frontend -> Wails -> MariaDB 11.4 E2E',
         }
         expect(caught).not.toBeNull()
         expect((caught as { code?: string }).code).toBe(ErrorCode.ErrPlanInvalidated)
+      } catch (err) {
+        testErr = err
+        throw err
       } finally {
+        let cleanupErr: unknown = null
         wrapper?.unmount()
         if (helperOpened && savedId) {
-          await execHelperSQL(
-            helperTabId,
-            savedId,
-            'sqlm_write_test',
-            '',
-            `DROP TABLE IF EXISTS \`${tbl}\`, \`${replayTbl}\``,
-          ).catch(() => {})
+          try {
+            await execHelperSQL(
+              helperTabId,
+              savedId,
+              'sqlm_write_test',
+              '',
+              `DROP TABLE IF EXISTS \`${tbl}\`, \`${replayTbl}\``,
+            )
+          } catch (err) {
+            cleanupErr = err
+          }
           await api.closeTab(helperTabId).catch(() => {})
         }
         if (savedId) {
           await connStore.disconnect(savedId).catch(() => {})
           await connStore.deleteConnection(savedId).catch(() => {})
+        }
+        if (!testErr && cleanupErr) {
+          throw new Error(
+            `Failed to drop MariaDB E2E fixture tables (${tbl}, ${replayTbl}): ${cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)}`,
+          )
         }
       }
     },

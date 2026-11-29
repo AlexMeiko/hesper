@@ -73,22 +73,76 @@ HESPER_PORT="$PORT" \
   "$TMP_DIR/hesper-server" >"$TMP_DIR/hesper-server.log" 2>&1 &
 SERVER_PID=$!
 
+child_owns_port() {
+  local pid="$1"
+  local port="$2"
+  if [[ -r "/proc/${pid}/fd" && -r "/proc/net/tcp" ]]; then
+    python3 - "$pid" "$port" <<'PY'
+import os, sys
+
+pid, port = sys.argv[1], int(sys.argv[2])
+inodes = set()
+try:
+    for fd in os.listdir(f"/proc/{pid}/fd"):
+        try:
+            link = os.readlink(f"/proc/{pid}/fd/{fd}")
+            if link.startswith("socket:[") and link.endswith("]"):
+                inodes.add(link[8:-1])
+        except OSError:
+            pass
+except OSError:
+    sys.exit(1)
+
+if not inodes:
+    sys.exit(1)
+
+hex_port = f"{port:04X}"
+for tcp_file in ("/proc/net/tcp", "/proc/net/tcp6"):
+    if not os.path.exists(tcp_file):
+        continue
+    try:
+        with open(tcp_file) as f:
+            next(f, None)
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 10 and parts[3] == "0A" and parts[1].endswith(":" + hex_port) and parts[9] in inodes:
+                    sys.exit(0)
+    except OSError:
+        pass
+sys.exit(1)
+PY
+    return $?
+  fi
+  if command -v lsof >/dev/null 2>&1; then
+    lsof -nP -a -p "$pid" -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1
+    return $?
+  fi
+  return 1
+}
+
 READY=0
+DEADLINE=$(( $(date +%s) + 20 ))
 for _ in $(seq 1 80); do
   if ! kill -0 "$SERVER_PID" 2>/dev/null; then
     echo "hesper-server exited prematurely:" >&2
     cat "$TMP_DIR/hesper-server.log" >&2 || true
     exit 1
   fi
-  if curl -fsS "http://127.0.0.1:${PORT}/" >/dev/null 2>&1; then
-    READY=1
+  if child_owns_port "$SERVER_PID" "$PORT"; then
+    PAGE_HTML="$(curl -fsS --connect-timeout 1 --max-time 2 "http://127.0.0.1:${PORT}/" 2>/dev/null || true)"
+    if [[ "$PAGE_HTML" == *"<title>Hesper</title>"* ]]; then
+      READY=1
+      break
+    fi
+  fi
+  if (( $(date +%s) >= DEADLINE )); then
     break
   fi
   sleep 0.25
 done
 
 if [[ "$READY" != "1" ]]; then
-  echo "Timed out waiting for hesper-server on 127.0.0.1:${PORT}" >&2
+  echo "Timed out waiting for hesper-server (pid ${SERVER_PID}) to listen on 127.0.0.1:${PORT}" >&2
   cat "$TMP_DIR/hesper-server.log" >&2 || true
   exit 1
 fi

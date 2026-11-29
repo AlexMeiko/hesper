@@ -96,7 +96,7 @@ go build -tags server -trimpath -ldflags="-s -w" -o bin/hesper-server .
 go test -race -count=1 ./internal/...
 
 # 前端单元测试 (Vitest)
-cd frontend && pnpm test
+pnpm --dir frontend test
 ```
 
 如需运行 MySQL 8.4 / PostgreSQL 16 / MariaDB 11.4 真库与 SSH + TLS/mTLS 集成测试及四库前端 → Wails 端到端验收：
