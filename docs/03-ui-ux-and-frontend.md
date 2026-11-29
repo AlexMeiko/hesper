@@ -62,9 +62,9 @@
 | `useSchemaStore` | 左侧虚拟树已加载库/Schema/表对象与补全字典缓存，含在途请求去重及按连接代次/请求序号防乱序覆写 |
 | `useWorkspaceStore` | 打开的 Tab、统一 Tab 修改 Actions、当前在途 `execID`、只读快照行（`markRaw`）、以及**后端权威回报的 `SessionState`**（前端严禁自行推断事务是否已结束） |
 | `useUiStore` | 全局 Toast 通知与全部浮窗状态（连接/设置/DDL/值预览/快速跳转/二次确认框），统一管理 `Esc` 关闭层级栈 |
-| `useSettingsStore` | 外观主题（跟随系统/亮色/暗色）、字号缩放与统一行高指标（`densityMetrics`）、侧栏宽度、默认页大小、不可见空白符显示开关 |
-| `useGridEditStore`（Phase 2 规划） | 按 `tabId` 暂存的未提交草稿（增/改/删单元格）、Undo/Redo 栈、后端生成的同源 `ChangePlan` 预览数据 |
-| `useTransferStore`（Phase 2+ 规划） | 后端事件推送的导入/导出进度与任务取消句柄 |
+| `useSettingsStore` | 外观主题 (跟随系统/亮色/暗色)、字号缩放与统一行高指标 (`densityMetrics`)、侧栏宽度、默认页大小、不可见空白符显示开关、草稿新增行位置 (`draftInsertPosition`: 默认置顶 / 可切置底) |
+| `useGridEditStore` | 按 `tabId` 绑定读取页连接代次的未提交草稿 (增/改/删单元格)、Undo/Redo 栈、单飞行提交门禁、`unknown` 冻结摘要与原目标核对状态、气泡与 `ValueInspector` 共享编辑缓冲 |
+| `useTransferStore` (Phase 3 规划) | 后端事件推送的导入/导出进度与任务取消句柄 |
 
 > `frontend/bindings/` 由 `wails3 generate bindings` 自动生成，禁止手改；`frontend/src/api/types.ts` 仅导出纯 DTO 类型/枚举与无状态 URL 工具，与 `frontend/src/api/client.ts`（懒加载 Wails RPC 绑定与统一 `AppError` 归一化）解耦。
 
@@ -94,41 +94,43 @@
 2. **单元格保真渲染、智能列宽与框选复制**：
    - 单元格统一由 `CellText` 渲染并保持简洁纯文字无胶囊排版：`NULL` 以纯灰色斜体显示、空串以无框淡灰 `""` 显示、有值内容一律使用主色；被后端截断的超长文本在单元格和预览栏显式标示 `截断` 徽标；底部提供「`¶ 空白符`」开关按需显示空格 `·` / 制表符 `→` / 换行 `↵` / 零宽字符（复制原文不混入可视化符号）；`BIGINT`/`DECIMAL` 按前 100 行采样自动扩宽（默认上限 `420px`）并支持双击分隔线 Auto-Fit；单击单元格在底栏预览完整值，双击弹出可滚动浮窗查看长文本/JSON/BLOB。
    - **导出边界诚实提示**：支持矩形框选复制为 TSV / CSV / JSON / SQL `INSERT`。`INSERT SQL` 按当前引擎方言引用表名与列名（PostgreSQL / SQLite 使用双引号 `"`，MySQL / MariaDB 使用反引号 `` ` ``；自定义 SQL 无表名时附带占位注释提示）；当导出范围包含截断文本、BLOB 十六进制预览，或使用 TSV（制表符/换行转空格）与 CSV/TSV（`NULL` 与 `""` 均输出为空）时，在菜单文案及复制后的 Toast 中明确提示边界，避免误认为无损导出。
-3. **网格写入提示放在工具栏旁**（Phase 2 规划，底层判定见 [02 第 4 节](./02-database-engine-design.md#4-权威规则三网格写入与并发冲突检测internalchangeset)）：
+3. **网格写入与贴附气泡编辑** (底层判定见 [02 第 4 节](./02-database-engine-design.md#4-权威规则三网格写入与并发冲突检测internalchangeset))：
    - 前端直接消费后端返回的 `TableEditability`：
      - **只读连接 / 无写权限**：锁定全部编辑入口，旁注“只读模式 / 无写权限”；
-     - **无稳定唯一键（含 SQLite 仅隐式 `rowid` 表）**：允许点击 `[+ 新增行]`（若有写权限），锁定单元格修改与删行，旁注“无显式主键或非空唯一键，仅支持浏览与新增”；
-     - **非事务存储引擎表（如 MySQL/MariaDB MyISAM）**：旁注“MyISAM 为非事务表，首版不支持整批回滚提交”，引导使用 SQL 编辑器操作；
-     - **可编辑表**：改后单元格浅黄/绿/红着色，底部常驻 `已修改 N 处 | [撤销] [预览 SQL] [提交 Ctrl+S] [放弃]`；点击预览按需展开与执行 100% 同源的参数化 `ChangePlan`；若提交命中并发冲突（`ERR_CONCURRENCY_CONFLICT`），**保留草稿不清空**、高亮冲突行，引导用户刷新对比后再决定。
+     - **无稳定唯一键 (含 SQLite 仅隐式 `rowid` 表)**：允许点击 `[+ 新增行]` (若有写权限)，锁定单元格修改与删行，旁注“无显式主键或非空唯一键，仅支持浏览与新增”；
+     - **非事务存储引擎表 (如 MySQL/MariaDB MyISAM)**：旁注“MyISAM 为非事务表，首版不支持整批回滚提交”，引导使用 SQL 编辑器操作；
+     - **可编辑表**：双击或按 `Enter`/`F2` 在单元格正下方/上方弹出贴附编辑气泡 (`CellPopoverEditor`)，显式切换 `文本` / `NULL` / `DEFAULT` (仅新增行) 并支持一键展开至 `ValueInspector` 共享编辑缓冲与无损词法 JSON 格式化；新增草稿行默认置顶 (可在设置中切换置底)；改后单元格按改/增/删语义着色，底部常驻 `待提交变更 | [撤销] [重做] [预览并提交 Ctrl+S] [放弃]`；点击预览先打开 `ChangePlanModal` 并发起一次同源 `PreviewGridChanges` (生产环境默认聚焦 `[取消]`)；提交期间单飞行门禁锁死重复触发与重载；若命中并发冲突 (`ERR_CONCURRENCY_CONFLICT`)，保留草稿并按 `conflictRowKey` 高亮定位冲突行；若提交结果未知 (`unknown`)，冻结草稿摘要、主网格仅展示数据库原值回读，须由用户核对原目标并显式确认后解除阻断。
 
-### 4.4 可视化表结构设计器（Phase 3 规划）
+### 4.4 可视化表结构设计器 (Phase 3 规划)
 - 提供 **列 / 索引 / 外键 / 选项 / 触发器 / 改表计划** 6 个子页签。
-- **确认前明示边界**（底层语义见 [02 第 5 节](./02-database-engine-design.md#5-权威规则四跨库改表计划与五态迁移报告)）：
-  - 点击“保存应用”前，在确认面板清晰标注本次 `MigrationPlan` 的原子性级别（`可整体回滚` / `单条原子 ALTER` / `⚠️ 非事务多步，中途失败无法整体回滚`），SQLite 额外列出受影响的依赖视图与 `INSTEAD OF` 触发器清单；DDL 明细可一键展开审阅。
+- **确认前明示边界** (底层语义见 [02 第 5 节](./02-database-engine-design.md#5-权威规则四跨库改表计划与五态迁移报告))：
+  - 点击“保存应用”前，在确认面板清晰标注本次 `MigrationPlan` 的原子性级别 (`可整体回滚` / `单条原子 ALTER` / `⚠️ 非事务多步，中途失败无法整体回滚`)，SQLite 额外列出受影响的依赖视图与 `INSTEAD OF` 触发器清单；DDL 明细可一键展开审阅。
 - **执行后五态清晰汇报**：
   - 全部成功时温和刷新表结构；
   - 若中途失败或中断，弹出 `MigrationReport` 面板，逐条以徽章区分 **`已生效` / `已回滚` / `确认失败` / `未执行` / `结果未知`**；
-  - 一旦任一步为 **`结果未知`（`StepOutcomeUnknown`）**，**隐藏“重试”按钮**，置顶高亮 **`[刷新并核对当前表结构]`** 操作。
+  - 一旦任一步为 **`结果未知` (`StepOutcomeUnknown`)**，**隐藏“重试”按钮**，置顶高亮 **`[刷新并核对当前表结构]`** 操作。
 
 ---
 
-## 5. 快捷键规范（统一由 `composables/useShortcuts.ts` 管理）
+## 5. 快捷键规范 (统一由 `composables/useShortcuts.ts` 管理)
 
 通过 `composables/useShortcuts.ts` 单一全局监听分派，严格遵守“**有浮窗打开时 `Esc` 仅关闭最顶层浮窗，绝不误取消后台运行中的查询**”的优先级规则，将 `Mod` 在 Windows/Linux 映射为 `Ctrl`，在 macOS 自动映射为 `Cmd`：
 
 | 快捷键 | 功能 | 当前状态 |
 | :--- | :--- | :--- |
-| `Esc` | 优先关闭最顶层浮窗；无浮窗时取消当前运行中的查询 | 已实现 |
+| `Esc` | 优先关闭最顶层浮窗 (含贴附气泡)；提交进行中不可绕过阻断；无浮窗时取消当前运行中的查询 | 已实现 |
 | `Mod + .` | 取消当前运行中的查询 | 已实现 |
-| `Mod + K` | 全局快速跳转（连接 / 表 / 视图 / 命令） | 已实现 |
+| `Mod + K` | 全局快速跳转 (连接 / 表 / 视图 / 命令) | 已实现 |
 | `Mod + N` | 当前连接下新建 SQL 查询 Tab | 已实现 |
-| `Mod + W` | 关闭当前 Tab（含未清空/运行中 SQL 时二次确认） | 已实现 |
+| `Mod + W` | 关闭当前 Tab (含未清空/运行中 SQL 或待提交草稿时二次确认；提交进行中禁止关闭) | 已实现 |
 | `Mod + ,` | 打开偏好设置浮窗 | 已实现 |
 | `F5` | 刷新当前实时表浏览标签页 | 已实现 |
-| `Mod + Enter` | 执行选中 SQL / 光标所在单条 SQL | 已实现（CodeMirror） |
-| `Mod + Shift + Enter` | 顺序执行编辑器内全部 SQL | 已实现（CodeMirror） |
-| `Mod + C` / `Space` | 网格复制选中原文 / 浮窗查看完整单元格 | 已实现（DataGrid） |
+| `Mod + Enter` | 执行选中 SQL / 光标所在单条 SQL | 已实现 (CodeMirror) |
+| `Mod + Shift + Enter` | 顺序执行编辑器内全部 SQL | 已实现 (CodeMirror) |
+| `Mod + C` / `Space` | 网格复制选中原文 / 浮窗查看或编辑完整单元格 | 已实现 (DataGrid) |
+| `Enter` / `F2` | 实时表浏览选中单元格打开贴附气泡编辑 | 已实现 (DataGrid) |
+| `Mod + S` | 实时表浏览应用当前格并打开变更预览 (SQL 保存/表设计器待规划) | 网格提交已实现 |
+| `Mod + Z` / `Mod + Shift + Z` | 网格草稿撤销 / 重做 (文本框聚焦时保留原生撤销) | 已实现 |
+| `Mod + Shift + N` | 将选中可空单元格快速置为 `NULL` | 已实现 (DataGrid) |
 | `Mod + Shift + F` | 格式化 SQL | 待规划 |
-| `Mod + S` | 保存查询，或在网格/表设计器中触发提交 | Phase 2/3 规划 |
-| `Mod + Shift + N` | 将选中单元格置为 `NULL` | Phase 2 规划 |
 | `Mod + /` | 注释 / 取消注释当前行 | 待规划 |
