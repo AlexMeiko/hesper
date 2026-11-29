@@ -48,7 +48,8 @@ const inputRef = ref<HTMLInputElement | HTMLTextAreaElement | null>(null)
 const jsonError = ref('')
 const copied = ref(false)
 const prettyReadonlyJson = ref(true)
-const manualMultiline = ref(false)
+const initialMultiline = ref(false)
+const multilineOverride = ref<boolean | null>(null)
 
 let copyTimer: number | null = null
 let resizing = false
@@ -66,18 +67,30 @@ const currentText = computed({
 const useMultilineInput = computed(() => {
   const ed = editor.value
   if (!ed) return false
-  if (ed.isMultiline || ed.isJson || manualMultiline.value) return true
-  return currentText.value.includes('\n') || currentText.value.length > 96
+  if (ed.isMultiline || ed.isJson) return true
+  if (multilineOverride.value !== null) return multilineOverride.value
+  return initialMultiline.value
 })
 
 const editorCellKey = computed(() =>
   editor.value ? `${editor.value.tabId}:${editor.value.rowKey}:${editor.value.colIdx}` : '',
 )
 
-watch(editorCellKey, () => {
-  jsonError.value = ''
-  manualMultiline.value = false
-})
+watch(
+  editorCellKey,
+  () => {
+    jsonError.value = ''
+    multilineOverride.value = null
+    const ed = editor.value
+    if (!ed) {
+      initialMultiline.value = false
+      return
+    }
+    const text = ed.draftValue.mode === CellInputMode.CellInputLiteral ? ed.draftValue.text ?? '' : ''
+    initialMultiline.value = Boolean(ed.isMultiline || ed.isJson || text.includes('\n') || text.length > 96)
+  },
+  { immediate: true },
+)
 
 watch(
   () => (props.selectedCell ? `${props.selectedCell.rowKey}:${props.selectedCell.colIdx}` : ''),
@@ -192,6 +205,25 @@ function setModeDefault() {
   gridEdit.updateActiveEditorValue({ mode: CellInputMode.CellInputDefault })
 }
 
+async function toggleMultiline() {
+  const prev = inputRef.value
+  const selStart = prev?.selectionStart ?? null
+  const selEnd = prev?.selectionEnd ?? null
+  multilineOverride.value = !useMultilineInput.value
+  await nextTick()
+  const next = inputRef.value
+  if (next) {
+    next.focus()
+    if (selStart !== null && selEnd !== null && typeof next.setSelectionRange === 'function') {
+      try {
+        next.setSelectionRange(selStart, selEnd)
+      } catch {
+        // Ignore if input type does not support selection ranges
+      }
+    }
+  }
+}
+
 function formatJson() {
   if (!editor.value) return
   jsonError.value = ''
@@ -255,31 +287,49 @@ function expandToModal() {
   }
 }
 
+function hasHigherModalOpen(): boolean {
+  return Boolean(
+    uiStore.confirmDialog ||
+      uiStore.sshSecretPrompt ||
+      uiStore.changePlanTabId ||
+      uiStore.inspectedCell ||
+      gridEdit.activeEditor?.surface === 'modal' ||
+      gridEdit.activeEditor?.surface === 'popover' ||
+      uiStore.commandPaletteOpen ||
+      uiStore.settingsModalOpen ||
+      uiStore.connectionModalOpen ||
+      uiStore.ddlTarget,
+  )
+}
+
+watch(
+  () => editor.value?.touched ?? false,
+  (touched) => {
+    if (!touched) {
+      jsonError.value = ''
+    }
+  },
+)
+
+function onDrawerKeydown(ev: KeyboardEvent) {
+  if (ev.isComposing || ev.keyCode === 229) return
+  if (ev.key !== 'Escape') return
+  if (hasHigherModalOpen()) return
+  ev.preventDefault()
+  ev.stopPropagation()
+  if (editor.value?.touched) {
+    emit('revert-input')
+  } else {
+    emit('close')
+  }
+}
+
 function onInputKeydown(ev: KeyboardEvent) {
   if (ev.isComposing || ev.keyCode === 229) return
   const ed = editor.value
   if (!ed) return
   if (ev.key === 'Escape') {
-    // Let higher-priority z-50 modals close first without touching the drawer
-    if (
-      uiStore.confirmDialog ||
-      uiStore.sshSecretPrompt ||
-      uiStore.changePlanTabId ||
-      uiStore.inspectedCell ||
-      uiStore.commandPaletteOpen ||
-      uiStore.settingsModalOpen ||
-      uiStore.connectionModalOpen ||
-      uiStore.ddlTarget
-    ) {
-      return
-    }
-    ev.preventDefault()
-    ev.stopPropagation()
-    if (ed.touched) {
-      emit('revert-input')
-    } else {
-      emit('close')
-    }
+    onDrawerKeydown(ev)
     return
   }
   if (!useMultilineInput.value) {
@@ -336,6 +386,7 @@ onBeforeUnmount(() => {
     data-preserve-cell-editor="true"
     class="relative shrink-0 flex flex-col min-h-0 border-l border-border bg-surface text-ink select-text"
     :style="{ width: `${settings.cellDrawerWidth}px` }"
+    @keydown="onDrawerKeydown"
   >
     <!-- Left Resize Handle -->
     <div
@@ -468,9 +519,10 @@ onBeforeUnmount(() => {
           <button
             v-if="!editor.isMultiline && !editor.isJson && editor.draftValue.mode === CellInputMode.CellInputLiteral"
             type="button"
+            data-testid="drawer-toggle-multiline-btn"
             class="btn btn-sm"
             :title="useMultilineInput ? '切换为单行输入' : '切换为多行输入'"
-            @click="manualMultiline = !manualMultiline"
+            @click="toggleMultiline"
           >
             {{ useMultilineInput ? '单行' : '多行' }}
           </button>

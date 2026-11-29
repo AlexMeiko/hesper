@@ -68,6 +68,7 @@ export interface ActiveCellEditor {
   typeLabel: string
   surface: ActiveEditorSurface
   draftValue: NewCellValue
+  initialDraftValue?: NewCellValue
   touched?: boolean
   focusSeq?: number
   allowNull: boolean
@@ -570,9 +571,12 @@ export const useGridEditStore = defineStore('gridEdit', () => {
   function openCellEditor(editor: ActiveCellEditor, opts?: { focus?: boolean }) {
     if (isDraftLocked(editor.tabId)) return
     const nextFocusSeq = opts?.focus ? editorFocusSeq++ : editor.focusSeq ?? 0
+    const normalizedDraft = normalizeNewCellValue(editor.draftValue)
+    const normalizedInitial = normalizeNewCellValue(editor.initialDraftValue ?? normalizedDraft)
     activeEditor.value = {
       ...editor,
-      draftValue: normalizeNewCellValue(editor.draftValue),
+      draftValue: normalizedDraft,
+      initialDraftValue: normalizedInitial,
       touched: Boolean(editor.touched),
       focusSeq: nextFocusSeq,
     }
@@ -588,6 +592,20 @@ export const useGridEditStore = defineStore('gridEdit', () => {
     if (!activeEditor.value) return
     activeEditor.value.draftValue = normalizeNewCellValue(next)
     activeEditor.value.touched = true
+  }
+
+  function revertActiveEditor(tabId?: string): boolean {
+    const ed = activeEditor.value
+    if (!ed) return false
+    if (tabId && ed.tabId !== tabId) return false
+    if (!ed.touched) return false
+    const base = normalizeNewCellValue(ed.initialDraftValue ?? ed.draftValue)
+    activeEditor.value = {
+      ...ed,
+      draftValue: base,
+      touched: false,
+    }
+    return true
   }
 
   function closeCellEditor(tabId?: string) {
@@ -888,6 +906,7 @@ export const useGridEditStore = defineStore('gridEdit', () => {
     openCellEditor,
     setActiveEditorSurface,
     updateActiveEditorValue,
+    revertActiveEditor,
     closeCellEditor,
     commitActiveEditor,
     beginSubmitting,

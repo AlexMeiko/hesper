@@ -270,6 +270,14 @@ export const useUiStore = defineStore('ui', () => {
     if (activeBrowseTabId) {
       const settings = useSettingsStore()
       if (settings.gridEditSurface === 'drawer' && gridEdit.isDrawerOpen(activeBrowseTabId)) {
+        if (
+          gridEdit.activeEditor?.tabId === activeBrowseTabId &&
+          gridEdit.activeEditor.surface === 'drawer' &&
+          gridEdit.activeEditor.touched
+        ) {
+          gridEdit.revertActiveEditor(activeBrowseTabId)
+          return true
+        }
         gridEdit.setDrawerOpen(activeBrowseTabId, false)
         gridEdit.closeCellEditor(activeBrowseTabId)
         return true
@@ -277,6 +285,10 @@ export const useUiStore = defineStore('ui', () => {
     }
     if (!activeBrowseTabId && gridEdit.activeEditor) {
       if (gridEdit.activeEditor.surface === 'drawer') {
+        if (gridEdit.activeEditor.touched) {
+          gridEdit.revertActiveEditor()
+          return true
+        }
         gridEdit.setDrawerOpen(gridEdit.activeEditor.tabId, false)
       }
       gridEdit.closeCellEditor()

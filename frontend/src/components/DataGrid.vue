@@ -241,7 +241,12 @@ watch(
 watch([() => props.active, () => settings.draftInsertPosition, hideDraftOverlay], () => {
   ctxMenu.value = null
   if (!props.active && props.editAdapter) {
-    gridEdit.closeCellEditor(props.editAdapter.tabId)
+    const tabId = props.editAdapter.tabId
+    if (gridEdit.activeEditor?.tabId === tabId && gridEdit.activeEditor.surface === 'drawer') {
+      commitDrawerIfDifferentCell()
+    } else {
+      gridEdit.closeCellEditor(tabId)
+    }
   }
 })
 
@@ -673,17 +678,36 @@ function commitDrawerIfDifferentCell(targetRowKey?: string, targetColIdx?: numbe
   const ed = gridEdit.activeEditor
   if (!ed || ed.tabId !== tabId || ed.surface !== 'drawer') return
   if (targetRowKey !== undefined && ed.rowKey === targetRowKey && ed.colIdx === targetColIdx) return
-  if (ed.touched && rowIndexByKey.value.has(ed.rowKey) && !gridEdit.isDraftLocked(tabId)) {
+  if (ed.touched && !hideDraftOverlay.value && rowIndexByKey.value.has(ed.rowKey) && !gridEdit.isDraftLocked(tabId)) {
     gridEdit.commitActiveEditor(tabId)
   } else {
     gridEdit.closeCellEditor(tabId)
   }
 }
 
+function isAnchorVisibleInViewport(anchorEl: HTMLElement | null): boolean {
+  if (!anchorEl) return false
+  const container = scrollContainerRef.value
+  if (!container) return true
+  const rect = anchorEl.getBoundingClientRect()
+  const cRect = container.getBoundingClientRect()
+  if (cRect.width > 0 && cRect.height > 0 && (rect.width > 0 || rect.height > 0)) {
+    if (
+      rect.bottom < cRect.top + 2 ||
+      rect.top > cRect.bottom - 2 ||
+      rect.right < cRect.left + 2 ||
+      rect.left > cRect.right - 2
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
 // Keep right drawer state & active buffer seamlessly synchronized when switching edit surface preference
 watch(
   () => settings.gridEditSurface,
-  (surface, oldSurface) => {
+  async (surface, oldSurface) => {
     if (!props.editAdapter) return
     const tabId = props.editAdapter.tabId
     if (surface === 'drawer') {
@@ -698,12 +722,59 @@ watch(
         syncDrawerToCell(singleSelectedCell.value.row, singleSelectedCell.value.colIdx, { focus: false })
       }
     } else if (oldSurface === 'drawer') {
-      if (gridEdit.activeEditor?.tabId === tabId && gridEdit.activeEditor.surface === 'drawer') {
-        if (gridEdit.activeEditor.touched) {
-          gridEdit.setActiveEditorSurface('popover')
+      const ed = gridEdit.activeEditor
+      if (!ed || ed.tabId !== tabId || ed.surface !== 'drawer') return
+      if (!ed.touched) {
+        gridEdit.closeCellEditor(tabId)
+        return
+      }
+
+      // Inactive tab: commit touched buffer directly to that tab's local draft instead of popping over the active tab
+      if (!props.active) {
+        if (rowIndexByKey.value.has(ed.rowKey) && !gridEdit.isDraftLocked(tabId)) {
+          gridEdit.commitActiveEditor(tabId)
         } else {
           gridEdit.closeCellEditor(tabId)
         }
+        return
+      }
+
+      // Active tab: if anchor is already visible, transition immediately without scrolling or async race
+      if (isAnchorVisibleInViewport(getPopoverAnchorEl(ed.rowKey, ed.colIdx))) {
+        gridEdit.setActiveEditorSurface('popover')
+        return
+      }
+
+      // Anchor is unmounted or outside viewport: scroll it back into view first so CellPopoverEditor does not close & drop edits
+      const rowIdx = rowIndexByKey.value.get(ed.rowKey)
+      if (rowIdx !== undefined) {
+        rowVirtualizer.value.scrollToIndex(rowIdx, { align: 'center' })
+        colVirtualizer.value.scrollToIndex(ed.colIdx, { align: 'center' })
+        await nextTick()
+        await nextTick()
+      }
+
+      if (settings.gridEditSurface !== 'popover') return
+      const latest = gridEdit.activeEditor
+      if (
+        !latest ||
+        latest.tabId !== tabId ||
+        latest.surface !== 'drawer' ||
+        latest.rowKey !== ed.rowKey ||
+        latest.colIdx !== ed.colIdx
+      ) {
+        return
+      }
+      if (!latest.touched) {
+        gridEdit.closeCellEditor(tabId)
+        return
+      }
+
+      if (props.active && isAnchorVisibleInViewport(getPopoverAnchorEl(latest.rowKey, latest.colIdx))) {
+        gridEdit.setActiveEditorSurface('popover')
+      } else {
+        // Fallback to modal editor if anchor cell is still unmounted/offscreen so unapplied input is never lost
+        gridEdit.setActiveEditorSurface('modal', { focus: false })
       }
     }
   },
@@ -777,6 +848,7 @@ function openCellEditorOrInspect(displayRowIdx: number, colIdx: number, surface:
     return
   }
 
+  const tabId = props.editAdapter.tabId
   if (surface === 'drawer') {
     commitDrawerIfDifferentCell(dRow.rowKey, colIdx)
     syncDrawerToCell(displayRowIdx, colIdx, { openDrawer: true, focus: true })
@@ -787,6 +859,7 @@ function openCellEditorOrInspect(displayRowIdx: number, colIdx: number, surface:
   if (!info) return
 
   if (!info.guard.editable) {
+    commitDrawerIfDifferentCell(dRow.rowKey, colIdx)
     uiStore.inspectCell(
       col,
       info.eff.displayCell,
@@ -799,12 +872,28 @@ function openCellEditorOrInspect(displayRowIdx: number, colIdx: number, surface:
     return
   }
 
+  const existingEd = gridEdit.activeEditor
+  if (
+    surface === 'modal' &&
+    existingEd &&
+    existingEd.tabId === tabId &&
+    existingEd.rowKey === dRow.rowKey &&
+    existingEd.colIdx === colIdx &&
+    !hideDraftOverlay.value &&
+    !gridEdit.isDraftLocked(tabId)
+  ) {
+    gridEdit.setActiveEditorSurface('modal', { focus: true })
+    return
+  }
+
+  commitDrawerIfDifferentCell(dRow.rowKey, colIdx)
+
   // Seed shared NewCellValue buffer from existing draft first, else untouched raw original cell!
   const draftValue = seedDraftValueForCell(dRow, col, info)
 
   gridEdit.openCellEditor(
     {
-      tabId: props.editAdapter.tabId,
+      tabId,
       rowKey: dRow.rowKey,
       colIdx,
       isInsertRow: dRow.kind === 'insert',
@@ -929,9 +1018,11 @@ async function onDrawerApplied(moveDir?: 'next' | 'prev', opts?: { restoreFocus?
 
 async function onDrawerRevertInput() {
   if (!props.editAdapter) return
-  gridEdit.closeCellEditor(props.editAdapter.tabId)
-  if (isDrawerOpen.value && singleSelectedCell.value) {
-    syncDrawerToCell(singleSelectedCell.value.row, singleSelectedCell.value.colIdx, { focus: false })
+  if (!gridEdit.revertActiveEditor(props.editAdapter.tabId)) {
+    gridEdit.closeCellEditor(props.editAdapter.tabId)
+    if (isDrawerOpen.value && singleSelectedCell.value) {
+      syncDrawerToCell(singleSelectedCell.value.row, singleSelectedCell.value.colIdx, { focus: false })
+    }
   }
   await nextTick()
   restoreGridFocus()

@@ -161,6 +161,9 @@ watch(
 
 async function addDraftRow() {
   if (!writeCaps.value.canInsert) return
+  if (gridEdit.activeEditor?.tabId === props.tab.id && gridEdit.activeEditor.touched) {
+    gridEdit.commitActiveEditor(props.tab.id)
+  }
   const rowKey = gridEdit.addInsertRow(props.tab.id)
   if (!rowKey) return
   const firstCol = findFirstWritableColIndex(columns.value, writeCaps.value)
@@ -312,6 +315,7 @@ function onGridCopied(notice: GridCopyNotice) {
         <button
           type="button"
           data-testid="browse-add-row-btn"
+          data-preserve-cell-editor="true"
           class="btn"
           :disabled="!writeCaps.canInsert"
           :title="writeCaps.canInsert ? '新增一条未提交草稿行' : writeCaps.lockedReason"
