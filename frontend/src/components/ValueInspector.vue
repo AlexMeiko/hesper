@@ -234,6 +234,7 @@ function handleClose() {
 }
 
 function onEditorKeydown(ev: KeyboardEvent) {
+  if (ev.isComposing || ev.keyCode === 229) return
   if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') {
     ev.preventDefault()
     commitEdit()

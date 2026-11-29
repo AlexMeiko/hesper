@@ -61,7 +61,7 @@ export function formatConnectionTargetSummary(
 }
 
 export function buildColumnDetailMap(tableDetail: TableDetail | null | undefined): Record<string, ColumnDetail> {
-  const map: Record<string, ColumnDetail> = {}
+  const map: Record<string, ColumnDetail> = Object.create(null)
   for (const col of tableDetail?.columns ?? []) {
     map[col.name] = col
   }
@@ -72,7 +72,9 @@ export function lookupColumnDetail(
   columnMap: Record<string, ColumnDetail>,
   colName: string,
 ): ColumnDetail | undefined {
-  if (columnMap[colName]) return columnMap[colName]
+  if (Object.prototype.hasOwnProperty.call(columnMap, colName)) {
+    return columnMap[colName]
+  }
   const lower = colName.toLowerCase()
   for (const [k, v] of Object.entries(columnMap)) {
     if (k.toLowerCase() === lower) return v
@@ -258,21 +260,23 @@ export function getRowMutationGuard(
   return { canMutate: true, reason: '' }
 }
 
+function baseSqlType(colMeta: ColumnMeta, colDetail?: ColumnDetail): string {
+  const raw = colDetail?.dataType || colMeta.databaseType || ''
+  return raw.replace(/\(.*$/s, '').trim()
+}
+
 export function isJsonColumn(colMeta: ColumnMeta, colDetail?: ColumnDetail): boolean {
   if (colMeta.kind === ValueKind.KindJSON) return true
-  const dt = `${colDetail?.dataType ?? ''} ${colDetail?.columnType ?? ''} ${colMeta.databaseType ?? ''}`
-  return /\bjsonb?\b/i.test(dt)
+  return /\bjsonb?\b/i.test(baseSqlType(colMeta, colDetail))
 }
 
 export function isBinaryColumn(colMeta: ColumnMeta, colDetail?: ColumnDetail): boolean {
   if (colMeta.kind === ValueKind.KindBinary) return true
-  const dt = `${colDetail?.dataType ?? ''} ${colDetail?.columnType ?? ''} ${colMeta.databaseType ?? ''}`
-  return /\b(blob|bytea|binary|varbinary|tinyblob|mediumblob|longblob)\b/i.test(dt)
+  return /\b(blob|bytea|binary|varbinary|tinyblob|mediumblob|longblob)\b/i.test(baseSqlType(colMeta, colDetail))
 }
 
 export function isTextAreaColumn(colMeta: ColumnMeta, colDetail?: ColumnDetail): boolean {
-  const dt = `${colDetail?.dataType ?? ''} ${colDetail?.columnType ?? ''} ${colMeta.databaseType ?? ''}`
-  return /\b(text|clob|xml)\b/i.test(dt)
+  return /\b(text|tinytext|mediumtext|longtext|clob|xml)\b/i.test(baseSqlType(colMeta, colDetail))
 }
 
 /**

@@ -171,6 +171,7 @@ const draftPositionOptions: {
             :key="opt.value"
             type="button"
             :data-testid="`draft-insert-pos-${opt.value}`"
+            :aria-pressed="settings.draftInsertPosition === opt.value"
             class="rounded-lg border p-3 text-left flex flex-col gap-1.5 cursor-pointer outline-none transition-colors"
             :class="
               settings.draftInsertPosition === opt.value

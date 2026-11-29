@@ -111,6 +111,7 @@ const uiStore = useUiStore()
 const gridEdit = useGridEditStore()
 const { startDrag } = useDragResize()
 
+const gridRootRef = ref<HTMLElement | null>(null)
 const scrollContainerRef = ref<HTMLElement | null>(null)
 let savedScrollTop = 0
 let savedScrollLeft = 0
@@ -118,9 +119,14 @@ const colWidths = ref<Record<number, number>>({})
 const lastColSig = ref('')
 const widthsSeededFromRows = ref(false)
 
-// Selection state (supports single cell and Shift+Click rectangular selection)
+function getOwnCell<T>(dict: Record<string, T> | undefined, key: string): T | undefined {
+  if (!dict) return undefined
+  return Object.prototype.hasOwnProperty.call(dict, key) ? dict[key] : undefined
+}
+
+// Selection state anchored by stable rowKey (survives top/bottom draft insert reordering cleanly)
 interface CellCoord {
-  row: number
+  rowKey: string
   col: number
 }
 const anchorCell = ref<CellCoord | null>(null)
@@ -161,6 +167,15 @@ const displayRows = computed<DisplayRow[]>(() => {
   }))
   if (inserts.length === 0) return existing
   return settings.draftInsertPosition === 'bottom' ? [...existing, ...inserts] : [...inserts, ...existing]
+})
+
+const rowIndexByKey = computed(() => {
+  const map = new Map<string, number>()
+  const list = displayRows.value
+  for (let i = 0; i < list.length; i++) {
+    map.set(list[i].rowKey, i)
+  }
+  return map
 })
 
 const columnSignature = computed(() =>
@@ -233,23 +248,17 @@ watch([() => props.active, () => settings.draftInsertPosition, hideDraftOverlay]
   }
 })
 
-// Clamp selection if displayRows shrinks (e.g. removing a draft insert row)
-watch(
-  () => displayRows.value.length,
-  (len) => {
-    if (len === 0) {
-      anchorCell.value = null
-      focusCell.value = null
-      return
-    }
-    if (anchorCell.value && anchorCell.value.row >= len) {
-      anchorCell.value = { row: len - 1, col: anchorCell.value.col }
-    }
-    if (focusCell.value && focusCell.value.row >= len) {
-      focusCell.value = { row: len - 1, col: focusCell.value.col }
-    }
-  },
-)
+// Clear selection whenever an anchored or focused rowKey disappears (e.g. removing a draft insert row or shrinking page)
+watch(rowIndexByKey, (indexMap) => {
+  if (!anchorCell.value && !focusCell.value) return
+  if (
+    (anchorCell.value && !indexMap.has(anchorCell.value.rowKey)) ||
+    (focusCell.value && !indexMap.has(focusCell.value.rowKey))
+  ) {
+    anchorCell.value = null
+    focusCell.value = null
+  }
+})
 
 const rowHeight = computed(() => settings.densityMetrics.gridRowHeight)
 const ROW_NUM_WIDTH = 56
@@ -357,7 +366,7 @@ function getEffectiveCellView(dRow: DisplayRow, colIdx: number): EffectiveCellVi
         nonInsertableLabel: getNonInsertableCellLabel(colDetail),
       }
     }
-    const nv = dRow.insertRow?.values[col.name]
+    const nv = getOwnCell(dRow.insertRow?.values, col.name)
     if (!nv || nv.mode === CellInputMode.CellInputDefault) {
       return {
         displayCell: { kind: ValueKind.KindNull },
@@ -385,7 +394,7 @@ function getEffectiveCellView(dRow: DisplayRow, colIdx: number): EffectiveCellVi
     }
   }
 
-  const upd = activeDraft.value?.updates[dRow.existingIdx]?.[col.name]
+  const upd = getOwnCell(activeDraft.value?.updates[dRow.existingIdx], col.name)
   if (upd) {
     return {
       displayCell: newCellValueToDisplayCell(upd, col),
@@ -452,12 +461,14 @@ function cellTooltip(dRow: DisplayRow, colIdx: number): string | undefined {
 
 const selectionBounds = computed(() => {
   if (!anchorCell.value || !focusCell.value) return null
-  const maxR = displayRows.value.length - 1
   const maxC = props.columns.length - 1
-  if (maxR < 0 || maxC < 0) return null
+  if (maxC < 0) return null
+  const rA = rowIndexByKey.value.get(anchorCell.value.rowKey)
+  const rF = rowIndexByKey.value.get(focusCell.value.rowKey)
+  if (rA === undefined || rF === undefined) return null
   return {
-    r1: Math.max(0, Math.min(maxR, Math.min(anchorCell.value.row, focusCell.value.row))),
-    r2: Math.max(0, Math.min(maxR, Math.max(anchorCell.value.row, focusCell.value.row))),
+    r1: Math.min(rA, rF),
+    r2: Math.max(rA, rF),
     c1: Math.max(0, Math.min(maxC, Math.min(anchorCell.value.col, focusCell.value.col))),
     c2: Math.max(0, Math.min(maxC, Math.max(anchorCell.value.col, focusCell.value.col))),
   }
@@ -527,11 +538,13 @@ function isCellSelected(r: number, c: number): boolean {
 
 function onCellClick(r: number, c: number, ev: MouseEvent) {
   ctxMenu.value = null
-  if (ev.shiftKey && anchorCell.value) {
-    focusCell.value = { row: r, col: c }
+  const dRow = displayRows.value[r]
+  if (!dRow) return
+  if (ev.shiftKey && anchorCell.value && rowIndexByKey.value.has(anchorCell.value.rowKey)) {
+    focusCell.value = { rowKey: dRow.rowKey, col: c }
   } else {
-    anchorCell.value = { row: r, col: c }
-    focusCell.value = { row: r, col: c }
+    anchorCell.value = { rowKey: dRow.rowKey, col: c }
+    focusCell.value = { rowKey: dRow.rowKey, col: c }
   }
 }
 
@@ -565,12 +578,12 @@ function openCellEditorOrInspect(displayRowIdx: number, colIdx: number, surface:
   // Seed shared NewCellValue buffer from existing draft first, else untouched raw original cell!
   let draftValue: NewCellValue
   if (dRow.kind === 'insert') {
-    const existingVal = dRow.insertRow?.values[col.name]
+    const existingVal = getOwnCell(dRow.insertRow?.values, col.name)
     draftValue = existingVal
       ? { mode: existingVal.mode, text: existingVal.text }
       : { mode: CellInputMode.CellInputDefault }
   } else {
-    const existingUpd = activeDraft.value?.updates[dRow.existingIdx]?.[col.name]
+    const existingUpd = getOwnCell(activeDraft.value?.updates[dRow.existingIdx], col.name)
     if (existingUpd) {
       draftValue = { mode: existingUpd.mode, text: existingUpd.text }
     } else if (info.origCell.kind === ValueKind.KindNull) {
@@ -603,16 +616,20 @@ function openCellEditorOrInspect(displayRowIdx: number, colIdx: number, surface:
 }
 
 function onCellDblClick(r: number, c: number) {
-  anchorCell.value = { row: r, col: c }
-  focusCell.value = { row: r, col: c }
+  const dRow = displayRows.value[r]
+  if (!dRow) return
+  anchorCell.value = { rowKey: dRow.rowKey, col: c }
+  focusCell.value = { rowKey: dRow.rowKey, col: c }
   openCellEditorOrInspect(r, c, 'popover')
 }
 
 function onCellContextMenu(r: number, c: number, ev: MouseEvent) {
   if (!props.editAdapter || hideDraftOverlay.value) return
+  const dRow = displayRows.value[r]
+  if (!dRow) return
   ev.preventDefault()
-  anchorCell.value = { row: r, col: c }
-  focusCell.value = { row: r, col: c }
+  anchorCell.value = { rowKey: dRow.rowKey, col: c }
+  focusCell.value = { rowKey: dRow.rowKey, col: c }
   const menuW = 200
   const menuH = 260
   const vw = window.innerWidth || 1280
@@ -633,25 +650,45 @@ function getPopoverAnchorEl(rowKey: string, colIdx: number): HTMLElement | null 
   )
 }
 
+function restoreGridFocus() {
+  if (!uiStore.hasOpenModal && !gridEdit.activeEditor) {
+    gridRootRef.value?.focus()
+  }
+}
+
 async function onPopoverApplied(moveDir?: 'next' | 'prev') {
-  if (!moveDir || !props.editAdapter) return
+  if (!moveDir || !props.editAdapter) {
+    await nextTick()
+    restoreGridFocus()
+    return
+  }
   const b = selectionBounds.value
-  if (!b) return
+  if (!b) {
+    await nextTick()
+    restoreGridFocus()
+    return
+  }
   const dRow = displayRows.value[b.r1]
-  if (!dRow) return
+  if (!dRow) {
+    await nextTick()
+    restoreGridFocus()
+    return
+  }
 
   const step = moveDir === 'next' ? 1 : -1
   for (let c = b.c1 + step; c >= 0 && c < props.columns.length; c += step) {
     const info = getGuardForCell(dRow, c)
     if (info?.guard.editable) {
-      anchorCell.value = { row: b.r1, col: c }
-      focusCell.value = { row: b.r1, col: c }
+      anchorCell.value = { rowKey: dRow.rowKey, col: c }
+      focusCell.value = { rowKey: dRow.rowKey, col: c }
       colVirtualizer.value.scrollToIndex(c, { align: 'auto' })
       await nextTick()
       openCellEditorOrInspect(b.r1, c, 'popover')
       return
     }
   }
+  await nextTick()
+  restoreGridFocus()
 }
 
 function closeCtxMenu() {
@@ -955,8 +992,10 @@ function onGridKeydown(ev: KeyboardEvent) {
     else if (ev.key === 'ArrowDown') nextR = Math.min(displayRows.value.length - 1, nextR + 1)
     else if (ev.key === 'ArrowLeft') nextC = Math.max(0, nextC - 1)
     else if (ev.key === 'ArrowRight') nextC = Math.min(props.columns.length - 1, nextC + 1)
-    anchorCell.value = { row: nextR, col: nextC }
-    focusCell.value = { row: nextR, col: nextC }
+    const nextRow = displayRows.value[nextR]
+    if (!nextRow) return
+    anchorCell.value = { rowKey: nextRow.rowKey, col: nextC }
+    focusCell.value = { rowKey: nextRow.rowKey, col: nextC }
     rowVirtualizer.value.scrollToIndex(nextR, { align: 'auto' })
     colVirtualizer.value.scrollToIndex(nextC, { align: 'auto' })
   }
@@ -996,21 +1035,21 @@ function singleCellLengthLabel(cell: CellValue): string {
 }
 
 async function scrollToRowKey(rowKey: string) {
-  const idx = displayRows.value.findIndex((r) => r.rowKey === rowKey)
-  if (idx < 0) return
+  const idx = rowIndexByKey.value.get(rowKey)
+  if (idx === undefined) return
   rowVirtualizer.value.scrollToIndex(idx, { align: 'center' })
-  anchorCell.value = { row: idx, col: 0 }
-  focusCell.value = { row: idx, col: 0 }
+  anchorCell.value = { rowKey, col: 0 }
+  focusCell.value = { rowKey, col: 0 }
   await nextTick()
 }
 
 async function focusAndEditCell(rowKey: string, colIdx: number) {
-  const idx = displayRows.value.findIndex((r) => r.rowKey === rowKey)
-  if (idx < 0 || colIdx < 0 || colIdx >= props.columns.length) return
+  const idx = rowIndexByKey.value.get(rowKey)
+  if (idx === undefined || colIdx < 0 || colIdx >= props.columns.length) return
   rowVirtualizer.value.scrollToIndex(idx, { align: 'auto' })
   colVirtualizer.value.scrollToIndex(colIdx, { align: 'auto' })
-  anchorCell.value = { row: idx, col: colIdx }
-  focusCell.value = { row: idx, col: colIdx }
+  anchorCell.value = { rowKey, col: colIdx }
+  focusCell.value = { rowKey, col: colIdx }
   await nextTick()
   openCellEditorOrInspect(idx, colIdx, 'popover')
 }
@@ -1024,6 +1063,8 @@ defineExpose({
 
 <template>
   <div
+    ref="gridRootRef"
+    data-testid="data-grid-root"
     class="flex flex-col flex-1 min-h-0 overflow-hidden select-none"
     tabindex="0"
     @keydown="onGridKeydown"

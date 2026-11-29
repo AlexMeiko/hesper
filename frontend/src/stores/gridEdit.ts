@@ -146,6 +146,15 @@ export interface BuildPreviewParams {
 
 const MAX_UNDO_HISTORY = 100
 
+function createColDict<T>(): Record<string, T> {
+  return Object.create(null) as Record<string, T>
+}
+
+function getOwn<T>(dict: Record<string, T> | undefined, key: string): T | undefined {
+  if (!dict) return undefined
+  return Object.prototype.hasOwnProperty.call(dict, key) ? dict[key] : undefined
+}
+
 function cloneNewCellValue(nv: NewCellValue | undefined): NewCellValue | undefined {
   if (!nv) return undefined
   if (nv.mode === CellInputMode.CellInputLiteral) {
@@ -155,7 +164,7 @@ function cloneNewCellValue(nv: NewCellValue | undefined): NewCellValue | undefin
 }
 
 function cloneInsertRow(row: DraftInsertRow): DraftInsertRow {
-  const values: Record<string, NewCellValue> = {}
+  const values = createColDict<NewCellValue>()
   for (const [k, v] of Object.entries(row.values)) {
     const cloned = cloneNewCellValue(v)
     if (cloned) values[k] = cloned
@@ -165,7 +174,7 @@ function cloneInsertRow(row: DraftInsertRow): DraftInsertRow {
 
 function cloneRowMap(rowMap: Record<string, NewCellValue> | undefined): Record<string, NewCellValue> | undefined {
   if (!rowMap) return undefined
-  const out: Record<string, NewCellValue> = {}
+  const out = createColDict<NewCellValue>()
   for (const [k, v] of Object.entries(rowMap)) {
     const cloned = cloneNewCellValue(v)
     if (cloned) out[k] = cloned
@@ -206,7 +215,7 @@ function setRowCellRaw(
     return
   }
   if (!updates[rowIdx]) {
-    updates[rowIdx] = {}
+    updates[rowIdx] = createColDict<NewCellValue>()
   }
   updates[rowIdx][colName] = normalizeNewCellValue(val)
 }
@@ -412,7 +421,7 @@ export const useGridEditStore = defineStore('gridEdit', () => {
   function addInsertRow(tabId: string): string | null {
     if (isDraftLocked(tabId)) return null
     const draft = ensureDraft(tabId)
-    const row: DraftInsertRow = { rowKey: `insert-${draft.insertSeq++}`, values: {} }
+    const row: DraftInsertRow = { rowKey: `insert-${draft.insertSeq++}`, values: createColDict<NewCellValue>() }
     const index = draft.inserts.length
     draft.inserts.push(row)
     recordPatch(draft, { kind: 'insert-row-add', row: cloneInsertRow(row), index })
@@ -443,7 +452,7 @@ export const useGridEditStore = defineStore('gridEdit', () => {
     if (!draft) return
     const row = draft.inserts.find((r) => r.rowKey === rowKey)
     if (!row) return
-    const before = cloneNewCellValue(row.values[colName])
+    const before = cloneNewCellValue(getOwn(row.values, colName))
     const after =
       nextVal.mode === CellInputMode.CellInputDefault ? undefined : normalizeNewCellValue(nextVal)
     if (sameNewCellValue(before, after)) return
@@ -475,7 +484,7 @@ export const useGridEditStore = defineStore('gridEdit', () => {
     const draft = ensureDraft(tabId)
     const normalized = normalizeNewCellValue(nextVal)
     const foldToOrig = isSameAsOriginalCell(origCell, normalized)
-    const before = cloneNewCellValue(draft.updates[existingRowIdx]?.[colName])
+    const before = cloneNewCellValue(getOwn(draft.updates[existingRowIdx], colName))
     const after = foldToOrig ? undefined : normalized
 
     if (sameNewCellValue(before, after)) return
@@ -497,7 +506,7 @@ export const useGridEditStore = defineStore('gridEdit', () => {
   function revertExistingCell(tabId: string, existingRowIdx: number, colName: string) {
     if (isDraftLocked(tabId)) return
     const draft = drafts[tabId]
-    const before = cloneNewCellValue(draft?.updates[existingRowIdx]?.[colName])
+    const before = cloneNewCellValue(getOwn(draft?.updates[existingRowIdx], colName))
     if (!draft || !before) return
     setRowCellRaw(draft.updates, existingRowIdx, colName, undefined)
     recordPatch(draft, { kind: 'existing-cell', rowIdx: existingRowIdx, colName, before, after: undefined })
@@ -748,7 +757,7 @@ export const useGridEditStore = defineStore('gridEdit', () => {
 
     const extractKeyValues = (rowIdx: number): Record<string, OriginalCellValue> => {
       const row = params.rows[rowIdx]
-      const kv: Record<string, OriginalCellValue> = {}
+      const kv = createColDict<OriginalCellValue>()
       for (const kc of keyCols) {
         const colIdx = findColumnIndex(params.columns, kc)
         kv[kc] = toOriginalCellValue(colIdx >= 0 ? row?.[colIdx] : undefined)
@@ -778,11 +787,11 @@ export const useGridEditStore = defineStore('gridEdit', () => {
       if (colNames.length === 0) continue
 
       const row = params.rows[rowIdx]
-      const originalValues: Record<string, OriginalCellValue> = {}
-      const newValues: Record<string, NewCellValue> = {}
+      const originalValues = createColDict<OriginalCellValue>()
+      const newValues = createColDict<NewCellValue>()
 
       for (const colName of colNames) {
-        const nv = colChanges[colName]
+        const nv = getOwn(colChanges, colName)
         if (!nv || nv.mode === CellInputMode.CellInputDefault) continue
         const colIdx = findColumnIndex(params.columns, colName)
         originalValues[colName] = toOriginalCellValue(colIdx >= 0 ? row?.[colIdx] : undefined)
@@ -799,7 +808,7 @@ export const useGridEditStore = defineStore('gridEdit', () => {
     }
 
     for (const ins of draft.inserts) {
-      const values: Record<string, NewCellValue> = {}
+      const values = createColDict<NewCellValue>()
       for (const [colName, nv] of Object.entries(ins.values)) {
         if (!nv || nv.mode === CellInputMode.CellInputDefault) continue
         const detail = lookupColumnDetail(colDetailMap, colName)

@@ -214,11 +214,20 @@ function formatJson() {
 }
 
 function onInputKeydown(ev: KeyboardEvent) {
+  if (ev.isComposing || ev.keyCode === 229) return
   const ed = editor.value
   if (!ed) return
   if (ev.key === 'Escape') {
-    // If a higher-priority modal (confirm / SSH / change plan) is on top, let global Esc close ONLY that layer
-    if (uiStore.confirmDialog || uiStore.sshSecretPrompt || uiStore.changePlanTabId) {
+    // If a higher-priority z-50 modal is on top, let global Esc close ONLY that layer
+    if (
+      uiStore.confirmDialog ||
+      uiStore.sshSecretPrompt ||
+      uiStore.changePlanTabId ||
+      uiStore.commandPaletteOpen ||
+      uiStore.settingsModalOpen ||
+      uiStore.connectionModalOpen ||
+      uiStore.ddlTarget
+    ) {
       return
     }
     ev.preventDefault()
