@@ -274,6 +274,7 @@ const (
 
 type MigrationStepResult struct {
     Index         int         `json:"index"`
+    Targets       []string    `json:"targets,omitempty"` // 本步显式选中的目标对象列表 (支持 PG 合并单条 TRUNCATE/DROP 多目标)
     Title         string      `json:"title"`
     SQL           string      `json:"sql"`
     Outcome       StepOutcome `json:"outcome"`
@@ -284,39 +285,57 @@ type MigrationStepResult struct {
 
 type MigrationReport struct {
     PlanAtomicity     DDLAtomicity          `json:"planAtomicity"`
-    OverallStatus     string                `json:"overallStatus"` // 'succeeded' | 'rolled_back' | 'partial_applied' | 'outcome_unknown'
+    OverallStatus     string                `json:"overallStatus"` // 'succeeded' | 'rolled_back' | 'partial_applied' | 'failed' | 'outcome_unknown'
     StepResults       []MigrationStepResult `json:"stepResults"`
     RequireInspectDDL bool                  `json:"requireInspectDdl"` // 出现 StepOutcomeUnknown 时为 true，禁止提示直接重试
 }
 ```
 
-> **核心安全原则**：只要任意步骤出现 `StepOutcomeUnknown`（SQL 已发出但确认丢失，如 MySQL/MariaDB 改表确认前断线），`RequireInspectDDL` 必须为 `true`——**严禁在界面提示“直接重试”**，必须要求用户先刷新核对当前表结构！
+> **核心安全原则**：只要任意步骤出现 `StepOutcomeUnknown` (可能产生持久副作用的 SQL 已发出，随后发生传输错误或连接中断，且未收到明确最终结果，含仅收到部分响应后断线)，`RequireInspectDDL` 必须为 `true`——**严禁在界面提示“直接重试”**，必须要求用户先按对应操作核对现状！
+>
+> **库管理对象清理 (`TRUNCATE` / `DROP`) 复用契约**：单表与批量清空表 (`TruncateTables`)、删除对象 (`DropObjects`，覆盖表 / 视图 / 物化视图 / 序列) 直接复用上述五态 `StepOutcome` 与 `MigrationStepResult` / `MigrationReport` 语义结构，不另造临时返回模型：
+> - **预览与执行单源 + 后端目标快照校验**：后端提供轻量 `PreviewCleanup` 入口，与 `TruncateTables` / `DropObjects` 严格共用同一份 `buildCleanupSteps` 生成每步的显式目标列表 (`Targets`)、精确 SQL 与必要参数，同时返回不含凭据的通用目标快照 `OperationTargetSnapshot` (`ConnectionID`/`ConfigVersion`/`LifecycleEpoch`/`Engine`/`Host`/`Port`/`FilePath`/`Database`/`Schema`/`ReadOnly`，不触发读密码或 SSH 拨号，不引入 `PlanStore`/TTL/新锁)；执行时前端原样带回目标快照，后端直接复用 `session.Manager.AcquireOperation(..., expected)` 与 `expectedConfigVersion` 校验实际物理目标，一旦连接配置已改指另一库/文件 (如 SQLite `a.db` 改指 `b.db`) 即拒绝执行并要求重新预览。
+> - **按真实数据库执行单位划分步骤并标注可能波及其他表 (`MayAffectOtherTables`)**：
+>   - **PostgreSQL**：批量清空多表时合并为单条 `TRUNCATE TABLE "schema"."t1", "schema"."t2" [RESTART IDENTITY] RESTRICT` (仅在用户显式勾选时才附加 `CASCADE`，默认关闭)，回报为“1 步、多目标” (`AtomicitySingleStmt`)，确保同时选中含外键父子表在默认 `RESTRICT` 下即可清空而不必开启 `CASCADE`；由于不带 `ONLY` 的 `TRUNCATE` 默认包含分区与继承子表，所有 PG `TRUNCATE` 以及开启 `CASCADE` 的 PG `DROP` 均标为 `MayAffectOtherTables=true`。删除多个同类型对象且未启用遇错继续时同样可合并为 `DROP <KIND> "schema"."o1", "schema"."o2" RESTRICT`，绝不静默级联删未选依赖对象。
+>   - **MySQL / MariaDB**：`TRUNCATE TABLE \`db\`.\`tbl\`` 与 `DROP TABLE|VIEW|SEQUENCE \`db\`.\`name\`` 均会隐式提交，仍按逐表/逐对象执行 (`AtomicitySingleStmt` / `AtomicityNonAtomic`) 并诚实回报已生效 / 失败 / 未执行 / 结果未知。
+>   - **SQLite**：SQLite 不支持 `TRUNCATE TABLE`，每张表的清空**统一包裹在单表显式事务 (`BEGIN IMMEDIATE ... COMMIT`，任一报错立即 `ROLLBACK`)** 中执行 `DELETE FROM "tbl"` (及勾选重置自增且 `sqlite_sequence` 存在时追加参数化 `DELETE FROM sqlite_sequence WHERE name = ?`)，防止删除触发器使用 `RAISE(FAIL, ...)` 导致单步失败后留下部分删除；删除对象执行 `DROP TABLE "tbl"` / `DROP VIEW "view"`。由于 `DELETE FROM` 会触发适用的删除触发器，且启用外键时 `DELETE FROM` 与 `DROP TABLE` 隐式删行均可能触发 `ON DELETE` 动作波及其他表，SQLite 清空表与删表均标为 `MayAffectOtherTables=true` 并在确认前明示。
+> - **后端强门禁与未知核对**：客户端只读连接 (`ReadOnly=true`) 在后端直接拒绝 (`ERR_READ_ONLY_DENIED`)；每条清理语句执行出错时先记录其 `WriteSent()` 发送事实——只要语句已发送、发生传输错误且未收到服务端明确最终结果 (无论是否曾读到部分响应字节)，立即停止后续步骤并回报 `StepOutcomeUnknown` (`RequireInspectDDL=true`)，界面须提供与操作匹配的核对入口 (`DROP` 核对对象是否存在、`TRUNCATE` 核对表数据)。
 
 ### 5.3 SQLite 含视图与 `INSTEAD OF` 触发器的安全表重建流程
-当 SQLite 需要重建表结构（修改列类型、约束、顺序等）时，仅保留底表触发器是不够的：经 SQLite 3.38.2 / 3.45.1 实测，`DROP VIEW` 会级联静默删除挂在该视图上的所有 `INSTEAD OF` 触发器，导致原可写视图失效。
+当 SQLite 需要重建表结构 (修改列类型、约束、顺序等) 时，仅保留底表触发器是不够的：经 SQLite 3.38.2 / 3.45.1 实测，`DROP VIEW` 会级联静默删除挂在该视图上的所有 `INSTEAD OF` 触发器，导致原可写视图失效。
 
 完整事务重建步骤如下：
 1. **收集依赖对象**：
    - 底表关联的 `index` 与底表 `trigger`；
-   - 所有直接或间接引用底表的 `view` 定义（按依赖拓扑序）；
-   - **所有挂在上述受影响视图上的 `INSTEAD OF` 触发器**（`SELECT name, sql FROM sqlite_master WHERE type='trigger' AND tbl_name IN (<affected_views>)`）。
-2. 读取 `PRAGMA foreign_keys` 原值；若为开启态，在事务外执行 `PRAGMA foreign_keys = OFF;`（`defer` 保证无论成功或失败均恢复原值）。
+   - 所有直接或间接引用底表的 `view` 定义 (按依赖拓扑序)；
+   - **所有挂在上述受影响视图上的 `INSTEAD OF` 触发器** (`SELECT name, sql FROM sqlite_master WHERE type='trigger' AND tbl_name IN (<affected_views>)`)。
+2. 读取 `PRAGMA foreign_keys` 原值；若为开启态，在事务外执行 `PRAGMA foreign_keys = OFF;` (`defer` 保证无论成功或失败均恢复原值)。
 3. `BEGIN IMMEDIATE;`
-4. 按逆依赖序 `DROP VIEW` 暂删所有受影响视图（避免后续 `DROP TABLE` / `ALTER TABLE RENAME` 在 `legacy_alter_table=OFF` 下触发引用报错）。
-5. 创建新结构临时表 `_tmp_rebuild_<table>_<ts>` 并按精确列映射迁移数据（`INSERT INTO _tmp (...) SELECT ... FROM <table>`）。
+4. 按逆依赖序 `DROP VIEW` 暂删所有受影响视图 (避免后续 `DROP TABLE` / `ALTER TABLE RENAME` 在 `legacy_alter_table=OFF` 下触发引用报错)。
+5. 创建新结构临时表 `_tmp_rebuild_<table>_<ts>` 并按精确列映射迁移数据 (`INSERT INTO _tmp (...) SELECT ... FROM <table>`)。
 6. `DROP TABLE <table>;` → `ALTER TABLE _tmp RENAME TO <table>;`
 7. 重建底表所有 `index` 与底表 `trigger`。
-8. 按正依赖序重建所有暂删的 `view`，并对每个视图执行 `EXPLAIN SELECT * FROM <view> LIMIT 0` 校验列引用完整性（若用户删除了视图依赖列，此处立刻报错并整事务 `ROLLBACK`，返回冲突视图名）。
+8. 按正依赖序重建所有暂删的 `view`，并对每个视图执行 `EXPLAIN SELECT * FROM <view> LIMIT 0` 校验列引用完整性 (若用户删除了视图依赖列，此处立刻报错并整事务 `ROLLBACK`，返回冲突视图名)。
 9. **按序恢复所有收集到的视图 `INSTEAD OF` 触发器**。
-10. 执行 `PRAGMA foreign_key_check;`（外键违背则整事务 `ROLLBACK`）。
-11. `COMMIT;`（若 `COMMIT` 阶段断线则汇报 `StepOutcomeUnknown`）。
+10. 执行 `PRAGMA foreign_key_check;` (外键违背则整事务 `ROLLBACK`)。
+11. `COMMIT;` (若 `COMMIT` 阶段断线则汇报 `StepOutcomeUnknown`)。
 12. 恢复原 `PRAGMA foreign_keys` 设置。
 
 ---
 
-## 6. 配套基础能力（SSH / TLS、SQL 拆分、流式导入导出）
+## 6. 配套基础能力 (SSH / TLS、SQL 拆分、流式导入导出)
 
-- **SSH 隧道池（`internal/tunnel`）**：支持密码、私钥（含 Passphrase）与系统 SSH Agent；通过 `sshClient.DialContext` 直接注入 `pgx` / `mysql` Dialer（不占本地监听端口）；每 30 秒心跳保活；Known Hosts 首次指纹确认持久化；隧道断线时同步将依赖它的活跃 `TabSession` 切入 `SessionLost`。
+- **SSH 隧道池 (`internal/tunnel`)**：支持密码、私钥 (含 Passphrase) 与系统 SSH Agent；通过 `sshClient.DialContext` 直接注入 `pgx` / `mysql` Dialer (不占本地监听端口)；每 30 秒心跳保活；Known Hosts 首次指纹确认持久化；隧道断线时同步将依赖它的活跃 `TabSession` 切入 `SessionLost`。
 - **SSL/TLS**：统一 `disable` / `prefer` / `require` / `verify-ca` / `verify-full` 与自定义 CA/Client 证书。
-- **多方言 SQL 拆分器（`internal/sqlsplit`）**：状态机跳过引号、注释、PG `` `$$tag$$` `` 美元引号与 MySQL `DELIMITER`；输出每条语句的起止偏移、行号及粗分类（识别 `COMMIT`、写语句、DDL 供会话保护与只读护栏使用）。
-- **流式导入导出（`internal/transfer`）**：纯后端流式读写 CSV / JSON / 批量 SQL Insert，大 `.sql` 文件按 `sqlsplit` 流式执行（PG 导入优先走 `pgx.CopyFrom`），通过回调接口汇报节流进度，零 Wails 依赖。
+- **唯一多方言 SQL 拆分器 (`internal/sqlsplit`)**：编辑器使用的 `Split(string, Dialect)` 与导入使用的增量流式扫描器 `Scan(io.Reader, Dialect, ...)` 统一落在 `internal/sqlsplit` 内共用同一套方言词法与复合语句状态机，跳过引号、注释、PG `` `$$tag$$` `` 美元引号、MySQL `DELIMITER` 与复合触发器块，输出每条语句的起止偏移、行号及粗分类 (`BEGIN`/`COMMIT`/`ROLLBACK`/写语句/DDL/`StartsNextTx`)；遇到未支持的 `COPY ... FROM stdin` 数据段或 `psql` / MySQL 客户端元命令 (如 `\connect`、`\.`、`SOURCE`) 时立即在该行报错停止，严禁当作普通 SQL 跳过后继续。
+- **流式导入导出 (`internal/transfer`)**：纯后端流式引擎，零 Wails 依赖，导入端只消费 `internal/sqlsplit.Scan` 产出的完整语句，通过节流进度回调向 `TransferBinding` 推送 `transfer:progress`；导入/导出预览与执行共用通用目标快照 `OperationTargetSnapshot` (由 `AcquireOperation(..., expected)` 复核实际物理目标，不存计划无 TTL)。`CancelTransfer` 先禁止派发下一语句/表，再通过已有 `ExecutionCanceler` 中断在途数据库调用；若旁路取消失败或超时，则调用专用连接上可安全唤醒阻塞 I/O 的中断入口 (`AbortInFlight`，触发底层 `connCancel` 与 socket 立即超时，避免 `OperationLease.Context()` 无法单独打断 PG/MySQL 的 `connCtx`)，并始终由任务协程独占完成收尾与 `lease.Release()`：
+  - **多选表流式导出 `.sql` (声明范围内的同方言往返保真)**：
+    - **往返保真定义、Schema 作用域与分阶段写出**：明确承诺「同方言、在声明支持的表结构范围内，可恢复原始数据与约束」；**不做 Schema 重映射或 SQL 字符串改写**，自产文件头注明源库与源 Schema，显式限定名按原名执行 (适用于清空重建当前目标或恢复至另一个空数据库的同名 Schema)。通过轻量 `PreviewExportSQL` 与正式导出共用驱动专用 `TableExportInspector` 分离建表 DDL、所属序列定义与状态、外键依赖、独立索引 (`StandaloneIndexes`)、表触发器与列元信息 (不直接照搬展示用 `GetTableDDL`)；仅在包含结构 (`IncludeDDL=true`) 时允许勾选 `DROP TABLE IF EXISTS`。导出严格按四阶段顺序写出：① 逆依赖序 `DROP TABLE IF EXISTS` (子表先于父表)；② 按父表先于子表拓扑序建每张表——普通 `SERIAL`/`BIGSERIAL` 先建所属序列再 `CREATE TABLE` 并绑定 `OWNED BY`，**每建完一张表立即建好尚未由建表语句创建的独立索引 (`StandaloneIndexes`)** (不重复输出已由 `PRIMARY KEY` / 内联 `UNIQUE` / `SHOW CREATE TABLE` 自动生成的索引，同时保留供子表外键引用的独立唯一索引)；③ 按父表先于子表拓扑序写批量 `INSERT` (跳过 `VIRTUAL`/`STORED` 生成列；PostgreSQL `GENERATED ALWAYS AS IDENTITY` 必须保留原值并输出 `OVERRIDING SYSTEM VALUE`)；④ 装载后统一写表触发器 (防止数据回放再次触发审计写入)，并在完整含结构恢复 (`IncludeDDL=true`) 时按导出期间采得的**源序列 `(last_value, is_called)`** (及 SQLite `sqlite_sequence` 真实 `seq`) 恢复后续发号状态；「仅数据」导入已有表时默认不改目标序列。对循环外键依赖或当前范围无法可靠处理的结构特性 (如分区表、表继承、自定义域/枚举类型、排他约束、PG 依赖外部函数的触发器、无序列读权限)，导出前明确指出具体对象并拒绝；若存在指向未选中表的外部外键 (`ExternalFKParents`)，`PreviewExportSQL` 在开始前返回缺失父表列表供补选或在允许继续时明确标为「目标库须已存在外部父表」的恢复前提。
+    - **一致性快照保证**：多表导出在同一专用只读连接上开启单一读快照事务——**MySQL / MariaDB 必须先在专用连接上执行 `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ` 再执行 `START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY`** (防止继承服务端 `READ COMMITTED` 导致忽略 `WITH CONSISTENT SNAPSHOT`)；PostgreSQL 执行 `BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY` (**表数据来自同一读快照，序列恢复的是读取序列时观察到的 `(last_value, is_called)`，因 PG 序列变更不受表数据 MVCC 快照约束，不为此额外加锁**)；SQLite 执行 `PRAGMA query_only = ON` + `BEGIN DEFERRED`。若所选表包含 `MyISAM` 等非事务表无法保证跨表同一时点一致性，在预览、导出前与结果中明确提示 (同时声明此功能面向所选表迁移，不替代整库逻辑备份工具)。
+    - **可兑现的流式上限、模式无关字面量与安全落盘**：批量 `INSERT` 同时受 **行数 (`BatchRows`) 与编码后字节数 (`MaxBatchBytes`)** 双重限制，与导入单句字节上限 (`ImportMaxStmtBytes`) 保持一致；若单行本身超限则立即指出表名与原因并失败，绝不导出自身读不回来的文件。长文本与 `BLOB` 必须抓取完整原始字节后序列化，严禁输出 `CellValue.Text` 的截断预览；MySQL / MariaDB 字符串采用与目标 `NO_BACKSLASH_ESCAPES` 设置无关的写法 (不含反斜杠与控制字符的普通文本用单引号双写 `''`，含反斜杠或控制字符的 UTF-8 文本输出 `CONVERT(X'<hex>' USING utf8mb4)`)；SQLite 导出复用 `BrowseTable` 的宽表投影策略 (`<= 1000` 列投影值与 `typeof`，`> 1000` 列仅投影防 `DATETIME` 改写的文本保真表达式并由驱动原始值推断存储类，避免超过默认 2000 列上限)。写入先使用目标目录唯一临时文件 (`os.CreateTemp`)，全部 `Flush` + `Sync` + `Close` 成功后才替换目标文件，取消或失败时清理临时文件并完整保留原文件。
+  - **库管理流式导入 `.sql`**：支持 Hesper 自产 `.sql` 文件与已声明的普通方言 SQL 脚本，预览 (`PreviewImportSQL`) 与执行 (`ImportSQLFile`) 共用 `OperationTargetSnapshot` 经 `AcquireOperation(..., expected)` 绑定实际物理目标，在起始库 / 起始 Schema 的独立隔离连接上按 `sqlsplit.Scan` 增量执行 (显式限定名按原名执行，不受 `SET search_path` 改写)；客户端只读连接严格拦截。
+    - **权威事务状态判定、首句事务模式拦截与遇错继续边界**：
+      - 专用导入连接启动时先确认 MySQL / MariaDB 处于 `autocommit = 1`；**无论当前是否在显式事务内，从脚本第一句起就在发送前拒绝不支持的事务模式** (`SET ... autocommit = 0/OFF` 等修改 `autocommit` 的语句、`XA ...`、PG 两阶段提交 `PREPARE/COMMIT/ROLLBACK TRANSACTION`)，避免脚本绕过 `BEGIN` 隐式开启事务导致收尾误报成功。
+      - 「跳过错误继续 (`ContinueOnError`)」**仅可用于在报错前与报错后均确认处于显式事务外、连接仍健康且服务端明确返回拒绝错误的语句**。事务状态**以可确认的连接/服务端状态为准，SQL 粗分类仅作辅助**：PostgreSQL 读取协议层 `PgConn().TxStatus()` (`'I'`/`'T'`/`'E'`)；MySQL / MariaDB 显式事务内**在发送前即拒绝已知会隐式提交的语句 (如普通 `CREATE TABLE`/`ALTER`/`DROP`/`TRUNCATE`) 或不能可靠判定边界的语句**，仅放行明确不提交的 `CREATE TEMPORARY TABLE`/`DROP TEMPORARY TABLE`，且 MariaDB 严禁仅凭报错后的 `@@in_transaction=0` 跳过继续 (错误本身可能已终止事务)；SQLite 将最外层 `SAVEPOINT` 纳入活跃事务态。显式事务内任一语句出错立即停止并执行 `ROLLBACK`，文件结束仍有活跃事务绝不替用户提交；**绝不把一次成功的 `ROLLBACK` 当成隐式提交后先前写入已撤销的证明，仅在确认未发生隐式提交且活跃事务确已回滚成功时才汇报「事务性改动已回滚」(不向写过 MyISAM 等非事务表的用户承诺所有改动都已撤销)**。
+    - **取消、最终结果未知判定与计数语义**：严格区分「用户请求取消」与「数据库已确认未生效」；在执行任何状态探测或 `ROLLBACK` 前，必须先保存出错语句的 `WriteSent()` 发送事实——**只要可能产生持久副作用的语句已发送 (含写/DDL/`COMMIT` 以及无法排除持久副作用的语句如 `SELECT pg_catalog.setval(...)`，不维护穷尽函数黑名单)、随后发生传输错误、且未收到服务端明确最终结果 (无论是否曾收到过部分响应字节)，即判定 `outcome_unknown` 且优先级高于 `canceled`**，必须保留精确语句序号与行号并置 `RequireInspectDDL = true`。进度与结果统一使用「执行成功语句数」，严禁标为「已提交数」。
+  - **CSV / JSON 流式读写**：复用同一套 `internal/transfer` 任务状态机、进度事件与 `useTransferStore` (PostgreSQL 导入优先走 `pgx.CopyFrom`)。
