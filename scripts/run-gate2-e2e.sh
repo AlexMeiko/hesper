@@ -129,8 +129,8 @@ for _ in $(seq 1 80); do
     exit 1
   fi
   if child_owns_port "$SERVER_PID" "$PORT"; then
-    PAGE_HTML="$(curl -fsS --connect-timeout 1 --max-time 2 "http://127.0.0.1:${PORT}/" 2>/dev/null || true)"
-    if [[ "$PAGE_HTML" == *"<title>Hesper</title>"* ]]; then
+    if PAGE_HTML="$(curl -fsS --connect-timeout 1 --max-time 2 "http://127.0.0.1:${PORT}/" 2>/dev/null)" &&
+      [[ "$PAGE_HTML" == *"<title>Hesper</title>"* ]]; then
       READY=1
       break
     fi

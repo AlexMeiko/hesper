@@ -59,23 +59,24 @@ function isLoopbackHost(host: string): boolean {
 }
 
 function resolveE2ETlsConfig(host: string, engineEnvPrefix: string): TLSConfig {
-  const rawMode = (nodeEnv[`HESPER_E2E_${engineEnvPrefix}_TLS_MODE`] || nodeEnv.HESPER_E2E_TLS_MODE || '')
-    .trim()
-    .toLowerCase()
-  const mode = rawMode || (isLoopbackHost(host) ? 'disable' : 'require')
-  if (!VALID_TLS_MODES.has(mode)) {
-    throw new Error(`Invalid TLS mode "${mode}" for ${engineEnvPrefix} E2E`)
-  }
-  if (!isLoopbackHost(host) && mode === 'disable') {
-    throw new Error(
-      `Refusing plaintext TLS mode="disable" for non-loopback ${engineEnvPrefix} E2E host "${host}"; configure TLS via HESPER_E2E_${engineEnvPrefix}_TLS_MODE or HESPER_E2E_TLS_MODE`,
-    )
-  }
   const caCertPath = (
     nodeEnv[`HESPER_E2E_${engineEnvPrefix}_TLS_CA`] ||
     nodeEnv.HESPER_E2E_TLS_CA ||
     ''
   ).trim()
+  const rawMode = (nodeEnv[`HESPER_E2E_${engineEnvPrefix}_TLS_MODE`] || nodeEnv.HESPER_E2E_TLS_MODE || '')
+    .trim()
+    .toLowerCase()
+  const loopback = isLoopbackHost(host)
+  const mode = rawMode || (caCertPath ? 'verify-full' : loopback ? 'disable' : 'require')
+  if (!VALID_TLS_MODES.has(mode)) {
+    throw new Error(`Invalid TLS mode "${mode}" for ${engineEnvPrefix} E2E`)
+  }
+  if (!loopback && (mode === 'disable' || mode === 'prefer')) {
+    throw new Error(
+      `Refusing TLS mode="${mode}" (allows plaintext) for non-loopback ${engineEnvPrefix} E2E host "${host}"; use require, verify-ca, or verify-full via HESPER_E2E_${engineEnvPrefix}_TLS_MODE or HESPER_E2E_TLS_MODE`,
+    )
+  }
   return caCertPath ? { mode, caCertPath } : { mode }
 }
 
@@ -597,10 +598,12 @@ describe.runIf(RUN_MYSQL)('Gate 2 Real Frontend -> Wails -> MySQL 8.4 E2E', () =
           await connStore.disconnect(savedId).catch(() => {})
           await connStore.deleteConnection(savedId).catch(() => {})
         }
-        if (!testErr && cleanupErr) {
-          throw new Error(
-            `Failed to drop MySQL E2E fixture tables (${tbl}, ${replayTbl}): ${cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)}`,
-          )
+        if (cleanupErr) {
+          const msg = `Failed to drop MySQL E2E fixture tables (${tbl}, ${replayTbl}): ${cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)}`
+          if (!testErr) {
+            throw new Error(msg)
+          }
+          console.error(msg)
         }
       }
     },
@@ -953,10 +956,12 @@ describe.runIf(RUN_POSTGRES)('Gate 2 Real Frontend -> Wails -> PostgreSQL 16 E2E
           await connStore.disconnect(savedId).catch(() => {})
           await connStore.deleteConnection(savedId).catch(() => {})
         }
-        if (!testErr && cleanupErr) {
-          throw new Error(
-            `Failed to drop PostgreSQL E2E fixture tables (${tbl}, ${noPkTbl}): ${cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)}`,
-          )
+        if (cleanupErr) {
+          const msg = `Failed to drop PostgreSQL E2E fixture tables (${tbl}, ${noPkTbl}): ${cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)}`
+          if (!testErr) {
+            throw new Error(msg)
+          }
+          console.error(msg)
         }
       }
     },
@@ -1324,10 +1329,12 @@ describe.runIf(RUN_MARIADB)('Gate 2 Real Frontend -> Wails -> MariaDB 11.4 E2E',
           await connStore.disconnect(savedId).catch(() => {})
           await connStore.deleteConnection(savedId).catch(() => {})
         }
-        if (!testErr && cleanupErr) {
-          throw new Error(
-            `Failed to drop MariaDB E2E fixture tables (${tbl}, ${replayTbl}): ${cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)}`,
-          )
+        if (cleanupErr) {
+          const msg = `Failed to drop MariaDB E2E fixture tables (${tbl}, ${replayTbl}): ${cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)}`
+          if (!testErr) {
+            throw new Error(msg)
+          }
+          console.error(msg)
         }
       }
     },
