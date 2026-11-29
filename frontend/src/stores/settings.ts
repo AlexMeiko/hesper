@@ -5,6 +5,7 @@ export type ThemeMode = 'light' | 'dark'
 export type ThemePreference = 'system' | 'light' | 'dark'
 export type FontScale = 'compact' | 'standard' | 'comfortable'
 export type DraftInsertPosition = 'top' | 'bottom'
+export type GridEditSurface = 'popover' | 'drawer'
 
 export interface DensityMetrics {
   gridRowHeight: number
@@ -15,12 +16,18 @@ export interface DensityMetrics {
 const VALID_THEME_PREFS: ThemePreference[] = ['system', 'light', 'dark']
 const VALID_SCALES: FontScale[] = ['compact', 'standard', 'comfortable']
 const VALID_DRAFT_POSITIONS: DraftInsertPosition[] = ['top', 'bottom']
+const VALID_EDIT_SURFACES: GridEditSurface[] = ['popover', 'drawer']
 
 function readSystemPrefersDark(): boolean {
   if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
     return false
   }
   return window.matchMedia('(prefers-color-scheme: dark)').matches
+}
+
+function clampDrawerWidth(px: number): number {
+  if (!Number.isFinite(px) || px <= 0) return 340
+  return Math.max(260, Math.min(560, Math.round(px)))
 }
 
 export const useSettingsStore = defineStore('settings', () => {
@@ -38,6 +45,12 @@ export const useSettingsStore = defineStore('settings', () => {
     storedDraftPos && VALID_DRAFT_POSITIONS.includes(storedDraftPos) ? storedDraftPos : 'top',
   )
 
+  const storedEditSurface = localStorage.getItem('sqlm:gridEditSurface') as GridEditSurface | null
+  const gridEditSurface = ref<GridEditSurface>(
+    storedEditSurface && VALID_EDIT_SURFACES.includes(storedEditSurface) ? storedEditSurface : 'popover',
+  )
+
+  const cellDrawerWidth = ref<number>(clampDrawerWidth(Number(localStorage.getItem('sqlm:cellDrawerWidth'))))
   const sidebarWidth = ref<number>(Number(localStorage.getItem('sqlm:sidebarWidth')) || 288)
   const defaultPageSize = ref<number>(Number(localStorage.getItem('sqlm:pageSize')) || 200)
   const showWhitespace = ref<boolean>(localStorage.getItem('sqlm:showWhitespace') === 'true')
@@ -99,6 +112,16 @@ export const useSettingsStore = defineStore('settings', () => {
     draftInsertPosition.value = pos
   }
 
+  function setGridEditSurface(surface: GridEditSurface) {
+    gridEditSurface.value = surface
+  }
+
+  function setCellDrawerWidth(px: number) {
+    const clamped = clampDrawerWidth(px)
+    cellDrawerWidth.value = clamped
+    localStorage.setItem('sqlm:cellDrawerWidth', String(clamped))
+  }
+
   function toggleWhitespace() {
     showWhitespace.value = !showWhitespace.value
   }
@@ -142,6 +165,14 @@ export const useSettingsStore = defineStore('settings', () => {
     { immediate: true },
   )
 
+  watch(
+    gridEditSurface,
+    (val) => {
+      localStorage.setItem('sqlm:gridEditSurface', val)
+    },
+    { immediate: true },
+  )
+
   watch(showWhitespace, (val) => {
     localStorage.setItem('sqlm:showWhitespace', String(val))
   })
@@ -152,6 +183,8 @@ export const useSettingsStore = defineStore('settings', () => {
     systemPrefersDark,
     fontScale,
     draftInsertPosition,
+    gridEditSurface,
+    cellDrawerWidth,
     densityMetrics,
     sidebarWidth,
     defaultPageSize,
@@ -160,6 +193,8 @@ export const useSettingsStore = defineStore('settings', () => {
     toggleTheme,
     setFontScale,
     setDraftInsertPosition,
+    setGridEditSurface,
+    setCellDrawerWidth,
     toggleWhitespace,
     setSidebarWidth,
   }

@@ -51,6 +51,8 @@ export interface CommitUnknownContext {
   targetInvalidatedReason?: string
 }
 
+export type ActiveEditorSurface = 'popover' | 'drawer' | 'modal'
+
 export interface ActiveCellEditor {
   tabId: string
   rowKey: string
@@ -64,9 +66,10 @@ export interface ActiveCellEditor {
   rowLabel: string
   title: string
   typeLabel: string
-  surface: 'popover' | 'modal'
+  surface: ActiveEditorSurface
   draftValue: NewCellValue
   touched?: boolean
+  focusSeq?: number
   allowNull: boolean
   allowDefault: boolean
   isMultiline: boolean
@@ -297,6 +300,8 @@ function applyPatch(draft: TabGridState, patch: DraftPatch, direction: 'undo' | 
 export const useGridEditStore = defineStore('gridEdit', () => {
   const drafts = reactive<Record<string, TabGridState>>({})
   const activeEditor = ref<ActiveCellEditor | null>(null)
+  const drawerOpenByTab = reactive<Record<string, boolean>>({})
+  let editorFocusSeq = 1
 
   function ensureDraft(tabId: string): TabGridState {
     if (!drafts[tabId]) {
@@ -539,20 +544,44 @@ export const useGridEditStore = defineStore('gridEdit', () => {
     return Boolean(drafts[tabId]?.deletedRows.includes(existingRowIdx))
   }
 
-  // --- Shared Active Cell Editor Buffer (CellPopoverEditor + ValueInspector) ---
+  // --- Shared Active Cell Editor Buffer (CellPopoverEditor + CellEditorDrawer + ValueInspector) ---
 
-  function openCellEditor(editor: ActiveCellEditor) {
+  function isDrawerOpen(tabId: string): boolean {
+    return Boolean(drawerOpenByTab[tabId])
+  }
+
+  function hasDrawerPreference(tabId: string): boolean {
+    return Object.prototype.hasOwnProperty.call(drawerOpenByTab, tabId)
+  }
+
+  function setDrawerOpen(tabId: string, open: boolean) {
+    drawerOpenByTab[tabId] = open
+    if (!open && activeEditor.value?.tabId === tabId && activeEditor.value.surface === 'drawer') {
+      activeEditor.value = null
+    }
+  }
+
+  function toggleDrawer(tabId: string): boolean {
+    const next = !isDrawerOpen(tabId)
+    setDrawerOpen(tabId, next)
+    return next
+  }
+
+  function openCellEditor(editor: ActiveCellEditor, opts?: { focus?: boolean }) {
     if (isDraftLocked(editor.tabId)) return
+    const nextFocusSeq = opts?.focus ? editorFocusSeq++ : editor.focusSeq ?? 0
     activeEditor.value = {
       ...editor,
       draftValue: normalizeNewCellValue(editor.draftValue),
       touched: Boolean(editor.touched),
+      focusSeq: nextFocusSeq,
     }
   }
 
-  function setActiveEditorSurface(surface: 'popover' | 'modal') {
+  function setActiveEditorSurface(surface: ActiveEditorSurface, opts?: { focus?: boolean }) {
     if (!activeEditor.value) return
-    activeEditor.value = { ...activeEditor.value, surface }
+    const nextFocusSeq = opts?.focus ? editorFocusSeq++ : activeEditor.value.focusSeq ?? 0
+    activeEditor.value = { ...activeEditor.value, surface, focusSeq: nextFocusSeq }
   }
 
   function updateActiveEditorValue(next: NewCellValue) {
@@ -720,6 +749,7 @@ export const useGridEditStore = defineStore('gridEdit', () => {
   function clearTab(tabId: string) {
     closeCellEditor(tabId)
     delete drafts[tabId]
+    delete drawerOpenByTab[tabId]
   }
 
   /**
@@ -850,6 +880,11 @@ export const useGridEditStore = defineStore('gridEdit', () => {
     revertExistingRow,
     toggleDeleteExistingRow,
     isRowDeleted,
+    drawerOpenByTab,
+    isDrawerOpen,
+    hasDrawerPreference,
+    setDrawerOpen,
+    toggleDrawer,
     openCellEditor,
     setActiveEditorSurface,
     updateActiveEditorValue,

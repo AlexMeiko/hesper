@@ -29,9 +29,10 @@ export function useShortcuts() {
     const mod = ev.ctrlKey || ev.metaKey
     const key = ev.key.toLowerCase()
 
-    // 1. Escape: strict modal/popover stack priority before query cancellation
+    // 1. Escape: strict modal/popover/drawer stack priority before query cancellation
     if (ev.key === 'Escape') {
-      if (uiStore.closeTopModal()) {
+      const activeBrowseTabId = wsStore.activeTab?.kind === 'browse' ? wsStore.activeTab.id : undefined
+      if (uiStore.closeTopModal(activeBrowseTabId)) {
         ev.preventDefault()
         return
       }

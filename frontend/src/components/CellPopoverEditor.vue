@@ -106,7 +106,18 @@ function updatePosition() {
 
 function onOutsideMousedown(ev: MouseEvent) {
   if (!editor.value || !popRef.value) return
-  if (uiStore.confirmDialog || uiStore.sshSecretPrompt || uiStore.changePlanTabId) return
+  if (
+    uiStore.confirmDialog ||
+    uiStore.sshSecretPrompt ||
+    uiStore.changePlanTabId ||
+    uiStore.inspectedCell ||
+    uiStore.commandPaletteOpen ||
+    uiStore.settingsModalOpen ||
+    uiStore.connectionModalOpen ||
+    uiStore.ddlTarget
+  ) {
+    return
+  }
   if (ev.target instanceof Node && popRef.value.contains(ev.target)) return
   const targetEl = ev.target instanceof Element ? ev.target : ev.target instanceof Node ? ev.target.parentElement : null
   if (targetEl?.closest('[data-preserve-cell-editor="true"]')) return
