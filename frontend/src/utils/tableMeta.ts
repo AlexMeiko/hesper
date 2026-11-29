@@ -60,11 +60,16 @@ export function formatEditabilitySummary(
   } else {
     parts.push('无稳定唯一键')
   }
-  if (!editability.batchTransactional) {
-    parts.push('非事务引擎')
-  }
   if (readOnly) {
     parts.push('只读连接')
+  } else if (!editability.canWrite) {
+    parts.push('不可写入')
+  } else if (!editability.batchTransactional) {
+    parts.push('非事务引擎 (禁止整批写入)')
+  } else if (editability.rowIdentity === RowIdentityKind.RowIdentityNone) {
+    parts.push('仅支持新增行')
+  } else {
+    parts.push('可编辑')
   }
   return parts.join(' · ')
 }

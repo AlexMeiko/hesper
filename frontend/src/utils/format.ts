@@ -292,10 +292,21 @@ export function rowsToJSON(columns: ColumnMeta[], rows: (CellValue[] | null)[]):
   return JSON.stringify(objs, null, 2)
 }
 
+export interface InsertSQLOptions {
+  /** Per-row, per-column mask where `true` omits that column from the row's INSERT statement. */
+  omitMask?: boolean[][]
+  /** Per-row, per-column mask where `true` marks a user-typed draft literal that must be quoted as SQL text instead of inferred as an unquoted number/boolean from column metadata. */
+  forceStringMask?: boolean[][]
+}
+
 /**
  * Generates dialect-aware INSERT SQL statements:
  * - Quotes table & column identifiers using `"` for PostgreSQL/SQLite and `` ` `` for MySQL/MariaDB.
  * - Formats NULL, numeric literals, booleans, and escaped strings faithfully.
+ * - Omits per-row DEFAULT / generated / non-insertable columns when specified via `opts.omitMask`
+ *   instead of writing placeholder cells as SQL NULL.
+ * - Quotes user-typed draft literals (and SQLite `storageClass === 'text'` cells) as SQL string literals
+ *   so values like `1+2` on an INTEGER column are never emitted as raw SQL expressions.
  * - Adds a clear placeholder notice when no target table name is known (e.g. arbitrary SQL query result).
  */
 export function rowsToInsertSQL(
@@ -303,25 +314,51 @@ export function rowsToInsertSQL(
   columns: ColumnMeta[],
   rows: (CellValue[] | null)[],
   dialect?: EngineType,
+  opts?: InsertSQLOptions,
 ): string {
   const hasRealTable = Boolean(target?.table)
   const tbl = quoteTableTarget(hasRealTable ? target : { table: 'table_name' }, dialect)
-  const colList = columns.map((c) => quoteIdent(c.name, dialect)).join(', ')
+  const quotedCols = columns.map((c) => quoteIdent(c.name, dialect))
 
-  const lines = rows.map((row) => {
-    const vals = columns.map((_, i) => {
+  const lines = rows.map((row, rIdx) => {
+    const rowOmit = opts?.omitMask?.[rIdx]
+    const rowForceString = opts?.forceStringMask?.[rIdx]
+    const rowCols: string[] = []
+    const rowVals: string[] = []
+    for (let i = 0; i < columns.length; i++) {
+      if (rowOmit?.[i]) continue
+      rowCols.push(quotedCols[i])
       const cell = row?.[i]
-      if (!cell || cell.kind === ValueKind.KindNull) return 'NULL'
-      if (isNumericKind(cell.kind) && cell.text) return cell.text
-      if (cell.kind === ValueKind.KindBool && cell.text) {
+      if (!cell || cell.kind === ValueKind.KindNull) {
+        rowVals.push('NULL')
+        continue
+      }
+      const forceQuotedText = Boolean(rowForceString?.[i]) || cell.storageClass === 'text'
+      if (!forceQuotedText && isNumericKind(cell.kind) && cell.text) {
+        rowVals.push(cell.text)
+        continue
+      }
+      if (!forceQuotedText && cell.kind === ValueKind.KindBool && cell.text) {
         const lower = cell.text.toLowerCase()
-        if (lower === 'true' || lower === 't' || lower === '1') return 'TRUE'
-        if (lower === 'false' || lower === 'f' || lower === '0') return 'FALSE'
+        if (lower === 'true' || lower === 't' || lower === '1') {
+          rowVals.push('TRUE')
+          continue
+        }
+        if (lower === 'false' || lower === 'f' || lower === '0') {
+          rowVals.push('FALSE')
+          continue
+        }
       }
       const escaped = (cell.text ?? '').replace(/'/g, "''")
-      return `'${escaped}'`
-    })
-    return `INSERT INTO ${tbl} (${colList}) VALUES (${vals.join(', ')});`
+      rowVals.push(`'${escaped}'`)
+    }
+    if (rowCols.length === 0) {
+      if (dialect === EngineType.EngineMySQL || dialect === EngineType.EngineMariaDB) {
+        return `INSERT INTO ${tbl} () VALUES ();`
+      }
+      return `INSERT INTO ${tbl} DEFAULT VALUES;`
+    }
+    return `INSERT INTO ${tbl} (${rowCols.join(', ')}) VALUES (${rowVals.join(', ')});`
   })
 
   if (!hasRealTable) {
