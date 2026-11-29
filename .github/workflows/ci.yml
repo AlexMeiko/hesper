@@ -68,6 +68,22 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 12
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: pnpm install --frozen-lockfile
+
       - name: Generate ephemeral TLS test PKI
         run: bash scripts/gen-test-tls-certs.sh
 
@@ -78,6 +94,9 @@ jobs:
         env:
           HESPER_REQUIRE_REAL_DB: "1"
         run: go test -v -race -count=1 ./internal/...
+
+      - name: Run Gate 2 real 4-engine frontend -> Wails -> DB E2E
+        run: bash scripts/run-gate2-e2e.sh
 
       - name: Dump container logs on failure
         if: failure()

@@ -41,8 +41,13 @@ func Run(paths config.Paths, assets fs.FS) error {
 		return fmt.Errorf("open local repository: %w", err)
 	}
 
-	// 2. Credential store (OS Keyring with encrypted file fallback).
-	secretStore := secret.NewStore(paths.ConfigDir)
+	// 2. Credential store (OS Keyring with encrypted file fallback; opt-in file-only mode for isolated tests or headless server).
+	var secretStore *secret.Store
+	if os.Getenv("HESPER_SECRET_BACKEND") == "file" {
+		secretStore = secret.NewFileOnlyStore(paths.ConfigDir)
+	} else {
+		secretStore = secret.NewStore(paths.ConfigDir)
+	}
 
 	// 3. Static driver registry — all 4 Gate 1 engines explicitly registered.
 	reg := driver.NewRegistry()

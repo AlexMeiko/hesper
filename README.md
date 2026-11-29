@@ -96,15 +96,16 @@ go build -tags server -trimpath -ldflags="-s -w" -o bin/hesper-server .
 go test -race -count=1 ./internal/...
 
 # 前端单元测试 (Vitest)
-cd frontend && pnpm test
+pnpm --dir frontend test
 ```
 
-如需运行 MySQL 8.4 / PostgreSQL 16 / MariaDB 11.4 真库与 SSH + TLS/mTLS 集成测试：
+如需运行 MySQL 8.4 / PostgreSQL 16 / MariaDB 11.4 真库与 SSH + TLS/mTLS 集成测试及四库前端 → Wails 端到端验收：
 
 ```bash
 ./scripts/gen-test-tls-certs.sh
 docker compose -f docker-compose.test.yml -f docker-compose.tls.test.yml up -d --wait
-HESPER_REQUIRE_REAL_DB=1 go test -v -race -count=1 ./internal/driver/... ./internal/tunnel ./internal/session ./internal/service
+HESPER_REQUIRE_REAL_DB=1 go test -v -race -count=1 ./internal/...
+bash scripts/run-gate2-e2e.sh
 docker compose -f docker-compose.test.yml -f docker-compose.tls.test.yml down -v
 rm -rf test/.tls-certs
 ```
