@@ -428,11 +428,15 @@ watch(
 )
 
 async function onDisconnect(connId: string) {
+  if (wsStore.hasSubmittingTabs(connId)) {
+    uiStore.notify('warning', '该连接有表格变更正在提交中', '请等待当前提交结果返回后再断开连接')
+    return
+  }
   if (wsStore.hasDirtyOrRunningTabs(connId)) {
     const conn = connStore.getConnection(connId)
     const confirmed = await uiStore.requestConfirm({
       title: '断开数据库连接',
-      message: `连接「${conn?.name ?? connId}」下仍有运行中或未执行的查询标签，断开将立即关闭这些标签并释放会话，确认断开吗？`,
+      message: `连接「${conn?.name ?? connId}」下仍有运行中查询或未提交的编辑草稿，断开将立即关闭这些标签并放弃未提交草稿，确认断开吗？`,
       tone: 'warning',
       confirmLabel: '确认断开',
       cancelLabel: '保留连接',
@@ -446,11 +450,15 @@ async function onDisconnect(connId: string) {
 }
 
 async function onDelete(conn: ConnectionDTO) {
+  if (wsStore.hasSubmittingTabs(conn.id)) {
+    uiStore.notify('warning', '该连接有表格变更正在提交中', '请等待当前提交结果返回后再删除连接')
+    return
+  }
   const hasDirty = wsStore.hasDirtyOrRunningTabs(conn.id)
   const confirmed = await uiStore.requestConfirm({
     title: '删除连接配置',
     message: hasDirty
-      ? `确定删除连接「${conn.name}」吗？该连接下仍有运行中或未执行的查询标签将被一并关闭 (不会影响目标数据库数据)。`
+      ? `确定删除连接「${conn.name}」吗？该连接下仍有运行中查询或未提交的编辑草稿将被一并关闭 (不会影响目标数据库数据)。`
       : `确定删除连接「${conn.name}」吗？ (仅删除本地配置，不会影响目标数据库数据)`,
     tone: 'danger',
     confirmLabel: '删除连接',
