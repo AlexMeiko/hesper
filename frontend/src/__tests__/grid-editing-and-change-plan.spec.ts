@@ -3628,6 +3628,151 @@ describe('Grid Inline Editing & Transactional Change Plan', () => {
       wrapper.unmount()
     }
   })
+
+  it('commits outgoing drawer edits on workspace.setActiveTab (while still closing popover/modal) and preserves unrelated touched drawer input during toolbar Undo/Redo', async () => {
+    const connStore = useConnectionsStore()
+    const wsStore = useWorkspaceStore()
+    const gridEdit = useGridEditStore()
+    const settings = useSettingsStore()
+
+    settings.setGridEditSurface('drawer')
+    connStore.connections = [makeConn({ id: 'c-drawer-r2', envColor: 'green' })]
+    connStore.activeMap['c-drawer-r2'] = makeConnectResult({ connectionId: 'c-drawer-r2' })
+
+    vi.spyOn(api, 'browseTable').mockResolvedValue(makeBrowseResp())
+    vi.spyOn(api, 'getTableDetail').mockResolvedValue(makeTableDetail())
+    vi.spyOn(api, 'openTabSession').mockResolvedValue({
+      tabId: 'q-switch-target',
+      connectionId: 'c-drawer-r2',
+      currentDb: 'app_db',
+      currentSchema: 'public',
+      sessionState: SessionState.SessionAliveIdle,
+      sessionEpoch: 1,
+      serverConnId: 'srv-2',
+      readOnly: false,
+    })
+    vi.spyOn(api, 'listHistory').mockResolvedValue([])
+    vi.spyOn(api, 'listSchemas').mockResolvedValue(['public'])
+    vi.spyOn(api, 'fetchCompletionCatalog').mockResolvedValue({ database: 'app_db', schema: 'public', tables: {} })
+
+    const browseTab = await wsStore.openTableBrowse('c-drawer-r2', 'app_db', 'public', 'users')
+    const queryTab = await wsStore.openQueryTab('c-drawer-r2', 'app_db', 'public', 'SELECT 1', 'SQL 2')
+    expect(queryTab).not.toBeNull()
+    wsStore.setActiveTab(browseTab.id)
+
+    const wrapper = mount(
+      {
+        components: { TableBrowseView },
+        setup: () => ({ browseTab, wsStore }),
+        template: '<div class="flex flex-col h-[600px]"><TableBrowseView :tab="browseTab" :active="wsStore.activeTabId === browseTab.id" /></div>',
+      },
+      { attachTo: document.body },
+    )
+
+    try {
+      await nextTick()
+      await nextTick()
+
+      // 1. Apply an edit on row-2, then start typing unapplied input on row-1 in drawer;
+      //    clicking toolbar Undo (which reverts row-2 only) MUST preserve row-1's touched input!
+      await wrapper.find('[data-row-key="row-2"][data-cell-col="1"]').trigger('dblclick')
+      await nextTick()
+      await nextTick()
+      const row2Input = wrapper.find('[data-testid="drawer-input"]').element as HTMLInputElement
+      row2Input.value = 'bob-applied'
+      row2Input.dispatchEvent(new Event('input', { bubbles: true }))
+      await nextTick()
+      await wrapper.find('[data-testid="drawer-apply-btn"]').trigger('click')
+      await nextTick()
+      await nextTick()
+      expect(gridEdit.getDraft(browseTab.id)?.updates[1]?.name?.text).toBe('bob-applied')
+
+      await wrapper.find('[data-row-key="row-1"][data-cell-col="1"]').trigger('dblclick')
+      await nextTick()
+      await nextTick()
+      const row1Input = wrapper.find('[data-testid="drawer-input"]').element as HTMLInputElement
+      row1Input.value = 'alice-in-progress'
+      row1Input.dispatchEvent(new Event('input', { bubbles: true }))
+      await nextTick()
+      expect(gridEdit.activeEditor?.touched).toBe(true)
+
+      // Click toolbar Undo button -> reverts row-2 ONLY; row-1's touched pending input MUST survive!
+      await wrapper.find('[data-testid="browse-undo-btn"]').trigger('click')
+      await nextTick()
+      await nextTick()
+      expect(gridEdit.getDraft(browseTab.id)?.updates[1]?.name).toBeUndefined()
+      expect(gridEdit.activeEditor?.rowKey).toBe('row-1')
+      expect(gridEdit.activeEditor?.touched).toBe(true)
+      expect(gridEdit.activeEditor?.draftValue.text).toBe('alice-in-progress')
+      expect((wrapper.find('[data-testid="drawer-input"]').element as HTMLInputElement).value).toBe('alice-in-progress')
+
+      // Redo row-2 back -> STILL preserves row-1's unrelated pending input
+      expect(gridEdit.redo(browseTab.id)).toBe(true)
+      await nextTick()
+      await nextTick()
+      expect(gridEdit.getDraft(browseTab.id)?.updates[1]?.name?.text).toBe('bob-applied')
+      expect(gridEdit.activeEditor?.touched).toBe(true)
+      expect(gridEdit.activeEditor?.draftValue.text).toBe('alice-in-progress')
+
+      // 2. Switching tabs through workspace.setActiveTab MUST commit outgoing touched drawer input as a local draft!
+      wsStore.setActiveTab(queryTab!.id)
+      await nextTick()
+      await nextTick()
+      expect(wsStore.activeTabId).toBe(queryTab!.id)
+      expect(gridEdit.activeEditor).toBeNull()
+      expect(gridEdit.getDraft(browseTab.id)?.updates[0]?.name?.text).toBe('alice-in-progress')
+
+      // 3. Switch back via setActiveTab -> drawer re-syncs to 'alice-in-progress' (untouched);
+      //    Undo on row-1 (now affecting the selected cell) MUST immediately reseed drawer back to 'alice'
+      wsStore.setActiveTab(browseTab.id)
+      await nextTick()
+      await nextTick()
+      expect((wrapper.find('[data-testid="drawer-input"]').element as HTMLInputElement).value).toBe('alice-in-progress')
+      expect(gridEdit.activeEditor?.touched).toBe(false)
+
+      await wrapper.find('[data-testid="browse-undo-btn"]').trigger('click')
+      await nextTick()
+      await nextTick()
+      expect((wrapper.find('[data-testid="drawer-input"]').element as HTMLInputElement).value).toBe('alice')
+
+      // Redo row-1 back to 'alice-in-progress', type further pending text, then Undo row-1 itself ->
+      // because row-1's own underlying draft changed, drawer reseeds to 'alice'
+      expect(gridEdit.redo(browseTab.id)).toBe(true)
+      await nextTick()
+      await nextTick()
+      const row1Again = wrapper.find('[data-testid="drawer-input"]').element as HTMLInputElement
+      expect(row1Again.value).toBe('alice-in-progress')
+      row1Again.value = 'alice-v2-pending'
+      row1Again.dispatchEvent(new Event('input', { bubbles: true }))
+      await nextTick()
+      expect(gridEdit.activeEditor?.touched).toBe(true)
+
+      await wrapper.find('[data-testid="browse-undo-btn"]').trigger('click')
+      await nextTick()
+      await nextTick()
+      expect((wrapper.find('[data-testid="drawer-input"]').element as HTMLInputElement).value).toBe('alice')
+      expect(gridEdit.activeEditor?.touched).toBe(false)
+
+      // 4. Popover surface still preserves existing close-without-commit behavior on setActiveTab
+      settings.setGridEditSurface('popover')
+      await nextTick()
+      await nextTick()
+      await wrapper.find('[data-row-key="row-1"][data-cell-col="1"]').trigger('dblclick')
+      await nextTick()
+      await nextTick()
+      const popIn = document.body.querySelector<HTMLInputElement>('[data-testid="popover-input"]')!
+      popIn.value = 'alice-popover-discarded'
+      popIn.dispatchEvent(new Event('input', { bubbles: true }))
+      await nextTick()
+
+      wsStore.setActiveTab(queryTab!.id)
+      await nextTick()
+      expect(gridEdit.activeEditor).toBeNull()
+      expect(gridEdit.getDraft(browseTab.id)?.updates[0]?.name).toBeUndefined()
+    } finally {
+      wrapper.unmount()
+    }
+  })
 })
 
 

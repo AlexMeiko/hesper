@@ -611,10 +611,19 @@ function seedDraftValueForCell(
   return { mode: CellInputMode.CellInputLiteral, text: info.origCell.text ?? '' }
 }
 
+function sameNewCellValue(a?: NewCellValue, b?: NewCellValue): boolean {
+  if (!a || !b) return false
+  if (a.mode !== b.mode) return false
+  if (a.mode === CellInputMode.CellInputLiteral) {
+    return (a.text ?? '') === (b.text ?? '')
+  }
+  return true
+}
+
 function syncDrawerToCell(
   displayRowIdx: number,
   colIdx: number,
-  opts?: { focus?: boolean; openDrawer?: boolean },
+  opts?: { focus?: boolean; openDrawer?: boolean; preserveUnchangedTouched?: boolean },
 ) {
   if (!props.editAdapter) return
   const tabId = props.editAdapter.tabId
@@ -633,18 +642,28 @@ function syncDrawerToCell(
     return
   }
 
+  const nextSeed = seedDraftValueForCell(dRow, col, info)
   const existingEd = gridEdit.activeEditor
-  if (
-    opts?.focus &&
+  const isSameCellTouched = Boolean(
     existingEd &&
-    existingEd.tabId === tabId &&
-    existingEd.surface === 'drawer' &&
-    existingEd.rowKey === dRow.rowKey &&
-    existingEd.colIdx === colIdx &&
-    existingEd.touched
-  ) {
-    gridEdit.setActiveEditorSurface('drawer', { focus: true })
-    return
+      existingEd.tabId === tabId &&
+      existingEd.surface === 'drawer' &&
+      existingEd.rowKey === dRow.rowKey &&
+      existingEd.colIdx === colIdx &&
+      existingEd.touched,
+  )
+  if (isSameCellTouched && existingEd) {
+    if (opts?.focus) {
+      gridEdit.setActiveEditorSurface('drawer', { focus: true })
+      return
+    }
+    if (opts?.preserveUnchangedTouched && sameNewCellValue(existingEd.initialDraftValue, nextSeed)) {
+      if (existingEd.rowLabel !== dRow.label) {
+        existingEd.rowLabel = dRow.label
+        existingEd.title = `${dRow.label} · ${col.name}`
+      }
+      return
+    }
   }
 
   gridEdit.openCellEditor(
@@ -662,7 +681,7 @@ function syncDrawerToCell(
       title: `${dRow.label} · ${col.name}`,
       typeLabel: info.colDetail?.columnType || col.databaseType || col.kind,
       surface: 'drawer',
-      draftValue: seedDraftValueForCell(dRow, col, info),
+      draftValue: nextSeed,
       allowNull: info.guard.allowNull,
       allowDefault: info.guard.allowDefault,
       isMultiline: info.guard.isMultiline,
@@ -808,12 +827,15 @@ watch([singleSelectedCellKey, isDrawerOpen, () => props.active], () => {
 // Re-sync open drawer on external draft mutations (Undo/Redo/context menu), row refreshes, or capability locks
 watch(
   [() => activeDraft.value?.draftVersion ?? 0, () => props.rows, () => props.editAdapter?.caps, hideDraftOverlay],
-  () => {
+  ([, rows], [, prevRows]) => {
     if (!props.editAdapter || !isDrawerMode.value || !isDrawerOpen.value || !props.active) return
     const tabId = props.editAdapter.tabId
     if (gridEdit.activeEditor?.tabId === tabId && gridEdit.activeEditor.surface === 'modal') return
     if (singleSelectedCell.value) {
-      syncDrawerToCell(singleSelectedCell.value.row, singleSelectedCell.value.colIdx, { focus: false })
+      syncDrawerToCell(singleSelectedCell.value.row, singleSelectedCell.value.colIdx, {
+        focus: false,
+        preserveUnchangedTouched: rows === prevRows,
+      })
     } else if (gridEdit.activeEditor?.tabId === tabId && gridEdit.activeEditor.surface === 'drawer') {
       gridEdit.closeCellEditor(tabId)
     }

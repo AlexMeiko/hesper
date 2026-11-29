@@ -241,9 +241,35 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   function setActiveTab(tabId: string) {
+    const gridEdit = useGridEditStore()
+    const ed = gridEdit.activeEditor
+    if (ed && ed.surface === 'drawer' && ed.tabId !== tabId) {
+      const sourceTab = findBrowseTab(ed.tabId)
+      const rowStillExists = ed.isInsertRow
+        ? Boolean(gridEdit.getDraft(ed.tabId)?.inserts.some((r) => r.rowKey === ed.rowKey))
+        : Boolean(
+            sourceTab?.response?.rows &&
+              ed.existingRowIdx >= 0 &&
+              ed.existingRowIdx < sourceTab.response.rows.length,
+          )
+      if (
+        ed.touched &&
+        sourceTab &&
+        rowStillExists &&
+        !sourceTab.loading &&
+        !isBrowseTabStale(sourceTab) &&
+        !gridEdit.isDraftLocked(ed.tabId)
+      ) {
+        gridEdit.commitActiveEditor(ed.tabId)
+      } else {
+        gridEdit.closeCellEditor(ed.tabId)
+      }
+    }
     activeTabId.value = tabId
     useUiStore().closeInspector()
-    useGridEditStore().closeCellEditor()
+    if (gridEdit.activeEditor && (gridEdit.activeEditor.tabId !== tabId || gridEdit.activeEditor.surface !== 'drawer')) {
+      gridEdit.closeCellEditor()
+    }
   }
 
   /**
