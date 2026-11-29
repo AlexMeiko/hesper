@@ -1,6 +1,11 @@
 <script setup lang="ts">
-import { Monitor, Moon, SlidersHorizontal, Sun, Type } from 'lucide-vue-next'
-import { useSettingsStore, type FontScale, type ThemePreference } from '@/stores/settings'
+import { ArrowDownToLine, ArrowUpToLine, Monitor, Moon, SlidersHorizontal, Sun, Table2, Type } from 'lucide-vue-next'
+import {
+  useSettingsStore,
+  type DraftInsertPosition,
+  type FontScale,
+  type ThemePreference,
+} from '@/stores/settings'
 import { useUiStore } from '@/stores/ui'
 import BaseModal from './BaseModal.vue'
 
@@ -26,6 +31,15 @@ const fontScaleOptions: {
   { value: 'compact', label: '紧凑', spec: '12px · 行高 28px', samplePx: '12px' },
   { value: 'standard', label: '标准', spec: '13px · 行高 31px', samplePx: '13px' },
   { value: 'comfortable', label: '舒适', spec: '14px · 行高 34px', samplePx: '14px' },
+]
+
+const draftPositionOptions: {
+  value: DraftInsertPosition
+  label: string
+  desc: string
+}[] = [
+  { value: 'top', label: '置顶显示 (默认)', desc: '新草稿行固定显示在顶部 (+1)，无需翻到底部即可录入' },
+  { value: 'bottom', label: '表尾追加', desc: '新草稿行追加在本页数据末尾，贴近传统表格习惯' },
 ]
 </script>
 
@@ -132,6 +146,50 @@ const fontScaleOptions: {
             </div>
             <div class="text-[11px] font-mono-tabular text-ink-muted">
               {{ opt.spec }}
+            </div>
+          </button>
+        </div>
+      </section>
+
+      <div class="border-t border-border" />
+
+      <!-- Section 3: Grid Editing -->
+      <section class="space-y-2.5">
+        <div class="flex items-center justify-between gap-2">
+          <div class="flex items-center gap-1.5 text-[13px] font-medium text-ink">
+            <Table2 class="w-4 h-4 text-ink-muted" />
+            <span>新增草稿行位置</span>
+          </div>
+          <span class="text-xs text-ink-muted">
+            表浏览点击「+ 新增行」时的展示位置
+          </span>
+        </div>
+
+        <div class="grid grid-cols-2 gap-2.5">
+          <button
+            v-for="opt in draftPositionOptions"
+            :key="opt.value"
+            type="button"
+            :data-testid="`draft-insert-pos-${opt.value}`"
+            :aria-pressed="settings.draftInsertPosition === opt.value"
+            class="rounded-lg border p-3 text-left flex flex-col gap-1.5 cursor-pointer outline-none transition-colors"
+            :class="
+              settings.draftInsertPosition === opt.value
+                ? 'border-accent bg-accent-soft'
+                : 'border-border bg-canvas hover:bg-subtle'
+            "
+            @click="settings.setDraftInsertPosition(opt.value)"
+          >
+            <div
+              class="flex items-center gap-1.5 text-[13px] font-medium"
+              :class="settings.draftInsertPosition === opt.value ? 'text-accent-text' : 'text-ink'"
+            >
+              <ArrowUpToLine v-if="opt.value === 'top'" class="w-4 h-4 shrink-0" />
+              <ArrowDownToLine v-else class="w-4 h-4 shrink-0" />
+              <span>{{ opt.label }}</span>
+            </div>
+            <div class="text-[11px] leading-snug text-ink-muted">
+              {{ opt.desc }}
             </div>
           </button>
         </div>

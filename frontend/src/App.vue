@@ -10,6 +10,7 @@ import { useUiStore } from '@/stores/ui'
 import { useWorkspaceStore, type WorkspaceTab } from '@/stores/workspace'
 import { envColorHex } from '@/utils/format'
 import { formatTablePath } from '@/utils/tableMeta'
+import ChangePlanModal from './components/ChangePlanModal.vue'
 import CommandPalette from './components/CommandPalette.vue'
 import ConfirmDialog from './components/ConfirmDialog.vue'
 import ConnectionModal from './components/ConnectionModal.vue'
@@ -117,6 +118,13 @@ onUnmounted(() => {
 
             <span class="truncate font-medium">{{ tab.title }}</span>
 
+            <span
+              v-if="tab.kind === 'browse' && wsStore.isBrowseTabDirty(tab)"
+              data-testid="browse-tab-dirty-dot"
+              class="w-2 h-2 rounded-full bg-warning shrink-0"
+              title="存在未提交或待核对的表格草稿"
+            />
+
             <button
               type="button"
               class="ml-0.5 w-4 h-4 rounded flex items-center justify-center border-0 bg-transparent text-ink-secondary cursor-pointer opacity-60 hover:opacity-100 hover:bg-hover"
@@ -185,6 +193,7 @@ onUnmounted(() => {
     <SettingsModal />
     <TableDdlModal />
     <CommandPalette />
+    <ChangePlanModal />
     <ValueInspector />
     <ConfirmDialog />
     <SSHSecretModal />

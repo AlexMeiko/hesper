@@ -5,6 +5,7 @@ import { api, parseAppError } from '@/api/client'
 import { EngineType, ErrorCode, type SaveConnectionRequest, type TestConnectionResult } from '@/api/types'
 import { useConnectionsStore } from '@/stores/connections'
 import { useUiStore } from '@/stores/ui'
+import { useWorkspaceStore } from '@/stores/workspace'
 import { engineLabel, envColorHex, envColorLabel, fileBaseName } from '@/utils/format'
 import { buildHostKeyConfirmOptions } from '@/utils/sshChallenge'
 import { defaultPortForEngine } from '@/utils/tableMeta'
@@ -12,6 +13,7 @@ import BaseModal from './BaseModal.vue'
 
 const connStore = useConnectionsStore()
 const uiStore = useUiStore()
+const wsStore = useWorkspaceStore()
 
 const form = reactive({
   id: '',
@@ -347,6 +349,24 @@ async function runTest() {
 }
 
 async function onSubmit() {
+  if (saving.value) return
+  if (form.id) {
+    if (wsStore.hasSubmittingTabs(form.id)) {
+      formError.value = '该连接有表格变更正在提交中，请等待提交结果返回后再修改连接配置'
+      return
+    }
+    if (wsStore.hasBrowseDraftsForConnection(form.id)) {
+      const confirmed = await uiStore.requestConfirm({
+        title: '保存连接配置并使旧草稿失效',
+        message:
+          '该连接下存在未提交或待核对的表格草稿。保存连接配置后，原有表浏览页与旧预览将立即失效，需重新读取表数据后再继续写入，确认保存吗？',
+        tone: 'warning',
+        confirmLabel: '保存连接配置',
+        cancelLabel: '取消',
+      })
+      if (!confirmed) return
+    }
+  }
   saving.value = true
   formError.value = ''
   try {

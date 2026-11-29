@@ -1,10 +1,21 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useVirtualizer } from '@tanstack/vue-virtual'
-import { ArrowDown, ArrowUp, Copy, Eye, KeyRound, Pilcrow } from 'lucide-vue-next'
-import { EngineType, ValueKind, type CellValue, type ColumnMeta } from '@/api/types'
+import { AlertTriangle, ArrowDown, ArrowUp, Copy, Eye, KeyRound, Pilcrow } from 'lucide-vue-next'
+import {
+  CellInputMode,
+  EngineType,
+  ValueKind,
+  type CellValue,
+  type ColumnMeta,
+  type NewCellValue,
+  type TableDetail,
+  type TableEditability,
+} from '@/api/types'
 import { useDragResize } from '@/composables/useDragResize'
+import { useGridEditStore, type DraftInsertRow } from '@/stores/gridEdit'
 import { useSettingsStore } from '@/stores/settings'
+import { useUiStore } from '@/stores/ui'
 import { copyToClipboard } from '@/utils/clipboard'
 import {
   cellToPlainText,
@@ -18,13 +29,47 @@ import {
   rowsToJSON,
   rowsToTSV,
 } from '@/utils/format'
+import {
+  existingRowKey,
+  getCellEditGuard,
+  getNonInsertableCellLabel,
+  getRowMutationGuard,
+  lookupColumnDetail,
+  newCellValueToDisplayCell,
+  type TableWriteCapabilities,
+} from '@/utils/gridEdit'
 import type { TableTarget } from '@/utils/tableMeta'
+import CellPopoverEditor from './CellPopoverEditor.vue'
 import CellText from './CellText.vue'
 
 export interface GridCopyNotice {
   kind: 'success' | 'warning'
   message: string
   detail?: string
+}
+
+export interface GridEditAdapter {
+  tabId: string
+  editability: TableEditability | null | undefined
+  tableDetail: TableDetail | null | undefined
+  caps: TableWriteCapabilities
+}
+
+export interface GridSelectedRow {
+  kind: 'insert' | 'existing'
+  rowKey: string
+  existingIdx: number
+  isDeleted: boolean
+  canMutate: boolean
+  mutateReason: string
+}
+
+interface DisplayRow {
+  kind: 'insert' | 'existing'
+  rowKey: string
+  label: string
+  existingIdx: number
+  insertRow?: DraftInsertRow
 }
 
 const props = withDefaults(
@@ -39,6 +84,7 @@ const props = withDefaults(
     dialect?: EngineType
     loading?: boolean
     active?: boolean
+    editAdapter?: GridEditAdapter | null
   }>(),
   {
     rowNumberOffset: 0,
@@ -49,6 +95,7 @@ const props = withDefaults(
     dialect: undefined,
     loading: false,
     active: true,
+    editAdapter: null,
   },
 )
 
@@ -56,11 +103,15 @@ const emit = defineEmits<{
   (e: 'sort', colName: string): void
   (e: 'inspect', payload: { column: ColumnMeta; cell: CellValue; rowIndex: number }): void
   (e: 'copied', notice: GridCopyNotice): void
+  (e: 'selection-change', selected: GridSelectedRow | null): void
 }>()
 
 const settings = useSettingsStore()
+const uiStore = useUiStore()
+const gridEdit = useGridEditStore()
 const { startDrag } = useDragResize()
 
+const gridRootRef = ref<HTMLElement | null>(null)
 const scrollContainerRef = ref<HTMLElement | null>(null)
 let savedScrollTop = 0
 let savedScrollLeft = 0
@@ -68,13 +119,64 @@ const colWidths = ref<Record<number, number>>({})
 const lastColSig = ref('')
 const widthsSeededFromRows = ref(false)
 
-// Selection state (supports single cell and Shift+Click rectangular selection)
+function getOwnCell<T>(dict: Record<string, T> | undefined, key: string): T | undefined {
+  if (!dict) return undefined
+  return Object.prototype.hasOwnProperty.call(dict, key) ? dict[key] : undefined
+}
+
+// Selection state anchored by stable rowKey (survives top/bottom draft insert reordering cleanly)
 interface CellCoord {
-  row: number
+  rowKey: string
   col: number
 }
 const anchorCell = ref<CellCoord | null>(null)
 const focusCell = ref<CellCoord | null>(null)
+
+// Right-click context menu state (browse edit mode only)
+interface CellContextMenu {
+  x: number
+  y: number
+  displayRowIdx: number
+  colIdx: number
+}
+const ctxMenu = ref<CellContextMenu | null>(null)
+
+const activeDraft = computed(() => (props.editAdapter ? gridEdit.getDraft(props.editAdapter.tabId) : null))
+
+// In commit-unknown verification mode, grid MUST render pure DB readback values without frozen draft overlays!
+const hideDraftOverlay = computed(() =>
+  Boolean(props.editAdapter && gridEdit.isCommitUnknown(props.editAdapter.tabId)),
+)
+
+const displayRows = computed<DisplayRow[]>(() => {
+  const existing: DisplayRow[] = props.rows.map((_r, idx) => ({
+    kind: 'existing',
+    rowKey: existingRowKey(props.rowNumberOffset, idx),
+    label: String(props.rowNumberOffset + idx + 1),
+    existingIdx: idx,
+  }))
+  if (!props.editAdapter || hideDraftOverlay.value) {
+    return existing
+  }
+  const inserts: DisplayRow[] = (activeDraft.value?.inserts ?? []).map((ins, idx) => ({
+    kind: 'insert',
+    rowKey: ins.rowKey,
+    label: `+${idx + 1}`,
+    existingIdx: -1,
+    insertRow: ins,
+  }))
+  if (inserts.length === 0) return existing
+  return settings.draftInsertPosition === 'bottom' ? [...existing, ...inserts] : [...inserts, ...existing]
+})
+
+const rowIndexByKey = computed(() => {
+  const map = new Map<string, number>()
+  const list = displayRows.value
+  for (let i = 0; i < list.length; i++) {
+    map.set(list[i].rowKey, i)
+  }
+  return map
+})
 
 const columnSignature = computed(() =>
   props.columns.map((c) => `${c.name}:${c.databaseType}:${c.kind}:${c.isPrimaryKey ? '1' : '0'}`).join('|'),
@@ -104,6 +206,7 @@ watch(
       computeInitialWidths()
       anchorCell.value = null
       focusCell.value = null
+      ctxMenu.value = null
       savedScrollTop = 0
       savedScrollLeft = 0
       if (scrollContainerRef.value) {
@@ -114,6 +217,10 @@ watch(
     }
 
     if (rowsChanged) {
+      ctxMenu.value = null
+      if (props.editAdapter) {
+        gridEdit.closeCellEditor(props.editAdapter.tabId)
+      }
       savedScrollTop = 0
       if (!props.active) {
         savedScrollLeft = 0
@@ -134,13 +241,32 @@ watch(
   { immediate: true },
 )
 
+watch([() => props.active, () => settings.draftInsertPosition, hideDraftOverlay], () => {
+  ctxMenu.value = null
+  if (!props.active && props.editAdapter) {
+    gridEdit.closeCellEditor(props.editAdapter.tabId)
+  }
+})
+
+// Clear selection whenever an anchored or focused rowKey disappears (e.g. removing a draft insert row or shrinking page)
+watch(rowIndexByKey, (indexMap) => {
+  if (!anchorCell.value && !focusCell.value) return
+  if (
+    (anchorCell.value && !indexMap.has(anchorCell.value.rowKey)) ||
+    (focusCell.value && !indexMap.has(focusCell.value.rowKey))
+  ) {
+    anchorCell.value = null
+    focusCell.value = null
+  }
+})
+
 const rowHeight = computed(() => settings.densityMetrics.gridRowHeight)
 const ROW_NUM_WIDTH = 56
 const HEADER_HEIGHT = 48
 
 const rowVirtualizer = useVirtualizer(
   computed(() => ({
-    count: props.rows.length,
+    count: displayRows.value.length,
     getScrollElement: () => scrollContainerRef.value,
     estimateSize: () => rowHeight.value,
     overscan: 14,
@@ -176,6 +302,7 @@ watch(
 )
 
 function onViewportScroll() {
+  ctxMenu.value = null
   if (!props.active || !scrollContainerRef.value) return
   savedScrollTop = scrollContainerRef.value.scrollTop
   savedScrollLeft = scrollContainerRef.value.scrollLeft
@@ -200,17 +327,150 @@ const virtualCols = computed(() => colVirtualizer.value.getVirtualItems())
 const totalHeight = computed(() => rowVirtualizer.value.getTotalSize())
 const totalWidth = computed(() => Math.max(ROW_NUM_WIDTH, colVirtualizer.value.getTotalSize()))
 
-function cellAt(r: number, c: number): CellValue | undefined {
-  return props.rows[r]?.[c]
+function isExistingRowDeleted(dRow: DisplayRow): boolean {
+  if (!props.editAdapter || hideDraftOverlay.value || dRow.kind !== 'existing') return false
+  return gridEdit.isRowDeleted(props.editAdapter.tabId, dRow.existingIdx)
+}
+
+function isRowConflicted(dRow: DisplayRow): boolean {
+  if (!props.editAdapter || hideDraftOverlay.value) return false
+  return Boolean(activeDraft.value?.conflictRowKey && activeDraft.value.conflictRowKey === dRow.rowKey)
+}
+
+interface EffectiveCellView {
+  displayCell: CellValue
+  isModified: boolean
+  isDefaultPlaceholder: boolean
+  nonInsertableLabel: string
+  override?: NewCellValue
+}
+
+function getEffectiveCellView(dRow: DisplayRow, colIdx: number): EffectiveCellView {
+  const col = props.columns[colIdx]
+  if (!col) {
+    return {
+      displayCell: { kind: ValueKind.KindNull },
+      isModified: false,
+      isDefaultPlaceholder: false,
+      nonInsertableLabel: '',
+    }
+  }
+
+  if (dRow.kind === 'insert' && props.editAdapter) {
+    const colDetail = lookupColumnDetail(props.editAdapter.caps.columnMap, col.name)
+    if (colDetail && !colDetail.insertable) {
+      return {
+        displayCell: { kind: ValueKind.KindNull },
+        isModified: false,
+        isDefaultPlaceholder: false,
+        nonInsertableLabel: getNonInsertableCellLabel(colDetail),
+      }
+    }
+    const nv = getOwnCell(dRow.insertRow?.values, col.name)
+    if (!nv || nv.mode === CellInputMode.CellInputDefault) {
+      return {
+        displayCell: { kind: ValueKind.KindNull },
+        isModified: false,
+        isDefaultPlaceholder: true,
+        nonInsertableLabel: '',
+      }
+    }
+    return {
+      displayCell: newCellValueToDisplayCell(nv, col),
+      isModified: true,
+      isDefaultPlaceholder: false,
+      nonInsertableLabel: '',
+      override: nv,
+    }
+  }
+
+  const orig = props.rows[dRow.existingIdx]?.[colIdx] ?? { kind: ValueKind.KindNull }
+  if (!props.editAdapter || hideDraftOverlay.value) {
+    return {
+      displayCell: orig,
+      isModified: false,
+      isDefaultPlaceholder: false,
+      nonInsertableLabel: '',
+    }
+  }
+
+  const upd = getOwnCell(activeDraft.value?.updates[dRow.existingIdx], col.name)
+  if (upd) {
+    return {
+      displayCell: newCellValueToDisplayCell(upd, col),
+      isModified: true,
+      isDefaultPlaceholder: false,
+      nonInsertableLabel: '',
+      override: upd,
+    }
+  }
+
+  return {
+    displayCell: orig,
+    isModified: false,
+    isDefaultPlaceholder: false,
+    nonInsertableLabel: '',
+  }
+}
+
+function cellAt(displayRowIdx: number, c: number): CellValue {
+  const dRow = displayRows.value[displayRowIdx]
+  if (!dRow) return { kind: ValueKind.KindNull }
+  return getEffectiveCellView(dRow, c).displayCell
+}
+
+function getGuardForCell(dRow: DisplayRow, colIdx: number) {
+  const adapter = props.editAdapter
+  const col = props.columns[colIdx]
+  if (!adapter || !col) return null
+  const colDetail = lookupColumnDetail(adapter.caps.columnMap, col.name)
+  const isDeleted = isExistingRowDeleted(dRow)
+  const origRow = dRow.kind === 'existing' ? props.rows[dRow.existingIdx] : null
+  const origCell = dRow.kind === 'existing' ? origRow?.[colIdx] : null
+  const eff = getEffectiveCellView(dRow, colIdx)
+  const rowGuard =
+    dRow.kind === 'existing'
+      ? getRowMutationGuard(origRow, props.columns, adapter.editability, adapter.caps)
+      : { canMutate: adapter.caps.canInsert, reason: adapter.caps.lockedReason }
+
+  return {
+    guard: getCellEditGuard({
+      colMeta: col,
+      colDetail,
+      origCell,
+      effectiveText: eff.displayCell.kind === ValueKind.KindNull ? '' : eff.displayCell.text ?? '',
+      isInsertRow: dRow.kind === 'insert',
+      isRowDeleted: isDeleted,
+      caps: adapter.caps,
+      rowGuard,
+    }),
+    rowGuard,
+    colDetail,
+    origCell: origCell ?? { kind: ValueKind.KindNull },
+    eff,
+  }
+}
+
+function cellTooltip(dRow: DisplayRow, colIdx: number): string | undefined {
+  if (!props.editAdapter) return undefined
+  const info = getGuardForCell(dRow, colIdx)
+  if (!info) return undefined
+  if (!info.guard.editable && info.guard.reason) return info.guard.reason
+  return undefined
 }
 
 const selectionBounds = computed(() => {
   if (!anchorCell.value || !focusCell.value) return null
+  const maxC = props.columns.length - 1
+  if (maxC < 0) return null
+  const rA = rowIndexByKey.value.get(anchorCell.value.rowKey)
+  const rF = rowIndexByKey.value.get(focusCell.value.rowKey)
+  if (rA === undefined || rF === undefined) return null
   return {
-    r1: Math.min(anchorCell.value.row, focusCell.value.row),
-    r2: Math.max(anchorCell.value.row, focusCell.value.row),
-    c1: Math.min(anchorCell.value.col, focusCell.value.col),
-    c2: Math.max(anchorCell.value.col, focusCell.value.col),
+    r1: Math.min(rA, rF),
+    r2: Math.max(rA, rF),
+    c1: Math.max(0, Math.min(maxC, Math.min(anchorCell.value.col, focusCell.value.col))),
+    c2: Math.max(0, Math.min(maxC, Math.max(anchorCell.value.col, focusCell.value.col))),
   }
 })
 
@@ -218,10 +478,57 @@ const singleSelectedCell = computed(() => {
   const b = selectionBounds.value
   if (!b || b.r1 !== b.r2 || b.c1 !== b.c2) return null
   const col = props.columns[b.c1]
-  if (!col) return null
-  const cell = cellAt(b.r1, b.c1) ?? { kind: ValueKind.KindNull }
-  return { row: b.r1, colIdx: b.c1, column: col, cell }
+  const dRow = displayRows.value[b.r1]
+  if (!col || !dRow) return null
+  const eff = getEffectiveCellView(dRow, b.c1)
+  return { row: b.r1, colIdx: b.c1, column: col, cell: eff.displayCell, dRow, eff }
 })
+
+const selectedRowInfo = computed<GridSelectedRow | null>(() => {
+  const b = selectionBounds.value
+  if (!b) return null
+  const dRow = displayRows.value[b.r1]
+  if (!dRow) return null
+  const isDeleted = isExistingRowDeleted(dRow)
+  if (!props.editAdapter) {
+    return {
+      kind: dRow.kind,
+      rowKey: dRow.rowKey,
+      existingIdx: dRow.existingIdx,
+      isDeleted: false,
+      canMutate: false,
+      mutateReason: '',
+    }
+  }
+  if (dRow.kind === 'insert') {
+    return {
+      kind: 'insert',
+      rowKey: dRow.rowKey,
+      existingIdx: -1,
+      isDeleted: false,
+      canMutate: props.editAdapter.caps.canInsert,
+      mutateReason: props.editAdapter.caps.lockedReason,
+    }
+  }
+  const origRow = props.rows[dRow.existingIdx]
+  const rg = getRowMutationGuard(origRow, props.columns, props.editAdapter.editability, props.editAdapter.caps)
+  return {
+    kind: 'existing',
+    rowKey: dRow.rowKey,
+    existingIdx: dRow.existingIdx,
+    isDeleted,
+    canMutate: rg.canMutate,
+    mutateReason: rg.reason,
+  }
+})
+
+watch(
+  selectedRowInfo,
+  (val) => {
+    emit('selection-change', val)
+  },
+  { immediate: true },
+)
 
 function isCellSelected(r: number, c: number): boolean {
   const b = selectionBounds.value
@@ -230,21 +537,180 @@ function isCellSelected(r: number, c: number): boolean {
 }
 
 function onCellClick(r: number, c: number, ev: MouseEvent) {
-  if (ev.shiftKey && anchorCell.value) {
-    focusCell.value = { row: r, col: c }
+  ctxMenu.value = null
+  const dRow = displayRows.value[r]
+  if (!dRow) return
+  if (ev.shiftKey && anchorCell.value && rowIndexByKey.value.has(anchorCell.value.rowKey)) {
+    focusCell.value = { rowKey: dRow.rowKey, col: c }
   } else {
-    anchorCell.value = { row: r, col: c }
-    focusCell.value = { row: r, col: c }
+    anchorCell.value = { rowKey: dRow.rowKey, col: c }
+    focusCell.value = { rowKey: dRow.rowKey, col: c }
   }
 }
 
+function openCellEditorOrInspect(displayRowIdx: number, colIdx: number, surface: 'popover' | 'modal') {
+  const dRow = displayRows.value[displayRowIdx]
+  const col = props.columns[colIdx]
+  if (!dRow || !col) return
+
+  // Read-only QueryTabView path: emit inspect unchanged
+  if (!props.editAdapter) {
+    emit('inspect', { column: col, cell: cellAt(displayRowIdx, colIdx), rowIndex: dRow.existingIdx + props.rowNumberOffset })
+    return
+  }
+
+  const info = getGuardForCell(dRow, colIdx)
+  if (!info) return
+
+  if (!info.guard.editable) {
+    uiStore.inspectCell(
+      col,
+      info.eff.displayCell,
+      dRow.existingIdx >= 0 ? props.rowNumberOffset + dRow.existingIdx : 0,
+      {
+        readOnlyReason: info.guard.reason,
+        rowLabel: dRow.label,
+      },
+    )
+    return
+  }
+
+  // Seed shared NewCellValue buffer from existing draft first, else untouched raw original cell!
+  let draftValue: NewCellValue
+  if (dRow.kind === 'insert') {
+    const existingVal = getOwnCell(dRow.insertRow?.values, col.name)
+    draftValue = existingVal
+      ? { mode: existingVal.mode, text: existingVal.text }
+      : { mode: CellInputMode.CellInputDefault }
+  } else {
+    const existingUpd = getOwnCell(activeDraft.value?.updates[dRow.existingIdx], col.name)
+    if (existingUpd) {
+      draftValue = { mode: existingUpd.mode, text: existingUpd.text }
+    } else if (info.origCell.kind === ValueKind.KindNull) {
+      draftValue = { mode: CellInputMode.CellInputNull }
+    } else {
+      draftValue = { mode: CellInputMode.CellInputLiteral, text: info.origCell.text ?? '' }
+    }
+  }
+
+  gridEdit.openCellEditor({
+    tabId: props.editAdapter.tabId,
+    rowKey: dRow.rowKey,
+    colIdx,
+    isInsertRow: dRow.kind === 'insert',
+    existingRowIdx: dRow.existingIdx,
+    colName: col.name,
+    column: col,
+    origCell: info.origCell,
+    rowIndex: dRow.existingIdx >= 0 ? props.rowNumberOffset + dRow.existingIdx : 0,
+    rowLabel: dRow.label,
+    title: `${dRow.label} · ${col.name}`,
+    typeLabel: info.colDetail?.columnType || col.databaseType || col.kind,
+    surface,
+    draftValue,
+    allowNull: info.guard.allowNull,
+    allowDefault: info.guard.allowDefault,
+    isMultiline: info.guard.isMultiline,
+    isJson: info.guard.isJson,
+  })
+}
+
 function onCellDblClick(r: number, c: number) {
-  const col = props.columns[c]
-  const cell = cellAt(r, c) ?? { kind: ValueKind.KindNull }
-  if (col) {
-    emit('inspect', { column: col, cell, rowIndex: r + props.rowNumberOffset })
+  const dRow = displayRows.value[r]
+  if (!dRow) return
+  anchorCell.value = { rowKey: dRow.rowKey, col: c }
+  focusCell.value = { rowKey: dRow.rowKey, col: c }
+  openCellEditorOrInspect(r, c, 'popover')
+}
+
+function onCellContextMenu(r: number, c: number, ev: MouseEvent) {
+  if (!props.editAdapter || hideDraftOverlay.value) return
+  const dRow = displayRows.value[r]
+  if (!dRow) return
+  ev.preventDefault()
+  anchorCell.value = { rowKey: dRow.rowKey, col: c }
+  focusCell.value = { rowKey: dRow.rowKey, col: c }
+  const menuW = 200
+  const menuH = 260
+  const vw = window.innerWidth || 1280
+  const vh = window.innerHeight || 720
+  ctxMenu.value = {
+    x: Math.max(8, Math.min(ev.clientX, vw - menuW - 8)),
+    y: Math.max(8, Math.min(ev.clientY, vh - menuH - 8)),
+    displayRowIdx: r,
+    colIdx: c,
   }
 }
+
+function getPopoverAnchorEl(rowKey: string, colIdx: number): HTMLElement | null {
+  if (!scrollContainerRef.value) return null
+  const safeKey = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(rowKey) : rowKey
+  return scrollContainerRef.value.querySelector<HTMLElement>(
+    `[data-row-key="${safeKey}"][data-cell-col="${colIdx}"]`,
+  )
+}
+
+function restoreGridFocus() {
+  if (!uiStore.hasOpenModal && !gridEdit.activeEditor) {
+    gridRootRef.value?.focus()
+  }
+}
+
+async function onPopoverApplied(moveDir?: 'next' | 'prev') {
+  if (!moveDir || !props.editAdapter) {
+    await nextTick()
+    restoreGridFocus()
+    return
+  }
+  const b = selectionBounds.value
+  if (!b) {
+    await nextTick()
+    restoreGridFocus()
+    return
+  }
+  const dRow = displayRows.value[b.r1]
+  if (!dRow) {
+    await nextTick()
+    restoreGridFocus()
+    return
+  }
+
+  const step = moveDir === 'next' ? 1 : -1
+  for (let c = b.c1 + step; c >= 0 && c < props.columns.length; c += step) {
+    const info = getGuardForCell(dRow, c)
+    if (info?.guard.editable) {
+      anchorCell.value = { rowKey: dRow.rowKey, col: c }
+      focusCell.value = { rowKey: dRow.rowKey, col: c }
+      colVirtualizer.value.scrollToIndex(c, { align: 'auto' })
+      await nextTick()
+      openCellEditorOrInspect(b.r1, c, 'popover')
+      return
+    }
+  }
+  await nextTick()
+  restoreGridFocus()
+}
+
+function closeCtxMenu() {
+  ctxMenu.value = null
+}
+
+function onDocMousedown(ev: MouseEvent) {
+  if (!ctxMenu.value) return
+  const target = ev.target as HTMLElement | null
+  if (target?.closest('[data-testid="grid-cell-context-menu"]')) return
+  ctxMenu.value = null
+}
+
+if (typeof document !== 'undefined') {
+  document.addEventListener('mousedown', onDocMousedown, true)
+}
+
+onBeforeUnmount(() => {
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('mousedown', onDocMousedown, true)
+  }
+})
 
 // Column drag resize (up to 960px) using shared useDragResize composable
 function startColumnResize(colIdx: number, ev: MouseEvent) {
@@ -259,7 +725,6 @@ function startColumnResize(colIdx: number, ev: MouseEvent) {
   })
 }
 
-// Double-click column separator to Auto-Fit to longest value in current page (up to 800px)
 function autoFitColumn(colIdx: number) {
   const col = props.columns[colIdx]
   if (!col) return
@@ -278,10 +743,9 @@ const selectionStats = computed(() => {
   let hasPrecisionWarning = false
 
   for (let r = b.r1; r <= b.r2; r++) {
-    const row = props.rows[r]
     for (let c = b.c1; c <= b.c2; c++) {
       count++
-      const cell = row?.[c]
+      const cell = cellAt(r, c)
       if (!cell || cell.kind === ValueKind.KindNull) continue
       nonNull++
       if (isNumericKind(cell.kind) && cell.text) {
@@ -322,14 +786,61 @@ async function writeClipboardWithFidelity(
   })
 }
 
-function getTargetRowsAndCols(): { cols: ColumnMeta[]; rows: (CellValue[] | null)[] } {
+function getTargetRowsAndCols(): {
+  cols: ColumnMeta[]
+  rows: (CellValue[] | null)[]
+  insertOmitMask: boolean[][]
+  insertForceStringMask: boolean[][]
+  fidelityRows: (CellValue[] | null)[]
+} {
   const b = selectionBounds.value
-  if (!b || (b.r1 === b.r2 && b.c1 === b.c2 && props.rows.length > 1)) {
-    return { cols: props.columns, rows: props.rows }
+  const useAll = !b || (b.r1 === b.r2 && b.c1 === b.c2 && displayRows.value.length > 1)
+  const c1 = useAll ? 0 : b.c1
+  const c2 = useAll ? props.columns.length - 1 : b.c2
+  const r1 = useAll ? 0 : b.r1
+  const r2 = useAll ? displayRows.value.length - 1 : b.r2
+
+  const cols = props.columns.slice(c1, c2 + 1)
+  const rows: CellValue[][] = []
+  const insertOmitMask: boolean[][] = []
+  const insertForceStringMask: boolean[][] = []
+  const fidelityRows: CellValue[][] = []
+
+  for (let r = r1; r <= r2; r++) {
+    const dRow = displayRows.value[r]
+    const slice: CellValue[] = []
+    const omitRow: boolean[] = []
+    const forceStrRow: boolean[] = []
+    const fidRow: CellValue[] = []
+    for (let c = c1; c <= c2; c++) {
+      if (!dRow) {
+        slice.push({ kind: ValueKind.KindNull })
+        omitRow.push(false)
+        forceStrRow.push(false)
+        fidRow.push({ kind: ValueKind.KindNull })
+        continue
+      }
+      const eff = getEffectiveCellView(dRow, c)
+      const colMeta = props.columns[c]
+      const colDetail =
+        props.editAdapter && colMeta ? lookupColumnDetail(props.editAdapter.caps.columnMap, colMeta.name) : undefined
+      const shouldOmitInsertCol =
+        dRow.kind === 'insert'
+          ? eff.isDefaultPlaceholder || Boolean(eff.nonInsertableLabel)
+          : Boolean(colDetail?.generatedKind) || colDetail?.identityKind?.toLowerCase() === 'always'
+      const isUserDraftLiteral = eff.override?.mode === CellInputMode.CellInputLiteral
+      slice.push(eff.displayCell)
+      omitRow.push(shouldOmitInsertCol)
+      forceStrRow.push(isUserDraftLiteral)
+      // Do not count omitted DEFAULT / generated placeholders as SQL NULL in fidelity caveats.
+      fidRow.push(shouldOmitInsertCol ? { kind: ValueKind.KindString, text: 'DEFAULT' } : eff.displayCell)
+    }
+    rows.push(slice)
+    insertOmitMask.push(omitRow)
+    insertForceStringMask.push(forceStrRow)
+    fidelityRows.push(fidRow)
   }
-  const cols = props.columns.slice(b.c1, b.c2 + 1)
-  const rows = props.rows.slice(b.r1, b.r2 + 1).map((r) => (r ? r.slice(b.c1, b.c2 + 1) : null))
-  return { cols, rows }
+  return { cols, rows, insertOmitMask, insertForceStringMask, fidelityRows }
 }
 
 function copySelectedCell() {
@@ -339,13 +850,26 @@ function copySelectedCell() {
   const selRows: (CellValue[] | null)[] = []
   const lines: string[] = []
   for (let r = b.r1; r <= b.r2; r++) {
+    const dRow = displayRows.value[r]
     const rowSlice: CellValue[] = []
     const vals: string[] = []
     for (let c = b.c1; c <= b.c2; c++) {
-      const cell = cellAt(r, c) ?? { kind: ValueKind.KindNull }
-      rowSlice.push(cell)
-      // Strictly copies untouched raw cell.text (never visual whitespace symbols!)
-      vals.push(cellToPlainText(cell))
+      if (!dRow) {
+        rowSlice.push({ kind: ValueKind.KindNull })
+        vals.push('NULL')
+        continue
+      }
+      const eff = getEffectiveCellView(dRow, c)
+      if (eff.isDefaultPlaceholder) {
+        rowSlice.push({ kind: ValueKind.KindString, text: 'DEFAULT' })
+        vals.push('DEFAULT')
+      } else if (eff.nonInsertableLabel) {
+        rowSlice.push({ kind: ValueKind.KindString, text: '' })
+        vals.push('')
+      } else {
+        rowSlice.push(eff.displayCell)
+        vals.push(cellToPlainText(eff.displayCell))
+      }
     }
     selRows.push(rowSlice)
     lines.push(vals.join('\t'))
@@ -369,12 +893,15 @@ function copyAsJSON() {
 }
 
 function copyAsInsert() {
-  const { cols, rows } = getTargetRowsAndCols()
+  const { cols, rows, insertOmitMask, insertForceStringMask, fidelityRows } = getTargetRowsAndCols()
   void writeClipboardWithFidelity(
-    rowsToInsertSQL(props.tableTarget, cols, rows, props.dialect),
+    rowsToInsertSQL(props.tableTarget, cols, rows, props.dialect, {
+      omitMask: insertOmitMask,
+      forceStringMask: insertForceStringMask,
+    }),
     '已复制为 INSERT SQL',
     cols,
-    rows,
+    fidelityRows,
     'sql',
   )
 }
@@ -382,18 +909,123 @@ function copyAsInsert() {
 function inspectSelectedCell() {
   const b = selectionBounds.value
   if (!b) return
-  onCellDblClick(b.r1, b.c1)
+  openCellEditorOrInspect(b.r1, b.c1, 'modal')
+}
+
+function applyNullToCell(displayRowIdx: number, colIdx: number) {
+  if (!props.editAdapter) return
+  const dRow = displayRows.value[displayRowIdx]
+  const col = props.columns[colIdx]
+  if (!dRow || !col) return
+  const info = getGuardForCell(dRow, colIdx)
+  if (!info || !info.guard.editable) {
+    uiStore.notify('warning', '无法设为 NULL', info?.guard.reason || '当前单元格不可编辑')
+    return
+  }
+  if (!info.guard.allowNull) {
+    uiStore.notify('warning', '无法设为 NULL', `列 ${col.name} 定义为 NOT NULL`)
+    return
+  }
+  if (dRow.kind === 'insert') {
+    gridEdit.setInsertCell(props.editAdapter.tabId, dRow.rowKey, col.name, { mode: CellInputMode.CellInputNull })
+  } else {
+    gridEdit.setExistingCell(
+      props.editAdapter.tabId,
+      dRow.existingIdx,
+      col.name,
+      info.origCell,
+      { mode: CellInputMode.CellInputNull },
+      dRow.rowKey,
+    )
+  }
+}
+
+function applyDefaultToCell(displayRowIdx: number, colIdx: number) {
+  if (!props.editAdapter) return
+  const dRow = displayRows.value[displayRowIdx]
+  const col = props.columns[colIdx]
+  if (!dRow || !col || dRow.kind !== 'insert') return
+  const info = getGuardForCell(dRow, colIdx)
+  if (!info?.guard.editable || !info.guard.allowDefault) return
+  gridEdit.setInsertCell(props.editAdapter.tabId, dRow.rowKey, col.name, { mode: CellInputMode.CellInputDefault })
 }
 
 function onGridKeydown(ev: KeyboardEvent) {
-  if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'c' && selectionBounds.value) {
+  const target = ev.target as HTMLElement | null
+  if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return
+
+  if ((ev.ctrlKey || ev.metaKey) && !ev.shiftKey && ev.key.toLowerCase() === 'c' && selectionBounds.value) {
     ev.preventDefault()
     copySelectedCell()
-  } else if ((ev.key === ' ' || ev.key === 'Enter') && singleSelectedCell.value) {
+    return
+  }
+
+  if ((ev.ctrlKey || ev.metaKey) && ev.shiftKey && ev.key.toLowerCase() === 'n' && singleSelectedCell.value && props.editAdapter) {
     ev.preventDefault()
-    inspectSelectedCell()
+    applyNullToCell(singleSelectedCell.value.row, singleSelectedCell.value.colIdx)
+    return
+  }
+
+  if (ev.key === ' ' && singleSelectedCell.value) {
+    ev.preventDefault()
+    openCellEditorOrInspect(singleSelectedCell.value.row, singleSelectedCell.value.colIdx, 'modal')
+    return
+  }
+
+  if ((ev.key === 'Enter' || ev.key === 'F2') && singleSelectedCell.value) {
+    ev.preventDefault()
+    openCellEditorOrInspect(singleSelectedCell.value.row, singleSelectedCell.value.colIdx, 'popover')
+    return
+  }
+
+  if (
+    singleSelectedCell.value &&
+    !ev.ctrlKey &&
+    !ev.metaKey &&
+    !ev.altKey &&
+    (ev.key === 'ArrowUp' || ev.key === 'ArrowDown' || ev.key === 'ArrowLeft' || ev.key === 'ArrowRight')
+  ) {
+    ev.preventDefault()
+    let nextR = singleSelectedCell.value.row
+    let nextC = singleSelectedCell.value.colIdx
+    if (ev.key === 'ArrowUp') nextR = Math.max(0, nextR - 1)
+    else if (ev.key === 'ArrowDown') nextR = Math.min(displayRows.value.length - 1, nextR + 1)
+    else if (ev.key === 'ArrowLeft') nextC = Math.max(0, nextC - 1)
+    else if (ev.key === 'ArrowRight') nextC = Math.min(props.columns.length - 1, nextC + 1)
+    const nextRow = displayRows.value[nextR]
+    if (!nextRow) return
+    anchorCell.value = { rowKey: nextRow.rowKey, col: nextC }
+    focusCell.value = { rowKey: nextRow.rowKey, col: nextC }
+    rowVirtualizer.value.scrollToIndex(nextR, { align: 'auto' })
+    colVirtualizer.value.scrollToIndex(nextC, { align: 'auto' })
   }
 }
+
+const ctxMenuInfo = computed(() => {
+  if (!ctxMenu.value || !props.editAdapter) return null
+  const dRow = displayRows.value[ctxMenu.value.displayRowIdx]
+  const col = props.columns[ctxMenu.value.colIdx]
+  if (!dRow || !col) return null
+  const info = getGuardForCell(dRow, ctxMenu.value.colIdx)
+  if (!info) return null
+  const tabId = props.editAdapter.tabId
+  const hasRowDraft =
+    dRow.kind === 'existing' &&
+    (Boolean(activeDraft.value?.updates[dRow.existingIdx] && Object.keys(activeDraft.value.updates[dRow.existingIdx]).length > 0) ||
+      isExistingRowDeleted(dRow))
+  return {
+    tabId,
+    dRow,
+    col,
+    colIdx: ctxMenu.value.colIdx,
+    displayRowIdx: ctxMenu.value.displayRowIdx,
+    guard: info.guard,
+    rowGuard: info.rowGuard,
+    eff: info.eff,
+    isDeleted: isExistingRowDeleted(dRow),
+    hasRowDraft,
+  }
+})
 
 function singleCellLengthLabel(cell: CellValue): string {
   if (cell.kind === ValueKind.KindNull) return 'NULL'
@@ -401,10 +1033,38 @@ function singleCellLengthLabel(cell: CellValue): string {
   const base = `${(cell.text ?? '').length} 字符`
   return cell.truncated ? `${base} · 预览已截断` : base
 }
+
+async function scrollToRowKey(rowKey: string) {
+  const idx = rowIndexByKey.value.get(rowKey)
+  if (idx === undefined) return
+  rowVirtualizer.value.scrollToIndex(idx, { align: 'center' })
+  anchorCell.value = { rowKey, col: 0 }
+  focusCell.value = { rowKey, col: 0 }
+  await nextTick()
+}
+
+async function focusAndEditCell(rowKey: string, colIdx: number) {
+  const idx = rowIndexByKey.value.get(rowKey)
+  if (idx === undefined || colIdx < 0 || colIdx >= props.columns.length) return
+  rowVirtualizer.value.scrollToIndex(idx, { align: 'auto' })
+  colVirtualizer.value.scrollToIndex(colIdx, { align: 'auto' })
+  anchorCell.value = { rowKey, col: colIdx }
+  focusCell.value = { rowKey, col: colIdx }
+  await nextTick()
+  openCellEditorOrInspect(idx, colIdx, 'popover')
+}
+
+defineExpose({
+  scrollToRowKey,
+  focusAndEditCell,
+  selectedRowInfo,
+})
 </script>
 
 <template>
   <div
+    ref="gridRootRef"
+    data-testid="data-grid-root"
     class="flex flex-col flex-1 min-h-0 overflow-hidden select-none"
     tabindex="0"
     @keydown="onGridKeydown"
@@ -479,59 +1139,218 @@ function singleCellLengthLabel(cell: CellValue): string {
           </div>
         </div>
 
-        <!-- Empty Rows Hint -->
-        <div v-if="rows.length === 0 && !loading" class="py-12 text-center text-sm text-ink-muted">
+        <!-- Empty Rows Hint (only when both existing rows AND draft insert rows are empty!) -->
+        <div v-if="displayRows.length === 0 && !loading" class="py-12 text-center text-sm text-ink-muted">
           查询返回 0 行数据
         </div>
 
         <!-- Virtualized Rows Container (strictly single-line rows, virtualized columns) -->
         <div v-else class="relative" :style="{ height: `${totalHeight}px` }">
-          <div
-            v-for="vRow in virtualRows"
-            :key="vRow.index"
-            class="absolute left-0 right-0 border-b border-border"
-            :class="vRow.index % 2 === 1 ? 'bg-surface' : 'bg-canvas'"
-            :style="{
-              height: `${rowHeight}px`,
-              transform: `translateY(${vRow.start}px)`,
-            }"
-          >
-            <!-- Sticky Left Row Number -->
+          <template v-for="vRow in virtualRows" :key="displayRows[vRow.index]?.rowKey ?? vRow.index">
             <div
-              class="sticky left-0 z-10 h-full flex items-center justify-center text-xs font-mono-tabular border-r border-border bg-surface text-ink-faint"
-              :style="{ width: `${ROW_NUM_WIDTH}px` }"
-            >
-              {{ rowNumberOffset + vRow.index + 1 }}
-            </div>
-
-            <!-- Virtualized Data Cells -->
-            <div
-              v-for="vCol in virtualCols"
-              :key="vCol.index"
-              class="absolute top-0 bottom-0 left-0 flex items-center px-2.5 border-r border-border overflow-hidden whitespace-nowrap text-ink"
+              v-if="displayRows[vRow.index]"
+              :data-row-key="displayRows[vRow.index].rowKey"
+              :data-row-kind="displayRows[vRow.index].kind"
+              :data-row-conflict="isRowConflicted(displayRows[vRow.index]) ? 'true' : undefined"
+              :data-row-deleted="isExistingRowDeleted(displayRows[vRow.index]) ? 'true' : undefined"
+              class="absolute left-0 right-0 border-b border-border"
               :class="[
-                columns[vCol.index] && isNumericKind(columns[vCol.index].kind) ? 'justify-end font-mono-tabular' : '',
-                columns[vCol.index]?.kind === ValueKind.KindDateTime ? 'font-mono-tabular' : '',
-                isCellSelected(vRow.index, vCol.index) ? 'bg-selected ring-1 ring-inset ring-accent' : '',
+                isRowConflicted(displayRows[vRow.index])
+                  ? 'bg-danger-soft/65 ring-2 ring-inset ring-danger z-[5]'
+                  : displayRows[vRow.index].kind === 'insert'
+                    ? 'bg-success-soft/45 grid-row-insert'
+                    : isExistingRowDeleted(displayRows[vRow.index])
+                      ? 'bg-danger-soft/50 grid-row-delete'
+                      : vRow.index % 2 === 1
+                        ? 'bg-surface'
+                        : 'bg-canvas',
               ]"
               :style="{
-                width: `${vCol.size}px`,
-                transform: `translateX(${vCol.start}px)`,
-                fontSize: 'var(--grid-font-size)',
+                height: `${rowHeight}px`,
+                transform: `translateY(${vRow.start}px)`,
               }"
-              @click="onCellClick(vRow.index, vCol.index, $event)"
-              @dblclick="onCellDblClick(vRow.index, vCol.index)"
             >
-              <CellText
-                :cell="cellAt(vRow.index, vCol.index)"
-                :show-whitespace="settings.showWhitespace"
-                :show-truncated-badge="true"
-              />
+              <!-- Sticky Left Row Number -->
+              <div
+                class="sticky left-0 z-10 h-full flex items-center justify-center gap-0.5 text-xs font-mono-tabular border-r border-border"
+                :class="[
+                  isRowConflicted(displayRows[vRow.index])
+                    ? 'bg-danger-soft text-danger font-semibold'
+                    : displayRows[vRow.index].kind === 'insert'
+                      ? 'bg-success-soft/60 text-success font-semibold'
+                      : isExistingRowDeleted(displayRows[vRow.index])
+                        ? 'bg-danger-soft/60 text-danger font-semibold'
+                        : 'bg-surface text-ink-faint',
+                ]"
+                :style="{ width: `${ROW_NUM_WIDTH}px` }"
+              >
+                <AlertTriangle v-if="isRowConflicted(displayRows[vRow.index])" class="w-3 h-3 shrink-0" />
+                <span>
+                  {{ isExistingRowDeleted(displayRows[vRow.index]) ? '✕' : displayRows[vRow.index].label }}
+                </span>
+              </div>
+
+              <!-- Virtualized Data Cells -->
+              <div
+                v-for="vCol in virtualCols"
+                :key="vCol.index"
+                :data-row-key="displayRows[vRow.index].rowKey"
+                :data-cell-col="vCol.index"
+                :data-cell-modified="
+                  getEffectiveCellView(displayRows[vRow.index], vCol.index).isModified &&
+                  displayRows[vRow.index].kind === 'existing' &&
+                  !isExistingRowDeleted(displayRows[vRow.index])
+                    ? 'true'
+                    : undefined
+                "
+                :title="cellTooltip(displayRows[vRow.index], vCol.index)"
+                class="absolute top-0 bottom-0 left-0 flex items-center px-2.5 border-r border-border overflow-hidden whitespace-nowrap text-ink"
+                :class="[
+                  columns[vCol.index] && isNumericKind(columns[vCol.index].kind) ? 'justify-end font-mono-tabular' : '',
+                  columns[vCol.index]?.kind === ValueKind.KindDateTime ? 'font-mono-tabular' : '',
+                  getEffectiveCellView(displayRows[vRow.index], vCol.index).isModified &&
+                  displayRows[vRow.index].kind === 'existing' &&
+                  !isExistingRowDeleted(displayRows[vRow.index])
+                    ? 'bg-warning-soft/55 grid-cell-modified'
+                    : '',
+                  isExistingRowDeleted(displayRows[vRow.index]) ? 'line-through opacity-75' : '',
+                  isCellSelected(vRow.index, vCol.index) ? 'bg-selected ring-1 ring-inset ring-accent' : '',
+                ]"
+                :style="{
+                  width: `${vCol.size}px`,
+                  transform: `translateX(${vCol.start}px)`,
+                  fontSize: 'var(--grid-font-size)',
+                }"
+                @click="onCellClick(vRow.index, vCol.index, $event)"
+                @dblclick="onCellDblClick(vRow.index, vCol.index)"
+                @contextmenu="onCellContextMenu(vRow.index, vCol.index, $event)"
+              >
+                <span
+                  v-if="getEffectiveCellView(displayRows[vRow.index], vCol.index).nonInsertableLabel"
+                  class="italic text-ink-faint text-xs truncate"
+                >
+                  {{ getEffectiveCellView(displayRows[vRow.index], vCol.index).nonInsertableLabel }}
+                </span>
+                <span
+                  v-else-if="getEffectiveCellView(displayRows[vRow.index], vCol.index).isDefaultPlaceholder"
+                  class="italic font-mono-tabular text-ink-faint text-xs truncate"
+                >
+                  {{
+                    editAdapter &&
+                    (lookupColumnDetail(editAdapter.caps.columnMap, columns[vCol.index]?.name ?? '')?.autoIncrement ||
+                      lookupColumnDetail(editAdapter.caps.columnMap, columns[vCol.index]?.name ?? '')?.identityKind)
+                      ? 'DEFAULT (自增)'
+                      : 'DEFAULT'
+                  }}
+                </span>
+                <CellText
+                  v-else
+                  :cell="getEffectiveCellView(displayRows[vRow.index], vCol.index).displayCell"
+                  :show-whitespace="settings.showWhitespace"
+                  :show-truncated-badge="true"
+                />
+              </div>
             </div>
-          </div>
+          </template>
         </div>
       </div>
     </div>
+
+    <!-- Mode C Anchored Cell Popover Editor (Browse Edit Mode Only) -->
+    <CellPopoverEditor
+      v-if="editAdapter"
+      :tab-id="editAdapter.tabId"
+      :get-anchor-el="getPopoverAnchorEl"
+      :scroll-container="scrollContainerRef"
+      @applied="onPopoverApplied"
+    />
+
+    <!-- Right-Click Cell Context Menu (Browse Edit Mode Only) -->
+    <Teleport to="body">
+      <div
+        v-if="ctxMenu && ctxMenuInfo"
+        data-testid="grid-cell-context-menu"
+        class="fixed z-[48] w-52 rounded-lg border border-border-strong bg-elevated py-1 shadow-xl text-xs text-ink"
+        :style="{ left: `${ctxMenu.x}px`, top: `${ctxMenu.y}px` }"
+      >
+        <button
+          v-if="ctxMenuInfo.guard.editable"
+          type="button"
+          class="w-full text-left px-3 py-1.5 hover:bg-subtle cursor-pointer border-0 bg-transparent text-ink"
+          @click="openCellEditorOrInspect(ctxMenuInfo.displayRowIdx, ctxMenuInfo.colIdx, 'popover'); closeCtxMenu()"
+        >
+          编辑单元格 (Enter / 双击)
+        </button>
+        <button
+          type="button"
+          class="w-full text-left px-3 py-1.5 hover:bg-subtle cursor-pointer border-0 bg-transparent text-ink"
+          @click="openCellEditorOrInspect(ctxMenuInfo.displayRowIdx, ctxMenuInfo.colIdx, 'modal'); closeCtxMenu()"
+        >
+          {{ ctxMenuInfo.guard.editable ? '大窗编辑全文 (Space)' : '只读查看全文 (Space)' }}
+        </button>
+        <button
+          v-if="ctxMenuInfo.guard.editable && ctxMenuInfo.guard.allowNull"
+          type="button"
+          class="w-full text-left px-3 py-1.5 hover:bg-subtle cursor-pointer border-0 bg-transparent text-ink"
+          @click="applyNullToCell(ctxMenuInfo.displayRowIdx, ctxMenuInfo.colIdx); closeCtxMenu()"
+        >
+          设为 NULL (Ctrl+Shift+N)
+        </button>
+        <button
+          v-if="ctxMenuInfo.guard.editable && ctxMenuInfo.guard.allowDefault"
+          type="button"
+          class="w-full text-left px-3 py-1.5 hover:bg-subtle cursor-pointer border-0 bg-transparent text-ink"
+          @click="applyDefaultToCell(ctxMenuInfo.displayRowIdx, ctxMenuInfo.colIdx); closeCtxMenu()"
+        >
+          恢复 DEFAULT
+        </button>
+        <div
+          v-if="ctxMenuInfo.dRow.kind === 'existing' && (ctxMenuInfo.eff.isModified || ctxMenuInfo.hasRowDraft)"
+          class="my-1 border-t border-border"
+        />
+        <button
+          v-if="ctxMenuInfo.dRow.kind === 'existing' && ctxMenuInfo.eff.isModified"
+          type="button"
+          class="w-full text-left px-3 py-1.5 hover:bg-subtle cursor-pointer border-0 bg-transparent text-ink"
+          @click="gridEdit.revertExistingCell(ctxMenuInfo.tabId, ctxMenuInfo.dRow.existingIdx, ctxMenuInfo.col.name); closeCtxMenu()"
+        >
+          撤销此格修改
+        </button>
+        <button
+          v-if="ctxMenuInfo.dRow.kind === 'existing' && ctxMenuInfo.hasRowDraft"
+          type="button"
+          class="w-full text-left px-3 py-1.5 hover:bg-subtle cursor-pointer border-0 bg-transparent text-ink"
+          @click="gridEdit.revertExistingRow(ctxMenuInfo.tabId, ctxMenuInfo.dRow.existingIdx); closeCtxMenu()"
+        >
+          撤销整行修改
+        </button>
+        <div class="my-1 border-t border-border" />
+        <button
+          v-if="ctxMenuInfo.dRow.kind === 'insert' && editAdapter?.caps.canInsert"
+          type="button"
+          class="w-full text-left px-3 py-1.5 hover:bg-subtle cursor-pointer border-0 bg-transparent text-danger"
+          @click="gridEdit.removeInsertRow(ctxMenuInfo.tabId, ctxMenuInfo.dRow.rowKey); closeCtxMenu()"
+        >
+          移除该新增行
+        </button>
+        <button
+          v-else-if="ctxMenuInfo.dRow.kind === 'existing' && ctxMenuInfo.rowGuard.canMutate"
+          type="button"
+          class="w-full text-left px-3 py-1.5 hover:bg-subtle cursor-pointer border-0 bg-transparent"
+          :class="ctxMenuInfo.isDeleted ? 'text-ink' : 'text-danger'"
+          @click="gridEdit.toggleDeleteExistingRow(ctxMenuInfo.tabId, ctxMenuInfo.dRow.existingIdx, ctxMenuInfo.dRow.rowKey); closeCtxMenu()"
+        >
+          {{ ctxMenuInfo.isDeleted ? '取消删除标记' : '标记删除该行' }}
+        </button>
+        <button
+          type="button"
+          class="w-full text-left px-3 py-1.5 hover:bg-subtle cursor-pointer border-0 bg-transparent text-ink"
+          @click="copySelectedCell(); closeCtxMenu()"
+        >
+          复制单元格原文 (Ctrl+C)
+        </button>
+      </div>
+    </Teleport>
 
     <!-- Bottom Status Bar: Single-Cell Full Preview OR Multi-Cell Stats + Whitespace Toggle + Copy/Export -->
     <div class="shrink-0 h-9 px-3 border-t border-border bg-surface text-ink-muted flex items-center justify-between gap-3 text-xs">
@@ -542,6 +1361,19 @@ function singleCellLengthLabel(cell: CellValue): string {
             {{ singleSelectedCell.column.name }}:
           </span>
           <span
+            v-if="singleSelectedCell.eff.nonInsertableLabel"
+            class="italic text-ink-faint truncate"
+          >
+            {{ singleSelectedCell.eff.nonInsertableLabel }}
+          </span>
+          <span
+            v-else-if="singleSelectedCell.eff.isDefaultPlaceholder"
+            class="italic font-mono-tabular text-ink-faint truncate"
+          >
+            DEFAULT
+          </span>
+          <span
+            v-else
             data-testid="selected-cell-preview"
             class="min-w-0 truncate font-mono-tabular select-text text-ink"
             :title="cellToPlainText(singleSelectedCell.cell)"
@@ -552,7 +1384,10 @@ function singleCellLengthLabel(cell: CellValue): string {
               :show-truncated-badge="true"
             />
           </span>
-          <span class="shrink-0 font-mono-tabular text-[11px] text-ink-faint">
+          <span
+            v-if="!singleSelectedCell.eff.nonInsertableLabel && !singleSelectedCell.eff.isDefaultPlaceholder"
+            class="shrink-0 font-mono-tabular text-[11px] text-ink-faint"
+          >
             ({{ singleCellLengthLabel(singleSelectedCell.cell) }})
           </span>
         </template>
@@ -569,7 +1404,13 @@ function singleCellLengthLabel(cell: CellValue): string {
           </span>
         </span>
 
-        <span v-else class="truncate">双击单元格弹出浮窗查看完整内容 · 双击列分隔线自动适配列宽</span>
+        <span v-else class="truncate">
+          {{
+            editAdapter
+              ? '双击可编辑单元格弹出贴附气泡 · Space 大窗查看/编辑 · 双击列分隔线自动适配列宽'
+              : '双击单元格弹出浮窗查看完整内容 · 双击列分隔线自动适配列宽'
+          }}
+        </span>
       </div>
 
       <!-- Right: Whitespace Visibility Toggle, Inspect, Copy & Export -->
@@ -590,7 +1431,7 @@ function singleCellLengthLabel(cell: CellValue): string {
           v-if="selectionBounds"
           type="button"
           class="btn btn-ghost btn-sm"
-          title="浮窗查看完整内容 (Space)"
+          title="浮窗查看/编辑完整内容 (Space)"
           @click="inspectSelectedCell"
         >
           <Eye class="w-3.5 h-3.5" />
@@ -611,8 +1452,9 @@ function singleCellLengthLabel(cell: CellValue): string {
         <div class="relative">
           <button
             type="button"
+            data-testid="grid-copy-menu-btn"
             class="btn btn-ghost btn-sm"
-            :disabled="rows.length === 0"
+            :disabled="displayRows.length === 0"
             @click="copyMenuOpen = !copyMenuOpen"
           >
             导出 / 复制 ▾

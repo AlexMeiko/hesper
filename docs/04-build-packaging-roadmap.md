@@ -61,13 +61,13 @@
 
 | 验证顺序 | 数据库与版本 | 定位 | 取消与断线 | 只读与翻页 | 网格写入（含键/引擎） | 表设计器（含部分失败） | 实测备注 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **1** | **MySQL 8.4 (InnoDB)** | 默认首验版本 | **已验证** | **已验证** | **后端 2A 已验证** (前端 2B 待实施) | 待验证 | `mysql:8.4` 真实容器实测通过 (含 `utf8mb4_0900_ai_ci` 与 `utf8mb4_bin` `PAD SPACE` 尾空格冲突、`DECIMAL(38,10)->(38,2)` 指纹防漂移、No-op 触发器、表达式索引、MyISAM 拒批、部分回包与 SSH 断隧 `Unknown`) |
+| **1** | **MySQL 8.4 (InnoDB)** | 默认首验版本 | **已验证** | **已验证** | **后端已验证** (前端已落地，待真库 UI 复验) | 待验证 | `mysql:8.4` 真实容器实测通过 (含 `utf8mb4_0900_ai_ci` 与 `utf8mb4_bin` `PAD SPACE` 尾空格冲突、`DECIMAL(38,10)->(38,2)` 指纹防漂移、No-op 触发器、表达式索引、MyISAM 拒批、部分回包与 SSH 断隧 `Unknown`) |
 | **1** | **MySQL 8.0 / 5.7** | 主力 / 承诺下限 | 待验证 | 待验证 | 待验证 | 待验证 | 5.7 无原子 DDL，另需覆盖 MyISAM 非事务表完整写入验收 |
-| **2** | **PostgreSQL 16** | 第二个验证驱动 | **已验证** | **已验证** | **后端 2A 已验证** (前端 2B 待实施) | 待验证 | `postgres:16` 实测通过 (含 `PK/UNIQUE INCLUDE` 裁剪、部分/表达式索引排除、`json`/`jsonb`/非确定性 ICU 排序校验、`IDENTITY ALWAYS`/`STORED`、`DEFERRABLE` 提交拒错 `NotCommitted`、SSH+mTLS 质询复用 `planID` 与中途断隧 `Unknown`) |
+| **2** | **PostgreSQL 16** | 第二个验证驱动 | **已验证** | **已验证** | **后端已验证** (前端已落地，待真库 UI 复验) | 待验证 | `postgres:16` 实测通过 (含 `PK/UNIQUE INCLUDE` 裁剪、部分/表达式索引排除、`json`/`jsonb`/非确定性 ICU 排序校验、`IDENTITY ALWAYS`/`STORED`、`DEFERRABLE` 提交拒错 `NotCommitted`、SSH+mTLS 质询复用 `planID` 与中途断隧 `Unknown`) |
 | **2** | **PostgreSQL 17 / 14 / 12** | 主力 / 承诺下限 | 待验证 | 待验证 | 待验证 | 待验证 | 需在 CI 矩阵中补测 |
-| **3** | **MariaDB 11.4** | 主力验证版本 | **已验证** | **已验证** | **后端 2A 已验证** (前端 2B 待实施) | 待验证 | `mariadb:11.4` 实测通过 (含原生 `SEQUENCE`、`utf8mb4_bin` `PAD SPACE` 冲突、`DECIMAL` 精度指纹、No-op 触发器、MyISAM 拒批与部分回包 `Unknown`) |
+| **3** | **MariaDB 11.4** | 主力验证版本 | **已验证** | **已验证** | **后端已验证** (前端已落地，待真库 UI 复验) | 待验证 | `mariadb:11.4` 实测通过 (含原生 `SEQUENCE`、`utf8mb4_bin` `PAD SPACE` 冲突、`DECIMAL` 精度指纹、No-op 触发器、MyISAM 拒批与部分回包 `Unknown`) |
 | **3** | **MariaDB 10.5** | 承诺下限 | 待验证 | 待验证 | 待验证 | 待验证 | 需在 CI 矩阵中补测 |
-| **4** | **SQLite (内嵌 `3.54.1`)** | 内嵌单版本 | **已验证** | **已验证** | **后端 2A 已验证** (前端 2B 待实施) | 待验证 | 纯 Go `modernc.org/sqlite v1.63.0` 真实文件库实测通过 (含 `STRICT`/`WITHOUT ROWID`/`INTEGER PRIMARY KEY` 正例、可空主键反例、`table_xinfo` 生成列、No-op 触发器、`COLLATE NOCASE`/`typeof`/`DATETIME` 原文保真、精度边界、`mode=ro` 与 `VACUUM` 回归) |
+| **4** | **SQLite (内嵌 `3.54.1`)** | 内嵌单版本 | **已验证** | **已验证** | **已验证** (前后端全链路) | 待验证 | 纯 Go `modernc.org/sqlite v1.63.0` 真实文件库实测通过 (含 `STRICT`/`WITHOUT ROWID`/`INTEGER PRIMARY KEY` 正例、可空主键反例、`table_xinfo` 生成列、No-op 触发器、`COLLATE NOCASE`/`typeof`/`DATETIME` 原文保真、精度边界、`mode=ro`、`VACUUM` 回归，以及前端 → Wails v3 → SQLite 实库提交与 `Error.cause` 端到端验证) |
 
 > 注：非事务引擎 (MyISAM) 用例仅适用于 MySQL / MariaDB，对 PostgreSQL 与 SQLite 标为 `不适用`；`SEQUENCE` 浏览仅适用于 PostgreSQL 与 MariaDB，对 MySQL 与 SQLite 标为 `不适用`；**绝不把 `driver/fake` 模拟驱动通过算作真实数据库通过**。
 
@@ -100,8 +100,8 @@
 ### Phase 2：安全网格写入、SSH 隧道与智能补全 — 门禁 Gate 2
 - [x] **SSH 隧道与 SSL/TLS (已完成四库真库验收)**：实现零本地监听端口 SSH 隧道池 (TOFU 指纹、可选长效保存/每次输入/弹窗覆盖保存、`tunnelConn` 通道超时与防死锁升级) 与完整 5 模式 SSL/TLS (含 `verify-ca` 证书链严校、`verify-full`、`mTLS`、禁明文降级)，并在真实 MySQL 8.4 / MariaDB 11.4 / PostgreSQL 16 Docker 集群完成全链路实测。
 - [x] **后端事务网格写入引擎 (已完成四库真库验收)**：落地六条核心写入边界 (`ChangePlan` + `PlanStore` 单持有者状态机、`SourceRef` + `session.Manager.AcquireOperation`、`TableWriteInspector`/`TableWriteStarter`/`TableWriteTx`、驱动权威三态 `CommitResult`、分离 `NewCellValue`/`OriginalCellValue` 与方言比较谓词、完整 `SchemaFingerprint` 事务内复核、`ChangeService` 与 Wails `ChangeBinding`)，并通过单测、SQLite 3.54.1 回归与 Docker 三真库 CI (`HESPER_REQUIRE_REAL_DB=1`) 全量验收。
-- [ ] **前端网格行内编辑与变更预览**：上线前端实时表浏览行内编辑 (`useGridEditStore`、`DataGrid` 编辑态、`ChangePlanModal` 同源 SQL 预览与 SSH 质询闭环、冲突行高亮与草稿保护)、Value Inspector 与快捷键接入。
-- [ ] **Gate 2 门禁**：完成安全网格写入前后端全链路验收后达成 Gate 2。
+- [x] **前端网格行内编辑与变更预览 (已完成单测与 SQLite 真链路端到端验证)**：上线实时表浏览贴附气泡编辑 (`CellPopoverEditor`)、无损词法 JSON 格式化 (`jsonFormat.ts`)、草稿新增行置顶/置底设置 (`useSettingsStore.draftInsertPosition`)、`useGridEditStore` 连接代次绑定与单飞行提交门禁、`ChangePlanModal` 同源 SQL 预览 / 生产默认聚焦取消 / SSH 质询复用 `planId` / 冲突行高亮 / `unknown` 原目标回读核对闭环、共享 `ValueInspector` 缓冲与全局快捷键接入。
+- [ ] **Gate 2 门禁**：SQLite 已完成前后端全链路验收，待补齐 MySQL / PostgreSQL / MariaDB 前端真库交互复验后正式关闭 Gate 2。
 
 ### Phase 3：透明表设计器与流式导入导出 — 门禁 Gate 3（2–3 周）
 - [ ] 各驱动实现 `MigrationPlanner` 与 `MigrationExecutor`，输出准确原子性边界与五态 `MigrationReport`；实现 SQLite 含依赖视图与 `INSTEAD OF` 触发器的完整重建引擎。

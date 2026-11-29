@@ -10,10 +10,12 @@ import {
   type QueryHistoryItem,
   type SessionStateEvent,
   type StatementResult,
+  type TableDetail,
   type TabSessionInfo,
 } from '@/api/types'
 import { runWithSSHChallenges } from '@/utils/sshChallenge'
 import { useConnectionsStore } from './connections'
+import { useGridEditStore } from './gridEdit'
 import { useSchemaStore } from './schema'
 import { useSettingsStore } from './settings'
 import { useUiStore } from './ui'
@@ -30,10 +32,17 @@ export interface BrowseTab {
   pageSize: number
   sortColumn: string
   sortDir: '' | 'asc' | 'desc'
-  filterWhere: string
+  /** Live text inside the WHERE filter input (not yet applied until user submits). */
+  filterInput: string
+  /** Authoritative WHERE filter applied to the currently displayed rows. */
+  appliedFilterWhere: string
   loading: boolean
   showExecutedSql: boolean
   response: BrowseTableResponse | null
+  tableDetail: TableDetail | null
+  tableDetailError: string
+  loadedConnEpoch: number
+  staleConnectionNotice: string
   error: AppError | null
   droppedNotice?: string
 }
@@ -100,6 +109,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   const tabs = ref<WorkspaceTab[]>([])
   const activeTabId = ref<string>('')
   let querySeq = 1
+  const browseLoadSeq: Record<string, number> = {}
 
   const activeTab = computed<WorkspaceTab | null>(() => {
     return tabs.value.find((t) => t.id === activeTabId.value) ?? null
@@ -182,19 +192,121 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     return tab.running || tab.sql !== tab.cleanSql
   }
 
+  function isBrowseTabDirty(tab: BrowseTab): boolean {
+    const gridEdit = useGridEditStore()
+    return gridEdit.hasChanges(tab.id) || gridEdit.isCommitUnknown(tab.id)
+  }
+
+  function hasSubmittingTabs(connectionId?: string): boolean {
+    const gridEdit = useGridEditStore()
+    return tabs.value.some((t) => {
+      if (t.kind !== 'browse') return false
+      if (connectionId && t.connectionId !== connectionId) return false
+      return gridEdit.isSubmitting(t.id)
+    })
+  }
+
+  function hasCommitUnknownTabs(connectionId?: string): boolean {
+    const gridEdit = useGridEditStore()
+    return tabs.value.some((t) => {
+      if (t.kind !== 'browse') return false
+      if (connectionId && t.connectionId !== connectionId) return false
+      return gridEdit.isCommitUnknown(t.id)
+    })
+  }
+
+  function hasBrowseDraftsForConnection(connectionId: string): boolean {
+    const gridEdit = useGridEditStore()
+    return tabs.value.some((t) => {
+      if (t.kind !== 'browse' || t.connectionId !== connectionId) return false
+      return gridEdit.hasChanges(t.id) || gridEdit.isCommitUnknown(t.id)
+    })
+  }
+
+  function isBrowseTabStale(tab: BrowseTab): boolean {
+    const connStore = useConnectionsStore()
+    return (
+      Boolean(tab.droppedNotice) ||
+      Boolean(tab.staleConnectionNotice) ||
+      tab.loadedConnEpoch !== connStore.getConnectionEpoch(tab.connectionId)
+    )
+  }
+
   function hasDirtyOrRunningTabs(connectionId: string): boolean {
-    return tabs.value.some((t) => t.kind === 'query' && t.connectionId === connectionId && isQueryTabDirty(t))
+    return tabs.value.some((t) => {
+      if (t.connectionId !== connectionId) return false
+      if (t.kind === 'query') return isQueryTabDirty(t)
+      return isBrowseTabDirty(t)
+    })
   }
 
   function setActiveTab(tabId: string) {
     activeTabId.value = tabId
     useUiStore().closeInspector()
+    useGridEditStore().closeCellEditor()
+  }
+
+  /**
+   * Invalidates all live browse tabs belonging to a connection after its config is updated,
+   * preventing drafts read from an old database/file from being previewed against a new target.
+   */
+  function invalidateBrowseTabsForConnection(connectionId: string) {
+    const gridEdit = useGridEditStore()
+    const uiStore = useUiStore()
+    for (const t of tabs.value) {
+      if (t.kind !== 'browse' || t.connectionId !== connectionId) continue
+      // Cancel any in-flight browse load started before config update so it cannot resurrect old data
+      browseLoadSeq[t.id] = (browseLoadSeq[t.id] ?? 0) + 1
+      t.loading = false
+      gridEdit.closeCellEditor(t.id)
+      if (uiStore.changePlanTabId === t.id && !gridEdit.isSubmitting(t.id)) {
+        uiStore.closeChangePlanModal()
+      }
+      t.staleConnectionNotice = '连接配置已更新，当前浏览页数据与旧草稿已失效，请重新读取表数据后再编辑'
+      if (!gridEdit.isCommitUnknown(t.id) && !gridEdit.isSubmitting(t.id)) {
+        gridEdit.discardDrafts(t.id, { allowWhenPostCommitError: true })
+      }
+    }
+  }
+
+  /**
+   * Marks one browse tab stale and cancels any in-flight browse readback so the user
+   * must explicitly reload fresh table rows before editing (e.g. after resolving an
+   * unknown batch without a completed same-target readback).
+   */
+  function markBrowseTabStale(tabId: string, notice: string) {
+    const tab = findBrowseTab(tabId)
+    if (!tab) return
+    browseLoadSeq[tabId] = (browseLoadSeq[tabId] ?? 0) + 1
+    tab.loading = false
+    tab.staleConnectionNotice = notice
+    useGridEditStore().closeCellEditor(tabId)
+  }
+
+  async function confirmDiscardBrowseDrafts(tabId: string, actionLabel: string): Promise<boolean> {
+    const gridEdit = useGridEditStore()
+    const counts = gridEdit.getChangeCounts(tabId)
+    if (counts.total === 0) return true
+    const tab = findBrowseTab(tabId)
+    const uiStore = useUiStore()
+    const parts: string[] = []
+    if (counts.insertCount > 0) parts.push(`新增 ${counts.insertCount} 行`)
+    if (counts.updateCount > 0) parts.push(`修改 ${counts.updateCount} 行`)
+    if (counts.deleteCount > 0) parts.push(`删除 ${counts.deleteCount} 行`)
+    return uiStore.requestConfirm({
+      title: '放弃未提交的表格草稿',
+      message: `表「${tab?.title ?? tabId}」当前有未提交的本地草稿 (${parts.join(' · ')})。继续${actionLabel}将清空这些草稿，确认放弃吗？`,
+      tone: 'warning',
+      confirmLabel: '放弃草稿并继续',
+      cancelLabel: '保留草稿',
+    })
   }
 
   // --- Live Table Browse Tab (Track A, separate from Execute-Once SQL snapshots) ---
 
   async function openTableBrowse(connectionId: string, database: string, schema: string, table: string) {
     const settings = useSettingsStore()
+    const connStore = useConnectionsStore()
     const existing = tabs.value.find(
       (t): t is BrowseTab =>
         t.kind === 'browse' &&
@@ -220,94 +332,275 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       pageSize: settings.defaultPageSize,
       sortColumn: '',
       sortDir: '',
-      filterWhere: '',
+      filterInput: '',
+      appliedFilterWhere: '',
       loading: false,
       showExecutedSql: false,
       response: null,
+      tableDetail: null,
+      tableDetailError: '',
+      loadedConnEpoch: connStore.getConnectionEpoch(connectionId),
+      staleConnectionNotice: '',
       error: null,
     })
     tabs.value.push(tab)
     activeTabId.value = tab.id
-    await refreshBrowseTab(tab.id)
+    await loadBrowsePage(tab.id, {}, { force: true, reloadDetail: true })
     return tab
   }
 
-  async function refreshBrowseTab(tabId: string) {
+  interface BrowseQueryPatch {
+    page?: number
+    pageSize?: number
+    sortColumn?: string
+    sortDir?: '' | 'asc' | 'desc'
+    filterWhere?: string
+  }
+
+  interface LoadBrowseOptions {
+    force?: boolean
+    reloadDetail?: boolean
+    actionLabel?: string
+    postCommit?: boolean
+    forUnknownVerify?: boolean
+  }
+
+  /**
+   * Single atomic loader for ALL browse reloads (refresh, pagination, pageSize, sort, filter).
+   * - Enforces submitting & commit-unknown gates before touching anything
+   * - Confirms draft discard once BEFORE mutating any query parameter
+   * - Locks editing via tab.loading while fetch is in flight
+   * - Replaces page/sort/appliedFilter/response/connEpoch/drafts atomically ONLY on success
+   * - Never carries over stale tableDetail permissions when GetTableDetail fails
+   */
+  async function loadBrowsePage(
+    tabId: string,
+    patch: BrowseQueryPatch,
+    opts?: LoadBrowseOptions,
+  ): Promise<boolean> {
+    const initialTab = findBrowseTab(tabId)
+    if (!initialTab) return false
+
+    const gridEdit = useGridEditStore()
+    const connStore = useConnectionsStore()
+    const uiStore = useUiStore()
+
+    if (gridEdit.isSubmitting(tabId)) {
+      uiStore.notify('warning', '当前变更正在提交中', '请等待本次提交结果返回后再刷新或切换页码')
+      return false
+    }
+
+    if (gridEdit.isCommitUnknown(tabId)) {
+      if (!opts?.forUnknownVerify) {
+        uiStore.notify('warning', '上一批提交结果未知', '请先在顶部横幅刷新核对并显式确认结束该批草稿')
+        return false
+      }
+      if (connStore.isSavingConnection(initialTab.connectionId)) {
+        uiStore.notify('warning', '连接配置正在保存中', '请等待连接配置保存完成后再核对当前表')
+        return false
+      }
+      const unknownCtx = gridEdit.getDraft(tabId)?.commitUnknown
+      if (
+        unknownCtx &&
+        (unknownCtx.targetInvalidatedReason ||
+          initialTab.droppedNotice ||
+          connStore.getConnectionEpoch(initialTab.connectionId) !== unknownCtx.connEpoch)
+      ) {
+        uiStore.notify(
+          'warning',
+          unknownCtx.targetInvalidatedReason || '连接状态已变化，无法自动确认仍是原目标',
+          '请先在原目标核实变更，再手动结束该批草稿',
+        )
+        return false
+      }
+    }
+
+    if (!opts?.force && !opts?.forUnknownVerify) {
+      const ok = await confirmDiscardBrowseDrafts(tabId, opts?.actionLabel ?? '刷新当前表')
+      if (!ok) return false
+    }
+
     const tab = findBrowseTab(tabId)
-    if (!tab) return
+    if (!tab) return false
+    if (gridEdit.isSubmitting(tabId)) return false
+    if (gridEdit.isCommitUnknown(tabId) && !opts?.forUnknownVerify) return false
+
+    const nextPage = patch.page ?? tab.page
+    const nextPageSize = patch.pageSize ?? tab.pageSize
+    const nextSortColumn = patch.sortColumn !== undefined ? patch.sortColumn : tab.sortColumn
+    const nextSortDir = patch.sortDir !== undefined ? patch.sortDir : tab.sortDir
+    const nextFilterWhere = patch.filterWhere !== undefined ? patch.filterWhere : tab.appliedFilterWhere
+    const capturedFilterInput = tab.filterInput
+
+    const reqConnEpoch = connStore.getConnectionEpoch(tab.connectionId)
+    const seq = (browseLoadSeq[tabId] ?? 0) + 1
+    browseLoadSeq[tabId] = seq
+
+    const shouldLoadDetail = Boolean(
+      opts?.reloadDetail ||
+        !tab.tableDetail ||
+        tab.tableDetailError ||
+        tab.loadedConnEpoch !== reqConnEpoch ||
+        tab.staleConnectionNotice ||
+        tab.droppedNotice,
+    )
+
+    gridEdit.closeCellEditor(tabId)
     tab.loading = true
     tab.error = null
+
     try {
-      const resp = await api.browseTable({
+      const browsePromise = api.browseTable({
         connectionId: tab.connectionId,
         database: tab.database,
         schema: tab.schema,
         table: tab.table,
-        page: tab.page,
-        pageSize: tab.pageSize,
-        sortColumn: tab.sortColumn,
-        sortDir: tab.sortDir,
-        filterWhere: tab.filterWhere,
+        page: nextPage,
+        pageSize: nextPageSize,
+        sortColumn: nextSortColumn,
+        sortDir: nextSortDir,
+        filterWhere: nextFilterWhere,
       })
-      tab.response = resp ? markRaw(resp) : null
-      tab.droppedNotice = ''
-    } catch (err) {
-      tab.error = parseAppError(err)
+      const detailPromise = shouldLoadDetail
+        ? api.getTableDetail(tab.connectionId, tab.database, tab.schema, tab.table)
+        : Promise.resolve(tab.tableDetail)
+
+      const [browseRes, detailRes] = await Promise.allSettled([browsePromise, detailPromise])
+
+      // Verify seq, tab existence, connection epoch, and unknown-target validity BEFORE touching any tab data!
+      const curTab = findBrowseTab(tabId)
+      if (
+        browseLoadSeq[tabId] !== seq ||
+        !curTab ||
+        connStore.getConnectionEpoch(curTab.connectionId) !== reqConnEpoch
+      ) {
+        return false
+      }
+      if (opts?.forUnknownVerify) {
+        const liveUnknown = gridEdit.getDraft(tabId)?.commitUnknown
+        if (
+          !liveUnknown ||
+          liveUnknown.targetInvalidatedReason ||
+          curTab.droppedNotice ||
+          connStore.isSavingConnection(curTab.connectionId) ||
+          connStore.getConnectionEpoch(curTab.connectionId) !== liveUnknown.connEpoch
+        ) {
+          return false
+        }
+      }
+
+      if (browseRes.status === 'rejected') {
+        const appErr = parseAppError(browseRes.reason)
+        if (opts?.postCommit) {
+          // Commit ALREADY succeeded; NEVER restore drafts — surface explicit refresh failure!
+          gridEdit.setPostCommitRefreshError(tabId, appErr)
+        } else {
+          curTab.error = appErr
+        }
+        return false
+      }
+
+      // Browse succeeded: NEVER carry over old column permissions when GetTableDetail fails!
+      if (detailRes.status === 'fulfilled') {
+        curTab.tableDetail = detailRes.value ? markRaw(detailRes.value) : null
+        curTab.tableDetailError = ''
+      } else if (shouldLoadDetail) {
+        curTab.tableDetail = null
+        curTab.tableDetailError = parseAppError(detailRes.reason).message
+      }
+
+      // Atomically replace query state + loaded data + connEpoch together
+      curTab.page = nextPage
+      curTab.pageSize = nextPageSize
+      curTab.sortColumn = nextSortColumn
+      curTab.sortDir = nextSortDir
+      curTab.appliedFilterWhere = nextFilterWhere
+      if (patch.filterWhere !== undefined && curTab.filterInput === capturedFilterInput) {
+        curTab.filterInput = nextFilterWhere
+      }
+      curTab.response = browseRes.value ? markRaw(browseRes.value) : null
+      curTab.loadedConnEpoch = reqConnEpoch
+      curTab.droppedNotice = ''
+      curTab.staleConnectionNotice = ''
+
+      if (opts?.forUnknownVerify) {
+        // Keep commit-unknown lock & frozen summary; only record that same-target data was refreshed for comparison
+        gridEdit.markUnknownRefreshedOnSameTarget(tabId)
+      } else {
+        gridEdit.setPostCommitRefreshError(tabId, null)
+        gridEdit.discardDrafts(tabId, { allowWhenPostCommitError: true })
+      }
+      return true
     } finally {
-      tab.loading = false
+      if (browseLoadSeq[tabId] === seq) {
+        const cur = findBrowseTab(tabId)
+        if (cur) cur.loading = false
+      }
     }
   }
 
-  function setBrowseFilter(tabId: string, filterWhere: string) {
+  async function refreshBrowseTab(
+    tabId: string,
+    opts?: { force?: boolean; reloadDetail?: boolean; actionLabel?: string; postCommit?: boolean },
+  ): Promise<boolean> {
+    return loadBrowsePage(tabId, {}, { reloadDetail: true, ...opts })
+  }
+
+  async function refreshBrowseForUnknownVerify(tabId: string): Promise<boolean> {
+    return loadBrowsePage(tabId, {}, { force: true, reloadDetail: true, forUnknownVerify: true })
+  }
+
+  function setBrowseFilterInput(tabId: string, filterInput: string) {
     const tab = findBrowseTab(tabId)
     if (!tab) return
-    tab.filterWhere = filterWhere
+    tab.filterInput = filterInput
   }
 
   async function applyBrowseFilter(tabId: string) {
     const tab = findBrowseTab(tabId)
     if (!tab) return
-    tab.page = 1
-    await refreshBrowseTab(tabId)
+    await loadBrowsePage(
+      tabId,
+      { page: 1, filterWhere: tab.filterInput },
+      { actionLabel: '应用筛选条件' },
+    )
   }
 
   async function clearBrowseFilter(tabId: string) {
     const tab = findBrowseTab(tabId)
     if (!tab) return
-    tab.filterWhere = ''
-    tab.page = 1
-    await refreshBrowseTab(tabId)
+    if (!tab.appliedFilterWhere && !tab.filterInput) return
+    if (!tab.appliedFilterWhere) {
+      tab.filterInput = ''
+      return
+    }
+    await loadBrowsePage(tabId, { page: 1, filterWhere: '' }, { actionLabel: '清除筛选条件' })
   }
 
   async function setBrowsePage(tabId: string, page: number) {
     const tab = findBrowseTab(tabId)
     if (!tab || page < 1) return
-    tab.page = page
-    await refreshBrowseTab(tabId)
+    await loadBrowsePage(tabId, { page }, { actionLabel: '翻页' })
   }
 
   async function setBrowsePageSize(tabId: string, pageSize: number) {
     const tab = findBrowseTab(tabId)
     if (!tab || pageSize <= 0) return
-    tab.pageSize = pageSize
-    tab.page = 1
-    await refreshBrowseTab(tabId)
+    await loadBrowsePage(tabId, { page: 1, pageSize }, { actionLabel: '切换每页行数' })
   }
 
   async function toggleBrowseSort(tabId: string, colName: string) {
     const tab = findBrowseTab(tabId)
     if (!tab) return
-    if (tab.sortColumn !== colName) {
-      tab.sortColumn = colName
-      tab.sortDir = 'asc'
-    } else if (tab.sortDir === 'asc') {
-      tab.sortDir = 'desc'
-    } else {
-      tab.sortColumn = ''
-      tab.sortDir = ''
+    let sortColumn = colName
+    let sortDir: '' | 'asc' | 'desc' = 'asc'
+    if (tab.sortColumn === colName && tab.sortDir === 'asc') {
+      sortDir = 'desc'
+    } else if (tab.sortColumn === colName) {
+      sortColumn = ''
+      sortDir = ''
     }
-    tab.page = 1
-    await refreshBrowseTab(tabId)
+    await loadBrowsePage(tabId, { page: 1, sortColumn, sortDir }, { actionLabel: '切换排序' })
   }
 
   function toggleBrowseExecutedSql(tabId: string) {
@@ -564,9 +857,24 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       const droppedDbs = resp.schemaChanges.droppedDatabases ?? []
       if (droppedDbs.length > 0) {
         const droppedSet = new Set(droppedDbs)
+        const gridEdit = useGridEditStore()
+        const uiStore = useUiStore()
         for (const t of tabs.value) {
           if (t.kind === 'browse' && t.connectionId === tab.connectionId && droppedSet.has(t.database)) {
             t.droppedNotice = `所属数据库「${t.database}」已被删除，当前保留的是历史缓存数据。`
+            if (gridEdit.isCommitUnknown(t.id)) {
+              gridEdit.invalidateCommitUnknownTarget(
+                t.id,
+                `原目标数据库「${t.database}」已被删除，无法自动确认当前连接指向的仍是原目标`,
+              )
+            }
+            // Invalidate any in-flight browse load started before DROP DATABASE so its response cannot clear droppedNotice
+            browseLoadSeq[t.id] = (browseLoadSeq[t.id] ?? 0) + 1
+            t.loading = false
+            gridEdit.closeCellEditor(t.id)
+            if (uiStore.changePlanTabId === t.id && !gridEdit.isSubmitting(t.id)) {
+              uiStore.closeChangePlanModal()
+            }
           }
         }
       }
@@ -955,9 +1263,15 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const idx = tabs.value.findIndex((t) => t.id === tabId)
     if (idx < 0) return
     const tab = tabs.value[idx]
+    const gridEdit = useGridEditStore()
+    const uiStore = useUiStore()
+
+    if (tab.kind === 'browse' && gridEdit.isSubmitting(tab.id)) {
+      uiStore.notify('warning', '该表有变更正在提交中', '请等待当前提交结果返回后再关闭标签页')
+      return
+    }
 
     if (opts?.confirmDirty && tab.kind === 'query' && isQueryTabDirty(tab)) {
-      const uiStore = useUiStore()
       const msg = tab.running
         ? `标签「${tab.title}」正在执行查询，关闭将立即释放物理连接并中止执行，确认关闭吗？`
         : `标签「${tab.title}」包含尚未执行的修改内容，关闭将同步释放其物理连接与结果快照，确认关闭吗？`
@@ -969,25 +1283,45 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         cancelLabel: '保留',
       })
       if (!ok) return
+    } else if (opts?.confirmDirty && tab.kind === 'browse' && gridEdit.isCommitUnknown(tab.id)) {
+      const ok = await uiStore.requestConfirm({
+        title: '关闭待核对的表格标签',
+        message: `表「${tab.title}」上一批提交结果未知且尚未确认核对。关闭标签将清除此页的冻结变更摘要 (不会改变数据库实际结果)，确认关闭吗？`,
+        tone: 'danger',
+        confirmLabel: '仍要关闭',
+        cancelLabel: '保留核对',
+      })
+      if (!ok) return
+    } else if (opts?.confirmDirty && tab.kind === 'browse' && gridEdit.hasChanges(tab.id)) {
+      const ok = await confirmDiscardBrowseDrafts(tab.id, '关闭标签页')
+      if (!ok) return
     }
 
     const currentIdx = tabs.value.findIndex((t) => t.id === tabId)
     if (currentIdx < 0) return
+    if (tab.kind === 'browse' && gridEdit.isSubmitting(tab.id)) return
     tabs.value.splice(currentIdx, 1)
 
     if (activeTabId.value === tabId) {
       const next = tabs.value[currentIdx] || tabs.value[currentIdx - 1]
       activeTabId.value = next ? next.id : ''
-      useUiStore().closeInspector()
+      uiStore.closeInspector()
+      gridEdit.closeCellEditor(tabId)
+    }
+    if (uiStore.changePlanTabId === tabId) {
+      uiStore.closeChangePlanModal()
     }
 
-    // Release dedicated physical connection + ResultBuffer snapshots on backend!
+    // Release dedicated physical connection + ResultBuffer snapshots or local grid drafts
     if (tab.kind === 'query') {
       try {
         await api.closeTab(tab.id)
       } catch {
         // ignore close errors on already-closed sessions
       }
+    } else {
+      delete browseLoadSeq[tab.id]
+      gridEdit.clearTab(tab.id)
     }
   }
 
@@ -1023,13 +1357,22 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     tabs,
     activeTabId,
     activeTab,
+    findBrowseTab,
     isQueryTabDirty,
+    isBrowseTabDirty,
+    hasSubmittingTabs,
+    hasCommitUnknownTabs,
+    hasBrowseDraftsForConnection,
+    isBrowseTabStale,
     hasDirtyOrRunningTabs,
     setActiveTab,
+    invalidateBrowseTabsForConnection,
+    markBrowseTabStale,
     applySessionStateEvent,
     openTableBrowse,
     refreshBrowseTab,
-    setBrowseFilter,
+    refreshBrowseForUnknownVerify,
+    setBrowseFilterInput,
     applyBrowseFilter,
     clearBrowseFilter,
     setBrowsePage,

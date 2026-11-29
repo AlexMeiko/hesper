@@ -455,6 +455,28 @@
     background: #e81123;
     color: #ffffff;
   }
+
+  /* Grid inline editing visual indicators */
+  .grid-cell-modified::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 0;
+    height: 0;
+    border-style: solid;
+    border-width: 6px 6px 0 0;
+    border-color: var(--warning) transparent transparent transparent;
+    pointer-events: none;
+  }
+
+  .grid-row-insert {
+    box-shadow: inset 3px 0 0 var(--success);
+  }
+
+  .grid-row-delete {
+    box-shadow: inset 3px 0 0 var(--danger);
+  }
 }
 
 /* CodeMirror overrides */

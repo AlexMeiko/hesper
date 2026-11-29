@@ -2,6 +2,8 @@ import {
   ErrorCode,
   streamUrl,
   type AppError,
+  type ApplyGridChangesRequest,
+  type ApplyGridChangesResponse,
   type BrowseTableRequest,
   type BrowseTableResponse,
   type CancelExecutionResponse,
@@ -14,6 +16,8 @@ import {
   type FetchResultPageRequest,
   type FetchResultPageResponse,
   type ObjectSummary,
+  type PreviewGridChangesRequest,
+  type PreviewGridChangesResponse,
   type QueryHistoryItem,
   type SaveConnectionRequest,
   type SessionStateEvent,
@@ -30,6 +34,7 @@ export * from './types'
 const connBinding = () => import('@bindings/hesper/internal/binding/connectionbinding')
 const schemaBinding = () => import('@bindings/hesper/internal/binding/schemabinding')
 const queryBinding = () => import('@bindings/hesper/internal/binding/querybinding')
+const changeBinding = () => import('@bindings/hesper/internal/binding/changebinding')
 
 export function isAppError(err: unknown): err is AppError {
   if (!err || typeof err !== 'object') return false
@@ -56,6 +61,7 @@ function normalizeAppError(obj: Partial<AppError> | null | undefined): AppError 
     sshAuthPrompt: obj.sshAuthPrompt ?? undefined,
     credentialSaved: obj.credentialSaved ? true : undefined,
     saveWarning: obj.saveWarning || undefined,
+    conflictRowKey: obj.conflictRowKey || undefined,
   }
 }
 
@@ -70,15 +76,40 @@ function tryParseAppErrorJSON(raw: string): AppError | null {
   }
 }
 
+function extractAppErrorFromCause(cause: unknown, depth = 0): AppError | null {
+  if (depth > 4 || cause == null) return null
+  if (typeof cause === 'string') {
+    return tryParseAppErrorJSON(cause)
+  }
+  if (typeof cause === 'object') {
+    const direct = normalizeAppError(cause as Partial<AppError>)
+    if (direct) return direct
+    if ('cause' in cause && (cause as { cause: unknown }).cause !== undefined) {
+      const nested = extractAppErrorFromCause((cause as { cause: unknown }).cause, depth + 1)
+      if (nested) return nested
+    }
+    if ('message' in cause && typeof (cause as { message: unknown }).message === 'string') {
+      return tryParseAppErrorJSON((cause as { message: string }).message)
+    }
+  }
+  return null
+}
+
 /**
  * Extracts a structured AppError from any Wails v3 rejection payload.
- * Returns already-normalized AppError instances as-is without redundant copying.
+ * Inspects Error.cause first (Wails 3.1.0 places structured Go errors on err.cause),
+ * then falls back to top-level structured objects and JSON-encoded error messages.
  */
 export function parseAppError(err: unknown): AppError {
   if (isAppError(err)) {
-    return err
+    return normalizeAppError(err) ?? err
   }
   if (err && typeof err === 'object') {
+    if ('cause' in err && (err as { cause: unknown }).cause !== undefined) {
+      const fromCause = extractAppErrorFromCause((err as { cause: unknown }).cause)
+      if (fromCause) return fromCause
+    }
+
     const normalized = normalizeAppError(err as Partial<AppError>)
     if (normalized) return normalized
 
@@ -233,6 +264,28 @@ export const api = {
   },
   async listHistory(connID: string, limit = 80): Promise<QueryHistoryItem[]> {
     return (await call(async () => (await queryBinding()).ListHistory(connID, limit))) ?? []
+  },
+
+  // --- Transactional Grid Writes (Preview & Apply) ---
+  previewGridChanges(req: PreviewGridChangesRequest): Promise<PreviewGridChangesResponse> {
+    return call(async () => (await changeBinding()).PreviewGridChanges(req))
+  },
+  previewGridChangesWithSSHSecret(
+    req: PreviewGridChangesRequest,
+    sshSecret: string,
+    saveSecret: boolean,
+  ): Promise<PreviewGridChangesResponse> {
+    return call(async () => (await changeBinding()).PreviewGridChangesWithSSHSecret(req, sshSecret, saveSecret))
+  },
+  applyGridChanges(req: ApplyGridChangesRequest): Promise<ApplyGridChangesResponse> {
+    return call(async () => (await changeBinding()).ApplyGridChanges(req))
+  },
+  applyGridChangesWithSSHSecret(
+    req: ApplyGridChangesRequest,
+    sshSecret: string,
+    saveSecret: boolean,
+  ): Promise<ApplyGridChangesResponse> {
+    return call(async () => (await changeBinding()).ApplyGridChangesWithSSHSecret(req, sshSecret, saveSecret))
   },
 
   // --- Background Wails Events ---
