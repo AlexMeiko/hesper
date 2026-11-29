@@ -1,38 +1,45 @@
 import { defineStore } from 'pinia'
-import { ref } from 'vue'
+import { reactive, ref } from 'vue'
 import { api, parseAppError } from '@/api/client'
 import type { ConnectionDTO, ConnectResult, SaveConnectionRequest } from '@/api/types'
 import { runWithSSHChallenges } from '@/utils/sshChallenge'
 import { useSchemaStore } from './schema'
 import { useUiStore } from './ui'
+import { useWorkspaceStore } from './workspace'
 
 export const useConnectionsStore = defineStore('connections', () => {
   const connections = ref<ConnectionDTO[]>([])
   const activeMap = ref<Record<string, ConnectResult>>({})
   const connectingMap = ref<Record<string, boolean>>({})
+  const savingConnectionMap = ref<Record<string, boolean>>({})
 
   // Coalesce concurrent connect(connId) calls so clicking Connect then New Query
   // awaits the same in-flight connection instead of returning null.
   const inflightConnects = new Map<string, Promise<ConnectResult | null>>()
-  // Monotonic per-connection epoch bumped on every lifecycle transition so stale async callbacks
-  // cannot resurrect closed state, overwrite a newer connection, or repopulate cleared caches.
-  const connEpochs = new Map<string, number>()
+  // Monotonic reactive per-connection lifecycle epoch bumped on every connect/disconnect/delete
+  // and existing-connection config update so stale browse tabs, previews, and async callbacks
+  // immediately detect connection state transitions.
+  const connEpochs = reactive<Record<string, number>>({})
   // Per-connection serialization chain so backend connect / disconnect / delete RPCs for the
   // same connId never overlap or reorder (a late disconnect can never tear down a newer connect).
   const lifecycleChains = new Map<string, Promise<void>>()
 
   function getConnectionEpoch(connId: string): number {
-    return connEpochs.get(connId) ?? 0
+    return connEpochs[connId] ?? 0
   }
 
   function bumpConnectionEpoch(connId: string): number {
     const next = getConnectionEpoch(connId) + 1
-    connEpochs.set(connId, next)
+    connEpochs[connId] = next
     return next
   }
 
   function isConnectionCurrent(connId: string, epoch: number): boolean {
     return getConnectionEpoch(connId) === epoch && Boolean(activeMap.value[connId])
+  }
+
+  function isSavingConnection(connId: string): boolean {
+    return Boolean(savingConnectionMap.value[connId])
   }
 
   function invalidateConnection(connId: string): number {
@@ -77,9 +84,39 @@ export const useConnectionsStore = defineStore('connections', () => {
     }
   }
 
+  function upsertLocalConnection(saved: ConnectionDTO) {
+    const idx = connections.value.findIndex((c) => c.id === saved.id)
+    if (idx >= 0) {
+      connections.value.splice(idx, 1, saved)
+    } else {
+      connections.value.push(saved)
+    }
+  }
+
   async function saveConnection(req: SaveConnectionRequest): Promise<ConnectionDTO> {
     const uiStore = useUiStore()
-    const saved = await api.saveConnection(req)
+    const targetId = req.id
+    if (targetId) {
+      savingConnectionMap.value[targetId] = true
+    }
+    let saved: ConnectionDTO
+    try {
+      saved = await api.saveConnection(req)
+      // Synchronously update local connection entry so the UI and any subsequent target summaries
+      // immediately reflect the new host/port/filePath even if loadConnections() later fails.
+      upsertLocalConnection(saved)
+      if (targetId) {
+        // Synchronously bump lifecycle epoch & invalidate old browse tabs/caches BEFORE
+        // releasing the saving lock or awaiting connection list refresh.
+        bumpConnectionEpoch(saved.id)
+        useSchemaStore().clearConnectionCache(saved.id)
+        useWorkspaceStore().invalidateBrowseTabsForConnection(saved.id)
+      }
+    } finally {
+      if (targetId) {
+        delete savingConnectionMap.value[targetId]
+      }
+    }
     await loadConnections()
     uiStore.notify('success', req.id ? '连接配置已更新' : '连接配置已保存', saved.name)
     return saved
@@ -219,8 +256,10 @@ export const useConnectionsStore = defineStore('connections', () => {
     connections,
     activeMap,
     connectingMap,
+    savingConnectionMap,
     getConnectionEpoch,
     isConnectionCurrent,
+    isSavingConnection,
     loadConnections,
     saveConnection,
     deleteConnection,

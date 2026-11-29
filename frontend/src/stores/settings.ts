@@ -4,6 +4,7 @@ import { computed, ref, watch } from 'vue'
 export type ThemeMode = 'light' | 'dark'
 export type ThemePreference = 'system' | 'light' | 'dark'
 export type FontScale = 'compact' | 'standard' | 'comfortable'
+export type DraftInsertPosition = 'top' | 'bottom'
 
 export interface DensityMetrics {
   gridRowHeight: number
@@ -13,6 +14,7 @@ export interface DensityMetrics {
 
 const VALID_THEME_PREFS: ThemePreference[] = ['system', 'light', 'dark']
 const VALID_SCALES: FontScale[] = ['compact', 'standard', 'comfortable']
+const VALID_DRAFT_POSITIONS: DraftInsertPosition[] = ['top', 'bottom']
 
 function readSystemPrefersDark(): boolean {
   if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
@@ -30,6 +32,11 @@ export const useSettingsStore = defineStore('settings', () => {
 
   const storedScale = localStorage.getItem('sqlm:fontScale') as FontScale | null
   const fontScale = ref<FontScale>(storedScale && VALID_SCALES.includes(storedScale) ? storedScale : 'standard')
+
+  const storedDraftPos = localStorage.getItem('sqlm:draftInsertPosition') as DraftInsertPosition | null
+  const draftInsertPosition = ref<DraftInsertPosition>(
+    storedDraftPos && VALID_DRAFT_POSITIONS.includes(storedDraftPos) ? storedDraftPos : 'top',
+  )
 
   const sidebarWidth = ref<number>(Number(localStorage.getItem('sqlm:sidebarWidth')) || 288)
   const defaultPageSize = ref<number>(Number(localStorage.getItem('sqlm:pageSize')) || 200)
@@ -88,6 +95,10 @@ export const useSettingsStore = defineStore('settings', () => {
     fontScale.value = scale
   }
 
+  function setDraftInsertPosition(pos: DraftInsertPosition) {
+    draftInsertPosition.value = pos
+  }
+
   function toggleWhitespace() {
     showWhitespace.value = !showWhitespace.value
   }
@@ -123,6 +134,14 @@ export const useSettingsStore = defineStore('settings', () => {
     { immediate: true },
   )
 
+  watch(
+    draftInsertPosition,
+    (val) => {
+      localStorage.setItem('sqlm:draftInsertPosition', val)
+    },
+    { immediate: true },
+  )
+
   watch(showWhitespace, (val) => {
     localStorage.setItem('sqlm:showWhitespace', String(val))
   })
@@ -132,6 +151,7 @@ export const useSettingsStore = defineStore('settings', () => {
     themePreference,
     systemPrefersDark,
     fontScale,
+    draftInsertPosition,
     densityMetrics,
     sidebarWidth,
     defaultPageSize,
@@ -139,6 +159,7 @@ export const useSettingsStore = defineStore('settings', () => {
     setThemePreference,
     toggleTheme,
     setFontScale,
+    setDraftInsertPosition,
     toggleWhitespace,
     setSidebarWidth,
   }

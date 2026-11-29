@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
-import type { CellValue, ColumnMeta, ConnectionDTO, SSHAuthPrompt } from '@/api/types'
+import type { CellInputMode, CellValue, ColumnMeta, ConnectionDTO, NewCellValue, SSHAuthPrompt } from '@/api/types'
+import { useGridEditStore } from './gridEdit'
 
 export interface ToastItem {
   id: number
@@ -9,7 +10,18 @@ export interface ToastItem {
   detail?: string
 }
 
-export interface InspectedCell {
+export interface InspectedCellEditOptions {
+  editable?: boolean
+  allowNull?: boolean
+  allowDefault?: boolean
+  readOnlyReason?: string
+  initialMode?: CellInputMode
+  initialText?: string
+  rowLabel?: string
+  onSave?: (next: NewCellValue) => void
+}
+
+export interface InspectedCell extends InspectedCellEditOptions {
   column: ColumnMeta
   cell: CellValue
   rowIndex: number
@@ -71,6 +83,7 @@ export const useUiStore = defineStore('ui', () => {
   const commandPaletteOpen = ref(false)
   const ddlTarget = ref<DdlTarget | null>(null)
   const inspectedCell = ref<InspectedCell | null>(null)
+  const changePlanTabId = ref<string | null>(null)
   const confirmDialog = ref<ConfirmDialogState | null>(null)
   let confirmResolver: ((ok: boolean) => void) | null = null
   const sshSecretPrompt = ref<SSHAuthPrompt | null>(null)
@@ -120,12 +133,26 @@ export const useUiStore = defineStore('ui', () => {
     ddlTarget.value = null
   }
 
-  function inspectCell(column: ColumnMeta, cell: CellValue, rowIndex: number) {
-    inspectedCell.value = { column, cell, rowIndex }
+  function inspectCell(
+    column: ColumnMeta,
+    cell: CellValue,
+    rowIndex: number,
+    editOpts?: InspectedCellEditOptions,
+  ) {
+    inspectedCell.value = { column, cell, rowIndex, ...editOpts }
   }
 
   function closeInspector() {
     inspectedCell.value = null
+  }
+
+  function openChangePlanModal(tabId: string) {
+    inspectedCell.value = null
+    changePlanTabId.value = tabId
+  }
+
+  function closeChangePlanModal() {
+    changePlanTabId.value = null
   }
 
   function requestConfirm(opts: ConfirmOptions): Promise<boolean> {
@@ -174,22 +201,27 @@ export const useUiStore = defineStore('ui', () => {
     resolver?.(res)
   }
 
-  const hasOpenModal = computed(
-    () =>
+  const hasOpenModal = computed(() => {
+    const gridEdit = useGridEditStore()
+    return (
       Boolean(confirmDialog.value) ||
       Boolean(sshSecretPrompt.value) ||
+      Boolean(changePlanTabId.value) ||
       Boolean(inspectedCell.value) ||
+      gridEdit.activeEditor?.surface === 'modal' ||
       commandPaletteOpen.value ||
       settingsModalOpen.value ||
       connectionModalOpen.value ||
-      Boolean(ddlTarget.value),
-  )
+      Boolean(ddlTarget.value)
+    )
+  })
 
   /**
-   * Closes only the topmost open modal (matching visual z-order).
-   * Returns true if a modal was closed so global shortcuts (e.g. Esc cancel query) never fire underneath.
+   * Closes only the topmost open modal or active cell popover (matching visual z-order).
+   * Returns true if an overlay was closed so global shortcuts (e.g. Esc cancel query) never fire underneath.
    */
   function closeTopModal(): boolean {
+    const gridEdit = useGridEditStore()
     if (confirmDialog.value) {
       resolveConfirm(false)
       return true
@@ -198,8 +230,20 @@ export const useUiStore = defineStore('ui', () => {
       resolveSSHSecret(null)
       return true
     }
+    if (changePlanTabId.value) {
+      // Do not close ChangePlanModal via Esc while an Apply RPC is in flight
+      if (gridEdit.isSubmitting(changePlanTabId.value)) {
+        return true
+      }
+      closeChangePlanModal()
+      return true
+    }
     if (inspectedCell.value) {
       closeInspector()
+      return true
+    }
+    if (gridEdit.activeEditor) {
+      gridEdit.closeCellEditor()
       return true
     }
     if (commandPaletteOpen.value) {
@@ -231,6 +275,7 @@ export const useUiStore = defineStore('ui', () => {
     commandPaletteOpen,
     ddlTarget,
     inspectedCell,
+    changePlanTabId,
     confirmDialog,
     sshSecretPrompt,
     sshSecretSaveMode,
@@ -247,6 +292,8 @@ export const useUiStore = defineStore('ui', () => {
     closeTableDdl,
     inspectCell,
     closeInspector,
+    openChangePlanModal,
+    closeChangePlanModal,
     requestConfirm,
     resolveConfirm,
     requestSSHSecret,
