@@ -599,8 +599,14 @@ async function confirmResolveUnknown() {
   const curTab = tab.value
   const ctx = unknownCtx.value
   if (!curTab || !ctx || curTab.loading) return
+  const capturedTabId = curTab.id
+  const capturedConnId = curTab.connectionId
   const capturedCtx = ctx
-  const wasConnChanged = isUnknownConnChanged.value
+  const capturedConnEpoch = connStore.getConnectionEpoch(capturedConnId)
+  const wasConnChanged =
+    Boolean(ctx.targetInvalidatedReason) ||
+    Boolean(curTab.droppedNotice) ||
+    capturedConnEpoch !== ctx.connEpoch
   const ok = await uiStore.requestConfirm({
     title: '确认已核对并结束未知批次',
     message: wasConnChanged
@@ -611,18 +617,33 @@ async function confirmResolveUnknown() {
     cancelLabel: '继续核对',
   })
   if (!ok) return
-  const latestTab = wsStore.findBrowseTab(curTab.id)
-  const latestCtx = gridEdit.getDraft(curTab.id)?.commitUnknown
-  if (!latestTab || !latestCtx || latestCtx !== capturedCtx || isUnknownConnChanged.value !== wasConnChanged) {
+  const latestTab = wsStore.findBrowseTab(capturedTabId)
+  const latestCtx = gridEdit.getDraft(capturedTabId)?.commitUnknown
+  const latestConnEpoch = latestTab ? connStore.getConnectionEpoch(latestTab.connectionId) : -1
+  const latestConnChanged =
+    !latestTab ||
+    !latestCtx ||
+    Boolean(latestCtx.targetInvalidatedReason) ||
+    Boolean(latestTab.droppedNotice) ||
+    latestConnEpoch !== latestCtx.connEpoch
+  if (
+    !latestTab ||
+    !latestCtx ||
+    latestCtx !== capturedCtx ||
+    latestConnEpoch !== capturedConnEpoch ||
+    latestConnChanged !== wasConnChanged
+  ) {
     uiStore.notify('warning', '核对期间目标状态已变化，请按最新提示重新确认')
     return
   }
   const needsReload = !latestCtx.refreshedOnSameTarget
-  gridEdit.resolveCommitUnknown(curTab.id)
+  gridEdit.resolveCommitUnknown(capturedTabId)
   if (needsReload && !wsStore.isBrowseTabStale(latestTab)) {
-    wsStore.markBrowseTabStale(curTab.id, '未知批次已结束，当前页仍为提交前旧视图，请重新读取表数据后再编辑')
+    wsStore.markBrowseTabStale(capturedTabId, '未知批次已结束，当前页仍为提交前旧视图，请重新读取表数据后再编辑')
   }
-  uiStore.closeChangePlanModal()
+  if (uiStore.changePlanTabId === capturedTabId) {
+    uiStore.closeChangePlanModal()
+  }
 }
 
 async function discardAndRefresh() {

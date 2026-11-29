@@ -206,6 +206,15 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     })
   }
 
+  function hasCommitUnknownTabs(connectionId?: string): boolean {
+    const gridEdit = useGridEditStore()
+    return tabs.value.some((t) => {
+      if (t.kind !== 'browse') return false
+      if (connectionId && t.connectionId !== connectionId) return false
+      return gridEdit.isCommitUnknown(t.id)
+    })
+  }
+
   function hasBrowseDraftsForConnection(connectionId: string): boolean {
     const gridEdit = useGridEditStore()
     return tabs.value.some((t) => {
@@ -1352,6 +1361,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     isQueryTabDirty,
     isBrowseTabDirty,
     hasSubmittingTabs,
+    hasCommitUnknownTabs,
     hasBrowseDraftsForConnection,
     isBrowseTabStale,
     hasDirtyOrRunningTabs,

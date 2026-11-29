@@ -88,10 +88,32 @@ export function useShortcuts() {
       return
     }
 
+    // 4. F5: Always suppress native webview/browser page reload on active browse tabs (even while a modal
+    // such as ChangePlanModal is open or an input is focused) so in-memory drafts & unknown summaries are never lost.
+    // Only trigger a live table refresh when no modal is open, focus is outside form controls, and no commit lock is active.
+    if (ev.key === 'F5' && !mod && !ev.altKey) {
+      const tab = wsStore.activeTab
+      const browseTab = tab && tab.kind === 'browse' ? tab : null
+      if (browseTab || Boolean(uiStore.changePlanTabId)) {
+        ev.preventDefault()
+        if (
+          browseTab &&
+          !uiStore.hasOpenModal &&
+          !isEditableTarget(ev.target) &&
+          !browseTab.loading &&
+          !gridEdit.isSubmitting(browseTab.id) &&
+          !gridEdit.isCommitUnknown(browseTab.id)
+        ) {
+          void wsStore.refreshBrowseTab(browseTab.id)
+        }
+        return
+      }
+    }
+
     // Ignore other global shortcuts while any modal is open
     if (uiStore.hasOpenModal) return
 
-    // 4. Mod+Z / Mod+Shift+Z / Mod+Y: Grid Draft Undo/Redo (ONLY outside text inputs so input native undo stays intact!)
+    // 5. Mod+Z / Mod+Shift+Z / Mod+Y: Grid Draft Undo/Redo (ONLY outside text inputs so input native undo stays intact!)
     if (mod && !ev.altKey && !isEditableTarget(ev.target)) {
       const tab = wsStore.activeTab
       if (tab && tab.kind === 'browse' && !tab.loading && !gridEdit.isDraftLocked(tab.id) && !wsStore.isBrowseTabStale(tab)) {
@@ -110,21 +132,21 @@ export function useShortcuts() {
       }
     }
 
-    // 5. Mod+, : Settings Modal
+    // 6. Mod+, : Settings Modal
     if (mod && !ev.shiftKey && !ev.altKey && ev.key === ',') {
       ev.preventDefault()
       uiStore.openSettingsModal()
       return
     }
 
-    // 6. Mod+N : New Query Tab
+    // 7. Mod+N : New Query Tab
     if (mod && !ev.shiftKey && !ev.altKey && key === 'n') {
       ev.preventDefault()
       wsStore.openQuickQuery()
       return
     }
 
-    // 7. Mod+W : Close Active Tab (with dirty-SQL / dirty-draft confirmation)
+    // 8. Mod+W : Close Active Tab (with dirty-SQL / dirty-draft confirmation)
     if (mod && !ev.shiftKey && !ev.altKey && key === 'w') {
       const tab = wsStore.activeTab
       if (tab) {
@@ -134,7 +156,7 @@ export function useShortcuts() {
       return
     }
 
-    // 8. Mod+. : Cancel Running Query
+    // 9. Mod+. : Cancel Running Query
     if (mod && !ev.shiftKey && !ev.altKey && ev.key === '.') {
       const tab = wsStore.activeTab
       if (tab && tab.kind === 'query' && tab.running) {
@@ -142,17 +164,6 @@ export function useShortcuts() {
         void wsStore.cancelQuery(tab.id)
       }
       return
-    }
-
-    // 9. F5 : Refresh active live TableBrowse tab (always suppress native webview reload on browse tabs!)
-    if (ev.key === 'F5' && !mod && !ev.altKey && !isEditableTarget(ev.target)) {
-      const tab = wsStore.activeTab
-      if (tab && tab.kind === 'browse') {
-        ev.preventDefault()
-        if (!tab.loading && !gridEdit.isSubmitting(tab.id) && !gridEdit.isCommitUnknown(tab.id)) {
-          void wsStore.refreshBrowseTab(tab.id)
-        }
-      }
     }
   }
 
