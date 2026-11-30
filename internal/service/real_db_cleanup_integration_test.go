@@ -363,6 +363,9 @@ func TestRealDBCleanup_Postgres16(t *testing.T) {
 		fmt.Sprintf(`CREATE SEQUENCE %s.cas_audit_seq START WITH 1`, schemaName),
 		fmt.Sprintf(`CREATE TABLE %s.cas_serial (id SERIAL PRIMARY KEY)`, schemaName),
 		fmt.Sprintf(`CREATE SEQUENCE %s.cas_free_seq`, schemaName),
+		fmt.Sprintf(`CREATE TABLE %s.rs_orders (id SERIAL PRIMARY KEY)`, schemaName),
+		fmt.Sprintf(`CREATE SEQUENCE %s.rs_free_seq`, schemaName),
+		fmt.Sprintf(`CREATE TABLE %s.rs_ident (id INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY)`, schemaName),
 		fmt.Sprintf(`CREATE TABLE %s.drop_net_target (id INT PRIMARY KEY)`, schemaName),
 		fmt.Sprintf(`INSERT INTO %s.drop_net_target VALUES (1), (2)`, schemaName),
 		fmt.Sprintf(`GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA %s TO %s`, schemaName, pgTarget.rwUser),
@@ -378,6 +381,9 @@ func TestRealDBCleanup_Postgres16(t *testing.T) {
 		fmt.Sprintf(`ALTER SEQUENCE %s.cas_audit_seq OWNER TO %s`, schemaName, pgTarget.rwUser),
 		fmt.Sprintf(`ALTER TABLE %s.cas_serial OWNER TO %s`, schemaName, pgTarget.rwUser),
 		fmt.Sprintf(`ALTER SEQUENCE %s.cas_free_seq OWNER TO %s`, schemaName, pgTarget.rwUser),
+		fmt.Sprintf(`ALTER TABLE %s.rs_orders OWNER TO %s`, schemaName, pgTarget.rwUser),
+		fmt.Sprintf(`ALTER SEQUENCE %s.rs_free_seq OWNER TO %s`, schemaName, pgTarget.rwUser),
+		fmt.Sprintf(`ALTER TABLE %s.rs_ident OWNER TO %s`, schemaName, pgTarget.rwUser),
 		fmt.Sprintf(`ALTER TABLE %s.drop_net_target OWNER TO %s`, schemaName, pgTarget.rwUser),
 	}
 	for _, q := range setupSQLs {
@@ -664,6 +670,72 @@ func TestRealDBCleanup_Postgres16(t *testing.T) {
 	}
 	if remainingSerialObjs != 0 {
 		t.Fatalf("expected table and both sequences absent from pg_class, found %d", remainingSerialObjs)
+	}
+
+	// 3d. Default RESTRICT: the table still takes its SERIAL / identity sequence along. The owned sequence
+	// counts as dropped because the evidence read before step 0 shows the table step removes it and its OID
+	// is gone afterwards, the independent sequence is still dropped, and a sequence that never existed still
+	// fails.
+	restrictDrop := func(objs []dto.ObjectRef) (dto.CleanupPreview, dto.MigrationReport) {
+		t.Helper()
+		prev, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+			Action:       dto.CleanupActionDrop,
+			ConnectionID: pgConn.ID,
+			Database:     "sqlm_demo",
+			Schema:       schemaName,
+			Objects:      objs,
+		})
+		if err != nil {
+			t.Fatalf("preview PG RESTRICT drop %+v: %v", objs, err)
+		}
+		rep, err := st.schemaSvc.DropObjects(ctx, dto.DropObjectsRequest{
+			ConnectionID:   pgConn.ID,
+			Database:       "sqlm_demo",
+			Schema:         schemaName,
+			Objects:        objs,
+			TargetSnapshot: prev.TargetSnapshot,
+		})
+		if err != nil {
+			t.Fatalf("PG RESTRICT DropObjects %+v: %v", objs, err)
+		}
+		return prev, rep
+	}
+	countPG := func(names ...string) int {
+		t.Helper()
+		var n int
+		if err := adminConn.QueryRow(ctx, `
+			SELECT COUNT(*) FROM pg_class c
+			JOIN pg_namespace n ON n.oid = c.relnamespace
+			WHERE n.nspname = $1 AND c.relname = ANY($2)
+		`, schemaName, names).Scan(&n); err != nil {
+			t.Fatalf("count PG objects: %v", err)
+		}
+		return n
+	}
+	prevRS, repRS := restrictDrop([]dto.ObjectRef{
+		{Kind: dto.ObjectTable, Name: "rs_orders"},
+		{Kind: dto.ObjectSequence, Name: "rs_orders_id_seq"},
+		{Kind: dto.ObjectSequence, Name: "rs_free_seq"},
+	})
+	if len(prevRS.Steps) != 3 || repRS.OverallStatus != "succeeded" {
+		t.Fatalf("RESTRICT drop of [table, owned sequence, independent sequence] must complete, preview=%+v report=%+v", prevRS.Steps, repRS)
+	}
+	if left := countPG("rs_orders", "rs_orders_id_seq", "rs_free_seq"); left != 0 {
+		t.Fatalf("expected table and both sequences gone under RESTRICT, %d left", left)
+	}
+	_, repIdent := restrictDrop([]dto.ObjectRef{
+		{Kind: dto.ObjectTable, Name: "rs_ident"},
+		{Kind: dto.ObjectSequence, Name: "rs_ident_id_seq"},
+		{Kind: dto.ObjectSequence, Name: "rs_missing_seq"},
+	})
+	if repIdent.OverallStatus != "partial_applied" ||
+		repIdent.StepResults[0].Outcome != dto.StepApplied ||
+		repIdent.StepResults[1].Outcome != dto.StepApplied ||
+		repIdent.StepResults[2].Outcome != dto.StepFailed {
+		t.Fatalf("expected [applied table, applied identity sequence, failed missing sequence], got %+v", repIdent)
+	}
+	if left := countPG("rs_ident", "rs_ident_id_seq"); left != 0 {
+		t.Fatalf("expected identity table and its sequence gone, %d left", left)
 	}
 
 	// 4. Leading-space PG schema (" audit_...") vs trimmed schema ("audit_...") MUST stay strictly isolated!
@@ -1395,6 +1467,382 @@ func TestRealDBCleanup_PostgresViewMatViewDependencyOrder(t *testing.T) {
 	}
 	if left := remaining("x12_v", "x12_m"); strings.Join(left, ",") != "x12_m" {
 		t.Fatalf("expected only x12_m to remain after the stop, got %q", left)
+	}
+}
+
+// realPGSetup returns the PG 16 target, a superuser connection and a fresh schema (dropped on cleanup) in
+// which the cleanup user may create objects.
+func realPGSetup(t *testing.T, prefix string) (realDBTarget, *pgx.Conn, string) {
+	t.Helper()
+	ctx := context.Background()
+	var pgTarget realDBTarget
+	for _, tgt := range realDBTargets() {
+		if tgt.engine == dto.EnginePostgres {
+			pgTarget = tgt
+			break
+		}
+	}
+	adminConn, err := pgx.Connect(ctx, fmt.Sprintf("postgres://postgres:sqlm_pg_pw@%s:%d/sqlm_demo?sslmode=disable", pgTarget.host, pgTarget.port))
+	if err != nil {
+		t.Fatalf("connect pg superuser: %v", err)
+	}
+	t.Cleanup(func() { _ = adminConn.Close(context.Background()) })
+	schemaName := prefix + strconv.FormatInt(time.Now().UnixNano(), 36)
+	t.Cleanup(func() {
+		if _, derr := adminConn.Exec(context.Background(), fmt.Sprintf(`DROP SCHEMA IF EXISTS %s CASCADE`, schemaName)); derr != nil {
+			t.Errorf("cleanup DROP SCHEMA %s failed: %v", schemaName, derr)
+		}
+	})
+	for _, q := range []string{
+		fmt.Sprintf(`CREATE SCHEMA %s`, schemaName),
+		fmt.Sprintf(`GRANT ALL ON SCHEMA %s TO %s`, schemaName, pgTarget.rwUser),
+	} {
+		if _, err := adminConn.Exec(ctx, q); err != nil {
+			t.Fatalf("pg schema setup %q failed: %v", q, err)
+		}
+	}
+	return pgTarget, adminConn, schemaName
+}
+
+// realPGExecAsCleanupUser runs setup statements as the cleanup user so it owns (and may drop) the objects.
+func realPGExecAsCleanupUser(t *testing.T, pgTarget realDBTarget, stmts ...string) {
+	t.Helper()
+	ctx := context.Background()
+	rwConn, err := pgx.Connect(ctx, fmt.Sprintf("postgres://%s:%s@%s:%d/sqlm_demo?sslmode=disable", pgTarget.rwUser, pgTarget.rwPass, pgTarget.host, pgTarget.port))
+	if err != nil {
+		t.Fatalf("connect pg rw user: %v", err)
+	}
+	defer func() { _ = rwConn.Close(context.Background()) }()
+	for _, q := range stmts {
+		if _, err := rwConn.Exec(ctx, q); err != nil {
+			t.Fatalf("pg object setup %q failed: %v", q, err)
+		}
+	}
+}
+
+// The evidence read before step 0 follows pg_depend the way DROP does: RESTRICT only takes owned sequences
+// and partitions along, CASCADE also takes normal dependents, and a target that does not exist has no OID.
+func TestRealDBCleanup_PostgresDropEvidenceRead(t *testing.T) {
+	_ = requireRealDBsAndCerts(t)
+	ctx := context.Background()
+	pgTarget, adminConn, schemaName := realPGSetup(t, "cln_pgev_")
+	realPGExecAsCleanupUser(t, pgTarget,
+		fmt.Sprintf(`CREATE TABLE %s.ev_orders (id SERIAL PRIMARY KEY)`, schemaName),
+		fmt.Sprintf(`CREATE TABLE %s.ev_ident (id INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY)`, schemaName),
+		fmt.Sprintf(`CREATE TABLE %s.ev_child (extra INT) INHERITS (%s.ev_orders)`, schemaName, schemaName),
+		fmt.Sprintf(`CREATE TABLE %s.ev_part (k INT) PARTITION BY RANGE (k)`, schemaName),
+		fmt.Sprintf(`CREATE TABLE %s.ev_part_1 PARTITION OF %s.ev_part FOR VALUES FROM (0) TO (10)`, schemaName, schemaName),
+		fmt.Sprintf(`CREATE SEQUENCE %s.ev_free_seq`, schemaName),
+		fmt.Sprintf(`CREATE VIEW %s.ev_v AS SELECT id FROM %s.ev_orders`, schemaName, schemaName),
+		fmt.Sprintf(`CREATE MATERIALIZED VIEW %s.ev_m AS SELECT id FROM %s.ev_v`, schemaName, schemaName),
+	)
+
+	rawPGConn, err := pgdrv.NewOpener().Open(ctx, driver.ResolvedConfig{
+		Engine:   dto.EnginePostgres,
+		Host:     pgTarget.host,
+		Port:     pgTarget.port,
+		Username: pgTarget.rwUser,
+		Password: pgTarget.rwPass,
+		Database: "sqlm_demo",
+		TLS:      dto.TLSConfig{Mode: "disable"},
+	})
+	if err != nil {
+		t.Fatalf("open raw PG conn for the evidence read: %v", err)
+	}
+	t.Cleanup(func() { _ = rawPGConn.Close() })
+	inspector, ok := rawPGConn.(driver.DropEvidenceInspector)
+	if !ok {
+		t.Fatalf("the PG driver must implement driver.DropEvidenceInspector")
+	}
+
+	wantOIDs := map[string]int64{}
+	rows, err := adminConn.Query(ctx, `
+		SELECT c.relname, c.oid::bigint FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'v', 'm', 'S')`, schemaName)
+	if err != nil {
+		t.Fatalf("read OIDs: %v", err)
+	}
+	for rows.Next() {
+		var name string
+		var oid int64
+		if err := rows.Scan(&name, &oid); err != nil {
+			t.Fatalf("scan OID: %v", err)
+		}
+		wantOIDs[name] = oid
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate OIDs: %v", err)
+	}
+
+	stepTargets := [][]string{
+		{"ev_v"},
+		{"ev_m"},
+		{"ev_orders", "ev_ident", "ev_part"},
+		{"ev_orders_id_seq"},
+		{"ev_ident_id_seq"},
+		{"ev_free_seq"},
+		{"ev_part_1"},
+		{"ev_child"},
+		{"ev_missing"},
+	}
+	for _, tc := range []struct {
+		label   string
+		cascade bool
+		removes map[int][]string
+	}{
+		{
+			label:   "RESTRICT",
+			removes: map[int][]string{2: {"ev_ident_id_seq", "ev_orders_id_seq", "ev_part_1"}},
+		},
+		{
+			label:   "CASCADE",
+			cascade: true,
+			removes: map[int][]string{0: {"ev_m"}, 2: {"ev_child", "ev_ident_id_seq", "ev_orders_id_seq", "ev_part_1"}},
+		},
+	} {
+		ev, err := inspector.ReadDropEvidence(ctx, schemaName, tc.cascade, stepTargets)
+		if err != nil {
+			t.Fatalf("%s: ReadDropEvidence: %v", tc.label, err)
+		}
+		if len(ev.Removes) != len(stepTargets) {
+			t.Fatalf("%s: expected one Removes entry per step, got %q", tc.label, ev.Removes)
+		}
+		for k := range stepTargets {
+			if got, want := strings.Join(ev.Removes[k], ","), strings.Join(tc.removes[k], ","); got != want {
+				t.Fatalf("%s: step %d %q removes %q, want %q", tc.label, k, stepTargets[k], got, want)
+			}
+		}
+		existingTargets := 0
+		for _, targets := range stepTargets {
+			for _, name := range targets {
+				got, existed := ev.OIDs[name]
+				if got != wantOIDs[name] || existed != (name != "ev_missing") {
+					t.Fatalf("%s: OID of %s = %d (present %v), want %d", tc.label, name, got, existed, wantOIDs[name])
+				}
+				if existed {
+					existingTargets++
+				}
+			}
+		}
+		if len(ev.OIDs) != existingTargets {
+			t.Fatalf("%s: expected OIDs of the %d existing targets only, got %v", tc.label, existingTargets, ev.OIDs)
+		}
+	}
+
+	// A renamed relation keeps its OID; a dropped one is gone.
+	for _, q := range []string{
+		fmt.Sprintf(`ALTER SEQUENCE %s.ev_free_seq RENAME TO ev_free_seq_moved`, schemaName),
+		fmt.Sprintf(`DROP MATERIALIZED VIEW %s.ev_m`, schemaName),
+	} {
+		if _, err := adminConn.Exec(ctx, q); err != nil {
+			t.Fatalf("%q: %v", q, err)
+		}
+	}
+	existing, err := inspector.ExistingRelations(ctx, []int64{wantOIDs["ev_free_seq"], wantOIDs["ev_m"]})
+	if err != nil {
+		t.Fatalf("ExistingRelations: %v", err)
+	}
+	if !existing[wantOIDs["ev_free_seq"]] || existing[wantOIDs["ev_m"]] {
+		t.Fatalf("expected the renamed sequence to exist and the dropped matview to be gone, got %v", existing)
+	}
+}
+
+// Another session renames a target while step 0 of the batch waits for its lock, after the evidence was
+// read. A later step then reports the old name missing; that only counts as applied when an earlier step
+// removed the original object.
+func TestRealDBCleanup_PostgresRenameDuringDropBatch(t *testing.T) {
+	_ = requireRealDBsAndCerts(t)
+	ctx := context.Background()
+	pgTarget, adminConn, schemaName := realPGSetup(t, "cln_pgrn_")
+	realPGExecAsCleanupUser(t, pgTarget,
+		fmt.Sprintf(`CREATE TABLE %s.rn_t (id INT PRIMARY KEY)`, schemaName),
+		fmt.Sprintf(`CREATE SEQUENCE %s.rn_seq`, schemaName),
+		fmt.Sprintf(`CREATE TABLE %s.ro_t (id SERIAL PRIMARY KEY)`, schemaName),
+		fmt.Sprintf(`CREATE TABLE %s.rm_t (id INT PRIMARY KEY)`, schemaName),
+		fmt.Sprintf(`CREATE VIEW %s.rm_v AS SELECT id FROM %s.rm_t`, schemaName, schemaName),
+		fmt.Sprintf(`CREATE MATERIALIZED VIEW %s.rm_m AS SELECT id FROM %s.rm_v`, schemaName, schemaName),
+	)
+	lockConn, err := pgx.Connect(ctx, fmt.Sprintf("postgres://postgres:sqlm_pg_pw@%s:%d/sqlm_demo?sslmode=disable", pgTarget.host, pgTarget.port))
+	if err != nil {
+		t.Fatalf("connect pg locking session: %v", err)
+	}
+	t.Cleanup(func() { _ = lockConn.Close(context.Background()) })
+
+	st := newRealCleanupStack(t)
+	pgConn := saveTestConn(t, st.connSvc, dto.SaveConnectionRequest{
+		Name:   "real-pg16-rename-during-drop",
+		Driver: dto.EnginePostgres,
+		Params: dto.ConnectionParams{
+			Host:            pgTarget.host,
+			Port:            pgTarget.port,
+			Username:        pgTarget.rwUser,
+			DefaultDatabase: "sqlm_demo",
+			TLS:             dto.TLSConfig{Mode: "disable"},
+		},
+		Password:       pgTarget.rwPass,
+		UpdatePassword: true,
+	})
+
+	// dropWhileStep0Waits holds ACCESS SHARE on lockRel in another session, so step 0 waits for its lock after
+	// the evidence read. Once it waits, that session runs concurrent and commits, which lets the batch go on.
+	dropWhileStep0Waits := func(objs []dto.ObjectRef, cascade bool, lockRel string, concurrent ...string) dto.MigrationReport {
+		t.Helper()
+		prev, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+			Action:       dto.CleanupActionDrop,
+			ConnectionID: pgConn.ID,
+			Database:     "sqlm_demo",
+			Schema:       schemaName,
+			Objects:      objs,
+			Cascade:      cascade,
+		})
+		if err != nil {
+			t.Fatalf("preview drop %+v: %v", objs, err)
+		}
+		tx, err := lockConn.Begin(ctx)
+		if err != nil {
+			t.Fatalf("begin locking transaction: %v", err)
+		}
+		defer func() { _ = tx.Rollback(context.Background()) }()
+		if _, err := tx.Exec(ctx, fmt.Sprintf(`LOCK TABLE %s.%s IN ACCESS SHARE MODE`, schemaName, lockRel)); err != nil {
+			t.Fatalf("lock %s: %v", lockRel, err)
+		}
+		type dropResult struct {
+			rep dto.MigrationReport
+			err error
+		}
+		done := make(chan dropResult, 1)
+		go func() {
+			rep, err := st.schemaSvc.DropObjects(ctx, dto.DropObjectsRequest{
+				ConnectionID:   pgConn.ID,
+				Database:       "sqlm_demo",
+				Schema:         schemaName,
+				Objects:        objs,
+				Cascade:        cascade,
+				TargetSnapshot: prev.TargetSnapshot,
+			})
+			done <- dropResult{rep: rep, err: err}
+		}()
+		deadline := time.Now().Add(15 * time.Second)
+		for {
+			var waiting int
+			if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM pg_locks WHERE relation = $1::regclass AND NOT granted`,
+				schemaName+"."+lockRel).Scan(&waiting); err != nil {
+				t.Fatalf("poll lock waiters: %v", err)
+			}
+			if waiting > 0 {
+				break
+			}
+			select {
+			case r := <-done:
+				t.Fatalf("the batch finished before step 0 waited for its lock: err=%v report=%+v", r.err, r.rep)
+			default:
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("step 0 never waited for the lock on %s", lockRel)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		for _, q := range concurrent {
+			if _, err := tx.Exec(ctx, q); err != nil {
+				t.Fatalf("concurrent %q: %v", q, err)
+			}
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatalf("commit locking transaction: %v", err)
+		}
+		select {
+		case r := <-done:
+			if r.err != nil {
+				t.Fatalf("DropObjects %+v: %v", objs, r.err)
+			}
+			return r.rep
+		case <-time.After(30 * time.Second):
+			t.Fatalf("the batch did not finish after the lock was released")
+		}
+		return dto.MigrationReport{}
+	}
+	present := func(names ...string) string {
+		t.Helper()
+		rows, err := adminConn.Query(ctx, `
+			SELECT c.relname FROM pg_class c
+			JOIN pg_namespace n ON n.oid = c.relnamespace
+			WHERE n.nspname = $1 AND c.relname = ANY($2)
+			ORDER BY c.relname`, schemaName, names)
+		if err != nil {
+			t.Fatalf("query PG objects: %v", err)
+		}
+		defer rows.Close()
+		var out []string
+		for rows.Next() {
+			var n string
+			if err := rows.Scan(&n); err != nil {
+				t.Fatalf("scan PG object: %v", err)
+			}
+			out = append(out, n)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("iterate PG objects: %v", err)
+		}
+		return strings.Join(out, ",")
+	}
+	outcomes := func(rep dto.MigrationReport) string {
+		out := make([]string, 0, len(rep.StepResults))
+		for _, res := range rep.StepResults {
+			out = append(out, string(res.Outcome))
+		}
+		return rep.OverallStatus + ":" + strings.Join(out, ",")
+	}
+	applied, failed := string(dto.StepApplied), string(dto.StepFailed)
+
+	// 1. CASCADE: the independent sequence is renamed while DROP TABLE rn_t CASCADE waits. Its old name is
+	// gone, but the table step does not remove it, so its step fails.
+	rep1 := dropWhileStep0Waits([]dto.ObjectRef{
+		{Kind: dto.ObjectTable, Name: "rn_t"},
+		{Kind: dto.ObjectSequence, Name: "rn_seq"},
+	}, true, "rn_t", fmt.Sprintf(`ALTER SEQUENCE %s.rn_seq RENAME TO rn_seq_moved`, schemaName))
+	if got, want := outcomes(rep1), "partial_applied:"+applied+","+failed; got != want {
+		t.Fatalf("renamed independent sequence: got %s, want %s (report %+v)", got, want, rep1)
+	}
+	if raw := rep1.StepResults[1].RawDBError; !strings.Contains(raw, `"rn_seq" does not exist`) {
+		t.Fatalf("expected the sequence step to fail on its old name, got %q", raw)
+	}
+	if got := present("rn_t", "rn_seq", "rn_seq_moved"); got != "rn_seq_moved" {
+		t.Fatalf("expected only rn_seq_moved to remain, got %q", got)
+	}
+
+	// 2. RESTRICT: the owned sequence is detached from its column and renamed while DROP TABLE ro_t waits.
+	// The evidence read before step 0 still says the table takes it along, but the original object survives,
+	// so its step fails.
+	rep2 := dropWhileStep0Waits([]dto.ObjectRef{
+		{Kind: dto.ObjectTable, Name: "ro_t"},
+		{Kind: dto.ObjectSequence, Name: "ro_t_id_seq"},
+	}, false, "ro_t",
+		fmt.Sprintf(`ALTER SEQUENCE %s.ro_t_id_seq OWNED BY NONE`, schemaName),
+		fmt.Sprintf(`ALTER SEQUENCE %s.ro_t_id_seq RENAME TO ro_seq_moved`, schemaName),
+	)
+	if got, want := outcomes(rep2), "partial_applied:"+applied+","+failed; got != want {
+		t.Fatalf("detached and renamed owned sequence: got %s, want %s (report %+v)", got, want, rep2)
+	}
+	if raw := rep2.StepResults[1].RawDBError; !strings.Contains(raw, `"ro_t_id_seq" does not exist`) {
+		t.Fatalf("expected the sequence step to fail on its old name, got %q", raw)
+	}
+	if got := present("ro_t", "ro_t_id_seq", "ro_seq_moved"); got != "ro_seq_moved" {
+		t.Fatalf("expected only ro_seq_moved to remain, got %q", got)
+	}
+
+	// 3. CASCADE: the dependent matview is renamed but still reads rm_v, so DROP VIEW rm_v CASCADE removes the
+	// original object and the step of its old name counts as applied.
+	rep3 := dropWhileStep0Waits([]dto.ObjectRef{
+		{Kind: dto.ObjectView, Name: "rm_v"},
+		{Kind: dto.ObjectMatView, Name: "rm_m"},
+	}, true, "rm_v", fmt.Sprintf(`ALTER MATERIALIZED VIEW %s.rm_m RENAME TO rm_m_moved`, schemaName))
+	if got, want := outcomes(rep3), "succeeded:"+applied+","+applied; got != want {
+		t.Fatalf("renamed dependent matview: got %s, want %s (report %+v)", got, want, rep3)
+	}
+	if got := present("rm_v", "rm_m", "rm_m_moved", "rm_t"); got != "rm_t" {
+		t.Fatalf("expected only rm_t to remain, got %q", got)
 	}
 }
 

@@ -161,8 +161,8 @@ func configureTLS(pgCfg *pgx.ConnConfig, tlsCfg dto.TLSConfig, host string, port
 // Conn represents one dedicated physical PostgreSQL connection.
 // Notably:
 //   - Does NOT implement driver.DatabaseSwitcher (PG switches DB by reconnecting to target database).
-//   - Implements optional driver.SchemaSwitcher (SET search_path), driver.SequenceInspector and
-//     driver.ViewDependencyInspector.
+//   - Implements optional driver.SchemaSwitcher (SET search_path), driver.SequenceInspector,
+//     driver.DropEvidenceInspector and driver.ViewDependencyInspector.
 type Conn struct {
 	mu            sync.Mutex
 	conn          *pgx.Conn
@@ -456,6 +456,130 @@ func (c *Conn) ListSequences(ctx context.Context, db, schema string) ([]dto.Obje
 			return nil, err
 		}
 		out = append(out, dto.ObjectSummary{Database: db, Schema: schema, Name: name, Kind: "sequence"})
+	}
+	return out, c.rowsError(rows)
+}
+
+// ReadDropEvidence implements optional driver.DropEvidenceInspector. It follows pg_depend the way DROP does:
+// dropping an object also removes everything depending on it automatically or internally (owned sequences,
+// partitions, indexes, rules, row types, ...) and, under CASCADE, through normal dependencies as well; an
+// object whose internal part is removed (a view whose rewrite rule goes) is removed too. A dependency of a
+// single column only removes that column, never the whole relation.
+func (c *Conn) ReadDropEvidence(ctx context.Context, schema string, cascade bool, stepTargets [][]string) (driver.DropEvidence, error) {
+	if schema == "" {
+		schema = "public"
+	}
+	evidence := driver.DropEvidence{OIDs: map[string]int64{}, Removes: make([][]string, len(stepTargets))}
+	var steps []int32
+	var names []string
+	stepOf := make(map[string]int)
+	for k, targets := range stepTargets {
+		for _, name := range targets {
+			steps = append(steps, int32(k))
+			names = append(names, name)
+			if _, seen := stepOf[name]; !seen {
+				stepOf[name] = k
+			}
+		}
+	}
+	if len(names) == 0 {
+		return evidence, nil
+	}
+
+	oidRows, err := c.conn.Query(ctx, `
+		SELECT c.relname, c.oid::bigint
+		FROM pg_catalog.pg_class c
+		JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = $1 AND c.relname::text = ANY($2::text[])`, pgx.QueryExecModeExec, schema, names)
+	if err != nil {
+		return driver.DropEvidence{}, c.classifyError(err)
+	}
+	for oidRows.Next() {
+		var name string
+		var oid int64
+		if err := oidRows.Scan(&name, &oid); err != nil {
+			oidRows.Close()
+			return driver.DropEvidence{}, err
+		}
+		evidence.OIDs[name] = oid
+	}
+	oidRows.Close()
+	if err := c.rowsError(oidRows); err != nil {
+		return driver.DropEvidence{}, err
+	}
+
+	rows, err := c.conn.Query(ctx, `
+		WITH RECURSIVE input AS (
+			SELECT t.step, c.oid
+			FROM unnest($2::int[], $3::text[]) AS t(step, name)
+			JOIN pg_catalog.pg_class c ON c.relname::text = t.name
+			JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+			WHERE n.nspname = $1
+		), edges(fromclass, fromobj, fromsub, toclass, toobj, tosub) AS (
+			-- Dropping an object removes what depends on it automatically, internally or as a partition,
+			-- and under CASCADE through normal dependencies too.
+			SELECT d.refclassid, d.refobjid, d.refobjsubid, d.classid, d.objid, d.objsubid
+			FROM pg_catalog.pg_depend d
+			WHERE d.deptype IN ('a', 'i', 'P', 'S') OR ($4::boolean AND d.deptype = 'n')
+			UNION ALL
+			-- Removing an internal part of an object removes the object it belongs to.
+			SELECT d.classid, d.objid, d.objsubid, d.refclassid, d.refobjid, d.refobjsubid
+			FROM pg_catalog.pg_depend d
+			WHERE d.deptype = 'i'
+		), doomed(step, classid, objid, objsubid) AS (
+			SELECT input.step, 'pg_catalog.pg_class'::regclass::oid, input.oid, 0 FROM input
+			UNION
+			SELECT x.step, e.toclass, e.toobj, e.tosub
+			FROM doomed x
+			JOIN edges e ON e.fromclass = x.classid AND e.fromobj = x.objid
+			            AND (x.objsubid = 0 OR e.fromsub = x.objsubid)
+		)
+		SELECT DISTINCT x.step, c.relname
+		FROM doomed x
+		JOIN pg_catalog.pg_class c ON c.oid = x.objid
+		JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+		WHERE x.classid = 'pg_catalog.pg_class'::regclass AND x.objsubid = 0 AND n.nspname = $1
+		ORDER BY 1, 2`, pgx.QueryExecModeExec, schema, steps, names, cascade)
+	if err != nil {
+		return driver.DropEvidence{}, c.classifyError(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var step int32
+		var name string
+		if err := rows.Scan(&step, &name); err != nil {
+			return driver.DropEvidence{}, err
+		}
+		// Only later steps can find a target already removed by this one.
+		if later, ok := stepOf[name]; ok && later > int(step) {
+			evidence.Removes[step] = append(evidence.Removes[step], name)
+		}
+	}
+	if err := c.rowsError(rows); err != nil {
+		return driver.DropEvidence{}, err
+	}
+	return evidence, nil
+}
+
+// ExistingRelations implements optional driver.DropEvidenceInspector.
+func (c *Conn) ExistingRelations(ctx context.Context, oids []int64) (map[int64]bool, error) {
+	out := make(map[int64]bool, len(oids))
+	if len(oids) == 0 {
+		return out, nil
+	}
+	rows, err := c.conn.Query(ctx, `
+		SELECT c.oid::bigint FROM pg_catalog.pg_class c WHERE c.oid::bigint = ANY($1::bigint[])`,
+		pgx.QueryExecModeExec, oids)
+	if err != nil {
+		return nil, c.classifyError(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var oid int64
+		if err := rows.Scan(&oid); err != nil {
+			return nil, err
+		}
+		out[oid] = true
 	}
 	return out, c.rowsError(rows)
 }

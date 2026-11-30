@@ -39,6 +39,14 @@ type FaultBehavior struct {
 	DetectedType        dto.EngineType
 	ViewDependencies    []driver.ViewDependency
 	ViewDependenciesErr error
+	// ReadDropEvidence serves DropOIDs (targets that exist before step 0) and DropRemoves (dropping the key
+	// also removes these names) unless DropEvidenceErr is set; ExistingRelations reports ExistingOIDs unless
+	// ExistingRelationsErr is set.
+	DropOIDs             map[string]int64
+	DropRemoves          map[string][]string
+	DropEvidenceErr      error
+	ExistingOIDs         map[int64]bool
+	ExistingRelationsErr error
 }
 
 type Opener struct {
@@ -320,6 +328,60 @@ func (c *Conn) SwitchDatabase(_ context.Context, db string) error {
 	c.dbName = db
 	c.mu.Unlock()
 	return nil
+}
+
+// ReadDropEvidence implements optional driver.DropEvidenceInspector from FaultBehavior.DropOIDs / DropRemoves.
+func (c *Conn) ReadDropEvidence(ctx context.Context, _ string, _ bool, stepTargets [][]string) (driver.DropEvidence, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return driver.DropEvidence{}, err
+		}
+	}
+	c.mu.Lock()
+	b := c.behavior
+	c.mu.Unlock()
+	if b.DropEvidenceErr != nil {
+		return driver.DropEvidence{}, b.DropEvidenceErr
+	}
+	evidence := driver.DropEvidence{OIDs: map[string]int64{}, Removes: make([][]string, len(stepTargets))}
+	stepOf := make(map[string]int)
+	for k, targets := range stepTargets {
+		for _, name := range targets {
+			if oid, ok := b.DropOIDs[name]; ok {
+				evidence.OIDs[name] = oid
+			}
+			if _, seen := stepOf[name]; !seen {
+				stepOf[name] = k
+			}
+		}
+	}
+	for k, targets := range stepTargets {
+		for _, name := range targets {
+			for _, removed := range b.DropRemoves[name] {
+				if later, ok := stepOf[removed]; ok && later > k {
+					evidence.Removes[k] = append(evidence.Removes[k], removed)
+				}
+			}
+		}
+	}
+	return evidence, nil
+}
+
+// ExistingRelations implements optional driver.DropEvidenceInspector from FaultBehavior.ExistingOIDs.
+func (c *Conn) ExistingRelations(_ context.Context, oids []int64) (map[int64]bool, error) {
+	c.mu.Lock()
+	b := c.behavior
+	c.mu.Unlock()
+	if b.ExistingRelationsErr != nil {
+		return nil, b.ExistingRelationsErr
+	}
+	out := make(map[int64]bool, len(oids))
+	for _, oid := range oids {
+		if b.ExistingOIDs[oid] {
+			out[oid] = true
+		}
+	}
+	return out, nil
 }
 
 // ListViewDependencies implements optional driver.ViewDependencyInspector from FaultBehavior.ViewDependencies.

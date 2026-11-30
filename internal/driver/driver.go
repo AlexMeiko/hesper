@@ -151,6 +151,26 @@ type ViewDependency struct {
 	Referenced string
 }
 
+// DropEvidence is read before step 0 of a multi-step DROP batch so a later step that finds its target
+// already gone can be told apart from a target that was missing, renamed or dropped by another session.
+type DropEvidence struct {
+	// OIDs maps every target relation that exists before step 0 to its catalog OID.
+	OIDs map[string]int64
+	// Removes[k] lists the targets of later steps that dropping the targets of step k removes as well:
+	// objects depending on them automatically or internally (owned sequences, partitions, ...) and, under
+	// CASCADE, also through normal dependencies, directly or via other objects.
+	Removes [][]string
+}
+
+// DropEvidenceInspector is an optional interface implemented by drivers whose DROP can remove other
+// relations implicitly (PostgreSQL). Cleanup reads the evidence on the operation lease connection before
+// dispatching step 0 and checks the original OIDs again when a later step reports its target missing.
+type DropEvidenceInspector interface {
+	ReadDropEvidence(ctx context.Context, schema string, cascade bool, stepTargets [][]string) (DropEvidence, error)
+	// ExistingRelations reports which of oids still exist.
+	ExistingRelations(ctx context.Context, oids []int64) (map[int64]bool, error)
+}
+
 // ViewDependencyInspector is an optional interface implemented by drivers whose views and materialized
 // views can depend on each other in either direction (PostgreSQL). Cleanup uses it on the operation lease
 // connection to order per-object DROP ... RESTRICT steps before dispatching any of them.

@@ -309,13 +309,22 @@ func (s *SchemaService) executeCleanupInternal(
 		}
 	}
 
-	// For multi-step PostgreSQL CASCADE drops, snapshot which targets existed before step 0 so
-	// objects already removed by an earlier successful CASCADE step in this batch are recognized
-	// without suppressing errors for unrelated missing objects.
-	var pgPreExisting map[pgObjectKey]bool
-	if dialect == dto.EnginePostgres && plan.action == dto.CleanupActionDrop && buildIn.cascade && len(plan.steps) > 1 {
-		pgPreExisting = snapshotPGSchemaObjects(lease.Context(), lease.Conn(), buildIn.database, buildIn.schema)
+	// A multi-step PostgreSQL DROP can remove a later target implicitly: a table takes its owned sequences and
+	// partitions along, and under CASCADE a dropped object takes its dependents along. Read before step 0
+	// which later targets each step removes and the OIDs of all targets, so a later "does not exist" counts
+	// as applied only with that evidence and once the original object is really gone; a target renamed or
+	// dropped by another session is never mistaken for it. Nothing has been dispatched yet, so a failed read
+	// aborts the request.
+	var pgEvidence *driver.DropEvidence
+	if dialect == dto.EnginePostgres && plan.action == dto.CleanupActionDrop && len(plan.steps) > 1 {
+		evidence, evidenceErr := readPGDropEvidence(lease.Context(), lease.Conn(), buildIn.schema, buildIn.cascade, plan.steps)
+		if evidenceErr != nil {
+			attachSaveOutcomeToError(evidenceErr, carrier)
+			return dto.MigrationReport{}, evidenceErr
+		}
+		pgEvidence = evidence
 	}
+	appliedSteps := make(map[int]bool)
 
 	report := dto.MigrationReport{
 		Action:               plan.action,
@@ -415,6 +424,7 @@ func (s *SchemaService) executeCleanupInternal(
 			res.Outcome = dto.StepApplied
 			report.SucceededCount++
 			report.StepResults[i] = res
+			appliedSteps[i] = true
 			continue
 		}
 
@@ -444,20 +454,19 @@ func (s *SchemaService) executeCleanupInternal(
 			continue
 		}
 
-		// If a PostgreSQL CASCADE drop step fails with 42P01 (undefined_table) after an earlier step
-		// in this batch already applied, check whether EVERY target of this step existed before step 0
-		// and is now absent (meaning the earlier CASCADE step already removed it). Unrelated missing
-		// objects that did not exist before step 0 continue to fail normally.
-		if dialect == dto.EnginePostgres &&
-			plan.action == dto.CleanupActionDrop &&
-			buildIn.cascade &&
+		// If a later step of a multi-step PostgreSQL DROP fails with 42P01 (undefined_table), its targets count
+		// as dropped only when every one of them existed before step 0, an applied earlier step of this batch
+		// removes it according to the evidence, and its original OID is gone. A target that was missing
+		// before, or vanished for any other reason (renamed, dropped by another session), still fails.
+		if pgEvidence != nil &&
 			report.SucceededCount > 0 &&
 			classified != nil &&
 			classified.SQLState == "42P01" &&
-			pgTargetsAlreadyRemovedByCascade(lease.Context(), lease.Conn(), buildIn.database, buildIn.schema, step, pgPreExisting) {
+			pgStepTargetsRemovedEarlier(lease.Context(), lease.Conn(), i, step, pgEvidence, appliedSteps) {
 			res.Outcome = dto.StepApplied
 			report.SucceededCount++
 			report.StepResults[i] = res
+			appliedSteps[i] = true
 			continue
 		}
 
@@ -658,72 +667,72 @@ func sqliteTableHasRemainingRows(ctx context.Context, execConn driver.QueryExecu
 	return ok, nil
 }
 
-type pgObjectKey struct {
-	kind dto.ObjectKind
-	name string
-}
-
-func snapshotPGSchemaObjects(ctx context.Context, conn driver.Conn, db, schema string) map[pgObjectKey]bool {
-	meta, ok := conn.(driver.MetaInspector)
+// readPGDropEvidence reads the DropEvidence of a multi-step PostgreSQL DROP plan before step 0.
+func readPGDropEvidence(ctx context.Context, conn driver.Conn, schema string, cascade bool, steps []cleanupExecStep) (*driver.DropEvidence, *dto.AppError) {
+	inspector, ok := conn.(driver.DropEvidenceInspector)
 	if !ok {
-		return nil
+		return nil, dto.NewAppError(dto.ErrUnsupported, "当前数据库驱动无法读取删除依据，尚未执行任何删除语句", string(conn.Dialect()))
 	}
-	out := make(map[pgObjectKey]bool)
-	if tables, err := meta.ListTables(ctx, db, schema); err == nil {
-		for _, t := range tables {
-			out[pgObjectKey{kind: dto.ObjectTable, name: t.Name}] = true
+	stepTargets := make([][]string, len(steps))
+	for i, st := range steps {
+		stepTargets[i] = st.preview.Targets
+	}
+	evidence, err := inspector.ReadDropEvidence(ctx, schema, cascade, stepTargets)
+	if err != nil {
+		classified := conn.ClassifyError(err, false)
+		code := dto.ErrInternal
+		if classified != nil && classified.Code != "" {
+			code = classified.Code
 		}
-	} else {
-		return nil
+		return nil, dto.NewAppError(code, "读取删除依据失败，尚未执行任何删除语句", formatCleanupRawError(err, classified)).WithCause(err)
 	}
-	if views, err := meta.ListViews(ctx, db, schema); err == nil {
-		for _, v := range views {
-			k := dto.ObjectView
-			if v.Kind == string(dto.ObjectMatView) {
-				k = dto.ObjectMatView
-			}
-			out[pgObjectKey{kind: k, name: v.Name}] = true
-		}
-	} else {
-		return nil
-	}
-	if seqInsp, ok := conn.(driver.SequenceInspector); ok {
-		if seqs, err := seqInsp.ListSequences(ctx, db, schema); err == nil {
-			for _, s := range seqs {
-				out[pgObjectKey{kind: dto.ObjectSequence, name: s.Name}] = true
-			}
-		} else {
-			return nil
-		}
-	}
-	return out
+	return &evidence, nil
 }
 
-func pgTargetsAlreadyRemovedByCascade(
+// pgStepTargetsRemovedEarlier reports whether every target of the step at position idx existed before step 0,
+// is removed by an applied earlier step according to the evidence, and no longer exists under its original OID.
+func pgStepTargetsRemovedEarlier(
 	ctx context.Context,
 	conn driver.Conn,
-	db, schema string,
+	idx int,
 	step cleanupExecStep,
-	preExisting map[pgObjectKey]bool,
+	evidence *driver.DropEvidence,
+	applied map[int]bool,
 ) bool {
-	if len(preExisting) == 0 || step.dropKind == "" || len(step.preview.Targets) == 0 {
+	inspector, ok := conn.(driver.DropEvidenceInspector)
+	if !ok || len(step.preview.Targets) == 0 {
 		return false
 	}
+	oids := make([]int64, 0, len(step.preview.Targets))
 	for _, name := range step.preview.Targets {
-		if !preExisting[pgObjectKey{kind: step.dropKind, name: name}] {
+		oid, existed := evidence.OIDs[name]
+		if !existed || !removedByAppliedEarlierStep(name, idx, evidence, applied) {
 			return false
 		}
+		oids = append(oids, oid)
 	}
-	nowExisting := snapshotPGSchemaObjects(ctx, conn, db, schema)
-	if nowExisting == nil {
+	stillThere, err := inspector.ExistingRelations(ctx, oids)
+	if err != nil {
 		return false
 	}
-	for _, name := range step.preview.Targets {
-		if nowExisting[pgObjectKey{kind: step.dropKind, name: name}] {
+	for _, oid := range oids {
+		if stillThere[oid] {
 			return false
 		}
 	}
 	return true
+}
+
+func removedByAppliedEarlierStep(name string, idx int, evidence *driver.DropEvidence, applied map[int]bool) bool {
+	for k := 0; k < idx && k < len(evidence.Removes); k++ {
+		if !applied[k] {
+			continue
+		}
+		if slices.Contains(evidence.Removes[k], name) {
+			return true
+		}
+	}
+	return false
 }
 
 // orderPGDependencyOrderedSteps reads the dependencies among the views / materialized views of the
@@ -1216,18 +1225,15 @@ func buildDropSteps(dialect dto.EngineType, in cleanupBuildInput) (cleanupPlan, 
 			// one DROP statement cannot name both kinds, so when both are selected each of them gets its own
 			// step and execution orders those steps by their actual dependencies.
 			splitViews := !in.cascade && len(grouped[dto.ObjectView]) > 0 && len(grouped[dto.ObjectMatView]) > 0
-			// Under CASCADE an earlier statement may already have removed some targets of a later group
-			// (DROP VIEW ... CASCADE takes the materialized views reading from it along; a table or a view
-			// takes the sequences owned by its columns along), and one missing name fails a whole merged
-			// statement. Such groups get one step per object so an implicitly removed target goes through
-			// the existed-before-step-0 check during execution while the others are still dropped.
+			// An earlier statement may already have removed some targets of a later group: DROP VIEW ... CASCADE
+			// takes the materialized views reading from it along, and a table or a view takes the sequences
+			// owned by its columns along even under RESTRICT. One missing name fails a whole merged statement,
+			// so such groups get one step per object; execution then recognizes an implicitly removed target
+			// while the others are still dropped.
 			mayLoseTargets := func(kind dto.ObjectKind) bool {
-				if !in.cascade {
-					return false
-				}
 				switch kind {
 				case dto.ObjectMatView:
-					return len(grouped[dto.ObjectView]) > 0
+					return in.cascade && len(grouped[dto.ObjectView]) > 0
 				case dto.ObjectSequence:
 					return len(grouped[dto.ObjectTable]) > 0 || len(grouped[dto.ObjectView]) > 0
 				default:

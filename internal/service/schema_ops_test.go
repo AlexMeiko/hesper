@@ -1924,9 +1924,9 @@ func TestPreviewCleanup_PGViewMatViewAndCascadeStepSplitting(t *testing.T) {
 		t.Fatalf("views-only merged drop must not warn about dependency ordering: %q", viewsOnly.Warnings)
 	}
 
-	// CASCADE needs no dependency ordering and never warns. Groups that an earlier CASCADE statement may
-	// partly remove (matviews after views, sequences after tables or views) get one step per object; the
-	// first group and tables stay merged.
+	// CASCADE needs no dependency ordering and never warns. Groups that an earlier statement may partly
+	// remove (matviews after views under CASCADE, sequences after tables or views) get one step per object;
+	// the first group and tables stay merged.
 	cascade := preview([]dto.ObjectRef{
 		{Kind: dto.ObjectMatView, Name: "mv_a"},
 		{Kind: dto.ObjectView, Name: "v_a"},
@@ -1956,6 +1956,8 @@ func TestPreviewCleanup_PGViewMatViewAndCascadeStepSplitting(t *testing.T) {
 		`DROP SEQUENCE "public"."s_owned" CASCADE`,
 		`DROP SEQUENCE "public"."s_free" CASCADE`,
 	})
+	// A table takes the sequences owned by its columns along even under RESTRICT, so sequences after tables
+	// are split in both modes; sequences alone still merge.
 	restrictTables := preview([]dto.ObjectRef{
 		{Kind: dto.ObjectTable, Name: "t1"},
 		{Kind: dto.ObjectSequence, Name: "s_owned"},
@@ -1963,7 +1965,12 @@ func TestPreviewCleanup_PGViewMatViewAndCascadeStepSplitting(t *testing.T) {
 	}, false, false)
 	assertSQL("RESTRICT tables + sequences", sqlOf(restrictTables), []string{
 		`DROP TABLE "public"."t1" RESTRICT`,
-		`DROP SEQUENCE "public"."s_owned", "public"."s_free" RESTRICT`,
+		`DROP SEQUENCE "public"."s_owned" RESTRICT`,
+		`DROP SEQUENCE "public"."s_free" RESTRICT`,
+	})
+	restrictSequences := preview([]dto.ObjectRef{{Kind: dto.ObjectSequence, Name: "s_a"}, {Kind: dto.ObjectSequence, Name: "s_b"}}, false, false)
+	assertSQL("RESTRICT sequences only", sqlOf(restrictSequences), []string{
+		`DROP SEQUENCE "public"."s_a", "public"."s_b" RESTRICT`,
 	})
 
 	// ContinueOnError keeps input order; the warning appears once at least two views / matviews are dropped.
@@ -2286,6 +2293,201 @@ func TestCleanup_PGDependencyCyclesRejectedBeforeDispatch(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCleanup_PGImplicitlyRemovedTargetsNeedEvidence(t *testing.T) {
+	ctx := context.Background()
+	objs := []dto.ObjectRef{
+		{Kind: dto.ObjectTable, Name: "orders"},
+		{Kind: dto.ObjectSequence, Name: "orders_id_seq"},
+		{Kind: dto.ObjectSequence, Name: "free_seq"},
+	}
+	wantSQL := []string{
+		`DROP TABLE "public"."orders" RESTRICT`,
+		`DROP SEQUENCE "public"."orders_id_seq" RESTRICT`,
+		`DROP SEQUENCE "public"."free_seq" RESTRICT`,
+	}
+	// The table drop has already taken the owned sequence along, so its own DROP SEQUENCE reports 42P01.
+	seqGone := &dto.AppError{Code: dto.ErrInternal, Message: `sequence "orders_id_seq" does not exist`, SQLState: "42P01"}
+
+	allOIDs := map[string]int64{"orders": 11, "orders_id_seq": 12, "free_seq": 13}
+	cases := []struct {
+		name         string
+		oids         map[string]int64
+		removes      map[string][]string
+		stillThere   map[int64]bool
+		recheckErr   error
+		wantStatus   string
+		wantOutcomes []dto.StepOutcome
+	}{
+		{
+			name:         "owned sequence removed together with the table of step 0",
+			oids:         allOIDs,
+			removes:      map[string][]string{"orders": {"orders_id_seq"}},
+			wantStatus:   "succeeded",
+			wantOutcomes: []dto.StepOutcome{dto.StepApplied, dto.StepApplied, dto.StepApplied},
+		},
+		{
+			name:         "missing before step 0",
+			oids:         map[string]int64{"orders": 11, "free_seq": 13},
+			removes:      map[string][]string{"orders": {"orders_id_seq"}},
+			wantStatus:   "partial_applied",
+			wantOutcomes: []dto.StepOutcome{dto.StepApplied, dto.StepFailed, dto.StepNotRun},
+		},
+		{
+			name:         "gone without any earlier step removing it",
+			oids:         allOIDs,
+			wantStatus:   "partial_applied",
+			wantOutcomes: []dto.StepOutcome{dto.StepApplied, dto.StepFailed, dto.StepNotRun},
+		},
+		{
+			name:         "original object still exists under another name",
+			oids:         allOIDs,
+			removes:      map[string][]string{"orders": {"orders_id_seq"}},
+			stillThere:   map[int64]bool{12: true},
+			wantStatus:   "partial_applied",
+			wantOutcomes: []dto.StepOutcome{dto.StepApplied, dto.StepFailed, dto.StepNotRun},
+		},
+		{
+			name:         "OID re-check failure",
+			oids:         allOIDs,
+			removes:      map[string][]string{"orders": {"orders_id_seq"}},
+			recheckErr:   dto.NewAppError(dto.ErrSessionLost, "fake session lost", "EOF"),
+			wantStatus:   "partial_applied",
+			wantOutcomes: []dto.StepOutcome{dto.StepApplied, dto.StepFailed, dto.StepNotRun},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st := newCleanupTestStack(t, fake.FaultBehavior{
+				DetectedType:         dto.EnginePostgres,
+				DropOIDs:             tc.oids,
+				DropRemoves:          tc.removes,
+				ExistingOIDs:         tc.stillThere,
+				ExistingRelationsErr: tc.recheckErr,
+				ExecErrAtStep:        map[int]error{2: seqGone},
+			}, withPGTypedFake)
+			pgConn := savePGFakeConn(t, st, "pg-owned-seq")
+			prev, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+				Action:       dto.CleanupActionDrop,
+				ConnectionID: pgConn.ID,
+				Database:     "app_db",
+				Schema:       "public",
+				Objects:      objs,
+			})
+			if err != nil {
+				t.Fatalf("preview failed: %v", err)
+			}
+			for i, want := range wantSQL {
+				if prev.Steps[i].SQL != want {
+					t.Fatalf("preview step %d SQL = %q, want %q", i, prev.Steps[i].SQL, want)
+				}
+			}
+			rep, err := st.schemaSvc.DropObjects(ctx, dto.DropObjectsRequest{
+				ConnectionID:   pgConn.ID,
+				Database:       "app_db",
+				Schema:         "public",
+				Objects:        objs,
+				TargetSnapshot: prev.TargetSnapshot,
+			})
+			if err != nil {
+				t.Fatalf("DropObjects failed: %v", err)
+			}
+			if rep.OverallStatus != tc.wantStatus || len(rep.StepResults) != len(tc.wantOutcomes) {
+				t.Fatalf("unexpected report: %+v", rep)
+			}
+			for i, want := range tc.wantOutcomes {
+				if rep.StepResults[i].Outcome != want {
+					t.Fatalf("step %d outcome = %s, want %s (report %+v)", i, rep.StepResults[i].Outcome, want, rep.StepResults)
+				}
+			}
+		})
+	}
+
+	t.Run("independent target renamed during a CASCADE batch", func(t *testing.T) {
+		st := newCleanupTestStack(t, fake.FaultBehavior{
+			DetectedType: dto.EnginePostgres,
+			DropOIDs:     map[string]int64{"rr_t": 21, "rr_seq": 22},
+			// rr_seq is still there under its new name, and dropping rr_t would not remove it anyway.
+			ExistingOIDs:  map[int64]bool{22: true},
+			ExecErrAtStep: map[int]error{2: &dto.AppError{Code: dto.ErrInternal, Message: `sequence "rr_seq" does not exist`, SQLState: "42P01"}},
+		}, withPGTypedFake)
+		pgConn := savePGFakeConn(t, st, "pg-cascade-rename")
+		cascadeObjs := []dto.ObjectRef{{Kind: dto.ObjectTable, Name: "rr_t"}, {Kind: dto.ObjectSequence, Name: "rr_seq"}}
+		prev, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+			Action:       dto.CleanupActionDrop,
+			ConnectionID: pgConn.ID,
+			Database:     "app_db",
+			Schema:       "public",
+			Objects:      cascadeObjs,
+			Cascade:      true,
+		})
+		if err != nil {
+			t.Fatalf("preview failed: %v", err)
+		}
+		rep, err := st.schemaSvc.DropObjects(ctx, dto.DropObjectsRequest{
+			ConnectionID:   pgConn.ID,
+			Database:       "app_db",
+			Schema:         "public",
+			Objects:        cascadeObjs,
+			Cascade:        true,
+			TargetSnapshot: prev.TargetSnapshot,
+		})
+		if err != nil {
+			t.Fatalf("DropObjects failed: %v", err)
+		}
+		if rep.OverallStatus != "partial_applied" || rep.StepResults[0].Outcome != dto.StepApplied || rep.StepResults[1].Outcome != dto.StepFailed {
+			t.Fatalf("a renamed independent target must not count as removed by CASCADE, got %+v", rep)
+		}
+	})
+
+	t.Run("evidence read failure dispatches nothing", func(t *testing.T) {
+		st := newCleanupTestStack(t, fake.FaultBehavior{
+			DetectedType:    dto.EnginePostgres,
+			DropEvidenceErr: dto.NewAppError(dto.ErrSessionLost, "fake session lost", "EOF"),
+		}, withPGTypedFake)
+		pgConn := savePGFakeConn(t, st, "pg-evidence-read-fail")
+		drop := func(objs []dto.ObjectRef, cascade bool) error {
+			t.Helper()
+			prev, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+				Action:       dto.CleanupActionDrop,
+				ConnectionID: pgConn.ID,
+				Database:     "app_db",
+				Schema:       "public",
+				Objects:      objs,
+				Cascade:      cascade,
+			})
+			if err != nil {
+				t.Fatalf("preview failed: %v", err)
+			}
+			_, err = st.schemaSvc.DropObjects(ctx, dto.DropObjectsRequest{
+				ConnectionID:   pgConn.ID,
+				Database:       "app_db",
+				Schema:         "public",
+				Objects:        objs,
+				Cascade:        cascade,
+				TargetSnapshot: prev.TargetSnapshot,
+			})
+			return err
+		}
+		// A single merged step has nothing to recognize and never reads evidence.
+		if err := drop([]dto.ObjectRef{{Kind: dto.ObjectSequence, Name: "s_a"}, {Kind: dto.ObjectSequence, Name: "s_b"}}, false); err != nil {
+			t.Fatalf("a single-step plan must not depend on the evidence read: %v", err)
+		}
+		if got := len(st.fakeOpener.ExecutedStatements()); got != 1 {
+			t.Fatalf("expected 1 merged DROP SEQUENCE, got %d", got)
+		}
+		for _, cascade := range []bool{false, true} {
+			err := drop(objs, cascade)
+			assertAppErrorCode(t, err, dto.ErrSessionLost)
+			if !strings.Contains(err.Error(), "读取删除依据失败") || !strings.Contains(err.Error(), "尚未执行任何删除语句") {
+				t.Fatalf("cascade=%v: unexpected error: %v", cascade, err)
+			}
+			if got := len(st.fakeOpener.ExecutedStatements()); got != 1 {
+				t.Fatalf("cascade=%v: an evidence read failure must dispatch no DROP, exec log grew to %d", cascade, got)
+			}
+		}
+	})
 }
 
 func TestCleanup_PGDependencyReadFailureDispatchesNothing(t *testing.T) {
