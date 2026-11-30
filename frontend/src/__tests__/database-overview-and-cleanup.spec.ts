@@ -1,0 +1,708 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { nextTick } from 'vue'
+import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
+import { api } from '@/api/client'
+import {
+  CleanupAction,
+  DDLAtomicity,
+  EngineType,
+  ErrorCode,
+  ObjectKind,
+  RowIdentityKind,
+  StepOutcome,
+  ValueKind,
+  type BrowseTableResponse,
+  type CleanupPreview,
+  type MigrationReport,
+} from '@/api/types'
+import CleanupConfirmModal from '@/components/CleanupConfirmModal.vue'
+import DatabaseOverviewView from '@/components/DatabaseOverviewView.vue'
+import DDLReportModal from '@/components/DDLReportModal.vue'
+import ExplorerSidebar from '@/components/ExplorerSidebar.vue'
+import { useConnectionsStore } from '@/stores/connections'
+import { useGridEditStore } from '@/stores/gridEdit'
+import { useSchemaStore } from '@/stores/schema'
+import { useUiStore } from '@/stores/ui'
+import { useWorkspaceStore } from '@/stores/workspace'
+import {
+  makeConn,
+  makeConnectResult,
+  makeSqliteConn,
+  makeSqliteConnectResult,
+  mockVirtualViewport,
+} from './testHelpers'
+
+enableAutoUnmount(afterEach)
+
+function makeSnapshot(overrides: Partial<CleanupPreview['targetSnapshot']> = {}): CleanupPreview['targetSnapshot'] {
+  return {
+    connectionId: 'conn-1',
+    configVersion: 1,
+    lifecycleEpoch: 0,
+    engine: EngineType.EnginePostgres,
+    host: '127.0.0.1',
+    port: 5432,
+    database: 'app_db',
+    schema: 'public',
+    readOnly: false,
+    ...overrides,
+  }
+}
+
+function makeBrowseResponse(table: string): BrowseTableResponse {
+  return {
+    columns: [
+      { name: 'id', databaseType: 'INT', kind: ValueKind.KindInt, nullable: false, isPrimaryKey: true },
+      { name: 'name', databaseType: 'TEXT', kind: ValueKind.KindString, nullable: true, isPrimaryKey: false },
+    ],
+    rows: [[{ kind: ValueKind.KindInt, text: '1' }, { kind: ValueKind.KindString, text: 'alice' }]],
+    page: 1,
+    pageSize: 100,
+    hasMore: false,
+    totalKnown: true,
+    totalRows: 1,
+    durationMs: 2,
+    executedSql: `SELECT * FROM ${table}`,
+    stableOrderUsed: true,
+    orderColumns: ['id'],
+    editability: {
+      canWrite: true,
+      rowIdentity: RowIdentityKind.RowIdentityPrimaryKey,
+      keyColumns: ['id'],
+      batchTransactional: true,
+    },
+  }
+}
+
+describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows', () => {
+  let restoreViewport: (() => void) | null = null
+
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    restoreViewport = mockVirtualViewport(900, 600)
+  })
+
+  afterEach(() => {
+    restoreViewport?.()
+    restoreViewport = null
+    vi.restoreAllMocks()
+  })
+
+  it('splits ExplorerSidebar chevron expand/collapse from opening and reusing OverviewTab across PG, MySQL, and SQLite', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const wsStore = useWorkspaceStore()
+
+    const pgConn = makeConn({ id: 'pg-1', name: 'pg-dev', driver: EngineType.EnginePostgres, envColor: 'green' })
+    const sqliteConn = makeSqliteConn('sq-1')
+    connStore.connections = [pgConn, sqliteConn]
+    connStore.activeMap['pg-1'] = makeConnectResult({
+      connectionId: 'pg-1',
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'sales',
+      capabilities: {
+        hasDatabases: true,
+        hasSchemas: true,
+        switchDbReconnects: true,
+        supportsCancel: true,
+        supportsViews: true,
+        supportsMatViews: true,
+        supportsRoutines: true,
+        supportsTriggers: true,
+        supportsSequences: true,
+        supportsSavepoint: true,
+        supportsExplain: true,
+        ddlTransactional: true,
+        supportsSingleStmtAlterAll: true,
+      },
+    })
+    connStore.activeMap['sq-1'] = makeSqliteConnectResult('sq-1')
+
+    schemaStore.setDatabases('pg-1', [{ name: 'sales', isSystem: false }])
+    vi.spyOn(api, 'listSchemas').mockResolvedValue(['public', 'analytics'])
+    vi.spyOn(api, 'listTables').mockResolvedValue([{ database: 'sales', name: 'orders', engine: '', estimatedRows: 12 }])
+    vi.spyOn(api, 'listViews').mockResolvedValue([])
+    vi.spyOn(api, 'listSequences').mockResolvedValue([])
+
+    const sidebar = mount(ExplorerSidebar)
+
+    // Expand PG connection node via click
+    const pgRow = sidebar.findAll('[data-testid="explorer-conn-row"]')[0]
+    await pgRow.trigger('click')
+    await nextTick()
+    expect(wsStore.tabs).toHaveLength(0)
+
+    // Clicking DB chevron ONLY expands tree and MUST NOT open OverviewTab
+    const dbChevron = sidebar.find('[data-testid="explorer-db-chevron"]')
+    await dbChevron.trigger('click')
+    await flushPromises()
+    expect(wsStore.tabs).toHaveLength(0)
+
+    // Clicking PG Schema chevron ONLY expands tree and MUST NOT open OverviewTab
+    const schemaChevrons = sidebar.findAll('[data-testid="explorer-schema-chevron"]')
+    expect(schemaChevrons.length).toBe(2)
+    await schemaChevrons[1].trigger('click')
+    await flushPromises()
+    expect(wsStore.tabs).toHaveLength(0)
+
+    // Clicking PG Schema row opens OverviewTab for (pg-1, sales, analytics)
+    const schemaRows = sidebar.findAll('[data-testid="explorer-schema-row"]')
+    await schemaRows[1].trigger('click')
+    await flushPromises()
+    expect(wsStore.tabs).toHaveLength(1)
+    expect(wsStore.tabs[0].kind).toBe('overview')
+    expect(wsStore.tabs[0].database).toBe('sales')
+    expect(wsStore.tabs[0].schema).toBe('analytics')
+
+    // Clicking another schema ('public') in the SAME DB reuses the single OverviewTab and updates schema
+    await schemaRows[0].trigger('click')
+    await flushPromises()
+    expect(wsStore.tabs).toHaveLength(1)
+    expect(wsStore.tabs[0].schema).toBe('public')
+
+    // Clicking connected SQLite chevron ONLY expands/collapses without opening OverviewTab
+    const sqliteChevron = sidebar.findAll('[data-testid="explorer-conn-chevron"]')[1]
+    await sqliteChevron.trigger('click')
+    await flushPromises()
+    expect(wsStore.tabs).toHaveLength(1)
+
+    // Clicking connected SQLite connection row opens its OverviewTab
+    const sqliteRow = sidebar.findAll('[data-testid="explorer-conn-row"]')[1]
+    await sqliteRow.trigger('click')
+    await flushPromises()
+    expect(wsStore.tabs).toHaveLength(2)
+    expect(wsStore.activeTab?.kind).toBe('overview')
+    expect(wsStore.activeTab?.connectionId).toBe('sq-1')
+  })
+
+  it('filters objects, handles multi-select batch bar, copies DDL, and disables destructive buttons on read-only connections', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const wsStore = useWorkspaceStore()
+
+    const roConn = makeConn({
+      id: 'pg-ro',
+      name: 'pg-readonly',
+      driver: EngineType.EnginePostgres,
+      readOnly: true,
+    })
+    connStore.connections = [roConn]
+    connStore.activeMap['pg-ro'] = makeConnectResult({
+      connectionId: 'pg-ro',
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'app_db',
+      capabilities: {
+        hasDatabases: true,
+        hasSchemas: true,
+        switchDbReconnects: true,
+        supportsCancel: true,
+        supportsViews: true,
+        supportsMatViews: true,
+        supportsRoutines: false,
+        supportsTriggers: true,
+        supportsSequences: true,
+        supportsSavepoint: true,
+        supportsExplain: true,
+        ddlTransactional: true,
+        supportsSingleStmtAlterAll: true,
+      },
+    })
+    schemaStore.setDatabases('pg-ro', [{ name: 'app_db', charset: 'UTF8', isSystem: false }])
+    schemaStore.schemasMap[schemaStore.dbKey('pg-ro', 'app_db')] = ['public']
+    schemaStore.objectsMap[schemaStore.objKey('pg-ro', 'app_db', 'public')] = {
+      tables: [
+        { database: 'app_db', schema: 'public', name: 'orders', engine: 'heap', estimatedRows: 100, comment: '订单表' },
+        { database: 'app_db', schema: 'public', name: 'users', engine: 'heap', estimatedRows: 50, comment: '用户表' },
+      ],
+      views: [
+        { database: 'app_db', schema: 'public', name: 'mv_daily', kind: 'matview', comment: '日汇总物化视图' },
+      ],
+      sequences: [
+        { database: 'app_db', schema: 'public', name: 'seq_order_id', kind: 'sequence' },
+      ],
+      loaded: true,
+      loading: false,
+    }
+
+    const ddlSpy = vi.spyOn(api, 'getTableDDL').mockResolvedValue('CREATE TABLE orders (id INT);')
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    })
+
+    const tab = (await wsStore.openDatabaseOverview('pg-ro', 'app_db', 'public'))!
+    const view = mount(DatabaseOverviewView, { props: { tab, active: true } })
+    await flushPromises()
+
+    expect(view.findAll('[data-testid="overview-object-row"]')).toHaveLength(2)
+
+    // Filter by Chinese comment
+    await view.find('[data-testid="overview-search-input"]').setValue('订单')
+    await nextTick()
+    expect(view.findAll('[data-testid="overview-object-row"]')).toHaveLength(1)
+    expect(view.find('[data-testid="overview-object-row"]').attributes('data-object-name')).toBe('orders')
+
+    // Select row -> batch bar appears; read-only disables batch truncate & drop, while copy DDL works
+    await view.find('[data-testid="overview-row-check-orders"]').setValue(true)
+    await nextTick()
+    expect(view.find('[data-testid="overview-batch-bar"]').exists()).toBe(true)
+    expect((view.find('[data-testid="overview-batch-truncate"]').element as HTMLButtonElement).disabled).toBe(true)
+    expect((view.find('[data-testid="overview-batch-drop"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    await view.find('[data-testid="overview-batch-copy-ddl"]').trigger('click')
+    await flushPromises()
+    expect(ddlSpy).toHaveBeenCalledWith('pg-ro', 'app_db', 'public', 'orders')
+    expect(writeText).toHaveBeenCalledWith('CREATE TABLE orders (id INT);')
+
+    // Switch to Views tab and verify matview badge
+    await view.find('[data-testid="overview-search-input"]').setValue('')
+    await view.find('[data-testid="overview-section-views"]').trigger('click')
+    await nextTick()
+    expect(view.text()).toContain('mv_daily')
+    expect(view.text()).toContain('物化视图')
+  })
+
+  it('re-previews on option toggle, enforces production confirmTarget, blocks on submitting/unknown same-DB tabs, and refreshes on ERR_PLAN_INVALIDATED', async () => {
+    const connStore = useConnectionsStore()
+    const wsStore = useWorkspaceStore()
+    const gridEdit = useGridEditStore()
+    const uiStore = useUiStore()
+
+    const prodConn = makeConn({
+      id: 'pg-prod',
+      name: 'prod-main',
+      driver: EngineType.EnginePostgres,
+      envColor: 'red',
+    })
+    connStore.connections = [prodConn]
+    connStore.activeMap['pg-prod'] = makeConnectResult({
+      connectionId: 'pg-prod',
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'billing',
+    })
+
+    const previewSpy = vi.spyOn(api, 'previewCleanup').mockImplementation(async (req) => ({
+      action: req.action,
+      engine: EngineType.EnginePostgres,
+      targetSnapshot: makeSnapshot({ connectionId: 'pg-prod', database: 'billing', schema: 'public', configVersion: 7 }),
+      planAtomicity: DDLAtomicity.AtomicitySingleStmt,
+      steps: [
+        {
+          index: 0,
+          targets: req.tables ?? [],
+          title: '合并清空',
+          sql: `TRUNCATE TABLE "public"."child", "public"."parent"${req.restartIdentity ? ' RESTART IDENTITY' : ''}${req.cascade ? ' CASCADE' : ' RESTRICT'}`,
+        },
+      ],
+      warnings: ['PG TRUNCATE includes partitions/inherited tables'],
+      mayAffectOtherTables: true,
+      confirmTarget: 'billing',
+    }))
+
+    let truncCalls = 0
+    const truncateSpy = vi.spyOn(api, 'truncateTables').mockImplementation(async () => {
+      truncCalls++
+      if (truncCalls === 1) {
+        throw {
+          code: ErrorCode.ErrPlanInvalidated,
+          message: '连接配置在预览后已被修改，请重新预览',
+          retrySafe: false,
+        }
+      }
+      return {
+        action: CleanupAction.CleanupActionTruncate,
+        planAtomicity: DDLAtomicity.AtomicitySingleStmt,
+        overallStatus: 'succeeded',
+        stepResults: [
+          {
+            index: 0,
+            targets: ['child', 'parent'],
+            title: '合并清空',
+            sql: 'TRUNCATE TABLE "public"."child", "public"."parent" RESTART IDENTITY RESTRICT',
+            outcome: StepOutcome.StepApplied,
+          },
+        ],
+        mayAffectOtherTables: true,
+        requireInspectDdl: false,
+        succeededCount: 1,
+        failedCount: 0,
+        unknownCount: 0,
+      }
+    })
+    vi.spyOn(api, 'listTables').mockResolvedValue([])
+    vi.spyOn(api, 'listViews').mockResolvedValue([])
+    vi.spyOn(api, 'listSequences').mockResolvedValue([])
+
+    // Open an UNSELECTED same-DB BrowseTab with an ordinary uncommitted draft -> MUST NOT block!
+    vi.spyOn(api, 'browseTable').mockResolvedValue(makeBrowseResponse('audit_logs'))
+    vi.spyOn(api, 'getTableDetail').mockResolvedValue(null)
+    const auditTab = await wsStore.openTableBrowse('pg-prod', 'billing', 'public', 'audit_logs')
+    gridEdit.addInsertRow(auditTab.id)
+
+    uiStore.openCleanupModal({
+      action: CleanupAction.CleanupActionTruncate,
+      connectionId: 'pg-prod',
+      database: 'billing',
+      schema: 'public',
+      tables: ['child', 'parent'],
+    })
+
+    const modal = mount(CleanupConfirmModal, { global: { stubs: { teleport: true } } })
+    await flushPromises()
+
+    expect(previewSpy).toHaveBeenCalledTimes(1)
+    expect(modal.find('[data-testid="cleanup-preview-sql"]').text()).toContain('RESTRICT')
+    // Ordinary draft on unselected table does NOT block
+    expect(modal.find('[data-testid="cleanup-blocking-tabs-banner"]').exists()).toBe(false)
+    // Cancel button carries default initial focus
+    expect(modal.find('[data-testid="cleanup-cancel-btn"]').attributes('data-modal-initial-focus')).toBeDefined()
+
+    // Toggle RESTART IDENTITY -> re-calls backend PreviewCleanup
+    await modal.find('[data-testid="cleanup-opt-restart-identity"]').setValue(true)
+    await flushPromises()
+    expect(previewSpy).toHaveBeenCalledTimes(2)
+    expect(modal.find('[data-testid="cleanup-preview-sql"]').text()).toContain('RESTART IDENTITY RESTRICT')
+
+    // Production confirmTarget ('billing') locks confirm button until exact match
+    const confirmBtn = modal.find('[data-testid="cleanup-confirm-btn"]')
+    expect((confirmBtn.element as HTMLButtonElement).disabled).toBe(true)
+    await modal.find('[data-testid="cleanup-confirm-input"]').setValue('wrong')
+    await nextTick()
+    expect((confirmBtn.element as HTMLButtonElement).disabled).toBe(true)
+    await modal.find('[data-testid="cleanup-confirm-input"]').setValue('billing')
+    await nextTick()
+    expect((confirmBtn.element as HTMLButtonElement).disabled).toBe(false)
+
+    // Putting the unselected same-DB BrowseTab into submitting blocks execution because mayAffectOtherTables=true!
+    gridEdit.beginSubmitting(auditTab.id, 'plan-in-flight')
+    await nextTick()
+    expect(modal.find('[data-testid="cleanup-blocking-tabs-banner"]').exists()).toBe(true)
+    expect((confirmBtn.element as HTMLButtonElement).disabled).toBe(true)
+    gridEdit.finishSubmittingIdle(auditTab.id)
+    await nextTick()
+    expect((confirmBtn.element as HTMLButtonElement).disabled).toBe(false)
+
+    // First execute returns ERR_PLAN_INVALIDATED -> shows warning, clears input, and re-previews automatically
+    await confirmBtn.trigger('click')
+    await flushPromises()
+    expect(truncateSpy).toHaveBeenCalledTimes(1)
+    expect(modal.find('[data-testid="cleanup-invalidated-banner"]').exists()).toBe(true)
+    expect(previewSpy).toHaveBeenCalledTimes(3)
+    expect((modal.find('[data-testid="cleanup-confirm-input"]').element as HTMLInputElement).value).toBe('')
+
+    // Re-confirm after fresh preview -> succeeds, closes modal, marks unselected audit_logs stale preserving draft!
+    await modal.find('[data-testid="cleanup-confirm-input"]').setValue('billing')
+    await nextTick()
+    await confirmBtn.trigger('click')
+    await flushPromises()
+
+    expect(truncateSpy).toHaveBeenCalledTimes(2)
+    expect(uiStore.cleanupModal).toBeNull()
+    expect(auditTab.staleConnectionNotice).toBeTruthy()
+    expect(auditTab.droppedNotice).toBeFalsy()
+    expect(gridEdit.hasChanges(auditTab.id)).toBe(true)
+  })
+
+  it('applies two-step post-cleanup UI sync: immediate droppedNotice on partial drop, and stale broadcast to failed/not_run/unselected tabs on MayAffectOtherTables', async () => {
+    const connStore = useConnectionsStore()
+    const wsStore = useWorkspaceStore()
+    const gridEdit = useGridEditStore()
+
+    // Case 1: MySQL partial DROP (A applied, B failed, mayAffectOtherTables=false)
+    const mysqlConn = makeConn({ id: 'my-1', name: 'my-dev', driver: EngineType.EngineMySQL })
+    connStore.connections = [mysqlConn]
+    connStore.activeMap['my-1'] = makeConnectResult({
+      connectionId: 'my-1',
+      detectedType: EngineType.EngineMySQL,
+      currentDb: 'shop',
+      capabilities: {
+        hasDatabases: true,
+        hasSchemas: false,
+        switchDbReconnects: false,
+        supportsCancel: true,
+        supportsViews: true,
+        supportsMatViews: false,
+        supportsRoutines: true,
+        supportsTriggers: true,
+        supportsSequences: false,
+        supportsSavepoint: true,
+        supportsExplain: true,
+        ddlTransactional: false,
+        supportsSingleStmtAlterAll: true,
+      },
+    })
+    vi.spyOn(api, 'browseTable').mockImplementation(async (req) => makeBrowseResponse(req.table))
+    vi.spyOn(api, 'getTableDetail').mockResolvedValue(null)
+    vi.spyOn(api, 'listTables').mockResolvedValue([])
+    vi.spyOn(api, 'listViews').mockResolvedValue([])
+
+    const tabA = await wsStore.openTableBrowse('my-1', 'shop', '', 'table_a')
+    const tabB = await wsStore.openTableBrowse('my-1', 'shop', '', 'table_b')
+
+    await wsStore.applyCleanupReport('my-1', 'shop', '', {
+      action: CleanupAction.CleanupActionDrop,
+      planAtomicity: DDLAtomicity.AtomicityNonAtomic,
+      overallStatus: 'partial_applied',
+      stepResults: [
+        { index: 0, targets: ['table_a'], title: '删除表 table_a', sql: 'DROP TABLE `shop`.`table_a`', outcome: StepOutcome.StepApplied },
+        { index: 1, targets: ['table_b'], title: '删除表 table_b', sql: 'DROP TABLE `shop`.`table_b`', outcome: StepOutcome.StepFailed, rawDbError: 'FK error' },
+      ],
+      mayAffectOtherTables: false,
+      requireInspectDdl: false,
+      succeededCount: 1,
+      failedCount: 1,
+      unknownCount: 0,
+    })
+
+    // A immediately gets droppedNotice; B remains untouched!
+    expect(tabA.droppedNotice).toContain('table_a')
+    expect(tabB.droppedNotice).toBeFalsy()
+    expect(tabB.staleConnectionNotice).toBe('')
+
+    // Case 2: SQLite batch truncate [parent(applied), mid(failed), child(not_run)] with mayAffectOtherTables=true
+    const sqConn = makeSqliteConn('sq-2')
+    connStore.connections.push(sqConn)
+    connStore.activeMap['sq-2'] = makeSqliteConnectResult('sq-2')
+
+    const tParent = await wsStore.openTableBrowse('sq-2', 'main', '', 'parent')
+    const tMid = await wsStore.openTableBrowse('sq-2', 'main', '', 'mid')
+    const tChild = await wsStore.openTableBrowse('sq-2', 'main', '', 'child')
+    const tLogs = await wsStore.openTableBrowse('sq-2', 'main', '', 'logs')
+
+    // Put ordinary uncommitted drafts on child and logs -> MUST be preserved & marked stale (NEVER droppedNotice!)
+    gridEdit.addInsertRow(tChild.id)
+    gridEdit.addInsertRow(tLogs.id)
+
+    await wsStore.applyCleanupReport('sq-2', 'main', '', {
+      action: CleanupAction.CleanupActionTruncate,
+      planAtomicity: DDLAtomicity.AtomicityNonAtomic,
+      overallStatus: 'partial_applied',
+      stepResults: [
+        { index: 0, targets: ['parent'], title: '清空表 parent', sql: 'DELETE FROM "parent"', outcome: StepOutcome.StepApplied },
+        { index: 1, targets: ['mid'], title: '清空表 mid', sql: 'DELETE FROM "mid"', outcome: StepOutcome.StepFailed, rawDbError: 'RAISE(FAIL)' },
+        { index: 2, targets: ['child'], title: '清空表 child', sql: 'DELETE FROM "child"', outcome: StepOutcome.StepNotRun },
+      ],
+      mayAffectOtherTables: true,
+      requireInspectDdl: false,
+      succeededCount: 1,
+      failedCount: 1,
+      unknownCount: 0,
+    })
+
+    // Parent had no drafts -> auto-refreshed cleanly; mid, child (failed/not_run explicit targets), and logs (unselected)
+    // MUST ALL be marked stale with drafts preserved and NEVER droppedNotice!
+    expect(tParent.droppedNotice).toBeFalsy()
+    expect(tMid.staleConnectionNotice).toBeTruthy()
+    expect(tMid.droppedNotice).toBeFalsy()
+    expect(tChild.staleConnectionNotice).toBeTruthy()
+    expect(tChild.droppedNotice).toBeFalsy()
+    expect(gridEdit.hasChanges(tChild.id)).toBe(true)
+    expect(tLogs.staleConnectionNotice).toBeTruthy()
+    expect(tLogs.droppedNotice).toBeFalsy()
+    expect(gridEdit.hasChanges(tLogs.id)).toBe(true)
+  })
+
+  it('renders DDLReportModal five-state outcomes, hides retry on requireInspectDdl, and matches verification action to DROP vs TRUNCATE', async () => {
+    const connStore = useConnectionsStore()
+    const wsStore = useWorkspaceStore()
+    const uiStore = useUiStore()
+
+    const conn = makeConn({ id: 'pg-rep', name: 'pg-rep', driver: EngineType.EnginePostgres })
+    connStore.connections = [conn]
+    connStore.activeMap['pg-rep'] = makeConnectResult({ connectionId: 'pg-rep', currentDb: 'app_db' })
+
+    const listTablesSpy = vi.spyOn(api, 'listTables').mockResolvedValue([])
+    vi.spyOn(api, 'listViews').mockResolvedValue([])
+    vi.spyOn(api, 'listSequences').mockResolvedValue([])
+    const browseSpy = vi.spyOn(api, 'browseTable').mockResolvedValue(makeBrowseResponse('orders'))
+    vi.spyOn(api, 'getTableDetail').mockResolvedValue(null)
+
+    const connEpoch = connStore.getConnectionEpoch('pg-rep')
+    const snap = makeSnapshot({ connectionId: 'pg-rep', database: 'app_db', schema: 'public' })
+
+    // 1. DROP outcome_unknown -> offers verify_object_exists button (refreshes object list), NO retry button
+    const dropReport: MigrationReport = {
+      action: CleanupAction.CleanupActionDrop,
+      planAtomicity: DDLAtomicity.AtomicityNonAtomic,
+      overallStatus: 'outcome_unknown',
+      stepResults: [
+        { index: 0, targets: ['t1'], title: '删除表 t1', sql: 'DROP TABLE t1', outcome: StepOutcome.StepApplied },
+        { index: 1, targets: ['t2'], title: '删除表 t2', sql: 'DROP TABLE t2', outcome: StepOutcome.StepOutcomeUnknown, recoveryFact: 'verify_object_exists', rawDbError: 'EOF after partial response' },
+        { index: 2, targets: ['t3'], title: '删除表 t3', sql: 'DROP TABLE t3', outcome: StepOutcome.StepNotRun },
+      ],
+      requireInspectDdl: true,
+      succeededCount: 1,
+      failedCount: 0,
+      unknownCount: 1,
+    }
+    uiStore.openDdlReportModal({
+      connectionId: 'pg-rep',
+      database: 'app_db',
+      schema: 'public',
+      report: dropReport,
+      targetSnapshot: snap,
+      connEpoch,
+      targetSummary: 'pg-rep · 127.0.0.1:5432 / app_db / public',
+    })
+    const modal = mount(DDLReportModal, { global: { stubs: { teleport: true } } })
+    await flushPromises()
+
+    expect(modal.find('[data-testid="ddl-report-unknown-banner"]').exists()).toBe(true)
+    expect(modal.find('[data-testid="ddl-report-target-summary"]').text()).toContain('app_db / public')
+    expect(modal.text()).not.toContain('重新执行')
+    expect(modal.text()).not.toContain('立即重试')
+    expect(modal.find('[data-testid="ddl-verify-objects-btn"]').exists()).toBe(true)
+    expect(modal.find('[data-testid="ddl-verify-table-data-btn"]').exists()).toBe(false)
+
+    await modal.find('[data-testid="ddl-verify-objects-btn"]').trigger('click')
+    await flushPromises()
+    expect(listTablesSpy).toHaveBeenCalledWith('pg-rep', 'app_db', 'public')
+
+    // 2. TRUNCATE outcome_unknown -> when browseTable fails, report MUST stay open!
+    const truncReport: MigrationReport = {
+      action: CleanupAction.CleanupActionTruncate,
+      planAtomicity: DDLAtomicity.AtomicitySingleStmt,
+      overallStatus: 'outcome_unknown',
+      stepResults: [
+        { index: 0, targets: ['orders'], title: '清空表 orders', sql: 'TRUNCATE TABLE "public"."orders" RESTRICT', outcome: StepOutcome.StepOutcomeUnknown, recoveryFact: 'verify_table_data', rawDbError: 'EOF' },
+      ],
+      requireInspectDdl: true,
+      succeededCount: 0,
+      failedCount: 0,
+      unknownCount: 1,
+    }
+    uiStore.openDdlReportModal({
+      connectionId: 'pg-rep',
+      database: 'app_db',
+      schema: 'public',
+      report: truncReport,
+      targetSnapshot: snap,
+      connEpoch,
+      targetSummary: 'pg-rep · 127.0.0.1:5432 / app_db / public',
+    })
+    await nextTick()
+
+    expect(modal.find('[data-testid="ddl-verify-table-data-btn"]').exists()).toBe(true)
+    expect(modal.find('[data-testid="ddl-verify-objects-btn"]').exists()).toBe(false)
+
+    browseSpy.mockRejectedValueOnce(new Error('network error during verify'))
+    await modal.find('[data-testid="ddl-verify-table-data-btn"]').trigger('click')
+    await flushPromises()
+    expect(uiStore.ddlReportModal).not.toBeNull()
+
+    // Also if existing tab has drafts and user declines discarding drafts ("保留草稿"), report MUST stay open!
+    const gridEdit = useGridEditStore()
+    const ordersTab = wsStore.tabs.find((t) => t.kind === 'browse' && t.table === 'orders')!
+    gridEdit.addInsertRow(ordersTab.id)
+    const confirmSpy = vi.spyOn(uiStore, 'requestConfirm').mockResolvedValueOnce(false)
+    await modal.find('[data-testid="ddl-verify-table-data-btn"]').trigger('click')
+    await flushPromises()
+    expect(confirmSpy).toHaveBeenCalledTimes(1)
+    expect(uiStore.ddlReportModal).not.toBeNull()
+
+    // When readback actually succeeds on the original target, report closes cleanly!
+    confirmSpy.mockResolvedValueOnce(true)
+    await modal.find('[data-testid="ddl-verify-table-data-btn"]').trigger('click')
+    await flushPromises()
+    expect(browseSpy).toHaveBeenCalled()
+    expect(wsStore.activeTab?.kind).toBe('browse')
+    expect(wsStore.activeTab?.kind === 'browse' ? wsStore.activeTab.table : '').toBe('orders')
+    expect(uiStore.ddlReportModal).toBeNull()
+
+    // 3. Target changed (e.g. SQLite a.db -> b.db): report displays original target and disables auto-verify!
+    const sqConn = makeSqliteConn('sq-swap', {
+      params: {
+        host: '',
+        port: 0,
+        username: '',
+        defaultDatabase: 'main',
+        filePath: '/tmp/a.db',
+        tls: { mode: 'disable' },
+      },
+    })
+    connStore.connections.push(sqConn)
+    connStore.activeMap['sq-swap'] = makeSqliteConnectResult('sq-swap')
+    const sqEpoch = connStore.getConnectionEpoch('sq-swap')
+
+    uiStore.openDdlReportModal({
+      connectionId: 'sq-swap',
+      database: 'main',
+      schema: '',
+      report: truncReport,
+      targetSnapshot: makeSnapshot({
+        connectionId: 'sq-swap',
+        engine: EngineType.EngineSQLite,
+        host: '',
+        port: 0,
+        filePath: '/tmp/a.db',
+        database: 'main',
+        schema: '',
+      }),
+      connEpoch: sqEpoch,
+      targetSummary: 'local.db · /tmp/a.db',
+    })
+    await nextTick()
+    expect(modal.find('[data-testid="ddl-verify-table-data-btn"]').exists()).toBe(true)
+
+    // Mutate connection in store to point to b.db -> auto-verify button disappears and warning appears!
+    connStore.connections = connStore.connections.map((c) =>
+      c.id === 'sq-swap' ? { ...c, params: { ...c.params, filePath: '/tmp/b.db' } } : c,
+    )
+    await nextTick()
+    expect(modal.find('[data-testid="ddl-report-target-changed-notice"]').exists()).toBe(true)
+    expect(modal.find('[data-testid="ddl-report-target-summary"]').text()).toContain('/tmp/a.db')
+    expect(modal.find('[data-testid="ddl-verify-table-data-btn"]').exists()).toBe(false)
+  })
+
+  it('locks draftless BrowseTab as stale when confirmed TRUNCATE auto-refresh fails, unlocking only after a later reload succeeds', async () => {
+    const connStore = useConnectionsStore()
+    const wsStore = useWorkspaceStore()
+
+    const conn = makeConn({ id: 'pg-stale', name: 'pg-stale', driver: EngineType.EnginePostgres })
+    connStore.connections = [conn]
+    connStore.activeMap['pg-stale'] = makeConnectResult({ connectionId: 'pg-stale', currentDb: 'app_db' })
+
+    const browseSpy = vi.spyOn(api, 'browseTable').mockResolvedValueOnce(makeBrowseResponse('items'))
+    vi.spyOn(api, 'getTableDetail').mockResolvedValue(null)
+    vi.spyOn(api, 'listTables').mockResolvedValue([])
+    vi.spyOn(api, 'listViews').mockResolvedValue([])
+    vi.spyOn(api, 'listSequences').mockResolvedValue([])
+
+    const tab = await wsStore.openTableBrowse('pg-stale', 'app_db', 'public', 'items')
+    expect(wsStore.isBrowseTabStale(tab)).toBe(false)
+
+    // Next browseTable (triggered by applyCleanupReport auto-refresh) FAILS!
+    browseSpy.mockRejectedValueOnce(new Error('transient connection hiccup'))
+
+    await wsStore.applyCleanupReport('pg-stale', 'app_db', 'public', {
+      action: CleanupAction.CleanupActionTruncate,
+      planAtomicity: DDLAtomicity.AtomicitySingleStmt,
+      overallStatus: 'succeeded',
+      stepResults: [
+        { index: 0, targets: ['items'], title: '清空表 items', sql: 'TRUNCATE TABLE "public"."items" RESTRICT', outcome: StepOutcome.StepApplied },
+      ],
+      mayAffectOtherTables: true,
+      requireInspectDdl: false,
+      succeededCount: 1,
+      failedCount: 0,
+      unknownCount: 0,
+    })
+    await flushPromises()
+
+    // Old rows remain visible, tab.error is set, AND tab MUST STAY STALE (editing locked)!
+    expect(tab.response?.rows).toHaveLength(1)
+    expect(tab.error).not.toBeNull()
+    expect(tab.staleConnectionNotice).toBeTruthy()
+    expect(wsStore.isBrowseTabStale(tab)).toBe(true)
+
+    // Subsequent reload succeeds -> clears staleConnectionNotice and unlocks!
+    browseSpy.mockResolvedValueOnce({ ...makeBrowseResponse('items'), rows: [], totalRows: 0 })
+    const ok = await wsStore.refreshBrowseTab(tab.id, { force: true, reloadDetail: true })
+    expect(ok).toBe(true)
+    expect(tab.staleConnectionNotice).toBe('')
+    expect(wsStore.isBrowseTabStale(tab)).toBe(false)
+    expect(tab.response?.rows).toHaveLength(0)
+  })
+})
