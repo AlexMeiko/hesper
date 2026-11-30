@@ -33,6 +33,12 @@ type FaultBehavior struct {
 	CommitResultOverride         *driver.CommitResult
 	DropOnCommitZeroBytes        bool
 	DropOnCommitPartialBytes     bool // simulates COMMIT written + partial response bytes received before EOF
+	// DetectedType, if set, overrides ServerFact().DetectedType (e.g. EnginePostgres to run PostgreSQL
+	// cleanup plans); ViewDependencies are served by ListViewDependencies (filtered to the requested
+	// names) unless ViewDependenciesErr is set.
+	DetectedType        dto.EngineType
+	ViewDependencies    []driver.ViewDependency
+	ViewDependenciesErr error
 }
 
 type Opener struct {
@@ -122,8 +128,14 @@ func (c *Conn) Close() error {
 }
 
 func (c *Conn) ServerFact(_ context.Context) (driver.ServerFact, error) {
+	c.mu.Lock()
+	detected := c.behavior.DetectedType
+	c.mu.Unlock()
+	if detected == "" {
+		detected = dto.EngineFake
+	}
 	return driver.ServerFact{
-		DetectedType:  dto.EngineFake,
+		DetectedType:  detected,
 		ServerVersion: "fake-1.0.0",
 		CurrentDB:     c.dbName,
 		ServerConnID:  "fake-1",
@@ -308,6 +320,32 @@ func (c *Conn) SwitchDatabase(_ context.Context, db string) error {
 	c.dbName = db
 	c.mu.Unlock()
 	return nil
+}
+
+// ListViewDependencies implements optional driver.ViewDependencyInspector from FaultBehavior.ViewDependencies.
+func (c *Conn) ListViewDependencies(ctx context.Context, _ string, names []string) ([]driver.ViewDependency, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	c.mu.Lock()
+	b := c.behavior
+	c.mu.Unlock()
+	if b.ViewDependenciesErr != nil {
+		return nil, b.ViewDependenciesErr
+	}
+	requested := make(map[string]bool, len(names))
+	for _, n := range names {
+		requested[n] = true
+	}
+	var out []driver.ViewDependency
+	for _, dep := range b.ViewDependencies {
+		if requested[dep.Dependent] && requested[dep.Referenced] {
+			out = append(out, dep)
+		}
+	}
+	return out, nil
 }
 
 func (c *Conn) InspectWriteSchema(_ context.Context, target driver.WriteTarget, clientReadOnly bool) (driver.WriteSchema, error) {

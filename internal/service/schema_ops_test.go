@@ -32,7 +32,7 @@ type cleanupTestStack struct {
 	repo       *repository.LocalDB
 }
 
-func newCleanupTestStack(t *testing.T, behavior fake.FaultBehavior) *cleanupTestStack {
+func newCleanupTestStack(t *testing.T, behavior fake.FaultBehavior, extraOpeners ...func(*fake.Opener) driver.Opener) *cleanupTestStack {
 	t.Helper()
 	dir := t.TempDir()
 	localDB, err := repository.OpenLocalDB(filepath.Join(dir, "app.db"))
@@ -45,6 +45,9 @@ func newCleanupTestStack(t *testing.T, behavior fake.FaultBehavior) *cleanupTest
 	fakeOp := fake.NewOpener(behavior)
 	reg.Register(fakeOp)
 	reg.Register(sqlitedrv.NewOpener())
+	for _, mk := range extraOpeners {
+		reg.Register(mk(fakeOp))
+	}
 
 	resMgr := resultbuf.NewManager(resultbuf.Options{SpillDir: filepath.Join(dir, "spill")})
 	t.Cleanup(func() { resMgr.CloseAll() })
@@ -1822,5 +1825,514 @@ func TestCleanup_MySQLTableNameWith2013NotMisclassifiedUnknown(t *testing.T) {
 	if rep2.OverallStatus != "outcome_unknown" || !rep2.RequireInspectDDL ||
 		rep2.StepResults[0].Outcome != dto.StepOutcomeUnknown || rep2.StepResults[1].Outcome != dto.StepNotRun {
 		t.Fatalf("typed MySQL 2013 MUST report [outcome_unknown, not_run], got %+v", rep2)
+	}
+}
+
+// pgTypedFakeOpener serves fake connections for saved PostgreSQL configs so PostgreSQL cleanup plans run
+// preview -> execute end to end. Ordering-only fault injection; never counted as real PG acceptance.
+type pgTypedFakeOpener struct{ inner *fake.Opener }
+
+func (o pgTypedFakeOpener) Type() dto.EngineType { return dto.EnginePostgres }
+
+func (o pgTypedFakeOpener) Open(ctx context.Context, cfg driver.ResolvedConfig) (driver.Conn, error) {
+	return o.inner.Open(ctx, cfg)
+}
+
+func withPGTypedFake(op *fake.Opener) driver.Opener { return pgTypedFakeOpener{inner: op} }
+
+func savePGFakeConn(t *testing.T, st *cleanupTestStack, name string) dto.ConnectionDTO {
+	t.Helper()
+	return saveTestConn(t, st.connSvc, dto.SaveConnectionRequest{
+		Name:   name,
+		Driver: dto.EnginePostgres,
+		Params: dto.ConnectionParams{Host: "127.0.0.1", Port: 5432, Username: "postgres", DefaultDatabase: "app_db"},
+	})
+}
+
+func hasViewDependencyWarning(warnings []string) bool {
+	for _, w := range warnings {
+		if strings.Contains(w, "实际依赖") {
+			return true
+		}
+	}
+	return false
+}
+
+func TestPreviewCleanup_PGViewMatViewAndCascadeStepSplitting(t *testing.T) {
+	ctx := context.Background()
+	st := newCleanupTestStack(t, fake.FaultBehavior{})
+	pgConn := savePGFakeConn(t, st, "pg-view-split")
+
+	preview := func(objs []dto.ObjectRef, cascade, continueOnError bool) dto.CleanupPreview {
+		t.Helper()
+		prev, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+			Action:          dto.CleanupActionDrop,
+			ConnectionID:    pgConn.ID,
+			Database:        "app_db",
+			Schema:          "public",
+			Objects:         objs,
+			Cascade:         cascade,
+			ContinueOnError: continueOnError,
+		})
+		if err != nil {
+			t.Fatalf("preview %+v failed: %v", objs, err)
+		}
+		return prev
+	}
+	sqlOf := func(prev dto.CleanupPreview) []string {
+		out := make([]string, len(prev.Steps))
+		for i, step := range prev.Steps {
+			if step.Index != i {
+				t.Fatalf("step %d has index %d", i, step.Index)
+			}
+			out[i] = step.SQL
+		}
+		return out
+	}
+	assertSQL := func(label string, got, want []string) {
+		t.Helper()
+		if strings.Join(got, "\n") != strings.Join(want, "\n") {
+			t.Fatalf("%s SQL:\n got: %q\nwant: %q", label, got, want)
+		}
+	}
+
+	// RESTRICT + both kinds -> one step per view / matview (views first), tables still merged.
+	mixed := preview([]dto.ObjectRef{
+		{Kind: dto.ObjectMatView, Name: "mv_a"},
+		{Kind: dto.ObjectView, Name: "v_a"},
+		{Kind: dto.ObjectTable, Name: "t1"},
+		{Kind: dto.ObjectView, Name: "v_b"},
+		{Kind: dto.ObjectTable, Name: "t2"},
+	}, false, false)
+	assertSQL("RESTRICT mixed", sqlOf(mixed), []string{
+		`DROP VIEW "public"."v_a" RESTRICT`,
+		`DROP VIEW "public"."v_b" RESTRICT`,
+		`DROP MATERIALIZED VIEW "public"."mv_a" RESTRICT`,
+		`DROP TABLE "public"."t1", "public"."t2" RESTRICT`,
+	})
+	if !hasViewDependencyWarning(mixed.Warnings) {
+		t.Fatalf("expected dependency-order warning for split views, got %q", mixed.Warnings)
+	}
+	if mixed.PlanAtomicity != dto.AtomicityNonAtomic {
+		t.Fatalf("expected non_atomic for split views, got %s", mixed.PlanAtomicity)
+	}
+
+	// Views only -> one merged statement handles dependencies among them; no ordering needed.
+	viewsOnly := preview([]dto.ObjectRef{{Kind: dto.ObjectView, Name: "v_a"}, {Kind: dto.ObjectView, Name: "v_b"}}, false, false)
+	assertSQL("views only", sqlOf(viewsOnly), []string{`DROP VIEW "public"."v_a", "public"."v_b" RESTRICT`})
+	if hasViewDependencyWarning(viewsOnly.Warnings) {
+		t.Fatalf("views-only merged drop must not warn about dependency ordering: %q", viewsOnly.Warnings)
+	}
+
+	// CASCADE needs no dependency ordering and never warns. Groups that an earlier CASCADE statement may
+	// partly remove (matviews after views, sequences after tables or views) get one step per object; the
+	// first group and tables stay merged.
+	cascade := preview([]dto.ObjectRef{
+		{Kind: dto.ObjectMatView, Name: "mv_a"},
+		{Kind: dto.ObjectView, Name: "v_a"},
+		{Kind: dto.ObjectView, Name: "v_b"},
+		{Kind: dto.ObjectMatView, Name: "mv_b"},
+	}, true, false)
+	assertSQL("CASCADE views + matviews", sqlOf(cascade), []string{
+		`DROP VIEW "public"."v_a", "public"."v_b" CASCADE`,
+		`DROP MATERIALIZED VIEW "public"."mv_a" CASCADE`,
+		`DROP MATERIALIZED VIEW "public"."mv_b" CASCADE`,
+	})
+	if hasViewDependencyWarning(cascade.Warnings) {
+		t.Fatalf("CASCADE drop must not warn about dependency ordering: %q", cascade.Warnings)
+	}
+	cascadeMatViews := preview([]dto.ObjectRef{{Kind: dto.ObjectMatView, Name: "mv_a"}, {Kind: dto.ObjectMatView, Name: "mv_b"}}, true, false)
+	assertSQL("CASCADE matviews only", sqlOf(cascadeMatViews), []string{
+		`DROP MATERIALIZED VIEW "public"."mv_a", "public"."mv_b" CASCADE`,
+	})
+	cascadeTables := preview([]dto.ObjectRef{
+		{Kind: dto.ObjectSequence, Name: "s_owned"},
+		{Kind: dto.ObjectTable, Name: "t1"},
+		{Kind: dto.ObjectSequence, Name: "s_free"},
+		{Kind: dto.ObjectTable, Name: "t2"},
+	}, true, false)
+	assertSQL("CASCADE tables + sequences", sqlOf(cascadeTables), []string{
+		`DROP TABLE "public"."t1", "public"."t2" CASCADE`,
+		`DROP SEQUENCE "public"."s_owned" CASCADE`,
+		`DROP SEQUENCE "public"."s_free" CASCADE`,
+	})
+	restrictTables := preview([]dto.ObjectRef{
+		{Kind: dto.ObjectTable, Name: "t1"},
+		{Kind: dto.ObjectSequence, Name: "s_owned"},
+		{Kind: dto.ObjectSequence, Name: "s_free"},
+	}, false, false)
+	assertSQL("RESTRICT tables + sequences", sqlOf(restrictTables), []string{
+		`DROP TABLE "public"."t1" RESTRICT`,
+		`DROP SEQUENCE "public"."s_owned", "public"."s_free" RESTRICT`,
+	})
+
+	// ContinueOnError keeps input order; the warning appears once at least two views / matviews are dropped.
+	contMixed := preview([]dto.ObjectRef{
+		{Kind: dto.ObjectView, Name: "v_a"},
+		{Kind: dto.ObjectTable, Name: "t1"},
+		{Kind: dto.ObjectView, Name: "v_b"},
+	}, false, true)
+	assertSQL("continue mixed", sqlOf(contMixed), []string{
+		`DROP VIEW "public"."v_a" RESTRICT`,
+		`DROP TABLE "public"."t1" RESTRICT`,
+		`DROP VIEW "public"."v_b" RESTRICT`,
+	})
+	if !hasViewDependencyWarning(contMixed.Warnings) {
+		t.Fatalf("expected dependency-order warning for continue-on-error views, got %q", contMixed.Warnings)
+	}
+	contSingle := preview([]dto.ObjectRef{{Kind: dto.ObjectView, Name: "v_a"}, {Kind: dto.ObjectTable, Name: "t1"}}, false, true)
+	if hasViewDependencyWarning(contSingle.Warnings) {
+		t.Fatalf("a single view has nothing to order: %q", contSingle.Warnings)
+	}
+}
+
+func TestCleanup_PGViewMatViewDropsFollowDependencyOrder(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name            string
+		objects         []dto.ObjectRef
+		continueOnError bool
+		deps            []driver.ViewDependency
+		wantPreviewSQL  []string
+		wantExecSQL     []string
+	}{
+		{
+			name:    "materialized view reads view",
+			objects: []dto.ObjectRef{{Kind: dto.ObjectView, Name: "v_base"}, {Kind: dto.ObjectMatView, Name: "mv_on_v"}},
+			deps:    []driver.ViewDependency{{Dependent: "mv_on_v", Referenced: "v_base"}},
+			wantPreviewSQL: []string{
+				`DROP VIEW "public"."v_base" RESTRICT`,
+				`DROP MATERIALIZED VIEW "public"."mv_on_v" RESTRICT`,
+			},
+			wantExecSQL: []string{
+				`DROP MATERIALIZED VIEW "public"."mv_on_v" RESTRICT`,
+				`DROP VIEW "public"."v_base" RESTRICT`,
+			},
+		},
+		{
+			name:    "view reads materialized view",
+			objects: []dto.ObjectRef{{Kind: dto.ObjectMatView, Name: "mv_base"}, {Kind: dto.ObjectView, Name: "v_on_mv"}},
+			deps:    []driver.ViewDependency{{Dependent: "v_on_mv", Referenced: "mv_base"}},
+			wantPreviewSQL: []string{
+				`DROP VIEW "public"."v_on_mv" RESTRICT`,
+				`DROP MATERIALIZED VIEW "public"."mv_base" RESTRICT`,
+			},
+			wantExecSQL: []string{
+				`DROP VIEW "public"."v_on_mv" RESTRICT`,
+				`DROP MATERIALIZED VIEW "public"."mv_base" RESTRICT`,
+			},
+		},
+		{
+			name: "chain crossing both directions before merged table and sequence steps",
+			objects: []dto.ObjectRef{
+				{Kind: dto.ObjectSequence, Name: "s_seq"},
+				{Kind: dto.ObjectMatView, Name: "mv_base"},
+				{Kind: dto.ObjectTable, Name: "t_orders"},
+				{Kind: dto.ObjectView, Name: "v_mid"},
+				{Kind: dto.ObjectMatView, Name: "mv_top"},
+			},
+			deps: []driver.ViewDependency{
+				{Dependent: "mv_top", Referenced: "v_mid"},
+				{Dependent: "v_mid", Referenced: "mv_base"},
+			},
+			wantPreviewSQL: []string{
+				`DROP VIEW "public"."v_mid" RESTRICT`,
+				`DROP MATERIALIZED VIEW "public"."mv_base" RESTRICT`,
+				`DROP MATERIALIZED VIEW "public"."mv_top" RESTRICT`,
+				`DROP TABLE "public"."t_orders" RESTRICT`,
+				`DROP SEQUENCE "public"."s_seq" RESTRICT`,
+			},
+			wantExecSQL: []string{
+				`DROP MATERIALIZED VIEW "public"."mv_top" RESTRICT`,
+				`DROP VIEW "public"."v_mid" RESTRICT`,
+				`DROP MATERIALIZED VIEW "public"."mv_base" RESTRICT`,
+				`DROP TABLE "public"."t_orders" RESTRICT`,
+				`DROP SEQUENCE "public"."s_seq" RESTRICT`,
+			},
+		},
+		{
+			name:            "continue on error reorders only the view slots",
+			continueOnError: true,
+			objects: []dto.ObjectRef{
+				{Kind: dto.ObjectView, Name: "v_base"},
+				{Kind: dto.ObjectTable, Name: "t_orders"},
+				{Kind: dto.ObjectMatView, Name: "mv_on_v"},
+			},
+			deps: []driver.ViewDependency{{Dependent: "mv_on_v", Referenced: "v_base"}},
+			wantPreviewSQL: []string{
+				`DROP VIEW "public"."v_base" RESTRICT`,
+				`DROP TABLE "public"."t_orders" RESTRICT`,
+				`DROP MATERIALIZED VIEW "public"."mv_on_v" RESTRICT`,
+			},
+			wantExecSQL: []string{
+				`DROP MATERIALIZED VIEW "public"."mv_on_v" RESTRICT`,
+				`DROP TABLE "public"."t_orders" RESTRICT`,
+				`DROP VIEW "public"."v_base" RESTRICT`,
+			},
+		},
+		{
+			name:            "dependency cycle under continue on error runs unrelated objects first, then the cycle in preview order",
+			continueOnError: true,
+			objects: []dto.ObjectRef{
+				{Kind: dto.ObjectView, Name: "v_a"},
+				{Kind: dto.ObjectMatView, Name: "mv_a"},
+				{Kind: dto.ObjectMatView, Name: "mv_free"},
+			},
+			deps: []driver.ViewDependency{
+				{Dependent: "v_a", Referenced: "mv_a"},
+				{Dependent: "mv_a", Referenced: "v_a"},
+			},
+			wantPreviewSQL: []string{
+				`DROP VIEW "public"."v_a" RESTRICT`,
+				`DROP MATERIALIZED VIEW "public"."mv_a" RESTRICT`,
+				`DROP MATERIALIZED VIEW "public"."mv_free" RESTRICT`,
+			},
+			wantExecSQL: []string{
+				`DROP MATERIALIZED VIEW "public"."mv_free" RESTRICT`,
+				`DROP VIEW "public"."v_a" RESTRICT`,
+				`DROP MATERIALIZED VIEW "public"."mv_a" RESTRICT`,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st := newCleanupTestStack(t, fake.FaultBehavior{
+				DetectedType:     dto.EnginePostgres,
+				ViewDependencies: tc.deps,
+			}, withPGTypedFake)
+			pgConn := savePGFakeConn(t, st, "pg-dep-order")
+
+			prev, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+				Action:          dto.CleanupActionDrop,
+				ConnectionID:    pgConn.ID,
+				Database:        "app_db",
+				Schema:          "public",
+				Objects:         tc.objects,
+				ContinueOnError: tc.continueOnError,
+			})
+			if err != nil {
+				t.Fatalf("preview failed: %v", err)
+			}
+			if st.fakeOpener.Opened.Load() != 0 {
+				t.Fatalf("preview must not open DB connections, opened %d", st.fakeOpener.Opened.Load())
+			}
+			if !hasViewDependencyWarning(prev.Warnings) {
+				t.Fatalf("expected dependency-order warning, got %q", prev.Warnings)
+			}
+			if len(prev.Steps) != len(tc.wantPreviewSQL) {
+				t.Fatalf("expected %d preview steps, got %+v", len(tc.wantPreviewSQL), prev.Steps)
+			}
+			for i, want := range tc.wantPreviewSQL {
+				if prev.Steps[i].SQL != want {
+					t.Fatalf("preview step %d SQL = %q, want %q", i, prev.Steps[i].SQL, want)
+				}
+			}
+
+			rep, err := st.schemaSvc.DropObjects(ctx, dto.DropObjectsRequest{
+				ConnectionID:    pgConn.ID,
+				Database:        "app_db",
+				Schema:          "public",
+				Objects:         tc.objects,
+				ContinueOnError: tc.continueOnError,
+				TargetSnapshot:  prev.TargetSnapshot,
+			})
+			if err != nil {
+				t.Fatalf("DropObjects failed: %v", err)
+			}
+			if rep.OverallStatus != "succeeded" || rep.SucceededCount != len(tc.wantExecSQL) {
+				t.Fatalf("unexpected report: %+v", rep)
+			}
+			execLog := st.fakeOpener.ExecutedStatements()
+			if len(execLog) != len(tc.wantExecSQL) || len(rep.StepResults) != len(tc.wantExecSQL) {
+				t.Fatalf("expected %d executed steps, got exec=%+v report=%+v", len(tc.wantExecSQL), execLog, rep.StepResults)
+			}
+			for i, want := range tc.wantExecSQL {
+				if execLog[i].SQL != want {
+					t.Fatalf("executed step %d SQL = %q, want %q", i, execLog[i].SQL, want)
+				}
+				res := rep.StepResults[i]
+				if res.Index != i || res.SQL != want || res.Outcome != dto.StepApplied || len(res.Targets) != 1 {
+					t.Fatalf("report step %d mismatch: %+v (want SQL %q)", i, res, want)
+				}
+			}
+		})
+	}
+}
+
+func TestCleanup_PGDependencyCyclesRejectedBeforeDispatch(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name        string
+		objects     []dto.ObjectRef
+		deps        []driver.ViewDependency
+		wantParts   []string
+		unwantParts []string
+	}{
+		{
+			name: "views depending on each other next to an unrelated matview",
+			objects: []dto.ObjectRef{
+				{Kind: dto.ObjectView, Name: "v_cyc_a"},
+				{Kind: dto.ObjectView, Name: "v_cyc_b"},
+				{Kind: dto.ObjectView, Name: "v_down"},
+				{Kind: dto.ObjectMatView, Name: "mv_free"},
+			},
+			deps: []driver.ViewDependency{
+				{Dependent: "v_cyc_a", Referenced: "v_cyc_b"},
+				{Dependent: "v_cyc_b", Referenced: "v_cyc_a"},
+				{Dependent: "v_cyc_a", Referenced: "v_down"},
+			},
+			wantParts: []string{
+				"视图 v_cyc_a、v_cyc_b 互相依赖", "同一条 DROP VIEW", "请只勾选这几个视图重新发起删除",
+				"若它们仍被未选中的对象依赖",
+			},
+			unwantParts: []string{"v_down", "mv_free", "CASCADE", "请先删除"},
+		},
+		{
+			name: "views depending on each other with selected dependents outside the cycle",
+			objects: []dto.ObjectRef{
+				{Kind: dto.ObjectView, Name: "v_cyc_a"},
+				{Kind: dto.ObjectView, Name: "v_cyc_b"},
+				{Kind: dto.ObjectView, Name: "v_dep2"},
+				{Kind: dto.ObjectMatView, Name: "mv_dep"},
+				{Kind: dto.ObjectMatView, Name: "mv_free"},
+			},
+			deps: []driver.ViewDependency{
+				{Dependent: "v_cyc_a", Referenced: "v_cyc_b"},
+				{Dependent: "v_cyc_b", Referenced: "v_cyc_a"},
+				{Dependent: "mv_dep", Referenced: "v_cyc_a"},
+				{Dependent: "v_dep2", Referenced: "mv_dep"},
+			},
+			wantParts: []string{
+				"视图 v_cyc_a、v_cyc_b 互相依赖",
+				"请先删除依赖它们的 v_dep2、mv_dep，再只勾选这几个视图重新发起删除",
+			},
+			unwantParts: []string{"mv_free", "若它们仍被未选中的对象依赖"},
+		},
+		{
+			name: "materialized views depending on each other next to a view",
+			objects: []dto.ObjectRef{
+				{Kind: dto.ObjectView, Name: "v_free"},
+				{Kind: dto.ObjectMatView, Name: "mv_cyc_a"},
+				{Kind: dto.ObjectMatView, Name: "mv_cyc_b"},
+			},
+			deps: []driver.ViewDependency{
+				{Dependent: "mv_cyc_a", Referenced: "mv_cyc_b"},
+				{Dependent: "mv_cyc_b", Referenced: "mv_cyc_a"},
+			},
+			wantParts:   []string{"物化视图 mv_cyc_a、mv_cyc_b 互相依赖", "同一条 DROP MATERIALIZED VIEW", "请只勾选这几个物化视图"},
+			unwantParts: []string{"v_free"},
+		},
+		{
+			name: "view and matview depending on each other, plus a second same-kind cycle",
+			objects: []dto.ObjectRef{
+				{Kind: dto.ObjectView, Name: "v_x"},
+				{Kind: dto.ObjectView, Name: "v_cyc_a"},
+				{Kind: dto.ObjectView, Name: "v_cyc_b"},
+				{Kind: dto.ObjectMatView, Name: "mv_x"},
+			},
+			deps: []driver.ViewDependency{
+				{Dependent: "v_x", Referenced: "mv_x"},
+				{Dependent: "mv_x", Referenced: "v_x"},
+				{Dependent: "v_cyc_a", Referenced: "v_cyc_b"},
+				{Dependent: "v_cyc_b", Referenced: "v_cyc_a"},
+			},
+			wantParts: []string{
+				"视图与物化视图 v_x、mv_x 互相依赖", "勾选 CASCADE",
+				"；视图 v_cyc_a、v_cyc_b 互相依赖",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st := newCleanupTestStack(t, fake.FaultBehavior{
+				DetectedType:     dto.EnginePostgres,
+				ViewDependencies: tc.deps,
+			}, withPGTypedFake)
+			pgConn := savePGFakeConn(t, st, "pg-dep-cycle")
+
+			prev, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+				Action:       dto.CleanupActionDrop,
+				ConnectionID: pgConn.ID,
+				Database:     "app_db",
+				Schema:       "public",
+				Objects:      tc.objects,
+			})
+			if err != nil {
+				t.Fatalf("preview failed: %v", err)
+			}
+			_, err = st.schemaSvc.DropObjects(ctx, dto.DropObjectsRequest{
+				ConnectionID:   pgConn.ID,
+				Database:       "app_db",
+				Schema:         "public",
+				Objects:        tc.objects,
+				TargetSnapshot: prev.TargetSnapshot,
+			})
+			assertAppErrorCode(t, err, dto.ErrInvalidArgument)
+			msg := err.Error()
+			for _, want := range append(tc.wantParts, "尚未执行任何删除语句") {
+				if !strings.Contains(msg, want) {
+					t.Fatalf("cycle error %q is missing %q", msg, want)
+				}
+			}
+			for _, unwanted := range tc.unwantParts {
+				if strings.Contains(msg, unwanted) {
+					t.Fatalf("cycle error %q must not mention %q", msg, unwanted)
+				}
+			}
+			if got := len(st.fakeOpener.ExecutedStatements()); got != 0 {
+				t.Fatalf("a rejected cycle must dispatch no DROP, executed %d", got)
+			}
+		})
+	}
+}
+
+func TestCleanup_PGDependencyReadFailureDispatchesNothing(t *testing.T) {
+	ctx := context.Background()
+	st := newCleanupTestStack(t, fake.FaultBehavior{
+		DetectedType:        dto.EnginePostgres,
+		ViewDependenciesErr: dto.NewAppError(dto.ErrSessionLost, "fake session lost", "EOF"),
+	}, withPGTypedFake)
+	pgConn := savePGFakeConn(t, st, "pg-dep-read-fail")
+
+	drop := func(objs []dto.ObjectRef) (dto.MigrationReport, error) {
+		t.Helper()
+		prev, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+			Action:       dto.CleanupActionDrop,
+			ConnectionID: pgConn.ID,
+			Database:     "app_db",
+			Schema:       "public",
+			Objects:      objs,
+		})
+		if err != nil {
+			t.Fatalf("preview failed: %v", err)
+		}
+		return st.schemaSvc.DropObjects(ctx, dto.DropObjectsRequest{
+			ConnectionID:   pgConn.ID,
+			Database:       "app_db",
+			Schema:         "public",
+			Objects:        objs,
+			TargetSnapshot: prev.TargetSnapshot,
+		})
+	}
+
+	// Views of a single kind merge into one statement and never read dependencies.
+	rep, err := drop([]dto.ObjectRef{{Kind: dto.ObjectView, Name: "v_a"}, {Kind: dto.ObjectView, Name: "v_b"}})
+	if err != nil || rep.OverallStatus != "succeeded" {
+		t.Fatalf("views-only drop must not depend on the dependency read: err=%v report=%+v", err, rep)
+	}
+	if got := len(st.fakeOpener.ExecutedStatements()); got != 1 {
+		t.Fatalf("expected 1 merged DROP VIEW statement, got %d", got)
+	}
+
+	// Mixed kinds need the dependency read; its failure aborts before any DROP is dispatched.
+	_, err = drop([]dto.ObjectRef{{Kind: dto.ObjectView, Name: "v_base"}, {Kind: dto.ObjectMatView, Name: "mv_on_v"}})
+	assertAppErrorCode(t, err, dto.ErrSessionLost)
+	if !strings.Contains(err.Error(), "尚未执行任何删除语句") {
+		t.Fatalf("expected error to state nothing was executed, got %v", err)
+	}
+	if got := len(st.fakeOpener.ExecutedStatements()); got != 1 {
+		t.Fatalf("dependency read failure must dispatch no DROP, exec log grew to %d", got)
 	}
 }

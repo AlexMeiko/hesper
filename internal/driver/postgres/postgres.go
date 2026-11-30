@@ -161,7 +161,8 @@ func configureTLS(pgCfg *pgx.ConnConfig, tlsCfg dto.TLSConfig, host string, port
 // Conn represents one dedicated physical PostgreSQL connection.
 // Notably:
 //   - Does NOT implement driver.DatabaseSwitcher (PG switches DB by reconnecting to target database).
-//   - Implements optional driver.SchemaSwitcher (SET search_path) and driver.SequenceInspector.
+//   - Implements optional driver.SchemaSwitcher (SET search_path), driver.SequenceInspector and
+//     driver.ViewDependencyInspector.
 type Conn struct {
 	mu            sync.Mutex
 	conn          *pgx.Conn
@@ -455,6 +456,61 @@ func (c *Conn) ListSequences(ctx context.Context, db, schema string) ([]dto.Obje
 			return nil, err
 		}
 		out = append(out, dto.ObjectSummary{Database: db, Schema: schema, Name: name, Kind: "sequence"})
+	}
+	return out, c.rowsError(rows)
+}
+
+// ListViewDependencies implements optional driver.ViewDependencyInspector. DROP ... RESTRICT removes a
+// relation together with every object that depends on it automatically or internally (its rewrite rules,
+// row type and array type, columns, indexes, column defaults, ...) and refuses while any normal dependency
+// from outside that set still points into it. The query expands each named view / materialized view into
+// that set and reports the normal dependencies between the sets of two different named relations, which
+// covers FROM references as well as references to a row type (including its array type) from a defining
+// query, an output column, an index expression or a column default.
+func (c *Conn) ListViewDependencies(ctx context.Context, schema string, names []string) ([]driver.ViewDependency, error) {
+	if schema == "" {
+		schema = "public"
+	}
+	if len(names) < 2 {
+		return nil, nil
+	}
+	rows, err := c.conn.Query(ctx, `
+		WITH RECURSIVE sel AS (
+			SELECT c.oid, c.relname
+			FROM pg_catalog.pg_class c
+			JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+			WHERE n.nspname = $1
+			  AND c.relkind IN ('v', 'm')
+			  AND c.relname::text = ANY($2::text[])
+		), owned(classid, objid, owner) AS (
+			SELECT 'pg_catalog.pg_class'::regclass::oid, sel.oid, sel.oid FROM sel
+			UNION
+			SELECT d.classid, d.objid, o.owner
+			FROM pg_catalog.pg_depend d
+			JOIN owned o ON d.refclassid = o.classid AND d.refobjid = o.objid
+			WHERE d.deptype IN ('a', 'i')
+		)
+		SELECT DISTINCT dep.relname, ref.relname
+		FROM pg_catalog.pg_depend d
+		JOIN owned od ON od.classid = d.classid AND od.objid = d.objid
+		JOIN owned orf ON orf.classid = d.refclassid AND orf.objid = d.refobjid
+		JOIN sel dep ON dep.oid = od.owner
+		JOIN sel ref ON ref.oid = orf.owner
+		WHERE d.deptype = 'n'
+		  AND od.owner <> orf.owner
+		ORDER BY 1, 2`, pgx.QueryExecModeExec, schema, names)
+	if err != nil {
+		return nil, c.classifyError(err)
+	}
+	defer rows.Close()
+
+	var out []driver.ViewDependency
+	for rows.Next() {
+		var dep driver.ViewDependency
+		if err := rows.Scan(&dep.Dependent, &dep.Referenced); err != nil {
+			return nil, err
+		}
+		out = append(out, dep)
 	}
 	return out, c.rowsError(rows)
 }

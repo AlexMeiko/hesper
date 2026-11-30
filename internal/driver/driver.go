@@ -143,6 +143,23 @@ type SequenceInspector interface {
 	ListSequences(ctx context.Context, db, schema string) ([]dto.ObjectSummary, error)
 }
 
+// ViewDependency is one dependency between two views or materialized views in the same schema: Dependent,
+// or an object dropped together with it, depends on Referenced or on an object dropped together with it, so
+// under RESTRICT Dependent must be dropped first or in the same statement.
+type ViewDependency struct {
+	Dependent  string
+	Referenced string
+}
+
+// ViewDependencyInspector is an optional interface implemented by drivers whose views and materialized
+// views can depend on each other in either direction (PostgreSQL). Cleanup uses it on the operation lease
+// connection to order per-object DROP ... RESTRICT steps before dispatching any of them.
+type ViewDependencyInspector interface {
+	// ListViewDependencies returns the dependencies among the named views and materialized views of schema
+	// that RESTRICT enforces. Edges involving relations outside names are omitted.
+	ListViewDependencies(ctx context.Context, schema string, names []string) ([]ViewDependency, error)
+}
+
 // WriteTarget identifies the concrete table targeted by a transactional grid write operation.
 type WriteTarget struct {
 	Database string

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strings"
 
 	mysqldrv "github.com/go-sql-driver/mysql"
@@ -28,6 +29,9 @@ type cleanupExecStep struct {
 	sqliteTableName     string
 	sqliteResetSequence bool
 	stmt                driver.BoundStatement
+	// dependencyOrdered marks a PostgreSQL per-object view / materialized view DROP ... RESTRICT step.
+	// Execution reorders these steps among themselves from pg_depend before dispatching step 0.
+	dependencyOrdered bool
 }
 
 type cleanupBuildInput struct {
@@ -294,6 +298,15 @@ func (s *SchemaService) executeCleanupInternal(
 		)
 		attachSaveOutcomeToError(confirmErr, carrier)
 		return dto.MigrationReport{}, confirmErr
+	}
+
+	// PostgreSQL views and materialized views can depend on each other in either direction, so the
+	// per-object RESTRICT steps are ordered from the live catalog on this lease connection before step 0.
+	if dialect == dto.EnginePostgres && plan.action == dto.CleanupActionDrop {
+		if orderErr := orderPGDependencyOrderedSteps(lease.Context(), lease.Conn(), buildIn.schema, plan.steps, !buildIn.continueOnError); orderErr != nil {
+			attachSaveOutcomeToError(orderErr, carrier)
+			return dto.MigrationReport{}, orderErr
+		}
 	}
 
 	// For multi-step PostgreSQL CASCADE drops, snapshot which targets existed before step 0 so
@@ -713,6 +726,249 @@ func pgTargetsAlreadyRemovedByCascade(
 	return true
 }
 
+// orderPGDependencyOrderedSteps reads the dependencies among the views / materialized views of the
+// dependencyOrdered steps and rearranges those steps, within the positions they already occupy, so each
+// object is dropped before the relations it depends on. Other steps keep their positions and every step
+// keeps its exact SQL; indexes are renumbered to the execution order. Nothing has been dispatched when
+// this runs, so a failed dependency read aborts the request without executing any step. When stopOnError
+// is set, mutually dependent objects are rejected here as well: one DROP each can never succeed for them
+// under RESTRICT, and running the batch would only drop unrelated objects before failing at the cycle.
+func orderPGDependencyOrderedSteps(ctx context.Context, conn driver.Conn, schema string, steps []cleanupExecStep, stopOnError bool) *dto.AppError {
+	var slots []int
+	for i, st := range steps {
+		if st.dependencyOrdered && len(st.preview.Targets) == 1 {
+			slots = append(slots, i)
+		}
+	}
+	if len(slots) < 2 {
+		return nil
+	}
+	inspector, ok := conn.(driver.ViewDependencyInspector)
+	if !ok {
+		return dto.NewAppError(dto.ErrUnsupported, "当前数据库驱动无法读取视图依赖关系，尚未执行任何删除语句", string(conn.Dialect()))
+	}
+	names := make([]string, len(slots))
+	for i, slot := range slots {
+		names[i] = steps[slot].preview.Targets[0]
+	}
+	deps, err := inspector.ListViewDependencies(ctx, schema, names)
+	if err != nil {
+		classified := conn.ClassifyError(err, false)
+		code := dto.ErrInternal
+		if classified != nil && classified.Code != "" {
+			code = classified.Code
+		}
+		return dto.NewAppError(code, "读取视图依赖关系失败，尚未执行任何删除语句", formatCleanupRawError(err, classified)).WithCause(err)
+	}
+
+	references := viewDependencyGraph(names, deps)
+	if stopOnError {
+		if cycles := dependencyCycles(references); len(cycles) > 0 {
+			return dependencyCycleError(steps, slots, references, cycles)
+		}
+	}
+
+	order := dependentsFirstOrder(references)
+	picked := make([]cleanupExecStep, len(slots))
+	for i, pos := range order {
+		picked[i] = steps[slots[pos]]
+	}
+	for i, slot := range slots {
+		steps[slot] = picked[i]
+	}
+	for i := range steps {
+		steps[i].preview.Index = i
+	}
+	return nil
+}
+
+// viewDependencyGraph maps deps onto positions in names: references[d] lists the positions that names[d]
+// depends on, so d must be dropped before each of them. Unknown names, self-references and duplicate
+// edges are ignored.
+func viewDependencyGraph(names []string, deps []driver.ViewDependency) [][]int {
+	pos := make(map[string]int, len(names))
+	for i, n := range names {
+		if _, dup := pos[n]; !dup {
+			pos[n] = i
+		}
+	}
+	references := make([][]int, len(names))
+	seen := make(map[[2]int]bool, len(deps))
+	for _, dep := range deps {
+		d, okD := pos[dep.Dependent]
+		r, okR := pos[dep.Referenced]
+		if !okD || !okR || d == r || seen[[2]int{d, r}] {
+			continue
+		}
+		seen[[2]int{d, r}] = true
+		references[d] = append(references[d], r)
+	}
+	return references
+}
+
+// dependentsFirstOrder returns all positions ordered so that every dependent comes before the positions it
+// references. Unconstrained objects keep their original relative order. A dependency cycle (only reached
+// with ContinueOnError) cannot be dropped under RESTRICT in any order, so it is broken at its earliest
+// object and PostgreSQL rejects those statements as usual.
+func dependentsFirstOrder(references [][]int) []int {
+	n := len(references)
+	pendingDependents := make([]int, n)
+	for _, refs := range references {
+		for _, r := range refs {
+			pendingDependents[r]++
+		}
+	}
+
+	done := make([]bool, n)
+	order := make([]int, 0, n)
+	for len(order) < n {
+		next := -1
+		for i := 0; i < n; i++ {
+			if !done[i] && pendingDependents[i] == 0 {
+				next = i
+				break
+			}
+		}
+		if next < 0 {
+			for i := 0; i < n; i++ {
+				if !done[i] {
+					next = i
+					break
+				}
+			}
+		}
+		done[next] = true
+		order = append(order, next)
+		for _, r := range references[next] {
+			pendingDependents[r]--
+		}
+	}
+	return order
+}
+
+// dependencyCycles returns the strongly connected components with more than one member (Tarjan), each as
+// ascending positions, ordered by their first position.
+func dependencyCycles(references [][]int) [][]int {
+	n := len(references)
+	index := make([]int, n)
+	low := make([]int, n)
+	onStack := make([]bool, n)
+	for i := range index {
+		index[i] = -1
+	}
+	var stack []int
+	var cycles [][]int
+	nextIndex := 0
+	var visit func(v int)
+	visit = func(v int) {
+		index[v] = nextIndex
+		low[v] = nextIndex
+		nextIndex++
+		stack = append(stack, v)
+		onStack[v] = true
+		for _, w := range references[v] {
+			if index[w] < 0 {
+				visit(w)
+				low[v] = min(low[v], low[w])
+			} else if onStack[w] {
+				low[v] = min(low[v], index[w])
+			}
+		}
+		if low[v] != index[v] {
+			return
+		}
+		var component []int
+		for {
+			w := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			onStack[w] = false
+			component = append(component, w)
+			if w == v {
+				break
+			}
+		}
+		if len(component) > 1 {
+			slices.Sort(component)
+			cycles = append(cycles, component)
+		}
+	}
+	for v := 0; v < n; v++ {
+		if index[v] < 0 {
+			visit(v)
+		}
+	}
+	slices.SortFunc(cycles, func(a, b []int) int { return a[0] - b[0] })
+	return cycles
+}
+
+// dependencyCycleError names every group of mutually dependent objects and how the user can still drop
+// it, before any DROP has been dispatched.
+func dependencyCycleError(steps []cleanupExecStep, slots []int, references [][]int, cycles [][]int) *dto.AppError {
+	dependents := make([][]int, len(references))
+	for d, refs := range references {
+		for _, r := range refs {
+			dependents[r] = append(dependents[r], d)
+		}
+	}
+	nameAt := func(p int) string { return steps[slots[p]].preview.Targets[0] }
+	joinNames := func(positions []int) string {
+		names := make([]string, len(positions))
+		for i, p := range positions {
+			names[i] = nameAt(p)
+		}
+		return strings.Join(names, "、")
+	}
+
+	parts := make([]string, 0, len(cycles))
+	for _, cycle := range cycles {
+		kind := steps[slots[cycle[0]]].dropKind
+		sameKind := true
+		inCycle := make(map[int]bool, len(cycle))
+		for _, p := range cycle {
+			inCycle[p] = true
+			if steps[slots[p]].dropKind != kind {
+				sameKind = false
+			}
+		}
+		list := joinNames(cycle)
+		if sameKind {
+			// Selected objects outside the cycle that depend on it, directly or through each other, keep
+			// blocking the merged DROP of the cycle, so they have to be dropped first.
+			var outside []int
+			queued := make(map[int]bool)
+			queue := append([]int(nil), cycle...)
+			for len(queue) > 0 {
+				p := queue[0]
+				queue = queue[1:]
+				for _, d := range dependents[p] {
+					if inCycle[d] || queued[d] {
+						continue
+					}
+					queued[d] = true
+					outside = append(outside, d)
+					queue = append(queue, d)
+				}
+			}
+			slices.Sort(outside)
+			label := objectKindLabel(kind)
+			hint := fmt.Sprintf("请只勾选这几个%s重新发起删除 (若它们仍被未选中的对象依赖，RESTRICT 依旧会拒绝)", label)
+			if len(outside) > 0 {
+				hint = fmt.Sprintf("请先删除依赖它们的 %s，再只勾选这几个%s重新发起删除", joinNames(outside), label)
+			}
+			parts = append(parts, fmt.Sprintf(
+				"%s %s 互相依赖，RESTRICT 下只能写进同一条 DROP %s 一起删除：%s",
+				label, list, pgDropKeyword(kind), hint,
+			))
+			continue
+		}
+		parts = append(parts, fmt.Sprintf(
+			"视图与物化视图 %s 互相依赖，无法写进同一条 DROP，RESTRICT 下无法删除：如确需删除请勾选 CASCADE",
+			list,
+		))
+	}
+	return dto.NewAppError(dto.ErrInvalidArgument, strings.Join(parts, "；")+"。尚未执行任何删除语句", "")
+}
+
 func validateTargetSnapshot(
 	connID string,
 	database string,
@@ -956,10 +1212,45 @@ func buildDropSteps(dialect dto.EngineType, in cleanupBuildInput) (cleanupPlan, 
 				dto.ObjectTable,
 				dto.ObjectSequence,
 			}
-			idx := 0
+			// Under RESTRICT a view and a materialized view may depend on each other in either direction and
+			// one DROP statement cannot name both kinds, so when both are selected each of them gets its own
+			// step and execution orders those steps by their actual dependencies.
+			splitViews := !in.cascade && len(grouped[dto.ObjectView]) > 0 && len(grouped[dto.ObjectMatView]) > 0
+			// Under CASCADE an earlier statement may already have removed some targets of a later group
+			// (DROP VIEW ... CASCADE takes the materialized views reading from it along; a table or a view
+			// takes the sequences owned by its columns along), and one missing name fails a whole merged
+			// statement. Such groups get one step per object so an implicitly removed target goes through
+			// the existed-before-step-0 check during execution while the others are still dropped.
+			mayLoseTargets := func(kind dto.ObjectKind) bool {
+				if !in.cascade {
+					return false
+				}
+				switch kind {
+				case dto.ObjectMatView:
+					return len(grouped[dto.ObjectView]) > 0
+				case dto.ObjectSequence:
+					return len(grouped[dto.ObjectTable]) > 0 || len(grouped[dto.ObjectView]) > 0
+				default:
+					return false
+				}
+			}
 			for _, kind := range kindPriority {
 				names := grouped[kind]
 				if len(names) == 0 {
+					continue
+				}
+				if splitViews && (kind == dto.ObjectView || kind == dto.ObjectMatView) {
+					for _, n := range names {
+						step := pgSingleObjectDropStep(len(plan.steps), schema, kind, n, suffix)
+						step.dependencyOrdered = true
+						plan.steps = append(plan.steps, step)
+					}
+					continue
+				}
+				if mayLoseTargets(kind) {
+					for _, n := range names {
+						plan.steps = append(plan.steps, pgSingleObjectDropStep(len(plan.steps), schema, kind, n, suffix))
+					}
 					continue
 				}
 				qualified := make([]string, len(names))
@@ -974,7 +1265,7 @@ func buildDropSteps(dialect dto.EngineType, in cleanupBuildInput) (cleanupPlan, 
 				}
 				plan.steps = append(plan.steps, cleanupExecStep{
 					preview: dto.CleanupPreviewStep{
-						Index:   idx,
+						Index:   len(plan.steps),
 						Targets: names,
 						Title:   title,
 						SQL:     sqlStr,
@@ -982,24 +1273,26 @@ func buildDropSteps(dialect dto.EngineType, in cleanupBuildInput) (cleanupPlan, 
 					dropKind: kind,
 					stmt:     driver.BoundStatement{SQL: sqlStr},
 				})
-				idx++
 			}
 		} else {
 			plan.steps = make([]cleanupExecStep, len(objs))
 			for i, o := range objs {
-				kw := pgDropKeyword(o.Kind)
-				sqlStr := fmt.Sprintf("DROP %s %s.%s%s", kw, quoteDoubleIdent(schema), quoteDoubleIdent(o.Name), suffix)
-				plan.steps[i] = cleanupExecStep{
-					preview: dto.CleanupPreviewStep{
-						Index:   i,
-						Targets: []string{o.Name},
-						Title:   fmt.Sprintf("删除%s %s", objectKindLabel(o.Kind), o.Name),
-						SQL:     sqlStr,
-					},
-					dropKind: o.Kind,
-					stmt:     driver.BoundStatement{SQL: sqlStr},
-				}
+				plan.steps[i] = pgSingleObjectDropStep(i, schema, o.Kind, o.Name, suffix)
+				plan.steps[i].dependencyOrdered = !in.cascade && (o.Kind == dto.ObjectView || o.Kind == dto.ObjectMatView)
 			}
+		}
+		dependencyOrdered := 0
+		for _, st := range plan.steps {
+			if st.dependencyOrdered {
+				dependencyOrdered++
+			}
+		}
+		if dependencyOrdered < 2 {
+			for i := range plan.steps {
+				plan.steps[i].dependencyOrdered = false
+			}
+		} else {
+			plan.warnings = append(plan.warnings, "所选视图 / 物化视图将逐个删除：执行前会读取它们之间的实际依赖，先删除依赖方，再删除被依赖的对象 (仍为 RESTRICT)，因此实际执行顺序可能与此处列出的不同")
 		}
 		if len(plan.steps) == 1 {
 			plan.planAtomicity = dto.AtomicitySingleStmt
@@ -1158,6 +1451,21 @@ func quoteBacktickIdent(ident string) string {
 
 func quoteDoubleIdent(ident string) string {
 	return `"` + strings.ReplaceAll(ident, `"`, `""`) + `"`
+}
+
+// pgSingleObjectDropStep builds the PostgreSQL DROP step for exactly one schema-qualified object.
+func pgSingleObjectDropStep(index int, schema string, kind dto.ObjectKind, name, suffix string) cleanupExecStep {
+	sqlStr := fmt.Sprintf("DROP %s %s.%s%s", pgDropKeyword(kind), quoteDoubleIdent(schema), quoteDoubleIdent(name), suffix)
+	return cleanupExecStep{
+		preview: dto.CleanupPreviewStep{
+			Index:   index,
+			Targets: []string{name},
+			Title:   fmt.Sprintf("删除%s %s", objectKindLabel(kind), name),
+			SQL:     sqlStr,
+		},
+		dropKind: kind,
+		stmt:     driver.BoundStatement{SQL: sqlStr},
+	}
 }
 
 func pgDropKeyword(kind dto.ObjectKind) string {

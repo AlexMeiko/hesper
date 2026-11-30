@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -360,6 +361,8 @@ func TestRealDBCleanup_Postgres16(t *testing.T) {
 		fmt.Sprintf(`CREATE TABLE %s.cas_orders (id INT PRIMARY KEY)`, schemaName),
 		fmt.Sprintf(`CREATE VIEW %s.cas_order_summary AS SELECT id FROM %s.cas_orders`, schemaName, schemaName),
 		fmt.Sprintf(`CREATE SEQUENCE %s.cas_audit_seq START WITH 1`, schemaName),
+		fmt.Sprintf(`CREATE TABLE %s.cas_serial (id SERIAL PRIMARY KEY)`, schemaName),
+		fmt.Sprintf(`CREATE SEQUENCE %s.cas_free_seq`, schemaName),
 		fmt.Sprintf(`CREATE TABLE %s.drop_net_target (id INT PRIMARY KEY)`, schemaName),
 		fmt.Sprintf(`INSERT INTO %s.drop_net_target VALUES (1), (2)`, schemaName),
 		fmt.Sprintf(`GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA %s TO %s`, schemaName, pgTarget.rwUser),
@@ -373,6 +376,8 @@ func TestRealDBCleanup_Postgres16(t *testing.T) {
 		fmt.Sprintf(`ALTER TABLE %s.cas_orders OWNER TO %s`, schemaName, pgTarget.rwUser),
 		fmt.Sprintf(`ALTER VIEW %s.cas_order_summary OWNER TO %s`, schemaName, pgTarget.rwUser),
 		fmt.Sprintf(`ALTER SEQUENCE %s.cas_audit_seq OWNER TO %s`, schemaName, pgTarget.rwUser),
+		fmt.Sprintf(`ALTER TABLE %s.cas_serial OWNER TO %s`, schemaName, pgTarget.rwUser),
+		fmt.Sprintf(`ALTER SEQUENCE %s.cas_free_seq OWNER TO %s`, schemaName, pgTarget.rwUser),
 		fmt.Sprintf(`ALTER TABLE %s.drop_net_target OWNER TO %s`, schemaName, pgTarget.rwUser),
 	}
 	for _, q := range setupSQLs {
@@ -613,6 +618,52 @@ func TestRealDBCleanup_Postgres16(t *testing.T) {
 	}
 	if remainingCasObjs != 0 {
 		t.Fatalf("expected all 3 PG cascade objects absent from pg_class, found %d", remainingCasObjs)
+	}
+
+	// 3c. DROP TABLE ... CASCADE takes the SERIAL column's owned sequence along; the later sequence group is
+	// dropped one object per step, so the owned sequence is recognized as already removed and the
+	// independent sequence is still dropped.
+	serialObjs := []dto.ObjectRef{
+		{Kind: dto.ObjectTable, Name: "cas_serial"},
+		{Kind: dto.ObjectSequence, Name: "cas_serial_id_seq"},
+		{Kind: dto.ObjectSequence, Name: "cas_free_seq"},
+	}
+	prevSerial, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action:       dto.CleanupActionDrop,
+		ConnectionID: pgConn.ID,
+		Database:     "sqlm_demo",
+		Schema:       schemaName,
+		Objects:      serialObjs,
+		Cascade:      true,
+	})
+	if err != nil {
+		t.Fatalf("preview PG cascade drop with owned sequence: %v", err)
+	}
+	if len(prevSerial.Steps) != 3 {
+		t.Fatalf("expected table step plus one step per sequence, got %+v", prevSerial.Steps)
+	}
+	repSerial, err := st.schemaSvc.DropObjects(ctx, dto.DropObjectsRequest{
+		ConnectionID:   pgConn.ID,
+		Database:       "sqlm_demo",
+		Schema:         schemaName,
+		Objects:        serialObjs,
+		Cascade:        true,
+		TargetSnapshot: prevSerial.TargetSnapshot,
+	})
+	if err != nil || repSerial.OverallStatus != "succeeded" {
+		t.Fatalf("PG CASCADE drop of [table, owned sequence, independent sequence] failed: err=%v rep=%+v", err, repSerial)
+	}
+	var remainingSerialObjs int
+	if err := adminConn.QueryRow(ctx, `
+		SELECT COUNT(*) FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = $1
+		  AND c.relname = ANY($2)
+	`, schemaName, []string{"cas_serial", "cas_serial_id_seq", "cas_free_seq"}).Scan(&remainingSerialObjs); err != nil {
+		t.Fatalf("verify PG serial cascade dropped objects: %v", err)
+	}
+	if remainingSerialObjs != 0 {
+		t.Fatalf("expected table and both sequences absent from pg_class, found %d", remainingSerialObjs)
 	}
 
 	// 4. Leading-space PG schema (" audit_...") vs trimmed schema ("audit_...") MUST stay strictly isolated!
@@ -870,6 +921,480 @@ func TestRealDBCleanup_Postgres16(t *testing.T) {
 		repNet.StepResults[0].Outcome != dto.StepOutcomeUnknown ||
 		repNet.StepResults[0].RecoveryFact != "verify_table_data" {
 		t.Fatalf("expected PG partial-response drop to yield outcome_unknown + verify_table_data, got %+v", repNet)
+	}
+}
+
+// TestRealDBCleanup_PostgresViewMatViewDependencyOrder drops PostgreSQL views and materialized views that
+// depend on each other in both directions with the default options (RESTRICT, stop on first error) and
+// asserts every selected object is gone, i.e. execution ordered the per-object steps from the live pg_depend
+// graph, including dependencies that only go through a row type, an array type, an index or a column
+// default. Mutually dependent selections must be rejected before any DROP is dispatched. The schema name
+// keeps a leading space so the dependency read must use the exact schema name.
+func TestRealDBCleanup_PostgresViewMatViewDependencyOrder(t *testing.T) {
+	_ = requireRealDBsAndCerts(t)
+	ctx := context.Background()
+
+	var pgTarget realDBTarget
+	for _, tgt := range realDBTargets() {
+		if tgt.engine == dto.EnginePostgres {
+			pgTarget = tgt
+			break
+		}
+	}
+	adminConn, err := pgx.Connect(ctx, fmt.Sprintf("postgres://postgres:sqlm_pg_pw@%s:%d/sqlm_demo?sslmode=disable", pgTarget.host, pgTarget.port))
+	if err != nil {
+		t.Fatalf("connect pg superuser: %v", err)
+	}
+	t.Cleanup(func() { _ = adminConn.Close(context.Background()) })
+
+	schemaName := " cln_pgdep_" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	qs := `"` + schemaName + `"`
+	t.Cleanup(func() {
+		if _, derr := adminConn.Exec(context.Background(), fmt.Sprintf(`DROP SCHEMA IF EXISTS %s CASCADE`, qs)); derr != nil {
+			t.Errorf("cleanup DROP SCHEMA %s failed: %v", qs, derr)
+		}
+	})
+	for _, q := range []string{
+		fmt.Sprintf(`CREATE SCHEMA %s`, qs),
+		fmt.Sprintf(`GRANT ALL ON SCHEMA %s TO %s`, qs, pgTarget.rwUser),
+	} {
+		if _, err := adminConn.Exec(ctx, q); err != nil {
+			t.Fatalf("pg schema setup %q failed: %v", q, err)
+		}
+	}
+
+	// Create every object as the cleanup user so it owns (and may drop) all of them.
+	rwConn, err := pgx.Connect(ctx, fmt.Sprintf("postgres://%s:%s@%s:%d/sqlm_demo?sslmode=disable", pgTarget.rwUser, pgTarget.rwPass, pgTarget.host, pgTarget.port))
+	if err != nil {
+		t.Fatalf("connect pg rw user: %v", err)
+	}
+	t.Cleanup(func() { _ = rwConn.Close(context.Background()) })
+	for _, q := range []string{
+		fmt.Sprintf(`CREATE TABLE %s.dep_src (id INT PRIMARY KEY)`, qs),
+		fmt.Sprintf(`INSERT INTO %s.dep_src VALUES (1), (2)`, qs),
+		// 1. materialized view reads view (name needs quoting)
+		fmt.Sprintf(`CREATE VIEW %s."v1 ""base""" AS SELECT id FROM %s.dep_src`, qs, qs),
+		fmt.Sprintf(`CREATE MATERIALIZED VIEW %s.mv1_on_v AS SELECT id FROM %s."v1 ""base"""`, qs, qs),
+		// 2. view reads materialized view
+		fmt.Sprintf(`CREATE MATERIALIZED VIEW %s.mv2_base AS SELECT id FROM %s.dep_src`, qs, qs),
+		fmt.Sprintf(`CREATE VIEW %s.v2_on_mv AS SELECT id FROM %s.mv2_base`, qs, qs),
+		// 3. chain crossing both directions: mv3_top -> v3_mid -> mv3_base
+		fmt.Sprintf(`CREATE MATERIALIZED VIEW %s.mv3_base AS SELECT id FROM %s.dep_src`, qs, qs),
+		fmt.Sprintf(`CREATE VIEW %s.v3_mid AS SELECT id FROM %s.mv3_base`, qs, qs),
+		fmt.Sprintf(`CREATE MATERIALIZED VIEW %s.mv3_top AS SELECT id FROM %s.v3_mid`, qs, qs),
+		// 4. same shape as 1, dropped with ContinueOnError
+		fmt.Sprintf(`CREATE VIEW %s.v4_base AS SELECT id FROM %s.dep_src`, qs, qs),
+		fmt.Sprintf(`CREATE MATERIALIZED VIEW %s.mv4_on_v AS SELECT id FROM %s.v4_base`, qs, qs),
+		// 5. an unselected dependent must still block the RESTRICT drop of its base view
+		fmt.Sprintf(`CREATE VIEW %s.v5_base AS SELECT id FROM %s.dep_src`, qs, qs),
+		fmt.Sprintf(`CREATE MATERIALIZED VIEW %s.mv5_on_v AS SELECT id FROM %s.v5_base`, qs, qs),
+		fmt.Sprintf(`CREATE VIEW %s.v5_unselected AS SELECT id FROM %s.v5_base`, qs, qs),
+		// 6. matview reaches its base view only through the view's row type
+		fmt.Sprintf(`CREATE VIEW %s.v6_base AS SELECT id FROM %s.dep_src`, qs, qs),
+		fmt.Sprintf(`CREATE MATERIALIZED VIEW %s.mv6_type AS SELECT NULL::%s.v6_base AS payload`, qs, qs),
+		// 7. matview column of the view's array-of-row type
+		fmt.Sprintf(`CREATE VIEW %s.v7_base AS SELECT id FROM %s.dep_src`, qs, qs),
+		fmt.Sprintf(`CREATE MATERIALIZED VIEW %s.mv7_arr AS SELECT NULL::%s.v7_base[] AS payloads`, qs, qs),
+		// 8. matview index expression using the view's row type
+		fmt.Sprintf(`CREATE VIEW %s.v8_base AS SELECT id FROM %s.dep_src`, qs, qs),
+		fmt.Sprintf(`CREATE MATERIALIZED VIEW %s.mv8_idx AS SELECT id FROM %s.dep_src`, qs, qs),
+		fmt.Sprintf(`CREATE INDEX mv8_idx_expr ON %s.mv8_idx (((ROW(id)::%s.v8_base) IS NULL))`, qs, qs),
+		// 9. view column default using another view's row type
+		fmt.Sprintf(`CREATE VIEW %s.v9_base AS SELECT id FROM %s.dep_src`, qs, qs),
+		fmt.Sprintf(`CREATE VIEW %s.v9_def AS SELECT id, NULL::text AS t FROM %s.dep_src`, qs, qs),
+		fmt.Sprintf(`ALTER VIEW %s.v9_def ALTER COLUMN t SET DEFAULT ((ROW(1)::%s.v9_base)::text)`, qs, qs),
+		// 10. views that depend on each other (only possible through CREATE OR REPLACE VIEW) + unrelated matview
+		fmt.Sprintf(`CREATE VIEW %s.c10_a AS SELECT id FROM %s.dep_src`, qs, qs),
+		fmt.Sprintf(`CREATE VIEW %s.c10_b AS SELECT id FROM %s.c10_a`, qs, qs),
+		fmt.Sprintf(`CREATE OR REPLACE VIEW %s.c10_a AS SELECT id FROM %s.c10_b`, qs, qs),
+		fmt.Sprintf(`CREATE MATERIALIZED VIEW %s.c10_m AS SELECT id FROM %s.dep_src`, qs, qs),
+		// 10b. views that depend on each other while a selected matview depends on the cycle
+		fmt.Sprintf(`CREATE VIEW %s.c10b_a AS SELECT id FROM %s.dep_src`, qs, qs),
+		fmt.Sprintf(`CREATE VIEW %s.c10b_b AS SELECT id FROM %s.c10b_a`, qs, qs),
+		fmt.Sprintf(`CREATE OR REPLACE VIEW %s.c10b_a AS SELECT id FROM %s.c10b_b`, qs, qs),
+		fmt.Sprintf(`CREATE MATERIALIZED VIEW %s.c10b_m AS SELECT NULL::%s.c10b_a AS payload`, qs, qs),
+		// 11. a view and a materialized view that depend on each other + unrelated view and matview
+		fmt.Sprintf(`CREATE VIEW %s.c11_v AS SELECT id FROM %s.dep_src`, qs, qs),
+		fmt.Sprintf(`CREATE MATERIALIZED VIEW %s.c11_mv AS SELECT id FROM %s.c11_v`, qs, qs),
+		fmt.Sprintf(`CREATE OR REPLACE VIEW %s.c11_v AS SELECT id FROM %s.c11_mv`, qs, qs),
+		fmt.Sprintf(`CREATE VIEW %s.c11_w AS SELECT id FROM %s.dep_src`, qs, qs),
+		fmt.Sprintf(`CREATE MATERIALIZED VIEW %s.c11_m2 AS SELECT id FROM %s.dep_src`, qs, qs),
+		// 12. CASCADE batch next to a target that never existed
+		fmt.Sprintf(`CREATE VIEW %s.x12_v AS SELECT id FROM %s.dep_src`, qs, qs),
+		fmt.Sprintf(`CREATE MATERIALIZED VIEW %s.x12_m AS SELECT id FROM %s.dep_src`, qs, qs),
+	} {
+		if _, err := rwConn.Exec(ctx, q); err != nil {
+			t.Fatalf("pg object setup %q failed: %v", q, err)
+		}
+	}
+
+	// The driver must report exactly the dependencies RESTRICT enforces, whatever object they go through.
+	rawPGConn, err := pgdrv.NewOpener().Open(ctx, driver.ResolvedConfig{
+		Engine:   dto.EnginePostgres,
+		Host:     pgTarget.host,
+		Port:     pgTarget.port,
+		Username: pgTarget.rwUser,
+		Password: pgTarget.rwPass,
+		Database: "sqlm_demo",
+		TLS:      dto.TLSConfig{Mode: "disable"},
+	})
+	if err != nil {
+		t.Fatalf("open raw PG conn for dependency read: %v", err)
+	}
+	t.Cleanup(func() { _ = rawPGConn.Close() })
+	allViews := []string{
+		`v1 "base"`, "mv1_on_v", "mv2_base", "v2_on_mv", "mv3_base", "v3_mid", "mv3_top", "v4_base", "mv4_on_v",
+		"v5_base", "mv5_on_v", "v5_unselected", "v6_base", "mv6_type", "v7_base", "mv7_arr", "v8_base", "mv8_idx",
+		"v9_base", "v9_def", "c10_a", "c10_b", "c10_m", "c10b_a", "c10b_b", "c10b_m", "c11_v", "c11_mv", "c11_w",
+		"c11_m2", "x12_v", "x12_m",
+	}
+	deps, err := rawPGConn.(driver.ViewDependencyInspector).ListViewDependencies(ctx, schemaName, allViews)
+	if err != nil {
+		t.Fatalf("ListViewDependencies: %v", err)
+	}
+	gotEdges := make([]string, 0, len(deps))
+	for _, d := range deps {
+		gotEdges = append(gotEdges, d.Dependent+" -> "+d.Referenced)
+	}
+	slices.Sort(gotEdges)
+	wantEdges := []string{
+		"c10_a -> c10_b", "c10_b -> c10_a", "c10b_a -> c10b_b", "c10b_b -> c10b_a", "c10b_m -> c10b_a",
+		"c11_mv -> c11_v", "c11_v -> c11_mv",
+		`mv1_on_v -> v1 "base"`, "mv3_top -> v3_mid", "mv4_on_v -> v4_base", "mv5_on_v -> v5_base",
+		"mv6_type -> v6_base", "mv7_arr -> v7_base", "mv8_idx -> v8_base", "v2_on_mv -> mv2_base",
+		"v3_mid -> mv3_base", "v5_unselected -> v5_base", "v9_def -> v9_base",
+	}
+	slices.Sort(wantEdges)
+	if strings.Join(gotEdges, "\n") != strings.Join(wantEdges, "\n") {
+		t.Fatalf("unexpected dependency edges:\n got: %q\nwant: %q", gotEdges, wantEdges)
+	}
+
+	st := newRealCleanupStack(t)
+	pgConn := saveTestConn(t, st.connSvc, dto.SaveConnectionRequest{
+		Name:   "real-pg16-view-dependency-order",
+		Driver: dto.EnginePostgres,
+		Params: dto.ConnectionParams{
+			Host:            pgTarget.host,
+			Port:            pgTarget.port,
+			Username:        pgTarget.rwUser,
+			DefaultDatabase: "sqlm_demo",
+			TLS:             dto.TLSConfig{Mode: "disable"},
+		},
+		Password:       pgTarget.rwPass,
+		UpdatePassword: true,
+	})
+
+	dropWith := func(objs []dto.ObjectRef, cascade, continueOnError bool) (dto.CleanupPreview, dto.MigrationReport, error) {
+		t.Helper()
+		prev, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+			Action:          dto.CleanupActionDrop,
+			ConnectionID:    pgConn.ID,
+			Database:        "sqlm_demo",
+			Schema:          schemaName,
+			Objects:         objs,
+			Cascade:         cascade,
+			ContinueOnError: continueOnError,
+		})
+		if err != nil {
+			t.Fatalf("preview drop %+v: %v", objs, err)
+		}
+		rep, err := st.schemaSvc.DropObjects(ctx, dto.DropObjectsRequest{
+			ConnectionID:    pgConn.ID,
+			Database:        "sqlm_demo",
+			Schema:          schemaName,
+			Objects:         objs,
+			Cascade:         cascade,
+			ContinueOnError: continueOnError,
+			TargetSnapshot:  prev.TargetSnapshot,
+		})
+		if err != nil {
+			return prev, rep, err
+		}
+		// Every executed statement is one of the previewed statements; only the order may differ.
+		previewed := make(map[string]bool, len(prev.Steps))
+		for _, s := range prev.Steps {
+			previewed[s.SQL] = true
+		}
+		if len(rep.StepResults) != len(prev.Steps) {
+			t.Fatalf("expected %d steps in report, got %+v", len(prev.Steps), rep.StepResults)
+		}
+		for i, res := range rep.StepResults {
+			if res.Index != i || !previewed[res.SQL] {
+				t.Fatalf("report step %d is not a renumbered previewed statement: %+v", i, res)
+			}
+		}
+		return prev, rep, nil
+	}
+	drop := func(objs []dto.ObjectRef, continueOnError bool) (dto.CleanupPreview, dto.MigrationReport, error) {
+		t.Helper()
+		return dropWith(objs, false, continueOnError)
+	}
+	// mustDrop is drop for selections whose per-object steps are ordered at execution time.
+	mustDrop := func(objs []dto.ObjectRef, continueOnError bool) (dto.CleanupPreview, dto.MigrationReport) {
+		t.Helper()
+		prev, rep, err := drop(objs, continueOnError)
+		if err != nil {
+			t.Fatalf("DropObjects %+v: %v", objs, err)
+		}
+		if !hasViewDependencyWarning(prev.Warnings) {
+			t.Fatalf("expected dependency-order warning in preview, got %q", prev.Warnings)
+		}
+		return prev, rep
+	}
+	stepTargets := func(rep dto.MigrationReport) []string {
+		out := make([]string, 0, len(rep.StepResults))
+		for _, res := range rep.StepResults {
+			out = append(out, strings.Join(res.Targets, ","))
+		}
+		return out
+	}
+	remaining := func(names ...string) []string {
+		t.Helper()
+		rows, err := adminConn.Query(ctx, `
+			SELECT c.relname FROM pg_class c
+			JOIN pg_namespace n ON n.oid = c.relnamespace
+			WHERE n.nspname = $1 AND c.relname = ANY($2)
+			ORDER BY c.relname`, schemaName, names)
+		if err != nil {
+			t.Fatalf("query remaining PG objects: %v", err)
+		}
+		defer rows.Close()
+		var out []string
+		for rows.Next() {
+			var n string
+			if err := rows.Scan(&n); err != nil {
+				t.Fatalf("scan remaining PG object: %v", err)
+			}
+			out = append(out, n)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("iterate remaining PG objects: %v", err)
+		}
+		return out
+	}
+	assertOrder := func(label string, got []string, want ...string) {
+		t.Helper()
+		if strings.Join(got, "|") != strings.Join(want, "|") {
+			t.Fatalf("%s: executed order %q, want %q", label, got, want)
+		}
+	}
+
+	// 1. mv1_on_v reads "v1 "base"": the preview lists the view first, execution drops the matview first.
+	prev1, rep1 := mustDrop([]dto.ObjectRef{
+		{Kind: dto.ObjectView, Name: `v1 "base"`},
+		{Kind: dto.ObjectMatView, Name: "mv1_on_v"},
+	}, false)
+	if prev1.Steps[0].SQL != fmt.Sprintf(`DROP VIEW %s."v1 ""base""" RESTRICT`, qs) {
+		t.Fatalf("unexpected first preview step: %s", prev1.Steps[0].SQL)
+	}
+	if rep1.OverallStatus != "succeeded" {
+		t.Fatalf("matview-on-view drop must succeed under RESTRICT, got %+v", rep1)
+	}
+	assertOrder("matview reads view", stepTargets(rep1), "mv1_on_v", `v1 "base"`)
+	if left := remaining(`v1 "base"`, "mv1_on_v"); len(left) != 0 {
+		t.Fatalf("expected both objects dropped, still present: %q", left)
+	}
+
+	// 2. v2_on_mv reads mv2_base: the preview order (views first) is already correct and is kept.
+	_, rep2 := mustDrop([]dto.ObjectRef{
+		{Kind: dto.ObjectMatView, Name: "mv2_base"},
+		{Kind: dto.ObjectView, Name: "v2_on_mv"},
+	}, false)
+	if rep2.OverallStatus != "succeeded" {
+		t.Fatalf("view-on-matview drop must succeed under RESTRICT, got %+v", rep2)
+	}
+	assertOrder("view reads matview", stepTargets(rep2), "v2_on_mv", "mv2_base")
+	if left := remaining("mv2_base", "v2_on_mv"); len(left) != 0 {
+		t.Fatalf("expected both objects dropped, still present: %q", left)
+	}
+
+	// 3. Chain crossing both directions in one batch.
+	_, rep3 := mustDrop([]dto.ObjectRef{
+		{Kind: dto.ObjectView, Name: "v3_mid"},
+		{Kind: dto.ObjectMatView, Name: "mv3_base"},
+		{Kind: dto.ObjectMatView, Name: "mv3_top"},
+	}, false)
+	if rep3.OverallStatus != "succeeded" {
+		t.Fatalf("dependency chain drop must succeed under RESTRICT, got %+v", rep3)
+	}
+	assertOrder("chain", stepTargets(rep3), "mv3_top", "v3_mid", "mv3_base")
+	if left := remaining("v3_mid", "mv3_base", "mv3_top"); len(left) != 0 {
+		t.Fatalf("expected the whole chain dropped, still present: %q", left)
+	}
+
+	// 4. ContinueOnError uses the same ordering, so the base view is not left behind.
+	_, rep4 := mustDrop([]dto.ObjectRef{
+		{Kind: dto.ObjectView, Name: "v4_base"},
+		{Kind: dto.ObjectMatView, Name: "mv4_on_v"},
+	}, true)
+	if rep4.OverallStatus != "succeeded" {
+		t.Fatalf("continue-on-error drop must succeed, got %+v", rep4)
+	}
+	assertOrder("continue on error", stepTargets(rep4), "mv4_on_v", "v4_base")
+	if left := remaining("v4_base", "mv4_on_v"); len(left) != 0 {
+		t.Fatalf("expected both objects dropped, still present: %q", left)
+	}
+
+	// 5. RESTRICT is kept: the unselected v5_unselected still blocks v5_base after mv5_on_v is dropped.
+	_, rep5 := mustDrop([]dto.ObjectRef{
+		{Kind: dto.ObjectView, Name: "v5_base"},
+		{Kind: dto.ObjectMatView, Name: "mv5_on_v"},
+	}, false)
+	if rep5.OverallStatus != "partial_applied" ||
+		rep5.StepResults[0].Outcome != dto.StepApplied ||
+		rep5.StepResults[1].Outcome != dto.StepFailed {
+		t.Fatalf("expected [applied mv5_on_v, failed v5_base] under RESTRICT, got %+v", rep5)
+	}
+	assertOrder("unselected dependent", stepTargets(rep5), "mv5_on_v", "v5_base")
+	if left := remaining("v5_base", "mv5_on_v", "v5_unselected"); strings.Join(left, ",") != "v5_base,v5_unselected" {
+		t.Fatalf("expected v5_base and v5_unselected to remain, got %q", left)
+	}
+
+	// 6-9. Dependencies that only go through a row type, an array type, an index or a column default.
+	for _, tc := range []struct {
+		label           string
+		objs            []dto.ObjectRef
+		continueOnError bool
+		wantOrder       []string
+	}{
+		{
+			label:     "row type only",
+			objs:      []dto.ObjectRef{{Kind: dto.ObjectView, Name: "v6_base"}, {Kind: dto.ObjectMatView, Name: "mv6_type"}},
+			wantOrder: []string{"mv6_type", "v6_base"},
+		},
+		{
+			label:     "array of row type",
+			objs:      []dto.ObjectRef{{Kind: dto.ObjectView, Name: "v7_base"}, {Kind: dto.ObjectMatView, Name: "mv7_arr"}},
+			wantOrder: []string{"mv7_arr", "v7_base"},
+		},
+		{
+			label:     "index expression",
+			objs:      []dto.ObjectRef{{Kind: dto.ObjectView, Name: "v8_base"}, {Kind: dto.ObjectMatView, Name: "mv8_idx"}},
+			wantOrder: []string{"mv8_idx", "v8_base"},
+		},
+		{
+			label:           "column default",
+			objs:            []dto.ObjectRef{{Kind: dto.ObjectView, Name: "v9_base"}, {Kind: dto.ObjectView, Name: "v9_def"}},
+			continueOnError: true,
+			wantOrder:       []string{"v9_def", "v9_base"},
+		},
+	} {
+		_, rep := mustDrop(tc.objs, tc.continueOnError)
+		if rep.OverallStatus != "succeeded" {
+			t.Fatalf("%s: drop must succeed under RESTRICT, got %+v", tc.label, rep)
+		}
+		assertOrder(tc.label, stepTargets(rep), tc.wantOrder...)
+		if left := remaining(tc.wantOrder...); len(left) != 0 {
+			t.Fatalf("%s: expected both objects dropped, still present: %q", tc.label, left)
+		}
+	}
+
+	// 10. Mutually dependent views plus an unrelated matview: rejected before any DROP, nothing dropped.
+	_, _, err10 := drop([]dto.ObjectRef{
+		{Kind: dto.ObjectView, Name: "c10_a"},
+		{Kind: dto.ObjectView, Name: "c10_b"},
+		{Kind: dto.ObjectMatView, Name: "c10_m"},
+	}, false)
+	assertAppErrorCode(t, err10, dto.ErrInvalidArgument)
+	if msg := err10.Error(); !strings.Contains(msg, "c10_a、c10_b") || !strings.Contains(msg, "DROP VIEW") ||
+		!strings.Contains(msg, "尚未执行任何删除语句") || strings.Contains(msg, "c10_m") {
+		t.Fatalf("unexpected cycle error: %v", err10)
+	}
+	if left := remaining("c10_a", "c10_b", "c10_m"); strings.Join(left, ",") != "c10_a,c10_b,c10_m" {
+		t.Fatalf("cycle rejection must not drop anything, remaining %q", left)
+	}
+	// Following the hint (only the two views) merges them into one statement that succeeds.
+	prev10, rep10, err := drop([]dto.ObjectRef{
+		{Kind: dto.ObjectView, Name: "c10_a"},
+		{Kind: dto.ObjectView, Name: "c10_b"},
+	}, false)
+	if err != nil || rep10.OverallStatus != "succeeded" || len(prev10.Steps) != 1 || hasViewDependencyWarning(prev10.Warnings) {
+		t.Fatalf("expected one merged DROP VIEW for the cyclic views, got err=%v preview=%+v report=%+v", err, prev10, rep10)
+	}
+	if left := remaining("c10_a", "c10_b", "c10_m"); strings.Join(left, ",") != "c10_m" {
+		t.Fatalf("expected only c10_m to remain, got %q", left)
+	}
+
+	// 10b. The cycle hint must name the selected matview that depends on the cycle: dropping only the cycle
+	// while c10b_m still exists is refused, dropping c10b_m first and then the cycle succeeds.
+	_, _, err10b := drop([]dto.ObjectRef{
+		{Kind: dto.ObjectView, Name: "c10b_a"},
+		{Kind: dto.ObjectView, Name: "c10b_b"},
+		{Kind: dto.ObjectMatView, Name: "c10b_m"},
+	}, false)
+	assertAppErrorCode(t, err10b, dto.ErrInvalidArgument)
+	if msg := err10b.Error(); !strings.Contains(msg, "c10b_a、c10b_b") || !strings.Contains(msg, "请先删除依赖它们的 c10b_m") {
+		t.Fatalf("cycle hint must ask to drop c10b_m first, got: %v", err10b)
+	}
+	if _, repCycleOnly, err := drop([]dto.ObjectRef{
+		{Kind: dto.ObjectView, Name: "c10b_a"},
+		{Kind: dto.ObjectView, Name: "c10b_b"},
+	}, false); err != nil || repCycleOnly.OverallStatus != "failed" {
+		t.Fatalf("dropping only the cycle while c10b_m depends on it must be refused, got err=%v report=%+v", err, repCycleOnly)
+	}
+	if _, repDependent, err := drop([]dto.ObjectRef{{Kind: dto.ObjectMatView, Name: "c10b_m"}}, false); err != nil || repDependent.OverallStatus != "succeeded" {
+		t.Fatalf("dropping c10b_m first must succeed, got err=%v report=%+v", err, repDependent)
+	}
+	if _, repCycle, err := drop([]dto.ObjectRef{
+		{Kind: dto.ObjectView, Name: "c10b_a"},
+		{Kind: dto.ObjectView, Name: "c10b_b"},
+	}, false); err != nil || repCycle.OverallStatus != "succeeded" {
+		t.Fatalf("dropping the cycle after its dependent must succeed, got err=%v report=%+v", err, repCycle)
+	}
+	if left := remaining("c10b_a", "c10b_b", "c10b_m"); len(left) != 0 {
+		t.Fatalf("expected the whole group dropped, still present: %q", left)
+	}
+
+	// 11. A view and a matview that depend on each other cannot be dropped under RESTRICT at all.
+	cycle11 := []dto.ObjectRef{
+		{Kind: dto.ObjectView, Name: "c11_v"},
+		{Kind: dto.ObjectMatView, Name: "c11_mv"},
+		{Kind: dto.ObjectView, Name: "c11_w"},
+		{Kind: dto.ObjectMatView, Name: "c11_m2"},
+	}
+	_, _, err11 := drop(cycle11, false)
+	assertAppErrorCode(t, err11, dto.ErrInvalidArgument)
+	if msg := err11.Error(); !strings.Contains(msg, "c11_v、c11_mv") || !strings.Contains(msg, "CASCADE") ||
+		!strings.Contains(msg, "尚未执行任何删除语句") || strings.Contains(msg, "c11_w") || strings.Contains(msg, "c11_m2") {
+		t.Fatalf("unexpected cross-kind cycle error: %v", err11)
+	}
+	if left := remaining("c11_v", "c11_mv", "c11_w", "c11_m2"); strings.Join(left, ",") != "c11_m2,c11_mv,c11_v,c11_w" {
+		t.Fatalf("cycle rejection must not drop anything, remaining %q", left)
+	}
+	// Following the hint with CASCADE: DROP VIEW ... CASCADE also removes c11_mv, which is then recognized as
+	// already removed, and the independent c11_m2 still gets its own statement.
+	prev11, rep11, err := dropWith(cycle11, true, false)
+	if err != nil || rep11.OverallStatus != "succeeded" {
+		t.Fatalf("CASCADE drop of the cycle must complete, got err=%v report=%+v", err, rep11)
+	}
+	wantSQL11 := []string{
+		fmt.Sprintf(`DROP VIEW %s."c11_v", %s."c11_w" CASCADE`, qs, qs),
+		fmt.Sprintf(`DROP MATERIALIZED VIEW %s."c11_mv" CASCADE`, qs),
+		fmt.Sprintf(`DROP MATERIALIZED VIEW %s."c11_m2" CASCADE`, qs),
+	}
+	for i, want := range wantSQL11 {
+		if prev11.Steps[i].SQL != want || rep11.StepResults[i].SQL != want || rep11.StepResults[i].Outcome != dto.StepApplied {
+			t.Fatalf("CASCADE step %d: want %q applied, got preview=%+v report=%+v", i, want, prev11.Steps, rep11.StepResults)
+		}
+	}
+	if left := remaining("c11_v", "c11_mv", "c11_w", "c11_m2"); len(left) != 0 {
+		t.Fatalf("expected the whole CASCADE batch dropped, still present: %q", left)
+	}
+
+	// 12. The existed-before-step-0 check still rejects a target that never existed.
+	_, rep12, err := dropWith([]dto.ObjectRef{
+		{Kind: dto.ObjectView, Name: "x12_v"},
+		{Kind: dto.ObjectMatView, Name: "x12_missing"},
+		{Kind: dto.ObjectMatView, Name: "x12_m"},
+	}, true, false)
+	if err != nil || rep12.OverallStatus != "partial_applied" ||
+		rep12.StepResults[0].Outcome != dto.StepApplied ||
+		rep12.StepResults[1].Outcome != dto.StepFailed ||
+		rep12.StepResults[2].Outcome != dto.StepNotRun {
+		t.Fatalf("expected [applied, failed missing target, not_run], got err=%v report=%+v", err, rep12)
+	}
+	if left := remaining("x12_v", "x12_m"); strings.Join(left, ",") != "x12_m" {
+		t.Fatalf("expected only x12_m to remain after the stop, got %q", left)
 	}
 }
 
