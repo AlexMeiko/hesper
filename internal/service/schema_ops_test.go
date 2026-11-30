@@ -1,0 +1,1526 @@
+package service_test
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"hesper/internal/driver"
+	"hesper/internal/driver/fake"
+	sqlitedrv "hesper/internal/driver/sqlite"
+	"hesper/internal/dto"
+	"hesper/internal/repository"
+	"hesper/internal/resultbuf"
+	"hesper/internal/secret"
+	"hesper/internal/service"
+	"hesper/internal/session"
+	"hesper/internal/tunnel"
+)
+
+type cleanupTestStack struct {
+	connSvc    *service.ConnectionService
+	schemaSvc  *service.SchemaService
+	sessMgr    *session.Manager
+	tunnelMgr  *tunnel.Manager
+	fakeOpener *fake.Opener
+	repo       *repository.LocalDB
+}
+
+func newCleanupTestStack(t *testing.T, behavior fake.FaultBehavior) *cleanupTestStack {
+	t.Helper()
+	dir := t.TempDir()
+	localDB, err := repository.OpenLocalDB(filepath.Join(dir, "app.db"))
+	if err != nil {
+		t.Fatalf("open local app.db: %v", err)
+	}
+	t.Cleanup(func() { _ = localDB.Close() })
+
+	reg := driver.NewRegistry()
+	fakeOp := fake.NewOpener(behavior)
+	reg.Register(fakeOp)
+	reg.Register(sqlitedrv.NewOpener())
+
+	resMgr := resultbuf.NewManager(resultbuf.Options{SpillDir: filepath.Join(dir, "spill")})
+	t.Cleanup(func() { resMgr.CloseAll() })
+
+	connSvc := service.NewConnectionService(localDB, secret.NewFileOnlyStore(dir), nil, resMgr)
+	sessMgr := session.NewManager(reg, connSvc.ResolveConfig)
+	tunnelMgr := tunnel.NewManager(localDB, sessMgr.MarkConnectionLost)
+	connSvc.SetSessionManager(sessMgr)
+	connSvc.SetTunnelManager(tunnelMgr)
+	t.Cleanup(func() {
+		sessMgr.CloseAll()
+		tunnelMgr.CloseAll()
+	})
+
+	schemaSvc := service.NewSchemaService(sessMgr)
+	schemaSvc.SetTargetSnapshotInspector(connSvc.InspectTargetSnapshot)
+	schemaSvc.SetSSHSecretPreparer(connSvc.PrepareRuntimeSSHCredential)
+
+	return &cleanupTestStack{
+		connSvc:    connSvc,
+		schemaSvc:  schemaSvc,
+		sessMgr:    sessMgr,
+		tunnelMgr:  tunnelMgr,
+		fakeOpener: fakeOp,
+		repo:       localDB,
+	}
+}
+
+func saveTestConn(t *testing.T, svc *service.ConnectionService, req dto.SaveConnectionRequest) dto.ConnectionDTO {
+	t.Helper()
+	saved, err := svc.SaveConnection(context.Background(), req)
+	if err != nil {
+		t.Fatalf("SaveConnection failed: %v", err)
+	}
+	return saved
+}
+
+func assertAppErrorCode(t *testing.T, err error, want dto.ErrorCode) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("expected error %s, got nil", want)
+	}
+	var ae *dto.AppError
+	if !errors.As(err, &ae) {
+		t.Fatalf("expected *dto.AppError(%s), got %T: %v", want, err, err)
+	}
+	if ae.Code != want {
+		t.Fatalf("expected error code %s, got %s (%s)", want, ae.Code, ae.Message)
+	}
+}
+
+func TestPreviewCleanup_NoSecretsNoDialAndSingleSourceSQL(t *testing.T) {
+	ctx := context.Background()
+	st := newCleanupTestStack(t, fake.FaultBehavior{})
+
+	// Save a fake connection with SSH enabled pointing to an unreachable bastion and no saved SSH password.
+	// PreviewCleanup MUST succeed without touching secrets, dialing SSH, or opening DB connections.
+	sshConn := saveTestConn(t, st.connSvc, dto.SaveConnectionRequest{
+		Name:   "prod-ssh-fake",
+		Driver: dto.EngineFake,
+		Params: dto.ConnectionParams{
+			Host:            "127.0.0.1",
+			Port:            3306,
+			Username:        "root",
+			DefaultDatabase: "shop",
+			SSH: &dto.SSHConfig{
+				Enabled:        true,
+				Host:           "192.0.2.1",
+				Port:           22,
+				Username:       "bastion",
+				AuthMethod:     "password",
+				SaveCredential: false,
+			},
+		},
+		Password:       "super-secret-password",
+		UpdatePassword: true,
+	})
+
+	prev, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action:       dto.CleanupActionTruncate,
+		ConnectionID: sshConn.ID,
+		Database:     "shop",
+		Tables:       []string{"orders", "items"},
+	})
+	if err != nil {
+		t.Fatalf("PreviewCleanup on SSH connection failed: %v", err)
+	}
+	if st.fakeOpener.Opened.Load() != 0 {
+		t.Fatalf("expected PreviewCleanup to open 0 DB connections, got %d", st.fakeOpener.Opened.Load())
+	}
+	if prev.ConfirmTarget != "shop" {
+		t.Fatalf("expected batch confirmTarget=shop, got %q", prev.ConfirmTarget)
+	}
+	if len(prev.Steps) != 2 {
+		t.Fatalf("expected 2 steps, got %d", len(prev.Steps))
+	}
+	if prev.TargetSnapshot.ConnectionID != sshConn.ID || prev.TargetSnapshot.ConfigVersion == 0 {
+		t.Fatalf("unexpected target snapshot: %+v", prev.TargetSnapshot)
+	}
+
+	// Now test direct fake connection: verify executed SQL matches PreviewCleanup SQL verbatim.
+	directConn := saveTestConn(t, st.connSvc, dto.SaveConnectionRequest{
+		Name:   "direct-fake",
+		Driver: dto.EngineFake,
+		Params: dto.ConnectionParams{
+			Host:            "127.0.0.1",
+			Port:            3306,
+			Username:        "root",
+			DefaultDatabase: "appdb",
+		},
+	})
+
+	truncPrev, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action:       dto.CleanupActionTruncate,
+		ConnectionID: directConn.ID,
+		Database:     "appdb",
+		Tables:       []string{"t_one", "t`two"},
+	})
+	if err != nil {
+		t.Fatalf("PreviewCleanup truncate: %v", err)
+	}
+	if st.fakeOpener.Opened.Load() != 0 {
+		t.Fatalf("expected 0 opened connections during preview, got %d", st.fakeOpener.Opened.Load())
+	}
+
+	report, err := st.schemaSvc.TruncateTables(ctx, dto.TruncateTablesRequest{
+		ConnectionID:   directConn.ID,
+		Database:       "appdb",
+		Tables:         []string{"t_one", "t`two"},
+		TargetSnapshot: truncPrev.TargetSnapshot,
+	})
+	if err != nil {
+		t.Fatalf("TruncateTables: %v", err)
+	}
+	if report.OverallStatus != "succeeded" || report.SucceededCount != 2 {
+		t.Fatalf("unexpected truncate report: %+v", report)
+	}
+	execLog := st.fakeOpener.ExecutedStatements()
+	if len(execLog) != len(truncPrev.Steps) {
+		t.Fatalf("executed %d statements, preview had %d", len(execLog), len(truncPrev.Steps))
+	}
+	for i, step := range truncPrev.Steps {
+		if execLog[i].SQL != step.SQL {
+			t.Fatalf("step %d SQL mismatch: preview=%q executed=%q", i, step.SQL, execLog[i].SQL)
+		}
+		if report.StepResults[i].SQL != step.SQL {
+			t.Fatalf("step %d report SQL mismatch: preview=%q report=%q", i, step.SQL, report.StepResults[i].SQL)
+		}
+	}
+}
+
+func TestPreviewCleanup_DialectsSemanticsAndQuoting(t *testing.T) {
+	ctx := context.Background()
+	st := newCleanupTestStack(t, fake.FaultBehavior{})
+
+	pgConn := saveTestConn(t, st.connSvc, dto.SaveConnectionRequest{
+		Name:   "pg-prod",
+		Driver: dto.EnginePostgres,
+		Params: dto.ConnectionParams{
+			Host:            "127.0.0.1",
+			Port:            5432,
+			Username:        "postgres",
+			DefaultDatabase: "analytics",
+		},
+	})
+
+	// PG batch TRUNCATE merges parent + child into ONE step with RESTRICT by default and MayAffectOtherTables=true.
+	pgTrunc, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action:          dto.CleanupActionTruncate,
+		ConnectionID:    pgConn.ID,
+		Database:        "analytics",
+		Schema:          `app"schema`,
+		Tables:          []string{"child", `par"ent`, "child"}, // duplicate should be deduped
+		RestartIdentity: true,
+		Cascade:         false,
+	})
+	if err != nil {
+		t.Fatalf("PG truncate preview failed: %v", err)
+	}
+	if len(pgTrunc.Steps) != 1 {
+		t.Fatalf("PG batch truncate must merge into 1 step, got %d", len(pgTrunc.Steps))
+	}
+	if pgTrunc.PlanAtomicity != dto.AtomicitySingleStmt {
+		t.Fatalf("expected single_stmt atomicity, got %s", pgTrunc.PlanAtomicity)
+	}
+	if !pgTrunc.MayAffectOtherTables {
+		t.Fatalf("PG TRUNCATE must set MayAffectOtherTables=true even under RESTRICT (partitions/inheritance)")
+	}
+	wantPGSQL := `TRUNCATE TABLE "app""schema"."child", "app""schema"."par""ent" RESTART IDENTITY RESTRICT`
+	if pgTrunc.Steps[0].SQL != wantPGSQL {
+		t.Fatalf("PG truncate SQL:\n got: %s\nwant: %s", pgTrunc.Steps[0].SQL, wantPGSQL)
+	}
+	if len(pgTrunc.Steps[0].Targets) != 2 || pgTrunc.Steps[0].Targets[0] != "child" || pgTrunc.Steps[0].Targets[1] != `par"ent` {
+		t.Fatalf("unexpected PG targets: %+v", pgTrunc.Steps[0].Targets)
+	}
+	if pgTrunc.ConfirmTarget != "analytics" {
+		t.Fatalf("expected batch confirmTarget=analytics, got %q", pgTrunc.ConfirmTarget)
+	}
+
+	// PG DROP with !ContinueOnError groups same kind; RESTRICT has MayAffectOtherTables=false, CASCADE has true.
+	pgDropRestrict, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action:       dto.CleanupActionDrop,
+		ConnectionID: pgConn.ID,
+		Database:     "analytics",
+		Schema:       "public",
+		Objects: []dto.ObjectRef{
+			{Kind: dto.ObjectView, Name: "v_summary"},
+			{Kind: dto.ObjectTable, Name: "child"},
+			{Kind: dto.ObjectTable, Name: "parent"},
+			{Kind: dto.ObjectMatView, Name: "mv_daily"},
+			{Kind: dto.ObjectSequence, Name: "seq_order"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("PG drop restrict preview failed: %v", err)
+	}
+	if pgDropRestrict.MayAffectOtherTables {
+		t.Fatalf("PG DROP RESTRICT should have MayAffectOtherTables=false")
+	}
+	if len(pgDropRestrict.Steps) != 4 {
+		t.Fatalf("expected 4 grouped PG drop steps (view, 2 tables, matview, sequence), got %d", len(pgDropRestrict.Steps))
+	}
+	if pgDropRestrict.Steps[1].SQL != `DROP TABLE "public"."child", "public"."parent" RESTRICT` {
+		t.Fatalf("unexpected grouped PG DROP TABLE SQL: %s", pgDropRestrict.Steps[1].SQL)
+	}
+	if pgDropRestrict.Steps[2].SQL != `DROP MATERIALIZED VIEW "public"."mv_daily" RESTRICT` {
+		t.Fatalf("unexpected PG DROP MATERIALIZED VIEW SQL: %s", pgDropRestrict.Steps[2].SQL)
+	}
+	if pgDropRestrict.Steps[3].SQL != `DROP SEQUENCE "public"."seq_order" RESTRICT` {
+		t.Fatalf("unexpected PG DROP SEQUENCE SQL: %s", pgDropRestrict.Steps[3].SQL)
+	}
+
+	pgDropCascade, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action:          dto.CleanupActionDrop,
+		ConnectionID:    pgConn.ID,
+		Database:        "analytics",
+		Schema:          "public",
+		Objects:         []dto.ObjectRef{{Kind: dto.ObjectTable, Name: "parent"}, {Kind: dto.ObjectTable, Name: "child"}},
+		Cascade:         true,
+		ContinueOnError: true,
+	})
+	if err != nil {
+		t.Fatalf("PG drop cascade preview failed: %v", err)
+	}
+	if !pgDropCascade.MayAffectOtherTables {
+		t.Fatalf("PG DROP CASCADE must set MayAffectOtherTables=true")
+	}
+	if len(pgDropCascade.Steps) != 2 {
+		t.Fatalf("PG DROP with ContinueOnError=true should emit 1 step per object, got %d", len(pgDropCascade.Steps))
+	}
+	if !strings.HasSuffix(pgDropCascade.Steps[0].SQL, " CASCADE") {
+		t.Fatalf("expected CASCADE suffix, got %s", pgDropCascade.Steps[0].SQL)
+	}
+
+	// MySQL rejects sequence & matview, MariaDB accepts sequence and rejects matview.
+	mysqlConn := saveTestConn(t, st.connSvc, dto.SaveConnectionRequest{
+		Name:   "mysql-prod",
+		Driver: dto.EngineMySQL,
+		Params: dto.ConnectionParams{Host: "127.0.0.1", Port: 3306, Username: "root", DefaultDatabase: "shop"},
+	})
+	_, err = st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action:       dto.CleanupActionDrop,
+		ConnectionID: mysqlConn.ID,
+		Database:     "shop",
+		Objects:      []dto.ObjectRef{{Kind: dto.ObjectSequence, Name: "s1"}},
+	})
+	assertAppErrorCode(t, err, dto.ErrUnsupported)
+
+	_, err = st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action:       dto.CleanupActionDrop,
+		ConnectionID: mysqlConn.ID,
+		Database:     "shop",
+		Objects:      []dto.ObjectRef{{Kind: dto.ObjectMatView, Name: "mv1"}},
+	})
+	assertAppErrorCode(t, err, dto.ErrUnsupported)
+
+	mariaConn := saveTestConn(t, st.connSvc, dto.SaveConnectionRequest{
+		Name:   "maria-prod",
+		Driver: dto.EngineMariaDB,
+		Params: dto.ConnectionParams{Host: "127.0.0.1", Port: 3307, Username: "root", DefaultDatabase: "shop"},
+	})
+	mariaDrop, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action:       dto.CleanupActionDrop,
+		ConnectionID: mariaConn.ID,
+		Database:     "shop",
+		Objects:      []dto.ObjectRef{{Kind: dto.ObjectSequence, Name: "seq`1"}},
+	})
+	if err != nil {
+		t.Fatalf("MariaDB drop sequence preview failed: %v", err)
+	}
+	if mariaDrop.Steps[0].SQL != "DROP SEQUENCE `shop`.`seq``1`" {
+		t.Fatalf("unexpected MariaDB DROP SEQUENCE SQL: %s", mariaDrop.Steps[0].SQL)
+	}
+	if mariaDrop.ConfirmTarget != "seq`1" {
+		t.Fatalf("expected single-object confirmTarget=seq`1, got %q", mariaDrop.ConfirmTarget)
+	}
+
+	// SQLite: TRUNCATE and DROP TABLE set MayAffectOtherTables=true; DROP VIEW-only sets false.
+	sqliteConn := saveTestConn(t, st.connSvc, dto.SaveConnectionRequest{
+		Name:   "local-sqlite",
+		Driver: dto.EngineSQLite,
+		Params: dto.ConnectionParams{FilePath: filepath.Join(t.TempDir(), "x.db")},
+	})
+	sqTrunc, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action:          dto.CleanupActionTruncate,
+		ConnectionID:    sqliteConn.ID,
+		Tables:          []string{"a", "b"},
+		RestartIdentity: true,
+	})
+	if err != nil {
+		t.Fatalf("SQLite truncate preview failed: %v", err)
+	}
+	if !sqTrunc.MayAffectOtherTables {
+		t.Fatalf("SQLite truncate must set MayAffectOtherTables=true")
+	}
+	if sqTrunc.ConfirmTarget != "local-sqlite" {
+		t.Fatalf("SQLite batch confirmTarget must be connection name, got %q", sqTrunc.ConfirmTarget)
+	}
+	if !strings.Contains(sqTrunc.Steps[0].SQL, "BEGIN IMMEDIATE") || !strings.Contains(sqTrunc.Steps[0].SQL, "sqlite_sequence") {
+		t.Fatalf("expected SQLite tx + sqlite_sequence preview SQL, got: %s", sqTrunc.Steps[0].SQL)
+	}
+	if len(sqTrunc.Steps[0].Params) != 1 || sqTrunc.Steps[0].Params[0] != "a" {
+		t.Fatalf("expected bound param [a], got %+v", sqTrunc.Steps[0].Params)
+	}
+
+	sqDropTable, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action:       dto.CleanupActionDrop,
+		ConnectionID: sqliteConn.ID,
+		Objects:      []dto.ObjectRef{{Kind: dto.ObjectTable, Name: "a"}},
+	})
+	if err != nil {
+		t.Fatalf("SQLite drop table preview failed: %v", err)
+	}
+	if !sqDropTable.MayAffectOtherTables {
+		t.Fatalf("SQLite DROP TABLE must set MayAffectOtherTables=true")
+	}
+
+	sqDropView, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action:       dto.CleanupActionDrop,
+		ConnectionID: sqliteConn.ID,
+		Objects:      []dto.ObjectRef{{Kind: dto.ObjectView, Name: "v_only"}},
+	})
+	if err != nil {
+		t.Fatalf("SQLite drop view preview failed: %v", err)
+	}
+	if sqDropView.MayAffectOtherTables {
+		t.Fatalf("SQLite DROP VIEW-only should set MayAffectOtherTables=false")
+	}
+}
+
+func TestCleanup_ReadOnlyDenied(t *testing.T) {
+	ctx := context.Background()
+	st := newCleanupTestStack(t, fake.FaultBehavior{})
+
+	roConn := saveTestConn(t, st.connSvc, dto.SaveConnectionRequest{
+		Name:     "ro-fake",
+		Driver:   dto.EngineFake,
+		ReadOnly: true,
+		Params:   dto.ConnectionParams{Host: "127.0.0.1", Port: 3306, DefaultDatabase: "db1"},
+	})
+
+	_, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action:       dto.CleanupActionTruncate,
+		ConnectionID: roConn.ID,
+		Database:     "db1",
+		Tables:       []string{"users"},
+	})
+	assertAppErrorCode(t, err, dto.ErrReadOnlyDenied)
+
+	// Even if a caller switches a connection to read-only after previewing, execution must deny before touching DB.
+	rwConn := saveTestConn(t, st.connSvc, dto.SaveConnectionRequest{
+		Name:     "rw-then-ro",
+		Driver:   dto.EngineFake,
+		ReadOnly: false,
+		Params:   dto.ConnectionParams{Host: "127.0.0.1", Port: 3306, DefaultDatabase: "db1"},
+	})
+	prev, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action:       dto.CleanupActionTruncate,
+		ConnectionID: rwConn.ID,
+		Database:     "db1",
+		Tables:       []string{"users"},
+	})
+	if err != nil {
+		t.Fatalf("preview failed: %v", err)
+	}
+	// Mark read-only with forged snapshot ReadOnly=true:
+	roSnap := prev.TargetSnapshot
+	roSnap.ReadOnly = true
+	_, err = st.schemaSvc.TruncateTables(ctx, dto.TruncateTablesRequest{
+		ConnectionID:   rwConn.ID,
+		Database:       "db1",
+		Tables:         []string{"users"},
+		TargetSnapshot: roSnap,
+	})
+	assertAppErrorCode(t, err, dto.ErrReadOnlyDenied)
+	if st.fakeOpener.Opened.Load() != 0 {
+		t.Fatalf("expected 0 DB opens on read-only deny, got %d", st.fakeOpener.Opened.Load())
+	}
+}
+
+func TestCleanup_TargetSnapshotMismatchRejectedBeforeExec(t *testing.T) {
+	ctx := context.Background()
+	st := newCleanupTestStack(t, fake.FaultBehavior{})
+
+	conn := saveTestConn(t, st.connSvc, dto.SaveConnectionRequest{
+		Name:   "snap-test",
+		Driver: dto.EngineFake,
+		Params: dto.ConnectionParams{Host: "10.0.0.1", Port: 3306, DefaultDatabase: "db_a"},
+	})
+	prev, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action:       dto.CleanupActionTruncate,
+		ConnectionID: conn.ID,
+		Database:     "db_a",
+		Tables:       []string{"t1"},
+	})
+	if err != nil {
+		t.Fatalf("preview failed: %v", err)
+	}
+
+	// 1. Missing snapshot
+	_, err = st.schemaSvc.TruncateTables(ctx, dto.TruncateTablesRequest{
+		ConnectionID: conn.ID,
+		Database:     "db_a",
+		Tables:       []string{"t1"},
+	})
+	assertAppErrorCode(t, err, dto.ErrPlanInvalidated)
+
+	// 2. Database mismatch
+	_, err = st.schemaSvc.TruncateTables(ctx, dto.TruncateTablesRequest{
+		ConnectionID:   conn.ID,
+		Database:       "db_b",
+		Tables:         []string{"t1"},
+		TargetSnapshot: prev.TargetSnapshot,
+	})
+	assertAppErrorCode(t, err, dto.ErrPlanInvalidated)
+
+	// 3. Host edited after preview -> ConfigVersion bumped & Host changed -> rejected before open
+	_ = saveTestConn(t, st.connSvc, dto.SaveConnectionRequest{
+		ID:     conn.ID,
+		Name:   "snap-test",
+		Driver: dto.EngineFake,
+		Params: dto.ConnectionParams{Host: "10.0.0.2", Port: 3306, DefaultDatabase: "db_a"},
+	})
+	_, err = st.schemaSvc.TruncateTables(ctx, dto.TruncateTablesRequest{
+		ConnectionID:   conn.ID,
+		Database:       "db_a",
+		Tables:         []string{"t1"},
+		TargetSnapshot: prev.TargetSnapshot,
+	})
+	assertAppErrorCode(t, err, dto.ErrPlanInvalidated)
+
+	// 4. Re-preview on updated config, then Disconnect bumps LifecycleEpoch -> stale epoch rejected
+	prev2, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action:       dto.CleanupActionTruncate,
+		ConnectionID: conn.ID,
+		Database:     "db_a",
+		Tables:       []string{"t1"},
+	})
+	if err != nil {
+		t.Fatalf("re-preview failed: %v", err)
+	}
+	st.connSvc.Disconnect(conn.ID)
+	_, err = st.schemaSvc.TruncateTables(ctx, dto.TruncateTablesRequest{
+		ConnectionID:   conn.ID,
+		Database:       "db_a",
+		Tables:         []string{"t1"},
+		TargetSnapshot: prev2.TargetSnapshot,
+	})
+	assertAppErrorCode(t, err, dto.ErrPlanInvalidated)
+
+	if st.fakeOpener.Opened.Load() != 0 {
+		t.Fatalf("expected 0 DB opens across all snapshot mismatches, got %d", st.fakeOpener.Opened.Load())
+	}
+}
+
+func TestCleanup_BatchErrorAndContinueOnError(t *testing.T) {
+	ctx := context.Background()
+	st := newCleanupTestStack(t, fake.FaultBehavior{
+		ExecErrAtStep: map[int]error{
+			2: &dto.AppError{Code: dto.ErrSQLSyntax, Message: "foreign key blocks truncate", Detail: "1701", SQLState: "42000"},
+		},
+	})
+
+	conn := saveTestConn(t, st.connSvc, dto.SaveConnectionRequest{
+		Name:   "batch-fake",
+		Driver: dto.EngineFake,
+		Params: dto.ConnectionParams{Host: "127.0.0.1", Port: 3306, DefaultDatabase: "app"},
+	})
+
+	// Case A: ContinueOnError=false -> step 1 applied, step 2 failed, step 3 not_run
+	prevStop, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action:          dto.CleanupActionDrop,
+		ConnectionID:    conn.ID,
+		Database:        "app",
+		Objects:         []dto.ObjectRef{{Kind: dto.ObjectTable, Name: "t1"}, {Kind: dto.ObjectTable, Name: "t2"}, {Kind: dto.ObjectTable, Name: "t3"}},
+		ContinueOnError: false,
+	})
+	if err != nil {
+		t.Fatalf("preview failed: %v", err)
+	}
+	repStop, err := st.schemaSvc.DropObjects(ctx, dto.DropObjectsRequest{
+		ConnectionID:    conn.ID,
+		Database:        "app",
+		Objects:         []dto.ObjectRef{{Kind: dto.ObjectTable, Name: "t1"}, {Kind: dto.ObjectTable, Name: "t2"}, {Kind: dto.ObjectTable, Name: "t3"}},
+		ContinueOnError: false,
+		TargetSnapshot:  prevStop.TargetSnapshot,
+	})
+	if err != nil {
+		t.Fatalf("DropObjects failed: %v", err)
+	}
+	if repStop.OverallStatus != "partial_applied" || repStop.SucceededCount != 1 || repStop.FailedCount != 1 || repStop.UnknownCount != 0 {
+		t.Fatalf("unexpected stop-on-error report: %+v", repStop)
+	}
+	if repStop.StepResults[0].Outcome != dto.StepApplied ||
+		repStop.StepResults[1].Outcome != dto.StepFailed ||
+		repStop.StepResults[2].Outcome != dto.StepNotRun {
+		t.Fatalf("unexpected step outcomes: %+v", repStop.StepResults)
+	}
+
+	// Case B: ContinueOnError=true -> step 1 applied, step 2 failed, step 3 applied
+	repCont, err := st.schemaSvc.DropObjects(ctx, dto.DropObjectsRequest{
+		ConnectionID:    conn.ID,
+		Database:        "app",
+		Objects:         []dto.ObjectRef{{Kind: dto.ObjectTable, Name: "t1"}, {Kind: dto.ObjectTable, Name: "t2"}, {Kind: dto.ObjectTable, Name: "t3"}},
+		ContinueOnError: true,
+		TargetSnapshot:  prevStop.TargetSnapshot,
+	})
+	if err != nil {
+		t.Fatalf("DropObjects continue failed: %v", err)
+	}
+	if repCont.OverallStatus != "partial_applied" || repCont.SucceededCount != 2 || repCont.FailedCount != 1 {
+		t.Fatalf("unexpected continue-on-error report: %+v", repCont)
+	}
+	if repCont.StepResults[0].Outcome != dto.StepApplied ||
+		repCont.StepResults[1].Outcome != dto.StepFailed ||
+		repCont.StepResults[2].Outcome != dto.StepApplied {
+		t.Fatalf("unexpected continue step outcomes: %+v", repCont.StepResults)
+	}
+}
+
+func TestCleanup_OutcomeUnknown_DropAfterWriteAndPartialResponse(t *testing.T) {
+	ctx := context.Background()
+
+	cases := []struct {
+		name     string
+		behavior fake.FaultBehavior
+		action   dto.CleanupAction
+		wantFact string
+	}{
+		{
+			name: "truncate_zero_response_bytes_eof",
+			behavior: fake.FaultBehavior{
+				DropAfterWrite: true,
+				DropAtStep:     2,
+			},
+			action:   dto.CleanupActionTruncate,
+			wantFact: "verify_table_data",
+		},
+		{
+			name: "truncate_partial_response_bytes_eof",
+			behavior: fake.FaultBehavior{
+				DropAfterPartialResponse: true,
+				DropAtStep:               2,
+			},
+			action:   dto.CleanupActionTruncate,
+			wantFact: "verify_table_data",
+		},
+		{
+			name: "drop_partial_response_bytes_eof",
+			behavior: fake.FaultBehavior{
+				DropAfterPartialResponse: true,
+				DropAtStep:               2,
+			},
+			action:   dto.CleanupActionDrop,
+			wantFact: "verify_object_exists",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st := newCleanupTestStack(t, tc.behavior)
+			conn := saveTestConn(t, st.connSvc, dto.SaveConnectionRequest{
+				Name:   "drop-net-fake",
+				Driver: dto.EngineFake,
+				Params: dto.ConnectionParams{Host: "127.0.0.1", Port: 3306, DefaultDatabase: "app"},
+			})
+
+			var report dto.MigrationReport
+			if tc.action == dto.CleanupActionTruncate {
+				prev, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+					Action:          dto.CleanupActionTruncate,
+					ConnectionID:    conn.ID,
+					Database:        "app",
+					Tables:          []string{"t1", "t2", "t3"},
+					ContinueOnError: true, // Even with ContinueOnError=true, outcome_unknown MUST stop remaining steps!
+				})
+				if err != nil {
+					t.Fatalf("preview: %v", err)
+				}
+				report, err = st.schemaSvc.TruncateTables(ctx, dto.TruncateTablesRequest{
+					ConnectionID:    conn.ID,
+					Database:        "app",
+					Tables:          []string{"t1", "t2", "t3"},
+					ContinueOnError: true,
+					TargetSnapshot:  prev.TargetSnapshot,
+				})
+				if err != nil {
+					t.Fatalf("TruncateTables: %v", err)
+				}
+			} else {
+				objs := []dto.ObjectRef{
+					{Kind: dto.ObjectTable, Name: "t1"},
+					{Kind: dto.ObjectTable, Name: "t2"},
+					{Kind: dto.ObjectTable, Name: "t3"},
+				}
+				prev, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+					Action:          dto.CleanupActionDrop,
+					ConnectionID:    conn.ID,
+					Database:        "app",
+					Objects:         objs,
+					ContinueOnError: true,
+				})
+				if err != nil {
+					t.Fatalf("preview: %v", err)
+				}
+				report, err = st.schemaSvc.DropObjects(ctx, dto.DropObjectsRequest{
+					ConnectionID:    conn.ID,
+					Database:        "app",
+					Objects:         objs,
+					ContinueOnError: true,
+					TargetSnapshot:  prev.TargetSnapshot,
+				})
+				if err != nil {
+					t.Fatalf("DropObjects: %v", err)
+				}
+			}
+
+			if report.OverallStatus != "outcome_unknown" || !report.RequireInspectDDL || report.UnknownCount != 1 {
+				t.Fatalf("expected outcome_unknown + requireInspectDdl=true, got: %+v", report)
+			}
+			if report.StepResults[0].Outcome != dto.StepApplied {
+				t.Fatalf("step 0 should be applied, got %s", report.StepResults[0].Outcome)
+			}
+			if report.StepResults[1].Outcome != dto.StepOutcomeUnknown {
+				t.Fatalf("step 1 should be outcome_unknown, got %s", report.StepResults[1].Outcome)
+			}
+			if report.StepResults[1].RecoveryFact != tc.wantFact {
+				t.Fatalf("step 1 recoveryFact=%q, want %q", report.StepResults[1].RecoveryFact, tc.wantFact)
+			}
+			if report.StepResults[2].Outcome != dto.StepNotRun {
+				t.Fatalf("step 2 MUST be not_run after outcome_unknown even with ContinueOnError=true, got %s", report.StepResults[2].Outcome)
+			}
+		})
+	}
+}
+
+func TestRealSQLite_CleanupTruncateDropTriggerRollbackAndSnapshotGuard(t *testing.T) {
+	ctx := context.Background()
+	st := newCleanupTestStack(t, fake.FaultBehavior{})
+
+	dir := t.TempDir()
+	dbAPath := filepath.Join(dir, "a.db")
+	dbBPath := filepath.Join(dir, "b.db")
+
+	execSQL := func(dbPath string, stmts ...string) {
+		t.Helper()
+		db, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatalf("open sqlite %s: %v", dbPath, err)
+		}
+		defer db.Close()
+		for _, s := range stmts {
+			if _, err := db.Exec(s); err != nil {
+				t.Fatalf("exec %q on %s: %v", s, dbPath, err)
+			}
+		}
+	}
+
+	queryInt := func(dbPath, q string) int {
+		t.Helper()
+		db, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatalf("open sqlite %s: %v", dbPath, err)
+		}
+		defer db.Close()
+		var v int
+		if err := db.QueryRow(q).Scan(&v); err != nil {
+			t.Fatalf("query %q on %s: %v", q, dbPath, err)
+		}
+		return v
+	}
+
+	// Setup a.db:
+	// 1. plain_no_seq (no AUTOINCREMENT so sqlite_sequence does not exist initially)
+	// 2. guarded_items with BEFORE DELETE trigger raising RAISE(FAIL, ...) on row 2
+	// 3. v_guarded view
+	execSQL(dbAPath,
+		`CREATE TABLE plain_no_seq (id INTEGER PRIMARY KEY, name TEXT);`,
+		`INSERT INTO plain_no_seq VALUES (1, 'one'), (2, 'two');`,
+		`CREATE TABLE guarded_items (id INTEGER PRIMARY KEY, label TEXT);`,
+		`INSERT INTO guarded_items VALUES (1, 'first'), (2, 'second'), (3, 'third');`,
+		`CREATE TRIGGER trg_fail_row2 BEFORE DELETE ON guarded_items WHEN OLD.id = 2 BEGIN SELECT RAISE(FAIL, 'blocked row 2'); END;`,
+		`CREATE VIEW v_guarded AS SELECT id, label FROM guarded_items;`,
+	)
+
+	// Setup b.db with identically named table to verify target snapshot guard.
+	execSQL(dbBPath,
+		`CREATE TABLE plain_no_seq (id INTEGER PRIMARY KEY, name TEXT);`,
+		`INSERT INTO plain_no_seq VALUES (10, 'from_b');`,
+	)
+
+	conn := saveTestConn(t, st.connSvc, dto.SaveConnectionRequest{
+		Name:   "sqlite-a",
+		Driver: dto.EngineSQLite,
+		Params: dto.ConnectionParams{FilePath: dbAPath},
+	})
+
+	// 1. Truncate plain_no_seq with RestartIdentity=true even when sqlite_sequence table does NOT exist yet!
+	prevPlain, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action:          dto.CleanupActionTruncate,
+		ConnectionID:    conn.ID,
+		Database:        "main",
+		Tables:          []string{"plain_no_seq"},
+		RestartIdentity: true,
+	})
+	if err != nil {
+		t.Fatalf("preview plain_no_seq: %v", err)
+	}
+	repPlain, err := st.schemaSvc.TruncateTables(ctx, dto.TruncateTablesRequest{
+		ConnectionID:    conn.ID,
+		Database:        "main",
+		Tables:          []string{"plain_no_seq"},
+		RestartIdentity: true,
+		TargetSnapshot:  prevPlain.TargetSnapshot,
+	})
+	if err != nil {
+		t.Fatalf("truncate plain_no_seq: %v", err)
+	}
+	if repPlain.OverallStatus != "succeeded" || queryInt(dbAPath, `SELECT COUNT(*) FROM plain_no_seq`) != 0 {
+		t.Fatalf("expected plain_no_seq emptied, report=%+v count=%d", repPlain, queryInt(dbAPath, `SELECT COUNT(*) FROM plain_no_seq`))
+	}
+
+	// 2. Add AUTOINCREMENT table and verify RestartIdentity=true resets sqlite_sequence!
+	execSQL(dbAPath,
+		`CREATE TABLE auto_items (id INTEGER PRIMARY KEY AUTOINCREMENT, val TEXT);`,
+		`INSERT INTO auto_items (val) VALUES ('a'), ('b'), ('c');`,
+	)
+	if got := queryInt(dbAPath, `SELECT seq FROM sqlite_sequence WHERE name = 'auto_items'`); got != 3 {
+		t.Fatalf("expected initial sqlite_sequence=3, got %d", got)
+	}
+	prevAuto, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action:          dto.CleanupActionTruncate,
+		ConnectionID:    conn.ID,
+		Database:        "main",
+		Tables:          []string{"auto_items"},
+		RestartIdentity: true,
+	})
+	if err != nil {
+		t.Fatalf("preview auto_items: %v", err)
+	}
+	repAuto, err := st.schemaSvc.TruncateTables(ctx, dto.TruncateTablesRequest{
+		ConnectionID:    conn.ID,
+		Database:        "main",
+		Tables:          []string{"auto_items"},
+		RestartIdentity: true,
+		TargetSnapshot:  prevAuto.TargetSnapshot,
+	})
+	if err != nil || repAuto.OverallStatus != "succeeded" {
+		t.Fatalf("truncate auto_items failed: err=%v report=%+v", err, repAuto)
+	}
+	execSQL(dbAPath, `INSERT INTO auto_items (val) VALUES ('after_reset');`)
+	if nextID := queryInt(dbAPath, `SELECT id FROM auto_items WHERE val = 'after_reset'`); nextID != 1 {
+		t.Fatalf("expected AUTOINCREMENT restarted at 1, got %d", nextID)
+	}
+
+	// 3. CRITICAL: RAISE(FAIL, ...) delete trigger MUST roll back the entire single-table tx (even with RestartIdentity=false)!
+	prevGuard, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action:          dto.CleanupActionTruncate,
+		ConnectionID:    conn.ID,
+		Database:        "main",
+		Tables:          []string{"guarded_items"},
+		RestartIdentity: false,
+	})
+	if err != nil {
+		t.Fatalf("preview guarded_items: %v", err)
+	}
+	repGuard, err := st.schemaSvc.TruncateTables(ctx, dto.TruncateTablesRequest{
+		ConnectionID:    conn.ID,
+		Database:        "main",
+		Tables:          []string{"guarded_items"},
+		RestartIdentity: false,
+		TargetSnapshot:  prevGuard.TargetSnapshot,
+	})
+	if err != nil {
+		t.Fatalf("TruncateTables guarded_items returned unexpected transport err: %v", err)
+	}
+	if repGuard.OverallStatus != "failed" || repGuard.StepResults[0].Outcome != dto.StepFailed {
+		t.Fatalf("expected StepFailed from RAISE(FAIL), got %+v", repGuard)
+	}
+	if !strings.Contains(repGuard.StepResults[0].RawDBError, "blocked row 2") {
+		t.Fatalf("expected raw trigger error message, got %q", repGuard.StepResults[0].RawDBError)
+	}
+	// Verify ZERO partial deletions occurred (row 1 MUST still exist!):
+	if cnt := queryInt(dbAPath, `SELECT COUNT(*) FROM guarded_items`); cnt != 3 {
+		t.Fatalf("SQLite single-table tx MUST prevent RAISE(FAIL) partial deletions: expected 3 rows remaining, got %d", cnt)
+	}
+
+	// 3b. Verify GetTableDDL on SQLite view returns CREATE VIEW (never CREATE TABLE).
+	vDDL, err := st.schemaSvc.GetTableDDL(ctx, conn.ID, "main", "", "v_guarded")
+	if err != nil {
+		t.Fatalf("SQLite GetTableDDL on view: %v", err)
+	}
+	if !strings.HasPrefix(strings.ToUpper(strings.TrimSpace(vDDL)), "CREATE VIEW") {
+		t.Fatalf("expected CREATE VIEW DDL for SQLite view, got:\n%s", vDDL)
+	}
+
+	// 4. Drop view then drop table on a.db
+	prevDrop, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action:       dto.CleanupActionDrop,
+		ConnectionID: conn.ID,
+		Database:     "main",
+		Objects: []dto.ObjectRef{
+			{Kind: dto.ObjectView, Name: "v_guarded"},
+			{Kind: dto.ObjectTable, Name: "auto_items"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("preview drop: %v", err)
+	}
+	if !prevDrop.MayAffectOtherTables {
+		t.Fatalf("SQLite DROP including a table must set MayAffectOtherTables=true")
+	}
+	repDrop, err := st.schemaSvc.DropObjects(ctx, dto.DropObjectsRequest{
+		ConnectionID:   conn.ID,
+		Database:       "main",
+		Objects:        []dto.ObjectRef{{Kind: dto.ObjectView, Name: "v_guarded"}, {Kind: dto.ObjectTable, Name: "auto_items"}},
+		TargetSnapshot: prevDrop.TargetSnapshot,
+	})
+	if err != nil || repDrop.OverallStatus != "succeeded" {
+		t.Fatalf("drop on SQLite failed: err=%v report=%+v", err, repDrop)
+	}
+	if cnt := queryInt(dbAPath, `SELECT COUNT(*) FROM sqlite_master WHERE name IN ('v_guarded', 'auto_items')`); cnt != 0 {
+		t.Fatalf("expected dropped objects gone from sqlite_master, found %d", cnt)
+	}
+
+	// 5. CRITICAL: a.db -> b.db redirect after PreviewCleanup MUST fail closed with ERR_PLAN_INVALIDATED!
+	execSQL(dbAPath, `INSERT INTO plain_no_seq VALUES (99, 'keep_in_a');`)
+	prevBeforeSwap, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action:       dto.CleanupActionTruncate,
+		ConnectionID: conn.ID,
+		Database:     "main",
+		Tables:       []string{"plain_no_seq"},
+	})
+	if err != nil {
+		t.Fatalf("preview before swap: %v", err)
+	}
+	// Mutate connection ID to point to b.db!
+	_ = saveTestConn(t, st.connSvc, dto.SaveConnectionRequest{
+		ID:     conn.ID,
+		Name:   "sqlite-a",
+		Driver: dto.EngineSQLite,
+		Params: dto.ConnectionParams{FilePath: dbBPath},
+	})
+	_, err = st.schemaSvc.TruncateTables(ctx, dto.TruncateTablesRequest{
+		ConnectionID:   conn.ID,
+		Database:       "main",
+		Tables:         []string{"plain_no_seq"},
+		TargetSnapshot: prevBeforeSwap.TargetSnapshot,
+	})
+	assertAppErrorCode(t, err, dto.ErrPlanInvalidated)
+	// Neither a.db nor b.db may have been touched!
+	if cntA := queryInt(dbAPath, `SELECT COUNT(*) FROM plain_no_seq`); cntA != 1 {
+		t.Fatalf("a.db should remain untouched (1 row), got %d", cntA)
+	}
+	if cntB := queryInt(dbBPath, `SELECT COUNT(*) FROM plain_no_seq`); cntB != 1 {
+		t.Fatalf("b.db MUST NOT be cleared by stale a.db preview snapshot (expected 1 row), got %d", cntB)
+	}
+}
+
+func TestCleanup_PreservesExactLeadingSpaceSchema(t *testing.T) {
+	ctx := context.Background()
+	st := newCleanupTestStack(t, fake.FaultBehavior{})
+
+	pgConn := saveTestConn(t, st.connSvc, dto.SaveConnectionRequest{
+		Name:   "pg-spaced",
+		Driver: dto.EnginePostgres,
+		Params: dto.ConnectionParams{
+			Host:            "127.0.0.1",
+			Port:            5432,
+			Username:        "postgres",
+			DefaultDatabase: "prod_db",
+		},
+	})
+
+	// Leading-space schema " audit" MUST NOT be trimmed to "audit".
+	prev, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action:       dto.CleanupActionTruncate,
+		ConnectionID: pgConn.ID,
+		Database:     "prod_db",
+		Schema:       " audit",
+		Tables:       []string{"orders"},
+	})
+	if err != nil {
+		t.Fatalf("preview leading-space schema failed: %v", err)
+	}
+	if prev.TargetSnapshot.Schema != " audit" {
+		t.Fatalf("expected snapshot schema %q, got %q", " audit", prev.TargetSnapshot.Schema)
+	}
+	wantSQL := `TRUNCATE TABLE " audit"."orders" RESTRICT`
+	if prev.Steps[0].SQL != wantSQL {
+		t.Fatalf("expected SQL %q, got %q", wantSQL, prev.Steps[0].SQL)
+	}
+
+	// Executing with "audit" against a snapshot pinned to " audit" MUST fail with ERR_PLAN_INVALIDATED.
+	_, err = st.schemaSvc.TruncateTables(ctx, dto.TruncateTablesRequest{
+		ConnectionID:   pgConn.ID,
+		Database:       "prod_db",
+		Schema:         "audit",
+		Tables:         []string{"orders"},
+		TargetSnapshot: prev.TargetSnapshot,
+	})
+	assertAppErrorCode(t, err, dto.ErrPlanInvalidated)
+}
+
+func TestCleanup_DisconnectAbortsInFlightStepAndSkipsRemainingSteps(t *testing.T) {
+	ctx := context.Background()
+
+	var st *cleanupTestStack
+	var connID string
+	st = newCleanupTestStack(t, fake.FaultBehavior{
+		ExecDelay: 5 * time.Second,
+		OnExecStart: func(step int, _ driver.BoundStatement) {
+			if step == 1 {
+				// Simulate user disconnecting while step 1 is waiting on a DB lock.
+				go func() {
+					time.Sleep(40 * time.Millisecond)
+					st.connSvc.Disconnect(connID)
+				}()
+			}
+		},
+	})
+
+	conn := saveTestConn(t, st.connSvc, dto.SaveConnectionRequest{
+		Name:   "disc-mid-batch",
+		Driver: dto.EngineFake,
+		Params: dto.ConnectionParams{Host: "127.0.0.1", Port: 3306, DefaultDatabase: "app"},
+	})
+	connID = conn.ID
+
+	prev, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action:          dto.CleanupActionTruncate,
+		ConnectionID:    conn.ID,
+		Database:        "app",
+		Tables:          []string{"t1", "t2", "t3"},
+		ContinueOnError: true,
+	})
+	if err != nil {
+		t.Fatalf("preview: %v", err)
+	}
+
+	start := time.Now()
+	report, err := st.schemaSvc.TruncateTables(ctx, dto.TruncateTablesRequest{
+		ConnectionID:    conn.ID,
+		Database:        "app",
+		Tables:          []string{"t1", "t2", "t3"},
+		ContinueOnError: true,
+		TargetSnapshot:  prev.TargetSnapshot,
+	})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("TruncateTables returned unexpected err: %v", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("expected Disconnect to abort step 1 promptly, took %v", elapsed)
+	}
+	if report.OverallStatus != "outcome_unknown" || !report.RequireInspectDDL {
+		t.Fatalf("expected outcome_unknown + requireInspectDdl=true, got %+v", report)
+	}
+	if report.StepResults[0].Outcome != dto.StepOutcomeUnknown {
+		t.Fatalf("step 0 was sent before disconnect -> expected outcome_unknown, got %s", report.StepResults[0].Outcome)
+	}
+	if report.StepResults[1].Outcome != dto.StepNotRun || report.StepResults[2].Outcome != dto.StepNotRun {
+		t.Fatalf("remaining steps after disconnect MUST be not_run, got %+v", report.StepResults)
+	}
+	if got := len(st.fakeOpener.ExecutedStatements()); got != 1 {
+		t.Fatalf("steps 2 and 3 MUST NOT be sent after disconnect; executed=%d", got)
+	}
+}
+
+// sqliteSimConn simulates in-process SQLite connections (WriteSent() == false always) so cancel/rollback
+// boundary cases can be tested deterministically without relying on OS scheduler timing.
+type sqliteSimOpener struct {
+	handler func(ctx context.Context, stmt driver.BoundStatement) error
+	execLog []string
+}
+
+func (o *sqliteSimOpener) Type() dto.EngineType { return dto.EngineSQLite }
+
+func (o *sqliteSimOpener) Open(_ context.Context, _ driver.ResolvedConfig) (driver.Conn, error) {
+	return &sqliteSimConn{opener: o}, nil
+}
+
+type sqliteSimConn struct {
+	opener *sqliteSimOpener
+}
+
+func (c *sqliteSimConn) Ping(context.Context) error     { return nil }
+func (c *sqliteSimConn) Close() error                   { return nil }
+func (c *sqliteSimConn) Dialect() dto.EngineType        { return dto.EngineSQLite }
+func (c *sqliteSimConn) ResetWireTracker()              {}
+func (c *sqliteSimConn) WriteSent() bool                { return false }
+func (c *sqliteSimConn) WriteSentWithoutResponse() bool { return false }
+func (c *sqliteSimConn) Capabilities(string) dto.Capabilities {
+	return dto.Capabilities{SupportsViews: true, DDLTransactional: true}
+}
+func (c *sqliteSimConn) ServerFact(context.Context) (driver.ServerFact, error) {
+	return driver.ServerFact{DetectedType: dto.EngineSQLite, ServerVersion: "3.54.1", CurrentDB: "main"}, nil
+}
+func (c *sqliteSimConn) ClassifyError(err error, _ bool) *dto.AppError {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return dto.NewAppError(dto.ErrStatementCanceled, err.Error(), "")
+	}
+	return dto.NewAppError(dto.ErrSQLSyntax, err.Error(), "")
+}
+func (c *sqliteSimConn) Query(context.Context, driver.BoundStatement) (driver.RowStream, error) {
+	return nil, errors.New("unexpected query")
+}
+func (c *sqliteSimConn) Exec(ctx context.Context, stmt driver.BoundStatement) (driver.ExecFact, error) {
+	return c.ExecWithContext(ctx, stmt)
+}
+func (c *sqliteSimConn) ExecWithContext(ctx context.Context, stmt driver.BoundStatement) (driver.ExecFact, error) {
+	c.opener.execLog = append(c.opener.execLog, stmt.SQL)
+	if c.opener.handler != nil {
+		if err := c.opener.handler(ctx, stmt); err != nil {
+			return driver.ExecFact{}, err
+		}
+	}
+	return driver.ExecFact{AffectedRows: 1}, nil
+}
+
+func newSQLiteSimStack(t *testing.T, op *sqliteSimOpener) (*service.ConnectionService, *service.SchemaService) {
+	t.Helper()
+	dir := t.TempDir()
+	localDB, err := repository.OpenLocalDB(filepath.Join(dir, "app.db"))
+	if err != nil {
+		t.Fatalf("open local app.db: %v", err)
+	}
+	t.Cleanup(func() { _ = localDB.Close() })
+
+	reg := driver.NewRegistry()
+	reg.Register(op)
+
+	resMgr := resultbuf.NewManager(resultbuf.Options{SpillDir: filepath.Join(dir, "spill")})
+	t.Cleanup(func() { resMgr.CloseAll() })
+
+	connSvc := service.NewConnectionService(localDB, secret.NewFileOnlyStore(dir), nil, resMgr)
+	sessMgr := session.NewManager(reg, connSvc.ResolveConfig)
+	tunnelMgr := tunnel.NewManager(localDB, sessMgr.MarkConnectionLost)
+	connSvc.SetSessionManager(sessMgr)
+	connSvc.SetTunnelManager(tunnelMgr)
+	t.Cleanup(func() {
+		sessMgr.CloseAll()
+		tunnelMgr.CloseAll()
+	})
+
+	schemaSvc := service.NewSchemaService(sessMgr)
+	schemaSvc.SetTargetSnapshotInspector(connSvc.InspectTargetSnapshot)
+	return connSvc, schemaSvc
+}
+
+func TestSQLiteCleanup_DropCancelReportsOutcomeUnknownNeverNotRun(t *testing.T) {
+	ctx := context.Background()
+	var connSvc *service.ConnectionService
+	var connID string
+
+	op := &sqliteSimOpener{}
+	op.handler = func(_ context.Context, stmt driver.BoundStatement) error {
+		if strings.HasPrefix(stmt.SQL, "DROP TABLE") {
+			// Cancel occurs AFTER SQLite DROP has entered execution (mirrors modernc/sqlite returning ctx.Err()
+			// even if the DROP may already have completed). WriteSent() is always false on SQLite!
+			connSvc.Disconnect(connID)
+			return context.Canceled
+		}
+		return nil
+	}
+	var schemaSvc *service.SchemaService
+	connSvc, schemaSvc = newSQLiteSimStack(t, op)
+
+	conn := saveTestConn(t, connSvc, dto.SaveConnectionRequest{
+		Name:   "sq-drop-cancel",
+		Driver: dto.EngineSQLite,
+		Params: dto.ConnectionParams{FilePath: filepath.Join(t.TempDir(), "x.db")},
+	})
+	connID = conn.ID
+
+	objs := []dto.ObjectRef{
+		{Kind: dto.ObjectTable, Name: "t1"},
+		{Kind: dto.ObjectTable, Name: "t2"},
+	}
+	prev, err := schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action:          dto.CleanupActionDrop,
+		ConnectionID:    conn.ID,
+		Database:        "main",
+		Objects:         objs,
+		ContinueOnError: true,
+	})
+	if err != nil {
+		t.Fatalf("preview: %v", err)
+	}
+	rep, err := schemaSvc.DropObjects(ctx, dto.DropObjectsRequest{
+		ConnectionID:    conn.ID,
+		Database:        "main",
+		Objects:         objs,
+		ContinueOnError: true,
+		TargetSnapshot:  prev.TargetSnapshot,
+	})
+	if err != nil {
+		t.Fatalf("DropObjects: %v", err)
+	}
+	if rep.OverallStatus != "outcome_unknown" || !rep.RequireInspectDDL {
+		t.Fatalf("SQLite DROP canceled after dispatch MUST be outcome_unknown + requireInspectDdl=true, got %+v", rep)
+	}
+	if rep.StepResults[0].Outcome != dto.StepOutcomeUnknown || rep.StepResults[0].RecoveryFact != "verify_object_exists" {
+		t.Fatalf("step 0 MUST be outcome_unknown with verify_object_exists, got %+v", rep.StepResults[0])
+	}
+	if rep.StepResults[1].Outcome != dto.StepNotRun {
+		t.Fatalf("step 1 MUST be not_run, got %s", rep.StepResults[1].Outcome)
+	}
+	if len(op.execLog) != 1 {
+		t.Fatalf("step 1 MUST NOT be dispatched, execLog=%v", op.execLog)
+	}
+}
+
+func TestSQLiteCleanup_TruncateTxFinalizerCases(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("interrupted_delete_auto_rolled_back_reports_rolled_back_overall", func(t *testing.T) {
+		var connSvc *service.ConnectionService
+		var connID string
+		op := &sqliteSimOpener{}
+		op.handler = func(_ context.Context, stmt driver.BoundStatement) error {
+			switch stmt.SQL {
+			case `DELETE FROM "t1"`:
+				connSvc.Disconnect(connID)
+				return context.Canceled
+			case "ROLLBACK":
+				// SQLite auto-rolled-back the transaction upon sqlite3_interrupt
+				return errors.New("SQL logic error: cannot rollback - no transaction is active (1)")
+			}
+			return nil
+		}
+		var schemaSvc *service.SchemaService
+		connSvc, schemaSvc = newSQLiteSimStack(t, op)
+		conn := saveTestConn(t, connSvc, dto.SaveConnectionRequest{
+			Name:   "sq-auto-rb",
+			Driver: dto.EngineSQLite,
+			Params: dto.ConnectionParams{FilePath: filepath.Join(t.TempDir(), "a.db")},
+		})
+		connID = conn.ID
+
+		prev, err := schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+			Action:          dto.CleanupActionTruncate,
+			ConnectionID:    conn.ID,
+			Database:        "main",
+			Tables:          []string{"t1", "t2"},
+			ContinueOnError: true,
+		})
+		if err != nil {
+			t.Fatalf("preview: %v", err)
+		}
+		rep, err := schemaSvc.TruncateTables(ctx, dto.TruncateTablesRequest{
+			ConnectionID:    conn.ID,
+			Database:        "main",
+			Tables:          []string{"t1", "t2"},
+			ContinueOnError: true,
+			TargetSnapshot:  prev.TargetSnapshot,
+		})
+		if err != nil {
+			t.Fatalf("TruncateTables: %v", err)
+		}
+		if rep.OverallStatus != "rolled_back" || rep.RequireInspectDDL || rep.FailedCount != 0 || rep.UnknownCount != 0 {
+			t.Fatalf("expected overallStatus=rolled_back with requireInspectDdl=false, got %+v", rep)
+		}
+		if rep.StepResults[0].Outcome != dto.StepRolledBack || rep.StepResults[1].Outcome != dto.StepNotRun {
+			t.Fatalf("expected [rolled_back, not_run], got %+v", rep.StepResults)
+		}
+	})
+
+	t.Run("unconfirmed_rollback_stops_batch_even_with_continue_on_error", func(t *testing.T) {
+		op := &sqliteSimOpener{}
+		op.handler = func(_ context.Context, stmt driver.BoundStatement) error {
+			switch stmt.SQL {
+			case `DELETE FROM "t1"`:
+				return errors.New("trigger RAISE(FAIL)")
+			case "ROLLBACK":
+				// Transaction is STILL open/unconfirmed (NOT "no transaction is active")!
+				return errors.New("SQL logic error: cannot rollback transaction - SQL statements in progress (1)")
+			}
+			return nil
+		}
+		connSvc, schemaSvc := newSQLiteSimStack(t, op)
+		conn := saveTestConn(t, connSvc, dto.SaveConnectionRequest{
+			Name:   "sq-unconfirmed-rb",
+			Driver: dto.EngineSQLite,
+			Params: dto.ConnectionParams{FilePath: filepath.Join(t.TempDir(), "b.db")},
+		})
+
+		prev, err := schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+			Action:          dto.CleanupActionTruncate,
+			ConnectionID:    conn.ID,
+			Database:        "main",
+			Tables:          []string{"t1", "t2"},
+			ContinueOnError: true,
+		})
+		if err != nil {
+			t.Fatalf("preview: %v", err)
+		}
+		rep, err := schemaSvc.TruncateTables(ctx, dto.TruncateTablesRequest{
+			ConnectionID:    conn.ID,
+			Database:        "main",
+			Tables:          []string{"t1", "t2"},
+			ContinueOnError: true,
+			TargetSnapshot:  prev.TargetSnapshot,
+		})
+		if err != nil {
+			t.Fatalf("TruncateTables: %v", err)
+		}
+		if rep.OverallStatus != "outcome_unknown" || !rep.RequireInspectDDL {
+			t.Fatalf("expected outcome_unknown when ROLLBACK fails ambiguously, got %+v", rep)
+		}
+		if rep.StepResults[0].Outcome != dto.StepOutcomeUnknown || rep.StepResults[1].Outcome != dto.StepNotRun {
+			t.Fatalf("expected [outcome_unknown, not_run] (t2 MUST NOT run on unconfirmed tx), got %+v", rep.StepResults)
+		}
+		if !strings.Contains(rep.StepResults[0].RawDBError, "trigger RAISE(FAIL)") ||
+			!strings.Contains(rep.StepResults[0].RawDBError, "SQL statements in progress") {
+			t.Fatalf("expected outcome_unknown to preserve BOTH original error and rollback error, got %q", rep.StepResults[0].RawDBError)
+		}
+		for _, sqlText := range op.execLog {
+			if strings.Contains(sqlText, `"t2"`) {
+				t.Fatalf("t2 MUST NOT be executed after unconfirmed rollback, execLog=%v", op.execLog)
+			}
+		}
+	})
+
+	t.Run("commit_error_plus_no_active_tx_reports_outcome_unknown", func(t *testing.T) {
+		var connSvc *service.ConnectionService
+		var connID string
+		op := &sqliteSimOpener{}
+		op.handler = func(_ context.Context, stmt driver.BoundStatement) error {
+			switch stmt.SQL {
+			case "COMMIT":
+				connSvc.Disconnect(connID)
+				return context.Canceled
+			case "ROLLBACK":
+				// After COMMIT was attempted, "no transaction is active" means COMMIT may have succeeded!
+				return errors.New("SQL logic error: cannot rollback - no transaction is active (1)")
+			}
+			return nil
+		}
+		var schemaSvc *service.SchemaService
+		connSvc, schemaSvc = newSQLiteSimStack(t, op)
+		conn := saveTestConn(t, connSvc, dto.SaveConnectionRequest{
+			Name:   "sq-commit-ambiguous",
+			Driver: dto.EngineSQLite,
+			Params: dto.ConnectionParams{FilePath: filepath.Join(t.TempDir(), "c.db")},
+		})
+		connID = conn.ID
+
+		prev, err := schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+			Action:       dto.CleanupActionTruncate,
+			ConnectionID: conn.ID,
+			Database:     "main",
+			Tables:       []string{"t1", "t2"},
+		})
+		if err != nil {
+			t.Fatalf("preview: %v", err)
+		}
+		rep, err := schemaSvc.TruncateTables(ctx, dto.TruncateTablesRequest{
+			ConnectionID:   conn.ID,
+			Database:       "main",
+			Tables:         []string{"t1", "t2"},
+			TargetSnapshot: prev.TargetSnapshot,
+		})
+		if err != nil {
+			t.Fatalf("TruncateTables: %v", err)
+		}
+		if rep.OverallStatus != "outcome_unknown" || !rep.RequireInspectDDL ||
+			rep.StepResults[0].Outcome != dto.StepOutcomeUnknown ||
+			rep.StepResults[1].Outcome != dto.StepNotRun {
+			t.Fatalf("expected [outcome_unknown, not_run] when COMMIT attempted + no active tx, got %+v", rep)
+		}
+		if !strings.Contains(rep.StepResults[0].RawDBError, "context canceled") ||
+			!strings.Contains(rep.StepResults[0].RawDBError, "no transaction is active") {
+			t.Fatalf("expected commit outcome_unknown to preserve BOTH original error and rollback error, got %q", rep.StepResults[0].RawDBError)
+		}
+	})
+
+	t.Run("explicit_constraint_error_with_concurrent_disconnect_preserves_failed_and_stops_batch", func(t *testing.T) {
+		var connSvc *service.ConnectionService
+		var connID string
+		op := &sqliteSimOpener{}
+		op.handler = func(_ context.Context, stmt driver.BoundStatement) error {
+			if stmt.SQL == `DELETE FROM "t1"` {
+				connSvc.Disconnect(connID)
+				return errors.New("constraint failed: job interrupted")
+			}
+			return nil
+		}
+		var schemaSvc *service.SchemaService
+		connSvc, schemaSvc = newSQLiteSimStack(t, op)
+		conn := saveTestConn(t, connSvc, dto.SaveConnectionRequest{
+			Name:   "sq-constraint-disc",
+			Driver: dto.EngineSQLite,
+			Params: dto.ConnectionParams{FilePath: filepath.Join(t.TempDir(), "d.db")},
+		})
+		connID = conn.ID
+
+		prev, err := schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+			Action:          dto.CleanupActionTruncate,
+			ConnectionID:    conn.ID,
+			Database:        "main",
+			Tables:          []string{"t1", "t2"},
+			ContinueOnError: true,
+		})
+		if err != nil {
+			t.Fatalf("preview: %v", err)
+		}
+		rep, err := schemaSvc.TruncateTables(ctx, dto.TruncateTablesRequest{
+			ConnectionID:    conn.ID,
+			Database:        "main",
+			Tables:          []string{"t1", "t2"},
+			ContinueOnError: true,
+			TargetSnapshot:  prev.TargetSnapshot,
+		})
+		if err != nil {
+			t.Fatalf("TruncateTables: %v", err)
+		}
+		if rep.OverallStatus != "failed" || rep.RequireInspectDDL || rep.FailedCount != 1 {
+			t.Fatalf("expected overallStatus=failed without requireInspectDdl, got %+v", rep)
+		}
+		if rep.StepResults[0].Outcome != dto.StepFailed || rep.StepResults[1].Outcome != dto.StepNotRun {
+			t.Fatalf("expected [failed, not_run] when explicit constraint error coincides with disconnect, got %+v", rep.StepResults)
+		}
+	})
+
+	t.Run("begin_immediate_cancel_with_rollback_error_stops_without_outcome_unknown", func(t *testing.T) {
+		var connSvc *service.ConnectionService
+		var connID string
+		op := &sqliteSimOpener{}
+		op.handler = func(_ context.Context, stmt driver.BoundStatement) error {
+			switch stmt.SQL {
+			case "BEGIN IMMEDIATE":
+				connSvc.Disconnect(connID)
+				return context.Canceled
+			case "ROLLBACK":
+				return errors.New("rollback cleanup failed")
+			}
+			return nil
+		}
+		var schemaSvc *service.SchemaService
+		connSvc, schemaSvc = newSQLiteSimStack(t, op)
+		conn := saveTestConn(t, connSvc, dto.SaveConnectionRequest{
+			Name:   "sq-begin-rb-err",
+			Driver: dto.EngineSQLite,
+			Params: dto.ConnectionParams{FilePath: filepath.Join(t.TempDir(), "e.db")},
+		})
+		connID = conn.ID
+
+		prev, err := schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+			Action:          dto.CleanupActionTruncate,
+			ConnectionID:    conn.ID,
+			Database:        "main",
+			Tables:          []string{"t1", "t2"},
+			ContinueOnError: true,
+		})
+		if err != nil {
+			t.Fatalf("preview: %v", err)
+		}
+		rep, err := schemaSvc.TruncateTables(ctx, dto.TruncateTablesRequest{
+			ConnectionID:    conn.ID,
+			Database:        "main",
+			Tables:          []string{"t1", "t2"},
+			ContinueOnError: true,
+			TargetSnapshot:  prev.TargetSnapshot,
+		})
+		if err != nil {
+			t.Fatalf("TruncateTables: %v", err)
+		}
+		if rep.OverallStatus != "failed" || rep.RequireInspectDDL || rep.UnknownCount != 0 {
+			t.Fatalf("BEGIN IMMEDIATE cancel with rollback error MUST NOT mark outcome_unknown/requireInspectDdl, got %+v", rep)
+		}
+		if rep.StepResults[0].Outcome != dto.StepFailed || rep.StepResults[1].Outcome != dto.StepNotRun {
+			t.Fatalf("expected [failed, not_run], got %+v", rep.StepResults)
+		}
+		if !strings.Contains(rep.StepResults[0].RawDBError, "rollback cleanup failed") {
+			t.Fatalf("expected rollback cleanup error recorded in rawDbError, got %q", rep.StepResults[0].RawDBError)
+		}
+		for _, sqlText := range op.execLog {
+			if strings.HasPrefix(sqlText, "DELETE") {
+				t.Fatalf("DELETE must never be dispatched after BEGIN IMMEDIATE failed, execLog=%v", op.execLog)
+			}
+		}
+	})
+}
+
+func TestRealSQLite_CleanupTriggerMessageWithInterruptedContinueOnError(t *testing.T) {
+	ctx := context.Background()
+	st := newCleanupTestStack(t, fake.FaultBehavior{})
+
+	dbPath := filepath.Join(t.TempDir(), "trigger_interrupted.db")
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open sqlite db: %v", err)
+	}
+	t.Cleanup(func() { _ = rawDB.Close() })
+
+	for _, q := range []string{
+		`CREATE TABLE t_fail (id INTEGER PRIMARY KEY, val TEXT);`,
+		`INSERT INTO t_fail VALUES (1, 'keep1'), (2, 'keep2');`,
+		`CREATE TRIGGER trg_job_interrupted BEFORE DELETE ON t_fail WHEN OLD.id = 2 BEGIN SELECT RAISE(FAIL, 'job interrupted'); END;`,
+		`CREATE TABLE t_ok (id INTEGER PRIMARY KEY, val TEXT);`,
+		`INSERT INTO t_ok VALUES (10, 'clear1'), (20, 'clear2');`,
+	} {
+		if _, err := rawDB.Exec(q); err != nil {
+			t.Fatalf("setup %q: %v", q, err)
+		}
+	}
+
+	conn := saveTestConn(t, st.connSvc, dto.SaveConnectionRequest{
+		Name:   "sqlite-trigger-interrupted",
+		Driver: dto.EngineSQLite,
+		Params: dto.ConnectionParams{FilePath: dbPath},
+	})
+
+	prev, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action:          dto.CleanupActionTruncate,
+		ConnectionID:    conn.ID,
+		Database:        "main",
+		Tables:          []string{"t_fail", "t_ok"},
+		ContinueOnError: true,
+	})
+	if err != nil {
+		t.Fatalf("preview: %v", err)
+	}
+	rep, err := st.schemaSvc.TruncateTables(ctx, dto.TruncateTablesRequest{
+		ConnectionID:    conn.ID,
+		Database:        "main",
+		Tables:          []string{"t_fail", "t_ok"},
+		ContinueOnError: true,
+		TargetSnapshot:  prev.TargetSnapshot,
+	})
+	if err != nil {
+		t.Fatalf("TruncateTables unexpected transport err: %v", err)
+	}
+	if rep.OverallStatus != "partial_applied" || rep.FailedCount != 1 || rep.SucceededCount != 1 || rep.UnknownCount != 0 || rep.RequireInspectDDL {
+		t.Fatalf("expected partial_applied (1 failed, 1 applied, 0 unknown), got %+v", rep)
+	}
+	if rep.StepResults[0].Outcome != dto.StepFailed || rep.StepResults[0].ErrorCode == dto.ErrStatementCanceled {
+		t.Fatalf("step 0 with RAISE(FAIL, 'job interrupted') MUST be StepFailed (never rolled_back/canceled), got %+v", rep.StepResults[0])
+	}
+	if !strings.Contains(rep.StepResults[0].RawDBError, "job interrupted") {
+		t.Fatalf("expected trigger error text in step 0 rawDbError, got %q", rep.StepResults[0].RawDBError)
+	}
+	if rep.StepResults[1].Outcome != dto.StepApplied {
+		t.Fatalf("step 1 MUST proceed and succeed under ContinueOnError=true, got %+v", rep.StepResults[1])
+	}
+
+	var failCnt, okCnt int
+	if err := rawDB.QueryRow(`SELECT COUNT(*) FROM t_fail`).Scan(&failCnt); err != nil {
+		t.Fatalf("count t_fail: %v", err)
+	}
+	if err := rawDB.QueryRow(`SELECT COUNT(*) FROM t_ok`).Scan(&okCnt); err != nil {
+		t.Fatalf("count t_ok: %v", err)
+	}
+	if failCnt != 2 || okCnt != 0 {
+		t.Fatalf("expected t_fail rolled back (2 rows) and t_ok emptied (0 rows), got t_fail=%d t_ok=%d", failCnt, okCnt)
+	}
+}
