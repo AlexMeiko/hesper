@@ -400,7 +400,10 @@ async function toggleDatabase(connId: string, dbName: string) {
 async function openDatabaseNode(connId: string, dbName: string) {
   const key = schemaStore.dbKey(connId, dbName)
   if (!expandedDbs.value[key]) {
-    void expandDatabase(connId, dbName)
+    void expandDatabase(connId, dbName).catch((err) => {
+      const e = parseAppError(err)
+      uiStore.notify('error', '展开数据库失败', e.message)
+    })
   }
   await wsStore.openDatabaseOverview(connId, dbName)
 }
@@ -466,20 +469,17 @@ watch(
   (map) => {
     for (const [connId, dbs] of Object.entries(map)) {
       const valid = new Set((dbs ?? []).map((d) => d.name))
-      const connPrefix = `${connId}::`
       for (const key of Object.keys(expandedDbs.value)) {
-        if (!key.startsWith(connPrefix)) continue
-        const dbName = key.slice(connPrefix.length)
-        if (!valid.has(dbName)) {
+        const parsed = schemaStore.parseDbKey(key)
+        if (!parsed || parsed[0] !== connId) continue
+        if (!valid.has(parsed[1])) {
           delete expandedDbs.value[key]
         }
       }
       for (const key of Object.keys(expandedSchemas.value)) {
-        if (!key.startsWith(connPrefix)) continue
-        const rest = key.slice(connPrefix.length)
-        const sep = rest.indexOf('::')
-        const dbName = sep >= 0 ? rest.slice(0, sep) : rest
-        if (!valid.has(dbName)) {
+        const parsed = schemaStore.parseObjKey(key)
+        if (!parsed || parsed[0] !== connId) continue
+        if (!valid.has(parsed[1])) {
           delete expandedSchemas.value[key]
         }
       }
@@ -538,9 +538,22 @@ async function onDelete(conn: ConnectionDTO) {
   })
 }
 
+const ctxMenuRef = ref<HTMLElement | null>(null)
+
 function openTableContextMenu(ev: MouseEvent, connId: string, db: string, schema: string, table: string) {
   ev.preventDefault()
   ctxMenu.value = { x: ev.clientX, y: ev.clientY, connId, db, schema, table }
+  void nextTick(() => {
+    const el = ctxMenuRef.value
+    const cur = ctxMenu.value
+    if (!el || !cur) return
+    const margin = 8
+    const rect = el.getBoundingClientRect()
+    const maxX = Math.max(margin, window.innerWidth - rect.width - margin)
+    const maxY = Math.max(margin, window.innerHeight - rect.height - margin)
+    cur.x = Math.min(Math.max(margin, cur.x), maxX)
+    cur.y = Math.min(Math.max(margin, cur.y), maxY)
+  })
 }
 
 function closeContextMenu() {
@@ -649,7 +662,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
             v-if="node.kind === 'connection'"
             data-testid="explorer-conn-row"
             :data-selected="isActiveOverviewNode(node) ? 'true' : undefined"
-            class="group w-full h-full flex items-center gap-1.5 px-2 rounded-md cursor-pointer transition-colors"
+            class="group w-full h-full flex items-center gap-1.5 px-2 rounded-md transition-colors"
             :class="isActiveOverviewNode(node) ? 'bg-accent-soft text-accent-text' : 'hover:bg-subtle'"
             @click="onClickConnNode(node.conn)"
           >
@@ -662,6 +675,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
               data-testid="explorer-conn-chevron"
               class="w-4 h-4 -ml-0.5 flex items-center justify-center rounded border-0 bg-transparent text-ink-muted hover:bg-hover cursor-pointer shrink-0"
               title="展开 / 折叠节点"
+              :aria-expanded="Boolean(expandedConns[node.conn.id])"
               @click.stop="toggleConnExpandOnly(node.conn.id)"
             >
               <ChevronDown v-if="expandedConns[node.conn.id]" class="w-3.5 h-3.5" />
@@ -669,7 +683,11 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
             </button>
             <Plug v-else class="w-3.5 h-3.5 shrink-0 text-ink-faint" />
 
-            <div class="min-w-0 flex-1">
+            <button
+              type="button"
+              class="min-w-0 flex-1 text-left border-0 bg-transparent p-0 cursor-pointer"
+              @click.stop="onClickConnNode(node.conn)"
+            >
               <div class="flex items-center gap-1.5 min-w-0">
                 <span class="font-medium truncate text-ink" :title="node.conn.name">
                   {{ node.conn.name }}
@@ -689,7 +707,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
                   · <span class="text-success">已连接</span>
                 </template>
               </div>
-            </div>
+            </button>
 
             <!-- Hover Quick Actions -->
             <div class="hidden group-hover:flex items-center gap-0.5 shrink-0" @click.stop>
@@ -749,7 +767,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
             v-else-if="node.kind === 'database'"
             data-testid="explorer-db-row"
             :data-selected="isActiveOverviewNode(node) ? 'true' : undefined"
-            class="group w-full h-full flex items-center gap-1.5 pr-2 rounded-md cursor-pointer transition-colors"
+            class="group w-full h-full flex items-center gap-1.5 pr-2 rounded-md transition-colors"
             :class="isActiveOverviewNode(node) ? 'bg-accent-soft text-accent-text font-medium' : 'hover:bg-subtle'"
             :style="{ paddingLeft: `${indentPx(node.depth)}px` }"
             @click="openDatabaseNode(node.connId, node.db.name)"
@@ -759,6 +777,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
               data-testid="explorer-db-chevron"
               class="w-4 h-4 -ml-0.5 flex items-center justify-center rounded border-0 bg-transparent text-ink-muted hover:bg-hover cursor-pointer shrink-0"
               title="展开 / 折叠数据库节点"
+              :aria-expanded="Boolean(expandedDbs[schemaStore.dbKey(node.connId, node.db.name)])"
               @click.stop="toggleDatabase(node.connId, node.db.name)"
             >
               <ChevronDown
@@ -767,19 +786,25 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
               />
               <ChevronRight v-else class="w-3.5 h-3.5" />
             </button>
-            <Database class="w-3.5 h-3.5 shrink-0 text-accent" />
-            <span
-              class="truncate flex-1"
-              :class="
-                isActiveOverviewNode(node)
-                  ? 'text-accent-text'
-                  : node.db.isSystem
-                    ? 'text-ink-muted'
-                    : 'text-ink'
-              "
+            <button
+              type="button"
+              class="min-w-0 flex-1 h-full flex items-center gap-1.5 text-left border-0 bg-transparent p-0 cursor-pointer"
+              @click.stop="openDatabaseNode(node.connId, node.db.name)"
             >
-              {{ node.db.name }}
-            </span>
+              <Database class="w-3.5 h-3.5 shrink-0 text-accent" />
+              <span
+                class="truncate flex-1"
+                :class="
+                  isActiveOverviewNode(node)
+                    ? 'text-accent-text'
+                    : node.db.isSystem
+                      ? 'text-ink-muted'
+                      : 'text-ink'
+                "
+              >
+                {{ node.db.name }}
+              </span>
+            </button>
             <div class="hidden group-hover:flex items-center gap-0.5 shrink-0" @click.stop>
               <button
                 type="button"
@@ -805,7 +830,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
             v-else-if="node.kind === 'schema'"
             data-testid="explorer-schema-row"
             :data-selected="isActiveOverviewNode(node) ? 'true' : undefined"
-            class="group w-full h-full flex items-center gap-1.5 pr-2 rounded-md cursor-pointer transition-colors"
+            class="group w-full h-full flex items-center gap-1.5 pr-2 rounded-md transition-colors"
             :class="isActiveOverviewNode(node) ? 'bg-accent-soft text-accent-text font-medium' : 'hover:bg-subtle'"
             :style="{ paddingLeft: `${indentPx(node.depth)}px` }"
             @click="openSchemaNode(node.connId, node.db, node.schema)"
@@ -815,6 +840,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
               data-testid="explorer-schema-chevron"
               class="w-4 h-4 -ml-0.5 flex items-center justify-center rounded border-0 bg-transparent text-ink-muted hover:bg-hover cursor-pointer shrink-0"
               title="展开 / 折叠 Schema 节点"
+              :aria-expanded="Boolean(expandedSchemas[schemaStore.objKey(node.connId, node.db, node.schema)])"
               @click.stop="toggleSchema(node.connId, node.db, node.schema)"
             >
               <ChevronDown
@@ -823,13 +849,19 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
               />
               <ChevronRight v-else class="w-3.5 h-3.5" />
             </button>
-            <Layers
-              class="w-3.5 h-3.5 shrink-0"
-              :class="isActiveOverviewNode(node) ? 'text-accent-text' : 'text-ink-secondary'"
-            />
-            <span class="truncate flex-1" :class="isActiveOverviewNode(node) ? 'text-accent-text' : 'text-ink'">
-              {{ node.schema }}
-            </span>
+            <button
+              type="button"
+              class="min-w-0 flex-1 h-full flex items-center gap-1.5 text-left border-0 bg-transparent p-0 cursor-pointer"
+              @click.stop="openSchemaNode(node.connId, node.db, node.schema)"
+            >
+              <Layers
+                class="w-3.5 h-3.5 shrink-0"
+                :class="isActiveOverviewNode(node) ? 'text-accent-text' : 'text-ink-secondary'"
+              />
+              <span class="truncate flex-1" :class="isActiveOverviewNode(node) ? 'text-accent-text' : 'text-ink'">
+                {{ node.schema }}
+              </span>
+            </button>
             <div class="hidden group-hover:flex items-center gap-0.5 shrink-0" @click.stop>
               <button
                 type="button"
@@ -934,7 +966,8 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
     <!-- Table Context Menu -->
     <div
       v-if="ctxMenu"
-      class="fixed z-50 w-44 rounded-lg border border-border-strong bg-elevated py-1 shadow-xl"
+      ref="ctxMenuRef"
+      class="fixed z-50 w-44 max-h-[calc(100vh-16px)] overflow-y-auto rounded-lg border border-border-strong bg-elevated py-1 shadow-xl"
       :style="{ left: `${ctxMenu.x}px`, top: `${ctxMenu.y}px` }"
       @click.stop
     >

@@ -81,11 +81,41 @@ export const useSchemaStore = defineStore('schema', () => {
   }
 
   function dbKey(connId: string, db: string): string {
-    return `${connId}::${db}`
+    return JSON.stringify([connId, db])
   }
 
   function objKey(connId: string, db: string, schema: string): string {
-    return `${connId}::${db}::${schema}`
+    return JSON.stringify([connId, db, schema])
+  }
+
+  function parseDbKey(key: string): [string, string] | null {
+    try {
+      const parsed = JSON.parse(key)
+      if (Array.isArray(parsed) && parsed.length === 2 && typeof parsed[0] === 'string' && typeof parsed[1] === 'string') {
+        return [parsed[0], parsed[1]]
+      }
+    } catch {
+      // ignore invalid key
+    }
+    return null
+  }
+
+  function parseObjKey(key: string): [string, string, string] | null {
+    try {
+      const parsed = JSON.parse(key)
+      if (
+        Array.isArray(parsed) &&
+        parsed.length === 3 &&
+        typeof parsed[0] === 'string' &&
+        typeof parsed[1] === 'string' &&
+        typeof parsed[2] === 'string'
+      ) {
+        return [parsed[0], parsed[1], parsed[2]]
+      }
+    } catch {
+      // ignore invalid key
+    }
+    return null
   }
 
   /**
@@ -255,24 +285,59 @@ export const useSchemaStore = defineStore('schema', () => {
     inflightSchemas.delete(dKey)
     nextSeq(`sch::${dKey}`)
 
-    const objPrefix = `${dKey}::`
+    const matchesDbObjKey = (k: string): boolean => {
+      const parsed = parseObjKey(k)
+      return parsed !== null && parsed[0] === connId && parsed[1] === db
+    }
     for (const k of Object.keys(objectsMap.value)) {
-      if (k.startsWith(objPrefix)) {
+      if (matchesDbObjKey(k)) {
         delete objectsMap.value[k]
         nextSeq(`obj::${k}`)
       }
     }
     for (const k of Object.keys(catalogMap.value)) {
-      if (k.startsWith(objPrefix)) {
+      if (matchesDbObjKey(k)) {
         delete catalogMap.value[k]
         nextSeq(`cat::${k}`)
       }
     }
     for (const k of inflightObjects.keys()) {
-      if (k.startsWith(objPrefix)) inflightObjects.delete(k)
+      if (matchesDbObjKey(k)) inflightObjects.delete(k)
     }
     for (const k of inflightCatalog.keys()) {
-      if (k.startsWith(objPrefix)) inflightCatalog.delete(k)
+      if (matchesDbObjKey(k)) inflightCatalog.delete(k)
+    }
+  }
+
+  /**
+   * Invalidates object and completion caches for all OTHER schemas within the same database
+   * (e.g. after PostgreSQL DROP ... CASCADE may have removed dependent views in sibling schemas).
+   */
+  function invalidateDatabaseOtherSchemas(connId: string, db: string, excludeSchema: string) {
+    if (!connId) return
+    const matchesOtherSchema = (k: string): boolean => {
+      const parsed = parseObjKey(k)
+      if (!parsed || parsed[0] !== connId) return false
+      if (db && parsed[1] !== db) return false
+      return parsed[2] !== excludeSchema
+    }
+    for (const k of Object.keys(objectsMap.value)) {
+      if (matchesOtherSchema(k)) {
+        delete objectsMap.value[k]
+        nextSeq(`obj::${k}`)
+      }
+    }
+    for (const k of Object.keys(catalogMap.value)) {
+      if (matchesOtherSchema(k)) {
+        delete catalogMap.value[k]
+        nextSeq(`cat::${k}`)
+      }
+    }
+    for (const k of inflightObjects.keys()) {
+      if (matchesOtherSchema(k)) inflightObjects.delete(k)
+    }
+    for (const k of inflightCatalog.keys()) {
+      if (matchesOtherSchema(k)) inflightCatalog.delete(k)
     }
   }
 
@@ -337,24 +402,25 @@ export const useSchemaStore = defineStore('schema', () => {
     delete databasesMap.value[connId]
     inflightDatabases.delete(connId)
 
-    const prefix = `${connId}::`
+    const matchesConnDb = (k: string) => parseDbKey(k)?.[0] === connId
+    const matchesConnObj = (k: string) => parseObjKey(k)?.[0] === connId
     for (const k of Object.keys(schemasMap.value)) {
-      if (k.startsWith(prefix)) delete schemasMap.value[k]
+      if (matchesConnDb(k)) delete schemasMap.value[k]
     }
     for (const k of Object.keys(objectsMap.value)) {
-      if (k.startsWith(prefix)) delete objectsMap.value[k]
+      if (matchesConnObj(k)) delete objectsMap.value[k]
     }
     for (const k of Object.keys(catalogMap.value)) {
-      if (k.startsWith(prefix)) delete catalogMap.value[k]
+      if (matchesConnObj(k)) delete catalogMap.value[k]
     }
     for (const k of inflightSchemas.keys()) {
-      if (k.startsWith(prefix)) inflightSchemas.delete(k)
+      if (matchesConnDb(k)) inflightSchemas.delete(k)
     }
     for (const k of inflightObjects.keys()) {
-      if (k.startsWith(prefix)) inflightObjects.delete(k)
+      if (matchesConnObj(k)) inflightObjects.delete(k)
     }
     for (const k of inflightCatalog.keys()) {
-      if (k.startsWith(prefix)) inflightCatalog.delete(k)
+      if (matchesConnObj(k)) inflightCatalog.delete(k)
     }
   }
 
@@ -365,6 +431,8 @@ export const useSchemaStore = defineStore('schema', () => {
     catalogMap,
     dbKey,
     objKey,
+    parseDbKey,
+    parseObjKey,
     resolveEffectiveDatabase,
     resolveDefaultSchema,
     setDatabases,
@@ -373,6 +441,7 @@ export const useSchemaStore = defineStore('schema', () => {
     loadObjects,
     loadCompletionCatalog,
     evictDatabaseCache,
+    invalidateDatabaseOtherSchemas,
     applySchemaChanges,
     clearConnectionCache,
   }

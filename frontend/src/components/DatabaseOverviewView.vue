@@ -279,19 +279,35 @@ async function copyNames(names: string[]) {
 async function copyDdls(names: string[]) {
   if (names.length === 0 || copyingDdl.value) return
   copyingDdl.value = true
+  const targetConnId = props.tab.connectionId
+  const targetDb = props.tab.database
+  const targetSchema = props.tab.schema
+  const startEpoch = connStore.getConnectionEpoch(targetConnId)
+  const targetNames = [...names]
   try {
     const parts: string[] = []
-    for (const name of names) {
-      const ddl = await api.getTableDDL(props.tab.connectionId, props.tab.database, props.tab.schema, name)
+    for (const name of targetNames) {
+      if (connStore.getConnectionEpoch(targetConnId) !== startEpoch) {
+        uiStore.notify('warning', '连接状态已变化，已中止批量复制 DDL')
+        return
+      }
+      const ddl = await api.getTableDDL(targetConnId, targetDb, targetSchema, name)
+      if (connStore.getConnectionEpoch(targetConnId) !== startEpoch) {
+        uiStore.notify('warning', '连接状态已变化，已中止批量复制 DDL')
+        return
+      }
       parts.push(ddl.trim())
     }
     const combined = parts.filter(Boolean).join('\n\n')
     if (combined && (await copyToClipboard(combined))) {
-      uiStore.notify('success', names.length > 1 ? `已复制 ${names.length} 个对象的 DDL` : `已复制 ${names[0]} 的 DDL`)
+      uiStore.notify('success', targetNames.length > 1 ? `已复制 ${targetNames.length} 个对象的 DDL` : `已复制 ${targetNames[0]} 的 DDL`)
     } else {
       uiStore.notify('warning', '未获取到可复制的 DDL')
     }
   } catch (err) {
+    if (connStore.getConnectionEpoch(targetConnId) !== startEpoch) {
+      return
+    }
     const appErr = parseAppError(err)
     uiStore.notify('error', '获取 DDL 失败', appErr.message)
   } finally {
@@ -440,9 +456,13 @@ onBeforeUnmount(() => {
 
     <!-- Section Tabs & Search Toolbar -->
     <div class="px-4 py-2 border-b border-border bg-surface/60 flex flex-wrap items-center justify-between gap-2 shrink-0">
-      <div class="flex items-center gap-1">
+      <div role="tablist" aria-label="数据库对象分类" class="flex items-center gap-1">
         <button
+          :id="`overview-tab-tables-${tab.id}`"
           type="button"
+          role="tab"
+          :aria-selected="tab.activeSection === 'tables'"
+          :aria-controls="`overview-tabpanel-${tab.id}`"
           data-testid="overview-section-tables"
           class="px-3 py-1.5 rounded-md text-xs font-medium border-0 cursor-pointer transition-colors flex items-center gap-1.5"
           :class="
@@ -459,7 +479,11 @@ onBeforeUnmount(() => {
 
         <button
           v-if="supportsViews"
+          :id="`overview-tab-views-${tab.id}`"
           type="button"
+          role="tab"
+          :aria-selected="tab.activeSection === 'views'"
+          :aria-controls="`overview-tabpanel-${tab.id}`"
           data-testid="overview-section-views"
           class="px-3 py-1.5 rounded-md text-xs font-medium border-0 cursor-pointer transition-colors flex items-center gap-1.5"
           :class="
@@ -476,7 +500,11 @@ onBeforeUnmount(() => {
 
         <button
           v-if="supportsSequences"
+          :id="`overview-tab-sequences-${tab.id}`"
           type="button"
+          role="tab"
+          :aria-selected="tab.activeSection === 'sequences'"
+          :aria-controls="`overview-tabpanel-${tab.id}`"
           data-testid="overview-section-sequences"
           class="px-3 py-1.5 rounded-md text-xs font-medium border-0 cursor-pointer transition-colors flex items-center gap-1.5"
           :class="
@@ -536,7 +564,13 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- Virtualized Object List Body -->
-    <div ref="scrollRef" class="flex-1 min-h-0 overflow-y-auto">
+    <div
+      :id="`overview-tabpanel-${tab.id}`"
+      ref="scrollRef"
+      role="tabpanel"
+      :aria-labelledby="`overview-tab-${tab.activeSection}-${tab.id}`"
+      class="flex-1 min-h-0 overflow-y-auto"
+    >
       <div v-if="isLoading && activeRows.length === 0" class="py-16 flex items-center justify-center gap-2 text-xs text-ink-muted">
         <Loader2 class="w-4 h-4 animate-spin" />
         <span>正在加载对象列表...</span>

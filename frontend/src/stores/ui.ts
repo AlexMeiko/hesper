@@ -116,7 +116,9 @@ export const useUiStore = defineStore('ui', () => {
   const inspectedCell = ref<InspectedCell | null>(null)
   const changePlanTabId = ref<string | null>(null)
   const cleanupModal = ref<CleanupModalRequest | null>(null)
-  const cleanupExecuting = ref(false)
+  const cleanupExecToken = ref<number | null>(null)
+  let cleanupExecSeq = 0
+  const cleanupExecuting = computed(() => cleanupExecToken.value !== null)
   const ddlReportModal = ref<DDLReportModalState | null>(null)
   const confirmDialog = ref<ConfirmDialogState | null>(null)
   let confirmResolver: ((ok: boolean) => void) | null = null
@@ -190,7 +192,7 @@ export const useUiStore = defineStore('ui', () => {
   }
 
   function openCleanupModal(req: CleanupModalRequest) {
-    cleanupExecuting.value = false
+    if (cleanupExecuting.value) return
     cleanupModal.value = req
   }
 
@@ -199,8 +201,16 @@ export const useUiStore = defineStore('ui', () => {
     cleanupModal.value = null
   }
 
-  function setCleanupExecuting(executing: boolean) {
-    cleanupExecuting.value = executing
+  function beginCleanupExecution(): number {
+    const token = ++cleanupExecSeq
+    cleanupExecToken.value = token
+    return token
+  }
+
+  function endCleanupExecution(token: number) {
+    if (cleanupExecToken.value === token) {
+      cleanupExecToken.value = null
+    }
   }
 
   function openDdlReportModal(state: DDLReportModalState) {
@@ -399,7 +409,8 @@ export const useUiStore = defineStore('ui', () => {
     closeChangePlanModal,
     openCleanupModal,
     closeCleanupModal,
-    setCleanupExecuting,
+    beginCleanupExecution,
+    endCleanupExecution,
     openDdlReportModal,
     closeDdlReportModal,
     requestConfirm,

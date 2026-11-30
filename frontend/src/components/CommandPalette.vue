@@ -62,7 +62,9 @@ const entries = computed<PaletteEntry[]>(() => {
   }
 
   for (const [key, objs] of Object.entries(schemaStore.objectsMap)) {
-    const [connId, db, schema] = key.split('::')
+    const parsed = schemaStore.parseObjKey(key)
+    if (!parsed) continue
+    const [connId, db, schema] = parsed
     const conn = connStore.getConnection(connId)
     const active = connStore.getActive(connId)
     const location = active?.capabilities.hasDatabases === false ? conn?.name ?? connId : `${conn?.name ?? connId} / ${db}`

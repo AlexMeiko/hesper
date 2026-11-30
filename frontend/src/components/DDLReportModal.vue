@@ -187,7 +187,7 @@ async function handleVerifyTableData() {
       }
     }
 
-    if (allVerified && !isTargetChanged.value) {
+    if (allVerified && !isTargetChanged.value && uiStore.ddlReportModal === cur) {
       uiStore.closeDdlReportModal()
     }
   } finally {

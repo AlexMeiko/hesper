@@ -101,7 +101,7 @@ export function useShortcuts() {
     }
 
     // 4. F5: Always suppress native webview/browser page reload on active browse/overview tabs OR whenever ANY background
-    // browse tab has uncommitted drafts, in-flight Apply, or an unresolved commit-unknown summary.
+    // browse tab has uncommitted drafts, in-flight Apply, unresolved commit-unknown summary, or open cleanup/report modal.
     if (ev.key === 'F5' && !mod && !ev.altKey) {
       const tab = wsStore.activeTab
       const browseTab = tab && tab.kind === 'browse' ? tab : null
@@ -109,7 +109,14 @@ export function useShortcuts() {
       const hasProtectedBrowseState =
         wsStore.hasSubmittingTabs() ||
         wsStore.tabs.some((t) => t.kind === 'browse' && wsStore.isBrowseTabDirty(t))
-      if (browseTab || overviewTab || Boolean(uiStore.changePlanTabId) || Boolean(uiStore.cleanupModal) || hasProtectedBrowseState) {
+      if (
+        browseTab ||
+        overviewTab ||
+        Boolean(uiStore.changePlanTabId) ||
+        Boolean(uiStore.cleanupModal) ||
+        Boolean(uiStore.ddlReportModal) ||
+        hasProtectedBrowseState
+      ) {
         ev.preventDefault()
         if (
           browseTab &&
@@ -121,7 +128,13 @@ export function useShortcuts() {
         ) {
           void wsStore.refreshBrowseTab(browseTab.id)
         } else if (overviewTab && !uiStore.hasOpenModal && !isEditableTarget(ev.target)) {
-          void useSchemaStore().loadObjects(overviewTab.connectionId, overviewTab.database, overviewTab.schema, true)
+          const schemaStore = useSchemaStore()
+          const connStore = useConnectionsStore()
+          const active = connStore.getActive(overviewTab.connectionId)
+          if (active?.capabilities.hasSchemas && overviewTab.database) {
+            void schemaStore.loadSchemas(overviewTab.connectionId, overviewTab.database, true).catch(() => {})
+          }
+          void schemaStore.loadObjects(overviewTab.connectionId, overviewTab.database, overviewTab.schema, true).catch(() => {})
         }
         return
       }

@@ -1385,6 +1385,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     return database || conn?.name || '数据库总览'
   }
 
+  const overviewOpenSeq = new Map<string, number>()
+
   async function openDatabaseOverview(
     connectionId: string,
     database = '',
@@ -1392,11 +1394,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   ): Promise<OverviewTab | null> {
     const connStore = useConnectionsStore()
     const schemaStore = useSchemaStore()
+    const openToken = (overviewOpenSeq.get(connectionId) ?? 0) + 1
+    overviewOpenSeq.set(connectionId, openToken)
+    const isLatestSelection = () => overviewOpenSeq.get(connectionId) === openToken
 
     let active = connStore.getActive(connectionId)
     if (!active) {
       const connected = await connStore.connect(connectionId)
-      if (!connected) return null
+      if (!connected || !isLatestSelection()) return null
       active = connected
     }
 
@@ -1414,12 +1419,16 @@ export const useWorkspaceStore = defineStore('workspace', () => {
           schemas = []
         }
       }
-      if (schemas === null || !connStore.isConnectionCurrent(connectionId, connEpoch)) {
+      if (schemas === null || !connStore.isConnectionCurrent(connectionId, connEpoch) || !isLatestSelection()) {
         return null
       }
       if (!targetSchema && schemas.length > 0) {
         targetSchema = schemaStore.resolveDefaultSchema(schemas)
       }
+    }
+
+    if (!connStore.isConnectionCurrent(connectionId, connEpoch) || !isLatestSelection()) {
+      return null
     }
 
     const existing = tabs.value.find(
@@ -1613,6 +1622,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
     if (anyAppliedOrUnknown) {
       const effectiveDb = schemaStore.resolveEffectiveDatabase(connectionId, database)
+      if (report.action === CleanupAction.CleanupActionDrop && report.mayAffectOtherTables) {
+        schemaStore.invalidateDatabaseOtherSchemas(connectionId, effectiveDb, schema)
+      }
       const oKey = schemaStore.objKey(connectionId, effectiveDb, schema)
       await schemaStore.loadObjects(connectionId, effectiveDb, schema, true).catch(() => {})
       if (schemaStore.catalogMap[oKey]) {

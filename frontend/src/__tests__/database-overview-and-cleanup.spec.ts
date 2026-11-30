@@ -10,11 +10,13 @@ import {
   ErrorCode,
   ObjectKind,
   RowIdentityKind,
+  SessionState,
   StepOutcome,
   ValueKind,
   type BrowseTableResponse,
   type CleanupPreview,
   type MigrationReport,
+  type OperationTargetSnapshot,
 } from '@/api/types'
 import CleanupConfirmModal from '@/components/CleanupConfirmModal.vue'
 import DatabaseOverviewView from '@/components/DatabaseOverviewView.vue'
@@ -283,26 +285,45 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
       currentDb: 'billing',
     })
 
-    const previewSpy = vi.spyOn(api, 'previewCleanup').mockImplementation(async (req) => ({
-      action: req.action,
-      engine: EngineType.EnginePostgres,
-      targetSnapshot: makeSnapshot({ connectionId: 'pg-prod', database: 'billing', schema: 'public', configVersion: 7 }),
-      planAtomicity: DDLAtomicity.AtomicitySingleStmt,
-      steps: [
-        {
-          index: 0,
-          targets: req.tables ?? [],
-          title: '合并清空',
-          sql: `TRUNCATE TABLE "public"."child", "public"."parent"${req.restartIdentity ? ' RESTART IDENTITY' : ''}${req.cascade ? ' CASCADE' : ' RESTRICT'}`,
-        },
-      ],
-      warnings: ['PG TRUNCATE includes partitions/inherited tables'],
-      mayAffectOtherTables: true,
-      confirmTarget: 'billing',
-    }))
+    let previewCalls = 0
+    const previewSpy = vi.spyOn(api, 'previewCleanup').mockImplementation(async (req) => {
+      previewCalls++
+      return {
+        action: req.action,
+        engine: EngineType.EnginePostgres,
+        targetSnapshot: makeSnapshot({
+          connectionId: 'pg-prod',
+          database: 'billing',
+          schema: 'public',
+          configVersion: previewCalls >= 3 ? 8 : 7,
+        }),
+        planAtomicity: DDLAtomicity.AtomicitySingleStmt,
+        steps: [
+          {
+            index: 0,
+            targets: req.tables ?? [],
+            title: '合并清空',
+            sql: `TRUNCATE TABLE "public"."child", "public"."parent"${req.restartIdentity ? ' RESTART IDENTITY' : ''}${req.cascade ? ' CASCADE' : ' RESTRICT'}`,
+          },
+        ],
+        warnings: ['PG TRUNCATE includes partitions/inherited tables'],
+        mayAffectOtherTables: true,
+        confirmTarget: 'billing',
+      }
+    })
 
+    const recordedTruncateReqs: Array<{
+      restartIdentity?: boolean
+      confirmText?: string
+      targetSnapshot: OperationTargetSnapshot
+    }> = []
     let truncCalls = 0
-    const truncateSpy = vi.spyOn(api, 'truncateTables').mockImplementation(async () => {
+    const truncateSpy = vi.spyOn(api, 'truncateTables').mockImplementation(async (req) => {
+      recordedTruncateReqs.push({
+        restartIdentity: req.restartIdentity,
+        confirmText: req.confirmText,
+        targetSnapshot: req.targetSnapshot,
+      })
       truncCalls++
       if (truncCalls === 1) {
         throw {
@@ -388,17 +409,23 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
     await confirmBtn.trigger('click')
     await flushPromises()
     expect(truncateSpy).toHaveBeenCalledTimes(1)
+    expect(recordedTruncateReqs[0].targetSnapshot.configVersion).toBe(7)
+    expect(recordedTruncateReqs[0].restartIdentity).toBe(true)
+    expect(recordedTruncateReqs[0].confirmText).toBe('billing')
     expect(modal.find('[data-testid="cleanup-invalidated-banner"]').exists()).toBe(true)
     expect(previewSpy).toHaveBeenCalledTimes(3)
     expect((modal.find('[data-testid="cleanup-confirm-input"]').element as HTMLInputElement).value).toBe('')
 
-    // Re-confirm after fresh preview -> succeeds, closes modal, marks unselected audit_logs stale preserving draft!
+    // Re-confirm after fresh preview -> succeeds with refreshed snapshot (configVersion 8), closes modal, marks unselected audit_logs stale preserving draft!
     await modal.find('[data-testid="cleanup-confirm-input"]').setValue('billing')
     await nextTick()
     await confirmBtn.trigger('click')
     await flushPromises()
 
     expect(truncateSpy).toHaveBeenCalledTimes(2)
+    expect(recordedTruncateReqs[1].targetSnapshot.configVersion).toBe(8)
+    expect(recordedTruncateReqs[1].restartIdentity).toBe(true)
+    expect(recordedTruncateReqs[1].confirmText).toBe('billing')
     expect(uiStore.cleanupModal).toBeNull()
     expect(auditTab.staleConnectionNotice).toBeTruthy()
     expect(auditTab.droppedNotice).toBeFalsy()
@@ -704,5 +731,149 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
     expect(tab.staleConnectionNotice).toBe('')
     expect(wsStore.isBrowseTabStale(tab)).toBe(false)
     expect(tab.response?.rows).toHaveLength(0)
+  })
+
+  it('prevents objKey collisions with "::" in db/schema names and isolates cleanupExecuting lock by owner token', () => {
+    const schemaStore = useSchemaStore()
+    const uiStore = useUiStore()
+
+    // Collision-free tuple keys: ("conn-1", "sales::archive", "public") != ("conn-1", "sales", "archive::public")
+    const k1 = schemaStore.objKey('conn-1', 'sales::archive', 'public')
+    const k2 = schemaStore.objKey('conn-1', 'sales', 'archive::public')
+    expect(k1).not.toBe(k2)
+    expect(schemaStore.parseObjKey(k1)).toEqual(['conn-1', 'sales::archive', 'public'])
+    expect(schemaStore.parseObjKey(k2)).toEqual(['conn-1', 'sales', 'archive::public'])
+
+    // Sibling schema invalidation clears other schemas in the same DB while preserving excluded schema & other DBs
+    schemaStore.objectsMap[k1] = { tables: [], views: [], sequences: [], loaded: true, loading: false }
+    const k1Sibling = schemaStore.objKey('conn-1', 'sales::archive', 'reporting')
+    schemaStore.objectsMap[k1Sibling] = { tables: [], views: [], sequences: [], loaded: true, loading: false }
+    schemaStore.objectsMap[k2] = { tables: [], views: [], sequences: [], loaded: true, loading: false }
+    schemaStore.invalidateDatabaseOtherSchemas('conn-1', 'sales::archive', 'public')
+    expect(schemaStore.objectsMap[k1]).toBeDefined()
+    expect(schemaStore.objectsMap[k1Sibling]).toBeUndefined()
+    expect(schemaStore.objectsMap[k2]).toBeDefined()
+
+    // Owner-token cleanupExecuting lock: an older token cannot clear a newer execution's lock
+    const token1 = uiStore.beginCleanupExecution()
+    expect(uiStore.cleanupExecuting).toBe(true)
+    const token2 = uiStore.beginCleanupExecution()
+    uiStore.endCleanupExecution(token1)
+    expect(uiStore.cleanupExecuting).toBe(true)
+    uiStore.endCleanupExecution(token2)
+    expect(uiStore.cleanupExecuting).toBe(false)
+  })
+
+  it('suppresses native F5 reload when DDLReportModal is open on a query tab and freezes copyDdls scope across schema switches', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const wsStore = useWorkspaceStore()
+    const uiStore = useUiStore()
+
+    const pgConn = makeConn({ id: 'pg-ddl-copy', name: 'pg-copy', driver: EngineType.EnginePostgres })
+    connStore.connections = [pgConn]
+    connStore.activeMap['pg-ddl-copy'] = makeConnectResult({
+      connectionId: 'pg-ddl-copy',
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'app_db',
+    })
+    schemaStore.schemasMap[schemaStore.dbKey('pg-ddl-copy', 'app_db')] = ['public', 'analytics']
+    schemaStore.objectsMap[schemaStore.objKey('pg-ddl-copy', 'app_db', 'public')] = {
+      tables: [
+        { database: 'app_db', schema: 'public', name: 'orders', engine: 'heap', estimatedRows: 10, comment: '' },
+        { database: 'app_db', schema: 'public', name: 'users', engine: 'heap', estimatedRows: 5, comment: '' },
+      ],
+      views: [],
+      sequences: [],
+      loaded: true,
+      loading: false,
+    }
+    schemaStore.objectsMap[schemaStore.objKey('pg-ddl-copy', 'app_db', 'analytics')] = {
+      tables: [{ database: 'app_db', schema: 'analytics', name: 'users', engine: 'heap', estimatedRows: 1, comment: '' }],
+      views: [],
+      sequences: [],
+      loaded: true,
+      loading: false,
+    }
+
+    const tab = (await wsStore.openDatabaseOverview('pg-ddl-copy', 'app_db', 'public'))!
+    const ddlCalls: Array<{ schema: string; table: string }> = []
+    let resolveFirstDdl!: (v: string) => void
+    vi.spyOn(api, 'getTableDDL').mockImplementation((_connId, _db, schema, table) => {
+      ddlCalls.push({ schema, table })
+      if (ddlCalls.length === 1) {
+        return new Promise<string>((resolve) => {
+          resolveFirstDdl = resolve
+        })
+      }
+      return Promise.resolve(`CREATE TABLE "${schema}"."${table}" (id int);`)
+    })
+
+    const view = mount(DatabaseOverviewView, { props: { tab, active: true } })
+    await flushPromises()
+    await view.find('[data-testid="overview-row-check-orders"]').setValue(true)
+    await view.find('[data-testid="overview-row-check-users"]').setValue(true)
+    await nextTick()
+
+    // Start batch DDL copy while on 'public', then switch overview schema to 'analytics' mid-flight
+    const copyDdlBtn = view.findAll('button').find((b) => b.text().includes('复制 DDL'))!
+    await copyDdlBtn.trigger('click')
+    wsStore.setOverviewSchema(tab.id, 'analytics')
+    resolveFirstDdl('CREATE TABLE "public"."orders" (id int);')
+    await flushPromises()
+
+    // Both DDL fetches MUST stay pinned to 'public' (the scope selected at dispatch), never 'analytics'!
+    expect(ddlCalls).toEqual([
+      { schema: 'public', table: 'orders' },
+      { schema: 'public', table: 'users' },
+    ])
+
+    // Verify F5 is suppressed while DDLReportModal is open even on a query tab
+    const { useShortcuts } = await import('@/composables/useShortcuts')
+    const Harness = {
+      template: '<div />',
+      setup() {
+        useShortcuts()
+        return {}
+      },
+    }
+    const scWrapper = mount(Harness)
+    vi.spyOn(api, 'openTabSession').mockResolvedValue({
+      tabId: 'q-tab-1',
+      connectionId: 'pg-ddl-copy',
+      currentDb: 'app_db',
+      currentSchema: 'public',
+      sessionState: SessionState.SessionAliveIdle,
+      sessionEpoch: 1,
+      serverConnId: '100',
+      readOnly: false,
+    })
+    vi.spyOn(api, 'fetchCompletionCatalog').mockResolvedValue(null)
+    vi.spyOn(api, 'listHistory').mockResolvedValue([])
+    const qTab = await wsStore.openQueryTab('pg-ddl-copy', 'app_db', 'public', 'SELECT 1')
+    expect(qTab).not.toBeNull()
+    wsStore.setActiveTab(qTab!.id)
+    uiStore.openDdlReportModal({
+      connectionId: 'pg-ddl-copy',
+      database: 'app_db',
+      schema: 'public',
+      connEpoch: connStore.getConnectionEpoch('pg-ddl-copy'),
+      targetSummary: 'pg-copy · app_db · public',
+      report: {
+        action: CleanupAction.CleanupActionTruncate,
+        planAtomicity: DDLAtomicity.AtomicitySingleStmt,
+        overallStatus: 'outcome_unknown',
+        stepResults: [],
+        mayAffectOtherTables: true,
+        requireInspectDdl: true,
+        succeededCount: 0,
+        failedCount: 0,
+        unknownCount: 1,
+      },
+    })
+    const f5Ev = new KeyboardEvent('keydown', { key: 'F5', cancelable: true })
+    window.dispatchEvent(f5Ev)
+    expect(f5Ev.defaultPrevented).toBe(true)
+    scWrapper.unmount()
   })
 })

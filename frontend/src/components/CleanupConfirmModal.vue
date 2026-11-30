@@ -239,12 +239,13 @@ async function handleExecute() {
     return
   }
 
-  uiStore.setCleanupExecuting(true)
+  const execToken = uiStore.beginCleanupExecution()
   execError.value = null
   invalidatedNotice.value = ''
 
   const capturedConnEpoch = connStore.getConnectionEpoch(currentReq.connectionId)
   const snapshot = currentPreview.targetSnapshot
+  const userConfirmText = typedConfirm.value
 
   try {
     const outcome = await runWithSSHChallenges<MigrationReport>({
@@ -259,6 +260,7 @@ async function handleExecute() {
             cascade: cascade.value,
             continueOnError: continueOnError.value,
             targetSnapshot: snapshot,
+            confirmText: userConfirmText,
           }
           return secret
             ? api.truncateTablesWithSSHSecret(payload, secret.secret, secret.saveSecret)
@@ -272,6 +274,7 @@ async function handleExecute() {
           cascade: cascade.value,
           continueOnError: continueOnError.value,
           targetSnapshot: snapshot,
+          confirmText: userConfirmText,
         }
         return secret
           ? api.dropObjectsWithSSHSecret(payload, secret.secret, secret.saveSecret)
@@ -304,7 +307,7 @@ async function handleExecute() {
     const capturedTargetSummary = [conn.value?.name || currentReq.connectionId, targetSummary.value]
       .filter(Boolean)
       .join(' · ')
-    uiStore.setCleanupExecuting(false)
+    uiStore.endCleanupExecution(execToken)
     uiStore.closeCleanupModal()
 
     if (connStore.getConnectionEpoch(currentReq.connectionId) === capturedConnEpoch) {
@@ -330,7 +333,7 @@ async function handleExecute() {
       })
     }
   } finally {
-    uiStore.setCleanupExecuting(false)
+    uiStore.endCleanupExecution(execToken)
   }
 }
 </script>
