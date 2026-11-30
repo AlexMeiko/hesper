@@ -189,10 +189,12 @@ type RelationGuard struct {
 }
 
 // GuardedDropExecutor is an optional interface implemented by drivers with transactional DDL (PostgreSQL).
-// ExecGuardedDrop runs stmt in a transaction of its own: it first locks every guarded relation so its name
-// stays bound to it until the transaction ends, checks that each name still is the guarded relation, sends
-// stmt, and before committing checks that the guarded relations are gone and that the schema name still
-// belongs to the schema checked before stmt. A failure is reported as *GuardedDropError.
+// ExecGuardedDrop runs stmt in a transaction of its own: it rejects an empty guards list before opening the
+// transaction, reads the schema before taking any lock (stopping if it no longer exists), locks every guarded
+// relation so its name stays bound to it until the transaction ends, checks in one read that each name still is
+// the guarded relation and that the schema is the one read before the locks, sends stmt, and before committing
+// checks that the guarded relations are gone and that the schema name still belongs to the schema checked
+// before stmt. A failure is reported as *GuardedDropError.
 type GuardedDropExecutor interface {
 	ExecGuardedDrop(ctx context.Context, schema string, guards []RelationGuard, stmt BoundStatement) error
 }
@@ -201,8 +203,8 @@ type GuardedDropExecutor interface {
 type GuardedDropPhase int
 
 const (
-	// GuardedDropBeforeDrop means BEGIN, a lock or the identity check failed, or the DROP failed before
-	// reaching the wire: the DROP was not sent.
+	// GuardedDropBeforeDrop means BEGIN, the schema read, a lock or the identity check failed, the schema was
+	// missing or changed during locking, or the DROP failed before reaching the wire: the DROP was not sent.
 	GuardedDropBeforeDrop GuardedDropPhase = iota
 	// GuardedDropInDrop means the DROP statement failed after it was sent. COMMIT was not sent, so nothing
 	// took effect.
@@ -217,15 +219,22 @@ const (
 // GuardedDropError reports a failed guarded DROP. Nothing can have taken effect before the commit phase.
 type GuardedDropError struct {
 	Phase GuardedDropPhase
-	// Err is the error of the failing statement. It is nil when Changed or SchemaChanged is set.
+	// Err is the error of the failing statement. It is nil when Changed, SchemaChanged or SchemaMissing is set.
 	Err error
 	// Changed names a guarded target whose name now resolves to Current instead of the guarded relation
 	// (before the DROP), or that still exists after the DROP (Current then is the guarded identity).
 	Changed string
 	Current RelationIdentity
-	// SchemaChanged reports that after the DROP the schema name no longer belongs to the schema checked
-	// before it, so the DROP may have resolved its names in another schema.
+	// SchemaChanged reports that the schema name no longer belongs to the schema the step checked, keyed by
+	// Phase. In GuardedDropBeforeDrop the pg_namespace row read before the first lock differs from the one the
+	// identity read returned, so the schema name moved during locking and a lock may have landed on another
+	// schema's relation; no DROP was sent. In GuardedDropAfterDrop the row changed across the DROP, so the DROP
+	// may have resolved its names in another schema; the step rolled back.
 	SchemaChanged bool
+	// SchemaMissing reports that the target schema did not exist when the step read it before taking any lock,
+	// so no DROP was sent. It is distinct from SchemaChanged so the failure is attributed to a missing schema
+	// rather than a lock or relation error. Only set in GuardedDropBeforeDrop.
+	SchemaMissing bool
 	// LockFailed names the guarded target whose lock could not be taken; Err tells why. LockNeedsPrivilege
 	// reports that the target can only be locked with LOCK TABLE, which needs a privilege on it: its
 	// definition or a row security policy reaches it again, so it cannot even be parsed.
@@ -242,6 +251,10 @@ type GuardedDropError struct {
 
 func (e *GuardedDropError) Error() string {
 	switch {
+	case e.SchemaMissing:
+		return "guarded drop: the target schema did not exist before the DROP"
+	case e.SchemaChanged && e.Phase == GuardedDropBeforeDrop:
+		return "guarded drop: the schema name moved during locking, before the DROP"
 	case e.SchemaChanged:
 		return "guarded drop: the schema name was moved to another schema during the DROP"
 	case e.Changed != "" && e.Phase == GuardedDropAfterDrop:

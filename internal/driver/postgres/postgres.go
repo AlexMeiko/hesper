@@ -582,10 +582,25 @@ func pgRelationKind(relkind string) dto.ObjectKind {
 	}
 }
 
-// relationIdentities returns the identity of every relation of schema named in names.
-func (c *Conn) relationIdentities(ctx context.Context, schema string, names []string) (map[string]driver.RelationIdentity, error) {
+// pgNamespaceIdentity is the pg_namespace row a schema name resolves to. Renaming a schema rewrites its row, so
+// the row keeps its xmin only as long as nobody renamed it, even if it was renamed back since.
+type pgNamespaceIdentity struct {
+	oid  int64
+	xmin string
+}
+
+// pgGuardedIdentity is a relation found under a guarded name together with the pg_namespace row the name was
+// resolved in. Both come from one row of one query, so they belong to the same catalog snapshot.
+type pgGuardedIdentity struct {
+	relation  driver.RelationIdentity
+	namespace pgNamespaceIdentity
+}
+
+// guardedIdentities returns, for every relation of schema named in names, its identity and the identity of the
+// schema row it was found in, read by one statement.
+func (c *Conn) guardedIdentities(ctx context.Context, schema string, names []string) (map[string]pgGuardedIdentity, error) {
 	rows, err := c.conn.Query(ctx, `
-		SELECT c.relname::text, c.oid::bigint, c.relkind::text
+		SELECT c.relname::text, c.oid::bigint, c.relkind::text, n.oid::bigint, n.xmin::text
 		FROM pg_catalog.pg_class c
 		JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 		WHERE n.nspname = $1 AND c.relname::text = ANY($2::text[])`, pgx.QueryExecModeExec, schema, names)
@@ -593,23 +608,17 @@ func (c *Conn) relationIdentities(ctx context.Context, schema string, names []st
 		return nil, err
 	}
 	defer rows.Close()
-	out := make(map[string]driver.RelationIdentity, len(names))
+	out := make(map[string]pgGuardedIdentity, len(names))
 	for rows.Next() {
 		var name, relkind string
-		var oid int64
-		if err := rows.Scan(&name, &oid, &relkind); err != nil {
+		var id pgGuardedIdentity
+		if err := rows.Scan(&name, &id.relation.OID, &relkind, &id.namespace.oid, &id.namespace.xmin); err != nil {
 			return nil, err
 		}
-		out[name] = driver.RelationIdentity{OID: oid, Kind: pgRelationKind(relkind)}
+		id.relation.Kind = pgRelationKind(relkind)
+		out[name] = id
 	}
 	return out, rows.Err()
-}
-
-// pgNamespaceIdentity is the pg_namespace row a schema name resolves to. Renaming a schema rewrites its row, so
-// the row keeps its xmin only as long as nobody renamed it, even if it was renamed back since.
-type pgNamespaceIdentity struct {
-	oid  int64
-	xmin string
 }
 
 // namespaceIdentity returns the identity of the schema named schema; found is false when there is none.
@@ -691,12 +700,27 @@ func commitTagRolledBack(tag pgconn.CommandTag) bool {
 // ExecGuardedDrop implements optional driver.GuardedDropExecutor. lockRelationForDrop takes an ACCESS SHARE lock
 // on the relation each guarded name resolves to. Until the transaction ends nobody can rename, move or drop a
 // locked relation and no other relation of its schema can take its name, so the identity check that follows
-// stays true for the relation names. A lock cannot pin the schema name the same way: renaming a schema takes
-// no lock. So the DROP is followed, before COMMIT, by a check that every guarded relation is gone and that the
-// schema name still belongs to the same, never renamed pg_namespace row; otherwise the whole step rolls back.
+// stays true for the relation names. That check reads each relation's OID and kind together with its schema's
+// pg_namespace row (OID and xmin) in one query, i.e. one snapshot, and only once every relation matches is that
+// schema row used as the baseline compared before COMMIT: a separate later read could already resolve the name
+// to a schema that took over it and make that one the baseline. A lock pins a relation name but not the schema
+// name, so the schema row is also read once before the first lock; the step goes on only if that row is the
+// same (OID and xmin) as the one the identity read returns, which rejects a schema name moved to another schema
+// and back during locking (each move rewrites the row), where a lock could have landed on another schema's
+// relation. If that pre-lock read finds no such schema, the step stops there as a missing schema, before any
+// lock, so the failure is not misreported as a lock or relation error. Renaming a schema takes no lock, so the
+// DROP is also followed, before COMMIT, by a check that every guarded relation is gone and that the schema name
+// still belongs to the same, never renamed pg_namespace row; otherwise the whole step rolls back. The
+// transaction runs at an explicit READ COMMITTED level so the post-DROP check sees a schema another session
+// committed meanwhile; under REPEATABLE READ it would keep the transaction's old snapshot and miss the swap.
 func (c *Conn) ExecGuardedDrop(ctx context.Context, schema string, guards []driver.RelationGuard, stmt driver.BoundStatement) error {
 	if schema == "" {
 		schema = "public"
+	}
+	if len(guards) == 0 {
+		// Nothing to guard: the identity check is what makes the DROP safe, so a step without any target must
+		// not reach the DROP. Reject before opening a transaction.
+		return &driver.GuardedDropError{Phase: driver.GuardedDropBeforeDrop, Err: errors.New("guarded drop: no targets to guard")}
 	}
 	if err := ctx.Err(); err != nil {
 		return &driver.GuardedDropError{Phase: driver.GuardedDropBeforeDrop, Err: err}
@@ -710,8 +734,26 @@ func (c *Conn) ExecGuardedDrop(ctx context.Context, schema string, guards []driv
 		return &driver.GuardedDropError{Phase: phase, Err: err, RollbackErr: c.rollbackGuardedDrop()}
 	}
 
-	if err := exec("BEGIN"); err != nil {
+	// Every later statement must see what other sessions committed meanwhile, whatever isolation level the role or
+	// database sets as default: under REPEATABLE READ the check after the DROP would read the old schema row.
+	if err := exec("BEGIN ISOLATION LEVEL READ COMMITTED"); err != nil {
 		return abort(driver.GuardedDropBeforeDrop, err)
+	}
+	// Read the schema row before the first lock. A relation lock pins a relation's name, not the schema name,
+	// so between this read and the identity read the schema name could be moved to another schema and back: a
+	// lock taken in that window lands on a same-named relation of the other schema, while the identity read,
+	// once the name is back, still sees the intended relation. A schema moved away and back has a new xmin, so
+	// comparing this row with the one the identity read returns rejects that window.
+	nspBeforeLock, nspFound, err := c.namespaceIdentity(ctx, schema)
+	if err != nil {
+		return abort(driver.GuardedDropBeforeDrop, err)
+	}
+	if !nspFound {
+		// The schema is already gone, so there is nothing to lock or drop. Report it as a missing schema
+		// now, instead of letting the lock of a relation in it fail with a lock or relation error.
+		gdErr := abort(driver.GuardedDropBeforeDrop, nil)
+		gdErr.SchemaMissing = true
+		return gdErr
 	}
 	names := make([]string, len(guards))
 	oids := make([]int64, len(guards))
@@ -724,24 +766,31 @@ func (c *Conn) ExecGuardedDrop(ctx context.Context, schema string, guards []driv
 			return gdErr
 		}
 	}
-	current, err := c.relationIdentities(ctx, schema, names)
+	current, err := c.guardedIdentities(ctx, schema, names)
 	if err != nil {
 		return abort(driver.GuardedDropBeforeDrop, err)
 	}
 	for _, g := range guards {
-		if cur := current[g.Name]; cur.OID != g.OID || cur.Kind != g.Kind {
+		if cur := current[g.Name].relation; cur.OID != g.OID || cur.Kind != g.Kind {
 			gdErr := abort(driver.GuardedDropBeforeDrop, nil)
 			gdErr.Changed = g.Name
 			gdErr.Current = cur
 			return gdErr
 		}
 	}
-	nspBefore, found, err := c.namespaceIdentity(ctx, schema)
-	if err == nil && !found {
-		err = fmt.Errorf("schema %q does not exist", schema)
-	}
-	if err != nil {
-		return abort(driver.GuardedDropBeforeDrop, err)
+	// Every guarded relation is the expected one. guardedIdentities resolved them all in one snapshot through
+	// the single schema name, so they share one pg_namespace row: the schema the names were checked against.
+	// Taking the pre-commit baseline from that row, instead of from a separate later read, stops a schema that
+	// took over the name between two reads from becoming the baseline. guards is non-empty here, so the lookup
+	// is safe.
+	nspBefore := current[guards[0].Name].namespace
+	// If that row is not the one seen before the locks (the schema existed then, checked above), the schema
+	// name moved during locking and a lock may have landed on another schema's relation, so stop before
+	// sending the DROP.
+	if nspBefore != nspBeforeLock {
+		gdErr := abort(driver.GuardedDropBeforeDrop, nil)
+		gdErr.SchemaChanged = true
+		return gdErr
 	}
 
 	if err := exec(stmt.SQL, stmt.Args...); err != nil {

@@ -2843,6 +2843,33 @@ func TestCleanup_PGGuardedDropOutcomes(t *testing.T) {
 			wantDropSent: true,
 		},
 		{
+			// The schema name moved during locking, caught before the DROP: nothing is sent.
+			name:        "the schema name moved during locking before the DROP",
+			behavior:    fake.FaultBehavior{GuardSchemaMovedBeforeDrop: true},
+			wantOutcome: dto.StepFailed,
+			wantStatus:  "failed",
+			wantCode:    dto.ErrSchemaChanged,
+			wantRaw:     "加锁期间 Schema public 被改名或替换，未发出 DROP 语句",
+		},
+		{
+			// The schema was already gone at the pre-lock read: attributed as missing, not a lock error.
+			name:        "the target schema no longer exists before the DROP",
+			behavior:    fake.FaultBehavior{GuardSchemaMissing: true},
+			wantOutcome: dto.StepFailed,
+			wantStatus:  "failed",
+			wantCode:    dto.ErrSchemaChanged,
+			wantRaw:     "目标 Schema public 已不存在，未发出 DROP 语句",
+		},
+		{
+			// The pre-lock schema read itself failed: no schema verdict, the original error is kept.
+			name:        "the pre-lock schema read fails",
+			behavior:    fake.FaultBehavior{GuardCheckErr: &dto.AppError{Code: dto.ErrInternal, Message: "permission denied for table pg_namespace", SQLState: "42501"}},
+			wantOutcome: dto.StepFailed,
+			wantStatus:  "failed",
+			wantCode:    dto.ErrInternal,
+			wantRaw:     "permission denied for table pg_namespace",
+		},
+		{
 			// Told apart from a failed DROP: the DROP was never sent.
 			name:        "the lock on the target cannot be taken",
 			behavior:    fake.FaultBehavior{GuardLockErr: &dto.AppError{Code: dto.ErrInternal, Message: "canceling statement due to lock timeout", SQLState: "55P03"}},

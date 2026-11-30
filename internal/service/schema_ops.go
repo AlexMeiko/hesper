@@ -807,6 +807,18 @@ func executePGGuardedDropStep(
 				name, objectKindLabel(step.dropKind))
 			return pgDropStepResult{outcome: dto.StepFailed, code: dto.ErrSchemaChanged, rawError: withRaw(msg), stop: txUnconfirmed}
 		}
+		if gdErr.SchemaMissing {
+			// The first read, before any lock, found no such schema. Attribute it as a missing schema instead
+			// of the lock error the missing relation would otherwise raise. No DROP was sent.
+			msg := fmt.Sprintf("目标对象已变化：目标 Schema %s 已不存在，未发出 DROP 语句，请刷新对象列表后重新预览", schema)
+			return pgDropStepResult{outcome: dto.StepFailed, code: dto.ErrSchemaChanged, rawError: withRaw(msg), stop: txUnconfirmed}
+		}
+		if gdErr.SchemaChanged {
+			// The schema row moved between the pre-lock read and the identity read, so a lock may have landed
+			// on another schema's same-named relation. No DROP was sent.
+			msg := fmt.Sprintf("目标对象已变化：加锁期间 Schema %s 被改名或替换，未发出 DROP 语句，请刷新对象列表后重新预览", schema)
+			return pgDropStepResult{outcome: dto.StepFailed, code: dto.ErrSchemaChanged, rawError: withRaw(msg), stop: txUnconfirmed}
+		}
 		stop := txUnconfirmed || transportLost
 		if sqlState == "42P01" {
 			return pgDropStepResult{outcome: dto.StepFailed, code: codeOr(dto.ErrInternal), rawError: rawMsg, stop: stop}

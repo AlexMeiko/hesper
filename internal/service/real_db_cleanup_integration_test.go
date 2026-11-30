@@ -2345,6 +2345,841 @@ func TestRealDBCleanup_PostgresGuardedDropTransactionOutcomes(t *testing.T) {
 	}
 }
 
+// sqlProxyHook runs fn once, just before the proxy relays the first client -> server message whose SQL
+// command starts with prefixUpper (already upper-cased).
+type sqlProxyHook struct {
+	prefixUpper string
+	fn          func()
+	fired       bool
+	trigger     string
+}
+
+// sqlProxyStmt is one relayed client statement and the proxied connection it came from.
+type sqlProxyStmt struct {
+	conn int64
+	sql  string
+}
+
+// sqlHookProxy forwards plaintext PostgreSQL traffic between the client and the real backend and runs an
+// ordered list of hooks: before it relays the first client message whose SQL command matches the next hook's
+// prefix (an empty prefix matches whatever statement comes next), it runs that hook's callback (e.g. a
+// concurrent schema rename on a side connection) and advances. Once the first hook fired, later hooks only
+// match statements of that same connection, so a statement of another pooled connection cannot trigger them.
+// It records every relayed statement per connection, the statement that triggered each hook, and whether any
+// DROP was relayed, so a test can assert what the driver actually sent instead of only checking that an
+// object still exists.
+type sqlHookProxy struct {
+	host       string
+	port       int
+	backend    string
+	engine     dto.EngineType
+	ln         net.Listener
+	mu         sync.Mutex
+	closed     bool
+	hooks      []*sqlProxyHook
+	next       int
+	pinned     int64
+	stmts      []sqlProxyStmt
+	connSeq    atomic.Int64
+	dropFwd    atomic.Bool
+	activeConn []net.Conn
+	wg         sync.WaitGroup
+}
+
+func startSQLHookProxy(t *testing.T, backendAddr string, engine dto.EngineType) *sqlHookProxy {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen sqlHookProxy: %v", err)
+	}
+	h, pStr, _ := net.SplitHostPort(ln.Addr().String())
+	p, _ := strconv.Atoi(pStr)
+	px := &sqlHookProxy{host: h, port: p, backend: backendAddr, engine: engine, ln: ln}
+	t.Cleanup(func() { px.Close() })
+	px.wg.Add(1)
+	go func() {
+		defer px.wg.Done()
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			px.wg.Add(1)
+			go func(cc net.Conn) {
+				defer px.wg.Done()
+				px.handleConn(cc)
+			}(c)
+		}
+	}()
+	return px
+}
+
+// AddHook appends a hook. Hooks fire in the order added, each at most once.
+func (p *sqlHookProxy) AddHook(prefix string, fn func()) {
+	p.mu.Lock()
+	p.hooks = append(p.hooks, &sqlProxyHook{prefixUpper: strings.ToUpper(strings.TrimSpace(prefix)), fn: fn})
+	p.mu.Unlock()
+}
+
+// DropForwarded reports whether any relayed client statement was a DROP.
+func (p *sqlHookProxy) DropForwarded() bool { return p.dropFwd.Load() }
+
+// HooksFired returns, in order, whether each hook ran.
+func (p *sqlHookProxy) HooksFired() []bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]bool, len(p.hooks))
+	for i, h := range p.hooks {
+		out[i] = h.fired
+	}
+	return out
+}
+
+// HookTriggers returns, in order, the statement each hook ran before ("" if it never ran).
+func (p *sqlHookProxy) HookTriggers() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]string, len(p.hooks))
+	for i, h := range p.hooks {
+		out[i] = h.trigger
+	}
+	return out
+}
+
+// HookStatements returns every statement relayed on the connection where the first hook fired, in order.
+func (p *sqlHookProxy) HookStatements() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var out []string
+	for _, s := range p.stmts {
+		if p.pinned != 0 && s.conn == p.pinned {
+			out = append(out, s.sql)
+		}
+	}
+	return out
+}
+
+// onClientFrame records the statement, runs the next matching hook (if any) and records a relayed DROP. It
+// runs before the frame is forwarded so the hook's side effects are committed before the backend processes
+// the statement.
+func (p *sqlHookProxy) onClientFrame(conn int64, frame []byte) {
+	sql := strings.TrimSpace(extractWireSQLCommand(p.engine, frame))
+	if sql == "" {
+		return
+	}
+	cmd := strings.ToUpper(sql)
+	if strings.HasPrefix(cmd, "DROP") {
+		p.dropFwd.Store(true)
+	}
+	p.mu.Lock()
+	p.stmts = append(p.stmts, sqlProxyStmt{conn: conn, sql: sql})
+	var run func()
+	if p.next < len(p.hooks) && (p.pinned == 0 || p.pinned == conn) {
+		if h := p.hooks[p.next]; strings.HasPrefix(cmd, h.prefixUpper) {
+			h.fired = true
+			h.trigger = sql
+			if p.pinned == 0 {
+				p.pinned = conn
+			}
+			run = h.fn
+			p.next++
+		}
+	}
+	p.mu.Unlock()
+	if run != nil {
+		run()
+	}
+}
+
+func (p *sqlHookProxy) track(c net.Conn) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		_ = c.Close()
+		return false
+	}
+	p.activeConn = append(p.activeConn, c)
+	return true
+}
+
+func (p *sqlHookProxy) Close() {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
+	p.closed = true
+	conns := p.activeConn
+	p.activeConn = nil
+	p.mu.Unlock()
+	_ = p.ln.Close()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+	p.wg.Wait()
+}
+
+func (p *sqlHookProxy) handleConn(clientConn net.Conn) {
+	if !p.track(clientConn) {
+		return
+	}
+	connID := p.connSeq.Add(1)
+	backendConn, err := net.DialTimeout("tcp", p.backend, 5*time.Second)
+	if err != nil {
+		_ = clientConn.Close()
+		return
+	}
+	if !p.track(backendConn) {
+		_ = clientConn.Close()
+		return
+	}
+	var closeOnce sync.Once
+	closeBoth := func() {
+		closeOnce.Do(func() {
+			_ = clientConn.Close()
+			_ = backendConn.Close()
+		})
+	}
+	defer closeBoth()
+
+	// Server -> Client: plain relay.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		buf := make([]byte, 8192)
+		for {
+			n, rerr := backendConn.Read(buf)
+			if n > 0 {
+				if _, werr := clientConn.Write(buf[:n]); werr != nil {
+					closeBoth()
+					return
+				}
+			}
+			if rerr != nil {
+				closeBoth()
+				return
+			}
+		}
+	}()
+
+	// Client -> Server: run matching hooks before relaying each complete frame.
+	buf := make([]byte, 8192)
+	var pending []byte
+	for {
+		n, rerr := clientConn.Read(buf)
+		if n > 0 {
+			pending = append(pending, buf[:n]...)
+			for {
+				frame, rest, ok := nextPlaintextFrame(p.engine, pending)
+				if !ok {
+					break
+				}
+				pending = rest
+				p.onClientFrame(connID, frame)
+				if _, werr := backendConn.Write(frame); werr != nil {
+					closeBoth()
+					<-done
+					return
+				}
+			}
+		}
+		if rerr != nil {
+			closeBoth()
+			<-done
+			return
+		}
+	}
+}
+
+// realPGExecAsUser runs setup statements as an arbitrary PostgreSQL login role so that role owns the objects.
+func realPGExecAsUser(t *testing.T, pgTarget realDBTarget, user, pass string, stmts ...string) {
+	t.Helper()
+	ctx := context.Background()
+	conn, err := pgx.Connect(ctx, fmt.Sprintf("postgres://%s:%s@%s:%d/sqlm_demo?sslmode=disable", user, pass, pgTarget.host, pgTarget.port))
+	if err != nil {
+		t.Fatalf("connect pg user %s: %v", user, err)
+	}
+	defer func() { _ = conn.Close(context.Background()) }()
+	for _, q := range stmts {
+		if _, err := conn.Exec(ctx, q); err != nil {
+			t.Fatalf("pg setup %q as %s failed: %v", q, user, err)
+		}
+	}
+}
+
+// Under CASCADE a view that depends on another schema's same-named view lets a schema swap between the identity
+// check and the DROP remove both objects: DROP VIEW schA.v CASCADE then resolves to the swapped-in view and
+// cascades to the original, so the post-DROP "guarded relation gone" check cannot tell. Only reading the schema
+// identity under READ COMMITTED after the DROP catches it and rolls the whole step back. The two subtests differ
+// only in the cleanup role's default isolation level: the explicit READ COMMITTED in the driver is what keeps
+// the repeatable-read role safe, where inheriting REPEATABLE READ would read a stale schema row and commit.
+func TestRealDBCleanup_PostgresGuardedDropCascadeSchemaSwap(t *testing.T) {
+	_ = requireRealDBsAndCerts(t)
+	t.Run("default_read_committed", func(t *testing.T) { runGuardedDropCascadeSwapCase(t, false) })
+	t.Run("repeatable_read_role", func(t *testing.T) { runGuardedDropCascadeSwapCase(t, true) })
+}
+
+func runGuardedDropCascadeSwapCase(t *testing.T, repeatableRead bool) {
+	ctx := context.Background()
+	pgTarget, adminConn, base := realPGSetup(t, "cln_pgsw_")
+	schA, schB := base+"_a", base+"_b"
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := adminConn.Exec(ctx, fmt.Sprintf(q, args...)); err != nil {
+			t.Fatalf("%q: %v", fmt.Sprintf(q, args...), err)
+		}
+	}
+	user, pass := pgTarget.rwUser, pgTarget.rwPass
+	if repeatableRead {
+		role := base + "_rr"
+		user, pass = role, "rr_pw"
+		exec(`CREATE ROLE %s LOGIN PASSWORD '%s'`, role, pass)
+		exec(`ALTER ROLE %s SET default_transaction_isolation = 'repeatable read'`, role)
+		t.Cleanup(func() { _, _ = adminConn.Exec(context.Background(), fmt.Sprintf(`DROP ROLE IF EXISTS %s`, role)) })
+	}
+	// Cleanup drops every schema name the swap can leave behind, owned by the cleanup user so it may drop them.
+	t.Cleanup(func() {
+		for _, s := range []string{schA, schB, schA + "_old"} {
+			_, _ = adminConn.Exec(context.Background(), fmt.Sprintf(`DROP SCHEMA IF EXISTS %s CASCADE`, s))
+		}
+	})
+	exec(`CREATE SCHEMA %s AUTHORIZATION %s`, schA, user)
+	exec(`CREATE SCHEMA %s AUTHORIZATION %s`, schB, user)
+	realPGExecAsUser(t, pgTarget, user, pass,
+		fmt.Sprintf(`CREATE VIEW %s.v AS SELECT 1 AS id`, schB),
+		fmt.Sprintf(`CREATE VIEW %s.v AS SELECT id FROM %s.v`, schA, schB),
+	)
+	oid := func(q string) int64 {
+		t.Helper()
+		var n int64
+		if err := adminConn.QueryRow(ctx, q).Scan(&n); err != nil {
+			t.Fatalf("%q: %v", q, err)
+		}
+		return n
+	}
+	oidA := oid(fmt.Sprintf(`SELECT '%s.v'::regclass::oid::bigint`, schA))
+	oidB := oid(fmt.Sprintf(`SELECT '%s.v'::regclass::oid::bigint`, schB))
+
+	hookConn, err := pgx.Connect(ctx, fmt.Sprintf("postgres://postgres:sqlm_pg_pw@%s:%d/sqlm_demo?sslmode=disable", pgTarget.host, pgTarget.port))
+	if err != nil {
+		t.Fatalf("connect pg hook session: %v", err)
+	}
+	t.Cleanup(func() { _ = hookConn.Close(context.Background()) })
+	px := startSQLHookProxy(t, net.JoinHostPort(pgTarget.host, strconv.Itoa(pgTarget.port)), dto.EnginePostgres)
+	px.AddHook("DROP VIEW", func() {
+		if _, err := hookConn.Exec(context.Background(), fmt.Sprintf(`ALTER SCHEMA %s RENAME TO %s_old`, schA, schA)); err != nil {
+			t.Errorf("hook rename %s away: %v", schA, err)
+			return
+		}
+		if _, err := hookConn.Exec(context.Background(), fmt.Sprintf(`ALTER SCHEMA %s RENAME TO %s`, schB, schA)); err != nil {
+			t.Errorf("hook rename %s onto %s: %v", schB, schA, err)
+		}
+	})
+
+	st := newRealCleanupStack(t)
+	pgConn := saveTestConn(t, st.connSvc, dto.SaveConnectionRequest{
+		Name:   "real-pg16-guarded-drop-cascade-swap",
+		Driver: dto.EnginePostgres,
+		Params: dto.ConnectionParams{
+			Host:            px.host,
+			Port:            px.port,
+			Username:        user,
+			DefaultDatabase: "sqlm_demo",
+			TLS:             dto.TLSConfig{Mode: "disable"},
+		},
+		Password:       pass,
+		UpdatePassword: true,
+	})
+	objs := []dto.ObjectRef{{Kind: dto.ObjectView, Name: "v"}}
+	prev, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action: dto.CleanupActionDrop, ConnectionID: pgConn.ID, Database: "sqlm_demo", Schema: schA, Objects: objs, Cascade: true,
+	})
+	if err != nil {
+		t.Fatalf("preview drop view: %v", err)
+	}
+	rep, err := st.schemaSvc.DropObjects(ctx, dto.DropObjectsRequest{
+		ConnectionID: pgConn.ID, Database: "sqlm_demo", Schema: schA, Objects: objs, Cascade: true, TargetSnapshot: prev.TargetSnapshot,
+	})
+	if err != nil {
+		t.Fatalf("DropObjects: %v", err)
+	}
+	exists := func(o int64) bool {
+		t.Helper()
+		var n int
+		if err := adminConn.QueryRow(ctx, `SELECT COUNT(*) FROM pg_class WHERE oid = $1`, o).Scan(&n); err != nil {
+			t.Fatalf("exists %d: %v", o, err)
+		}
+		return n == 1
+	}
+	t.Logf("repeatableRead=%v oidA(%s.v)=%d oidB(%s.v)=%d hooksFired=%v dropForwarded=%v report=%+v",
+		repeatableRead, schA, oidA, schB, oidB, px.HooksFired(), px.DropForwarded(), rep)
+	fired := px.HooksFired()
+	if len(fired) != 1 || !fired[0] {
+		t.Fatalf("the swap hook never ran, so the scenario did not exercise the swap: %v", fired)
+	}
+	if len(rep.StepResults) != 1 || rep.StepResults[0].Outcome != dto.StepFailed ||
+		rep.StepResults[0].ErrorCode != dto.ErrSchemaChanged ||
+		!strings.Contains(rep.StepResults[0].RawDBError, "整步已回滚") {
+		t.Fatalf("expected the step to roll back as a changed schema, got %+v", rep)
+	}
+	if !exists(oidA) || !exists(oidB) {
+		t.Fatalf("both views must survive the rolled back step: oidA exists=%v oidB exists=%v", exists(oidA), exists(oidB))
+	}
+}
+
+// guardedDropStatementShapeProblems checks the statements one guarded DROP step sent on its connection. Every
+// part must be observed, in this order: BEGIN ISOLATION LEVEL READ COMMITTED, the pre-lock pg_namespace read,
+// the first relation lock, which must be wantLock, and the relation identity read. A missing part is a
+// violation of its own: a step that took no relation lock must not pass just because a later schema check
+// happened to catch the swap. The identity read must also return the schema identity, and nothing may read
+// pg_namespace again between it and the DROP (or the end of the step when no DROP was sent), so the pre-commit
+// baseline can only be the schema row that came with the relation identities. It returns the violated parts.
+func guardedDropStatementShapeProblems(stmts []string, wantLock string) []string {
+	up := make([]string, len(stmts))
+	for i, s := range stmts {
+		up[i] = strings.ToUpper(strings.Join(strings.Fields(s), " "))
+	}
+	find := func(from int, match func(string) bool) int {
+		for i := from; i < len(up); i++ {
+			if match(up[i]) {
+				return i
+			}
+		}
+		return -1
+	}
+	begin := find(0, func(s string) bool { return s == "BEGIN ISOLATION LEVEL READ COMMITTED" })
+	if begin < 0 {
+		return []string{"the step did not start with BEGIN ISOLATION LEVEL READ COMMITTED"}
+	}
+	nsp := find(begin+1, func(s string) bool {
+		return strings.Contains(s, "FROM PG_CATALOG.PG_NAMESPACE") && !strings.Contains(s, "PG_CLASS")
+	})
+	lock := find(begin+1, func(s string) bool {
+		return strings.HasPrefix(s, "SELECT 1 FROM ") || strings.HasPrefix(s, "LOCK TABLE ONLY ")
+	})
+	ident := find(begin+1, func(s string) bool {
+		return strings.Contains(s, "FROM PG_CATALOG.PG_CLASS") && strings.Contains(s, "RELKIND")
+	})
+	var problems []string
+	if nsp < 0 {
+		problems = append(problems, "no pre-lock pg_namespace read after BEGIN")
+	}
+	if lock < 0 {
+		problems = append(problems, "no relation lock observed, want "+wantLock)
+	} else if stmts[lock] != wantLock {
+		// The upper-cased text only locates the lock. The target is compared on the original statement because
+		// quoted identifiers are case-sensitive: "v" and "V" are different relations.
+		problems = append(problems, fmt.Sprintf("the first relation lock is %q, want %q", stmts[lock], wantLock))
+	}
+	if ident < 0 {
+		problems = append(problems, "no relation identity read")
+	}
+	if nsp < 0 || lock < 0 || ident < 0 {
+		return problems
+	}
+	if !(begin < nsp && nsp < lock && lock < ident) {
+		problems = append(problems, fmt.Sprintf(
+			"want BEGIN < pre-lock pg_namespace read < first relation lock < identity read, got statement indexes %d, %d, %d, %d",
+			begin, nsp, lock, ident))
+	}
+	// Only the select list counts: a JOIN ... ON n.oid = c.relnamespace mentions n.oid without returning it.
+	selectList, _, _ := strings.Cut(strings.TrimPrefix(up[ident], "SELECT "), " FROM ")
+	if !strings.Contains(selectList, "N.OID") || !strings.Contains(selectList, "N.XMIN") {
+		problems = append(problems, "the relation identity read does not also return the schema identity (n.oid, n.xmin)")
+	}
+	for i := ident + 1; i < len(up); i++ {
+		if strings.HasPrefix(up[i], "DROP") || up[i] == "ROLLBACK" || up[i] == "COMMIT" {
+			break
+		}
+		if strings.Contains(up[i], "PG_NAMESPACE") {
+			problems = append(problems, "a separate pg_namespace read follows the relation identity read: "+stmts[i])
+		}
+	}
+	return problems
+}
+
+// The statement-shape check must reject a step that skips or reorders any of its parts, not only accept the
+// shape a correct step sends. Each case below drops or moves one part of the shape the driver actually sent.
+func TestGuardedDropStatementShapeProblems(t *testing.T) {
+	const (
+		begin   = "BEGIN ISOLATION LEVEL READ COMMITTED"
+		nspRead = "SELECT n.oid::bigint, n.xmin::text FROM pg_catalog.pg_namespace n WHERE n.nspname = $1"
+		sp      = "SAVEPOINT hesper_drop_guard"
+		lock    = `SELECT 1 FROM "s"."v"`
+		rel     = "RELEASE SAVEPOINT hesper_drop_guard"
+		ident   = "SELECT c.relname::text, c.oid::bigint, c.relkind::text, n.oid::bigint, n.xmin::text\n\t\tFROM pg_catalog.pg_class c\n\t\tJOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n\t\tWHERE n.nspname = $1 AND c.relname::text = ANY($2::text[])"
+		splitID = "SELECT c.relname::text, c.oid::bigint, c.relkind::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1"
+		drop    = `DROP VIEW "s"."v" CASCADE`
+		exist   = "SELECT c.oid::bigint FROM pg_catalog.pg_class c WHERE c.oid::bigint = ANY($1::bigint[])"
+	)
+	for _, tc := range []struct {
+		name  string
+		stmts []string
+		want  string // substring of the single expected problem; "" means no problem
+	}{
+		{"the shape the driver sends", []string{begin, nspRead, sp, lock, rel, ident, drop, exist, nspRead, "ROLLBACK"}, ""},
+		{"no relation lock at all", []string{begin, nspRead, ident, drop, exist, nspRead, "ROLLBACK"}, "no relation lock observed"},
+		{"lock on another relation", []string{begin, nspRead, sp, `SELECT 1 FROM "s"."other"`, rel, ident, drop, "ROLLBACK"}, "the first relation lock is"},
+		// Quoted identifiers are case-sensitive: "V" is a different relation from "v".
+		{"lock on a relation whose name differs only in case", []string{begin, nspRead, sp, `SELECT 1 FROM "s"."V"`, rel, ident, drop, "ROLLBACK"}, "the first relation lock is"},
+		{"no pre-lock schema read", []string{begin, sp, lock, rel, ident, drop, exist, nspRead, "ROLLBACK"}, "got statement indexes"},
+		{"schema read only after the lock", []string{begin, sp, lock, rel, nspRead, ident, drop, "ROLLBACK"}, "got statement indexes"},
+		{"identity read before the lock", []string{begin, nspRead, ident, sp, lock, rel, drop, "ROLLBACK"}, "got statement indexes"},
+		{"no identity read", []string{begin, nspRead, sp, lock, rel, drop, "ROLLBACK"}, "no relation identity read"},
+		{"inherited isolation level", []string{"BEGIN", nspRead, sp, lock, rel, ident, drop, "ROLLBACK"}, "did not start with BEGIN ISOLATION LEVEL READ COMMITTED"},
+		{"separate baseline read after the identity read", []string{begin, nspRead, sp, lock, rel, ident, nspRead, drop, "ROLLBACK"}, "a separate pg_namespace read follows"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := guardedDropStatementShapeProblems(tc.stmts, lock)
+			if tc.want == "" {
+				if len(got) != 0 {
+					t.Fatalf("want no problem, got %q", got)
+				}
+				return
+			}
+			if len(got) != 1 || !strings.Contains(got[0], tc.want) {
+				t.Fatalf("want exactly one problem containing %q, got %q", tc.want, got)
+			}
+		})
+	}
+	// Splitting the identity and baseline reads violates both parts of the single-read contract.
+	got := guardedDropStatementShapeProblems([]string{begin, nspRead, sp, lock, rel, splitID, nspRead, "ROLLBACK"}, lock)
+	if len(got) != 2 || !strings.Contains(got[0], "does not also return the schema identity") || !strings.Contains(got[1], "a separate pg_namespace read follows") {
+		t.Fatalf("split reads: want the two single-read contract problems, got %q", got)
+	}
+}
+
+// Swaps the schema name right after the statement that read the relation identities, which is where an older
+// design still had to read the pre-commit schema baseline in a statement of its own. Under default READ
+// COMMITTED nothing may be removed and both objects keep their original OIDs. The business outcome cannot tell
+// the layers apart: with a separate baseline read the pre-lock schema check stops the swap as well. So the test
+// also asserts, on the statements the driver actually sent, that the relation and schema identities come from
+// one statement and nothing reads pg_namespace again before the DROP. The CASCADE swap test above stays the
+// case for the check before COMMIT.
+func TestRealDBCleanup_PostgresGuardedDropIdentityBaselineBoundary(t *testing.T) {
+	_ = requireRealDBsAndCerts(t)
+	ctx := context.Background()
+	pgTarget, adminConn, base := realPGSetup(t, "cln_pgib_")
+	schA, schB := base+"_a", base+"_b"
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := adminConn.Exec(ctx, fmt.Sprintf(q, args...)); err != nil {
+			t.Fatalf("%q: %v", fmt.Sprintf(q, args...), err)
+		}
+	}
+	t.Cleanup(func() {
+		for _, s := range []string{schA, schB, schA + "_old"} {
+			_, _ = adminConn.Exec(context.Background(), fmt.Sprintf(`DROP SCHEMA IF EXISTS %s CASCADE`, s))
+		}
+	})
+	user, pass := pgTarget.rwUser, pgTarget.rwPass
+	exec(`CREATE SCHEMA %s AUTHORIZATION %s`, schA, user)
+	exec(`CREATE SCHEMA %s AUTHORIZATION %s`, schB, user)
+	realPGExecAsUser(t, pgTarget, user, pass,
+		fmt.Sprintf(`CREATE VIEW %s.v AS SELECT 1 AS id`, schB),
+		fmt.Sprintf(`CREATE VIEW %s.v AS SELECT id FROM %s.v`, schA, schB),
+	)
+	oid := func(q string) int64 {
+		t.Helper()
+		var n int64
+		if err := adminConn.QueryRow(ctx, q).Scan(&n); err != nil {
+			t.Fatalf("%q: %v", q, err)
+		}
+		return n
+	}
+	oidA := oid(fmt.Sprintf(`SELECT '%s.v'::regclass::oid::bigint`, schA))
+	oidB := oid(fmt.Sprintf(`SELECT '%s.v'::regclass::oid::bigint`, schB))
+
+	hookConn, err := pgx.Connect(ctx, fmt.Sprintf("postgres://postgres:sqlm_pg_pw@%s:%d/sqlm_demo?sslmode=disable", pgTarget.host, pgTarget.port))
+	if err != nil {
+		t.Fatalf("connect pg hook session: %v", err)
+	}
+	t.Cleanup(func() { _ = hookConn.Close(context.Background()) })
+	px := startSQLHookProxy(t, net.JoinHostPort(pgTarget.host, strconv.Itoa(pgTarget.port)), dto.EnginePostgres)
+	// Arm on the relation identity read, then swap before whatever statement the driver sends next.
+	px.AddHook("SELECT c.relname", func() {})
+	px.AddHook("", func() {
+		if _, err := hookConn.Exec(context.Background(), fmt.Sprintf(`ALTER SCHEMA %s RENAME TO %s_old`, schA, schA)); err != nil {
+			t.Errorf("hook rename %s away: %v", schA, err)
+			return
+		}
+		if _, err := hookConn.Exec(context.Background(), fmt.Sprintf(`ALTER SCHEMA %s RENAME TO %s`, schB, schA)); err != nil {
+			t.Errorf("hook rename %s onto %s: %v", schB, schA, err)
+		}
+	})
+
+	st := newRealCleanupStack(t)
+	pgConn := saveTestConn(t, st.connSvc, dto.SaveConnectionRequest{
+		Name:   "real-pg16-guarded-drop-identity-boundary",
+		Driver: dto.EnginePostgres,
+		Params: dto.ConnectionParams{
+			Host:            px.host,
+			Port:            px.port,
+			Username:        user,
+			DefaultDatabase: "sqlm_demo",
+			TLS:             dto.TLSConfig{Mode: "disable"},
+		},
+		Password:       pass,
+		UpdatePassword: true,
+	})
+	objs := []dto.ObjectRef{{Kind: dto.ObjectView, Name: "v"}}
+	prev, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action: dto.CleanupActionDrop, ConnectionID: pgConn.ID, Database: "sqlm_demo", Schema: schA, Objects: objs, Cascade: true,
+	})
+	if err != nil {
+		t.Fatalf("preview drop view: %v", err)
+	}
+	rep, err := st.schemaSvc.DropObjects(ctx, dto.DropObjectsRequest{
+		ConnectionID: pgConn.ID, Database: "sqlm_demo", Schema: schA, Objects: objs, Cascade: true, TargetSnapshot: prev.TargetSnapshot,
+	})
+	if err != nil {
+		t.Fatalf("DropObjects: %v", err)
+	}
+	// schemaOf returns the schema an OID now lives in, or "" when the relation is gone.
+	schemaOf := func(o int64) string {
+		t.Helper()
+		var nsp string
+		err := adminConn.QueryRow(ctx, `SELECT n.nspname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = $1`, o).Scan(&nsp)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ""
+		}
+		if err != nil {
+			t.Fatalf("locate %d: %v", o, err)
+		}
+		return nsp
+	}
+	stmts := px.HookStatements()
+	t.Logf("oidA(%s.v)=%d now in %q, oidB(%s.v)=%d now in %q; hooksFired=%v triggers=%q dropForwarded=%v report=%+v",
+		schA, oidA, schemaOf(oidA), schB, oidB, schemaOf(oidB), px.HooksFired(), px.HookTriggers(), px.DropForwarded(), rep)
+	for i, s := range stmts {
+		t.Logf("stmt[%d] %s", i, strings.Join(strings.Fields(s), " "))
+	}
+	if fired := px.HooksFired(); len(fired) != 2 || !fired[0] || !fired[1] {
+		t.Fatalf("the swap never ran at the identity-read boundary: %v", fired)
+	}
+
+	// Business outcome: whichever layer stops the swap, nothing is removed and the objects keep their OIDs.
+	if len(rep.StepResults) != 1 || rep.StepResults[0].Outcome != dto.StepFailed || rep.StepResults[0].ErrorCode != dto.ErrSchemaChanged {
+		t.Errorf("business: expected the step to fail as a changed schema without removing anything, got %+v", rep)
+	}
+	if got := schemaOf(oidA); got != schA+"_old" {
+		t.Errorf("business: the selected view (OID %d) must survive in %s_old, found in %q", oidA, schA, got)
+	}
+	if got := schemaOf(oidB); got != schA {
+		t.Errorf("business: the view of the schema that took over the name (OID %d) must survive in %s, found in %q", oidB, schA, got)
+	}
+	// Contract: the baseline is the schema row returned together with the relation identities.
+	// Contract: the step really locked the plain view, in the order BEGIN < pre-lock schema read < first relation
+	// lock < identity read, and the baseline is the schema row returned together with the relation identities.
+	for _, p := range guardedDropStatementShapeProblems(stmts, fmt.Sprintf(`SELECT 1 FROM "%s"."v"`, schA)) {
+		t.Errorf("contract: %s", p)
+	}
+}
+
+// A relation lock pins a relation's name, not the schema name. When the schema name is moved to another schema
+// just before the lock and moved back just before the identity read, the lock lands on the other schema's
+// same-named relation while the identity read still sees the intended one. Reading the schema identity before
+// the first lock catches this: renaming a schema away and back changes its xmin, so the row no longer matches
+// what the identity read returns and the step stops before any DROP is sent.
+func TestRealDBCleanup_PostgresGuardedDropLockWindowSchemaSwap(t *testing.T) {
+	_ = requireRealDBsAndCerts(t)
+	ctx := context.Background()
+	pgTarget, adminConn, base := realPGSetup(t, "cln_pglw_")
+	schS, schQ := base+"_s", base+"_q"
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := adminConn.Exec(ctx, fmt.Sprintf(q, args...)); err != nil {
+			t.Fatalf("%q: %v", fmt.Sprintf(q, args...), err)
+		}
+	}
+	t.Cleanup(func() {
+		for _, s := range []string{schS, schQ, schS + "_old"} {
+			_, _ = adminConn.Exec(context.Background(), fmt.Sprintf(`DROP SCHEMA IF EXISTS %s CASCADE`, s))
+		}
+	})
+	user, pass := pgTarget.rwUser, pgTarget.rwPass
+	exec(`CREATE SCHEMA %s AUTHORIZATION %s`, schS, user)
+	exec(`CREATE SCHEMA %s AUTHORIZATION %s`, schQ, user)
+	realPGExecAsUser(t, pgTarget, user, pass,
+		fmt.Sprintf(`CREATE TABLE %s.t (id INT)`, schS),
+		fmt.Sprintf(`INSERT INTO %s.t VALUES (1)`, schS),
+		fmt.Sprintf(`CREATE TABLE %s.t (id INT)`, schQ),
+		fmt.Sprintf(`INSERT INTO %s.t VALUES (2), (3)`, schQ),
+	)
+	oid := func(q string) int64 {
+		t.Helper()
+		var n int64
+		if err := adminConn.QueryRow(ctx, q).Scan(&n); err != nil {
+			t.Fatalf("%q: %v", q, err)
+		}
+		return n
+	}
+	oidS := oid(fmt.Sprintf(`SELECT '%s.t'::regclass::oid::bigint`, schS))
+	oidQ := oid(fmt.Sprintf(`SELECT '%s.t'::regclass::oid::bigint`, schQ))
+
+	hookConn, err := pgx.Connect(ctx, fmt.Sprintf("postgres://postgres:sqlm_pg_pw@%s:%d/sqlm_demo?sslmode=disable", pgTarget.host, pgTarget.port))
+	if err != nil {
+		t.Fatalf("connect pg hook session: %v", err)
+	}
+	t.Cleanup(func() { _ = hookConn.Close(context.Background()) })
+	px := startSQLHookProxy(t, net.JoinHostPort(pgTarget.host, strconv.Itoa(pgTarget.port)), dto.EnginePostgres)
+	hookExec := func(label, q string) {
+		if _, err := hookConn.Exec(context.Background(), q); err != nil {
+			t.Errorf("hook %s (%q): %v", label, q, err)
+		}
+	}
+	// Before the lock: move schS away and schQ onto its name, so the lock lands on schQ's table.
+	px.AddHook("SELECT 1 FROM", func() {
+		hookExec("rename schS away", fmt.Sprintf(`ALTER SCHEMA %s RENAME TO %s_old`, schS, schS))
+		hookExec("rename schQ onto schS", fmt.Sprintf(`ALTER SCHEMA %s RENAME TO %s`, schQ, schS))
+	})
+	// Before the identity read: move the names back, so the identity read sees the intended table while the
+	// schema row's xmin has changed twice.
+	px.AddHook("SELECT c.relname", func() {
+		hookExec("rename schS back to schQ", fmt.Sprintf(`ALTER SCHEMA %s RENAME TO %s`, schS, schQ))
+		hookExec("rename schS_old back to schS", fmt.Sprintf(`ALTER SCHEMA %s_old RENAME TO %s`, schS, schS))
+	})
+
+	st := newRealCleanupStack(t)
+	pgConn := saveTestConn(t, st.connSvc, dto.SaveConnectionRequest{
+		Name:   "real-pg16-guarded-drop-lock-window",
+		Driver: dto.EnginePostgres,
+		Params: dto.ConnectionParams{
+			Host:            px.host,
+			Port:            px.port,
+			Username:        user,
+			DefaultDatabase: "sqlm_demo",
+			TLS:             dto.TLSConfig{Mode: "disable"},
+		},
+		Password:       pass,
+		UpdatePassword: true,
+	})
+	objs := []dto.ObjectRef{{Kind: dto.ObjectTable, Name: "t"}}
+	prev, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action: dto.CleanupActionDrop, ConnectionID: pgConn.ID, Database: "sqlm_demo", Schema: schS, Objects: objs,
+	})
+	if err != nil {
+		t.Fatalf("preview drop table: %v", err)
+	}
+	rep, err := st.schemaSvc.DropObjects(ctx, dto.DropObjectsRequest{
+		ConnectionID: pgConn.ID, Database: "sqlm_demo", Schema: schS, Objects: objs, TargetSnapshot: prev.TargetSnapshot,
+	})
+	if err != nil {
+		t.Fatalf("DropObjects: %v", err)
+	}
+	rowCount := func(q string) int {
+		t.Helper()
+		var n int
+		if err := adminConn.QueryRow(ctx, q).Scan(&n); err != nil {
+			t.Fatalf("%q: %v", q, err)
+		}
+		return n
+	}
+	t.Logf("oidS(%s.t)=%d oidQ(%s.t)=%d hooksFired=%v dropForwarded=%v report=%+v",
+		schS, oidS, schQ, oidQ, px.HooksFired(), px.DropForwarded(), rep)
+	fired := px.HooksFired()
+	if len(fired) != 2 || !fired[0] || !fired[1] {
+		t.Fatalf("both lock-window hooks must run: %v", fired)
+	}
+	if px.DropForwarded() {
+		t.Fatalf("no DROP must be relayed: the before-lock schema check must stop the step first")
+	}
+	if len(rep.StepResults) != 1 || rep.StepResults[0].Outcome != dto.StepFailed ||
+		rep.StepResults[0].ErrorCode != dto.ErrSchemaChanged ||
+		!strings.Contains(rep.StepResults[0].RawDBError, "加锁期间 Schema") {
+		t.Fatalf("expected the step to stop before the DROP as a lock-window schema change, got %+v", rep)
+	}
+	if got := rowCount(fmt.Sprintf(`SELECT COUNT(*) FROM %s.t`, schS)); got != 1 {
+		t.Fatalf("%s.t must keep its row, got %d", schS, got)
+	}
+	if got := rowCount(fmt.Sprintf(`SELECT COUNT(*) FROM %s.t`, schQ)); got != 2 {
+		t.Fatalf("%s.t must keep its rows, got %d", schQ, got)
+	}
+}
+
+// When the target schema is gone by the time the step takes its first read, the step must report a missing
+// schema before any lock and send no DROP, rather than surfacing the lock or relation error that locking a
+// relation in a vanished schema would otherwise raise. The hook renames the schema away just before that read.
+func TestRealDBCleanup_PostgresGuardedDropSchemaMissing(t *testing.T) {
+	_ = requireRealDBsAndCerts(t)
+	ctx := context.Background()
+	pgTarget, adminConn, base := realPGSetup(t, "cln_pgsm_")
+	schS := base + "_s"
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := adminConn.Exec(ctx, fmt.Sprintf(q, args...)); err != nil {
+			t.Fatalf("%q: %v", fmt.Sprintf(q, args...), err)
+		}
+	}
+	t.Cleanup(func() {
+		for _, s := range []string{schS, schS + "_gone"} {
+			_, _ = adminConn.Exec(context.Background(), fmt.Sprintf(`DROP SCHEMA IF EXISTS %s CASCADE`, s))
+		}
+	})
+	user, pass := pgTarget.rwUser, pgTarget.rwPass
+	exec(`CREATE SCHEMA %s AUTHORIZATION %s`, schS, user)
+	realPGExecAsUser(t, pgTarget, user, pass,
+		fmt.Sprintf(`CREATE TABLE %s.t (id INT)`, schS),
+		fmt.Sprintf(`INSERT INTO %s.t VALUES (1)`, schS),
+	)
+	hookConn, err := pgx.Connect(ctx, fmt.Sprintf("postgres://postgres:sqlm_pg_pw@%s:%d/sqlm_demo?sslmode=disable", pgTarget.host, pgTarget.port))
+	if err != nil {
+		t.Fatalf("connect pg hook session: %v", err)
+	}
+	t.Cleanup(func() { _ = hookConn.Close(context.Background()) })
+	px := startSQLHookProxy(t, net.JoinHostPort(pgTarget.host, strconv.Itoa(pgTarget.port)), dto.EnginePostgres)
+	// The step's first statement after BEGIN is the pre-lock schema read; rename the schema away right before it.
+	px.AddHook("SELECT n.oid::bigint, n.xmin", func() {
+		if _, err := hookConn.Exec(context.Background(), fmt.Sprintf(`ALTER SCHEMA %s RENAME TO %s_gone`, schS, schS)); err != nil {
+			t.Errorf("hook rename schema away: %v", err)
+		}
+	})
+	st := newRealCleanupStack(t)
+	pgConn := saveTestConn(t, st.connSvc, dto.SaveConnectionRequest{
+		Name:   "real-pg16-guarded-drop-schema-missing",
+		Driver: dto.EnginePostgres,
+		Params: dto.ConnectionParams{
+			Host:            px.host,
+			Port:            px.port,
+			Username:        user,
+			DefaultDatabase: "sqlm_demo",
+			TLS:             dto.TLSConfig{Mode: "disable"},
+		},
+		Password:       pass,
+		UpdatePassword: true,
+	})
+	objs := []dto.ObjectRef{{Kind: dto.ObjectTable, Name: "t"}}
+	prev, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action: dto.CleanupActionDrop, ConnectionID: pgConn.ID, Database: "sqlm_demo", Schema: schS, Objects: objs,
+	})
+	if err != nil {
+		t.Fatalf("preview drop table: %v", err)
+	}
+	rep, err := st.schemaSvc.DropObjects(ctx, dto.DropObjectsRequest{
+		ConnectionID: pgConn.ID, Database: "sqlm_demo", Schema: schS, Objects: objs, TargetSnapshot: prev.TargetSnapshot,
+	})
+	if err != nil {
+		t.Fatalf("DropObjects: %v", err)
+	}
+	t.Logf("schema=%s hooksFired=%v dropForwarded=%v report=%+v", schS, px.HooksFired(), px.DropForwarded(), rep)
+	fired := px.HooksFired()
+	if len(fired) != 1 || !fired[0] {
+		t.Fatalf("the rename-away hook never ran: %v", fired)
+	}
+	if px.DropForwarded() {
+		t.Fatalf("no DROP must be relayed when the schema is already gone")
+	}
+	if len(rep.StepResults) != 1 || rep.StepResults[0].Outcome != dto.StepFailed ||
+		rep.StepResults[0].ErrorCode != dto.ErrSchemaChanged ||
+		!strings.Contains(rep.StepResults[0].RawDBError, "已不存在") {
+		t.Fatalf("expected a missing-schema failure before the DROP, got %+v", rep)
+	}
+	var n int
+	if err := adminConn.QueryRow(ctx, fmt.Sprintf(`SELECT COUNT(*) FROM %s_gone.t`, schS)).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("the table must survive untouched under the renamed schema, count=%d err=%v", n, err)
+	}
+}
+
 func TestRealDBCleanup_MySQL84AndMariaDB114(t *testing.T) {
 	_ = requireRealDBsAndCerts(t)
 	ctx := context.Background()

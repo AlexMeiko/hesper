@@ -47,21 +47,28 @@ type FaultBehavior struct {
 	DropEvidenceErr      error
 	ExistingOIDs         map[int64]bool
 	ExistingRelationsErr error
-	// ExecGuardedDrop fails to lock its first target with GuardLockErr when that is set, and otherwise resolves
+	// ExecGuardedDrop fails the pre-lock schema read with GuardCheckErr when that is set, then reports
+	// GuardSchemaMissing (the schema was gone at the pre-lock read, so no DROP is sent), then fails to lock its
+	// first target with GuardLockErr when that is set, and otherwise resolves
 	// every guarded name through GuardIdentity, or through DropTargets when only that is set (a missing name
-	// fails like locking a missing relation); with neither set every guard passes. After
-	// the DROP, GuardSurvivor names a guarded target that is still there and GuardSchemaMoved reports that the
-	// schema name moved to another schema. GuardCommitErr fails the COMMIT (GuardCommitSent: it reached the
-	// wire), GuardCommitRolledBack makes the server answer COMMIT with ROLLBACK, and GuardRollbackErr is
-	// reported as the failed ROLLBACK of every guarded DROP that does not commit.
-	GuardIdentity         func(name string) (driver.RelationIdentity, bool)
-	GuardLockErr          error
-	GuardSurvivor         string
-	GuardSchemaMoved      bool
-	GuardCommitErr        error
-	GuardCommitSent       bool
-	GuardCommitRolledBack bool
-	GuardRollbackErr      error
+	// fails like locking a missing relation); with neither set every guard passes.
+	// GuardSchemaMovedBeforeDrop reports, after the locks and identity check but before the DROP, that the
+	// schema name moved during locking, so no DROP is sent. After the DROP, GuardSurvivor names a guarded
+	// target that is still there and GuardSchemaMoved reports that the schema name moved to another schema.
+	// GuardCommitErr fails the COMMIT (GuardCommitSent: it reached the wire), GuardCommitRolledBack makes the
+	// server answer COMMIT with ROLLBACK, and GuardRollbackErr is reported as the failed ROLLBACK of every
+	// guarded DROP that does not commit.
+	GuardIdentity              func(name string) (driver.RelationIdentity, bool)
+	GuardCheckErr              error
+	GuardSchemaMissing         bool
+	GuardLockErr               error
+	GuardSurvivor              string
+	GuardSchemaMovedBeforeDrop bool
+	GuardSchemaMoved           bool
+	GuardCommitErr             error
+	GuardCommitSent            bool
+	GuardCommitRolledBack      bool
+	GuardRollbackErr           error
 }
 
 type Opener struct {
@@ -411,6 +418,12 @@ func (c *Conn) ExecGuardedDrop(ctx context.Context, _ string, guards []driver.Re
 	c.mu.Lock()
 	b := c.behavior
 	c.mu.Unlock()
+	if b.GuardCheckErr != nil {
+		return &driver.GuardedDropError{Phase: driver.GuardedDropBeforeDrop, Err: b.GuardCheckErr, RollbackErr: b.GuardRollbackErr}
+	}
+	if b.GuardSchemaMissing {
+		return &driver.GuardedDropError{Phase: driver.GuardedDropBeforeDrop, SchemaMissing: true, RollbackErr: b.GuardRollbackErr}
+	}
 	if b.GuardLockErr != nil && len(guards) > 0 {
 		return &driver.GuardedDropError{Phase: driver.GuardedDropBeforeDrop, Err: b.GuardLockErr, LockFailed: guards[0].Name, RollbackErr: b.GuardRollbackErr}
 	}
@@ -432,6 +445,9 @@ func (c *Conn) ExecGuardedDrop(ctx context.Context, _ string, guards []driver.Re
 				return &driver.GuardedDropError{Phase: driver.GuardedDropBeforeDrop, Changed: g.Name, Current: current, RollbackErr: b.GuardRollbackErr}
 			}
 		}
+	}
+	if b.GuardSchemaMovedBeforeDrop {
+		return &driver.GuardedDropError{Phase: driver.GuardedDropBeforeDrop, SchemaChanged: true, RollbackErr: b.GuardRollbackErr}
 	}
 	c.ResetWireTracker()
 	if _, err := c.ExecWithContext(ctx, stmt); err != nil {
