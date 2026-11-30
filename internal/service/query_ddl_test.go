@@ -129,6 +129,7 @@ func (c *pgSimConn) Capabilities(_ string) dto.Capabilities {
 }
 
 func (c *pgSimConn) ResetWireTracker()              {}
+func (c *pgSimConn) WriteSent() bool                { return false }
 func (c *pgSimConn) WriteSentWithoutResponse() bool { return false }
 
 func (c *pgSimConn) ClassifyError(err error, _ bool) *dto.AppError {
@@ -266,6 +267,7 @@ func (c *mysqlSimConn) Ping(_ context.Context) error { return nil }
 func (c *mysqlSimConn) Close() error                 { return nil }
 func (c *mysqlSimConn) Dialect() dto.EngineType      { return dto.EngineMySQL }
 func (c *mysqlSimConn) ResetWireTracker()            {}
+func (c *mysqlSimConn) WriteSent() bool              { return false }
 func (c *mysqlSimConn) WriteSentWithoutResponse() bool {
 	return false
 }

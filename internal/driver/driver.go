@@ -71,6 +71,9 @@ type Conn interface {
 	ServerFact(ctx context.Context) (ServerFact, error)
 	Capabilities(serverVersion string) dto.Capabilities
 	Dialect() dto.EngineType
+	// WriteSent returns true if the last statement wrote at least one byte onto the wire
+	// since ResetWireTracker(), even if partial response bytes were received before disconnect.
+	WriteSent() bool
 	// WriteSentWithoutResponse returns true if the last statement wrote bytes onto the wire
 	// and encountered a connection error before receiving any response bytes from the server.
 	WriteSentWithoutResponse() bool
@@ -90,6 +93,13 @@ type Opener interface {
 type QueryExecutor interface {
 	Query(ctx context.Context, stmt BoundStatement) (RowStream, error)
 	Exec(ctx context.Context, stmt BoundStatement) (ExecFact, error)
+}
+
+// ContextExecutor is implemented by drivers so dedicated OperationLease connections (e.g. cleanup DDL)
+// can bind statement execution directly to the lease context and abort promptly on disconnect without
+// changing Track B SQL editor cancel semantics.
+type ContextExecutor interface {
+	ExecWithContext(ctx context.Context, stmt BoundStatement) (ExecFact, error)
 }
 
 // ExecutionCanceler is consumed by Session to cancel an in-flight statement via bypass/protocol control.

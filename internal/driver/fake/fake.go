@@ -16,10 +16,14 @@ import (
 // Never counted as real database acceptance (per Criterion #4).
 type FaultBehavior struct {
 	QueryDelay                   time.Duration
+	ExecDelay                    time.Duration
+	OnExecStart                  func(step int, stmt driver.BoundStatement)
 	CancelDelay                  time.Duration
 	OpenDelay                    time.Duration
 	CancelConfirmed              bool
 	DropAfterWrite               bool // simulates EOF after wire write with zero server response bytes
+	DropAfterPartialResponse     bool // simulates EOF after wire write AND partial response bytes (WriteSent=true, WriteSentWithoutResponse=false)
+	DropAtStep                   int  // if > 0, apply DropAfterWrite/DropAfterPartialResponse only on this 1-indexed Exec call
 	ReturnReadOnlyErr            bool
 	WriteSchema                  *driver.WriteSchema
 	MutateSchemaBeforeBeginWrite func() driver.WriteSchema
@@ -80,16 +84,17 @@ func (o *Opener) Open(ctx context.Context, cfg driver.ResolvedConfig) (driver.Co
 }
 
 type Conn struct {
-	mu         sync.Mutex
-	opener     *Opener
-	behavior   FaultBehavior
-	dbName     string
-	readOnly   bool
-	closed     bool
-	writeSent  bool
-	cancelCh   chan struct{}
-	QueryCount atomic.Int32
-	ExecCount  atomic.Int32
+	mu          sync.Mutex
+	opener      *Opener
+	behavior    FaultBehavior
+	dbName      string
+	readOnly    bool
+	closed      bool
+	writeSent   bool
+	partialResp bool
+	cancelCh    chan struct{}
+	QueryCount  atomic.Int32
+	ExecCount   atomic.Int32
 }
 
 func (c *Conn) Ping(ctx context.Context) error {
@@ -138,13 +143,20 @@ func (c *Conn) Capabilities(_ string) dto.Capabilities {
 func (c *Conn) ResetWireTracker() {
 	c.mu.Lock()
 	c.writeSent = false
+	c.partialResp = false
 	c.mu.Unlock()
+}
+
+func (c *Conn) WriteSent() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.writeSent
 }
 
 func (c *Conn) WriteSentWithoutResponse() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.writeSent
+	return c.writeSent && !c.partialResp
 }
 
 func (c *Conn) ClassifyError(err error, _ bool) *dto.AppError {
@@ -186,7 +198,7 @@ func (c *Conn) Query(_ context.Context, stmt driver.BoundStatement) (driver.RowS
 }
 
 func (c *Conn) Exec(_ context.Context, stmt driver.BoundStatement) (driver.ExecFact, error) {
-	c.ExecCount.Add(1)
+	stepNum := int(c.ExecCount.Add(1))
 	c.opener.mu.Lock()
 	c.opener.ExecLog = append(c.opener.ExecLog, stmt)
 	c.opener.mu.Unlock()
@@ -197,14 +209,79 @@ func (c *Conn) Exec(_ context.Context, stmt driver.BoundStatement) (driver.ExecF
 	if b.ReturnReadOnlyErr {
 		return driver.ExecFact{}, dto.NewAppError(dto.ErrReadOnlyDenied, "fake read-only denied", "")
 	}
-	if b.DropAfterWrite {
+	if b.ExecErrAtStep != nil {
+		if stepErr, ok := b.ExecErrAtStep[stepNum]; ok && stepErr != nil {
+			c.mu.Lock()
+			c.writeSent = true
+			c.partialResp = true
+			c.mu.Unlock()
+			return driver.ExecFact{}, stepErr
+		}
+	}
+	shouldDrop := b.DropAtStep == 0 || b.DropAtStep == stepNum
+	if shouldDrop && b.DropAfterPartialResponse {
 		c.mu.Lock()
 		c.writeSent = true
+		c.partialResp = true
+		c.closed = true
+		c.mu.Unlock()
+		return driver.ExecFact{}, errors.New("unexpected EOF")
+	}
+	if shouldDrop && b.DropAfterWrite {
+		c.mu.Lock()
+		c.writeSent = true
+		c.partialResp = false
 		c.closed = true
 		c.mu.Unlock()
 		return driver.ExecFact{}, errors.New("unexpected EOF")
 	}
 	return driver.ExecFact{AffectedRows: 1}, nil
+}
+
+func (c *Conn) ExecWithContext(ctx context.Context, stmt driver.BoundStatement) (driver.ExecFact, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return driver.ExecFact{}, err
+		}
+	}
+	c.mu.Lock()
+	b := c.behavior
+	c.mu.Unlock()
+
+	if b.ExecDelay > 0 || b.OnExecStart != nil {
+		stepNum := int(c.ExecCount.Add(1))
+		c.opener.mu.Lock()
+		c.opener.ExecLog = append(c.opener.ExecLog, stmt)
+		c.opener.mu.Unlock()
+		c.mu.Lock()
+		c.writeSent = true
+		c.partialResp = false
+		c.mu.Unlock()
+		if b.OnExecStart != nil {
+			b.OnExecStart(stepNum, stmt)
+		}
+		if b.ExecDelay > 0 {
+			select {
+			case <-time.After(b.ExecDelay):
+			case <-ctx.Done():
+				return driver.ExecFact{}, ctx.Err()
+			}
+		} else if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return driver.ExecFact{}, err
+			}
+		}
+		if b.ExecErrAtStep != nil {
+			if stepErr, ok := b.ExecErrAtStep[stepNum]; ok && stepErr != nil {
+				c.mu.Lock()
+				c.partialResp = true
+				c.mu.Unlock()
+				return driver.ExecFact{}, stepErr
+			}
+		}
+		return driver.ExecFact{AffectedRows: 1}, nil
+	}
+	return c.Exec(ctx, stmt)
 }
 
 func (c *Conn) CancelInFlight(_ context.Context, _ driver.Conn) (bool, error) {

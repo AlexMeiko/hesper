@@ -100,6 +100,7 @@ type fakeTunnelDBConn struct{ gen uint64 }
 func (c *fakeTunnelDBConn) Ping(_ context.Context) error   { return nil }
 func (c *fakeTunnelDBConn) Close() error                   { return nil }
 func (c *fakeTunnelDBConn) Dialect() dto.EngineType        { return dto.EngineMySQL }
+func (c *fakeTunnelDBConn) WriteSent() bool                { return false }
 func (c *fakeTunnelDBConn) WriteSentWithoutResponse() bool { return false }
 func (c *fakeTunnelDBConn) ResetWireTracker()              {}
 func (c *fakeTunnelDBConn) ServerFact(_ context.Context) (driver.ServerFact, error) {

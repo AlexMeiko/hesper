@@ -39,11 +39,11 @@ func (d *stubSessionDriver) Open(ctx context.Context, cfg driver.ResolvedConfig)
 }
 
 type stubSessionConn struct {
-	tunnelGen  uint64
-	closed     atomic.Bool
-	writeSent  atomic.Bool
-	pingHook   func(ctx context.Context) error
-	execHook   func(ctx context.Context, stmt driver.BoundStatement) (driver.ExecFact, error)
+	tunnelGen uint64
+	closed    atomic.Bool
+	writeSent atomic.Bool
+	pingHook  func(ctx context.Context) error
+	execHook  func(ctx context.Context, stmt driver.BoundStatement) (driver.ExecFact, error)
 }
 
 func (c *stubSessionConn) Ping(ctx context.Context) error {
@@ -61,6 +61,7 @@ func (c *stubSessionConn) ServerFact(_ context.Context) (driver.ServerFact, erro
 }
 func (c *stubSessionConn) Capabilities(_ string) dto.Capabilities { return dto.Capabilities{} }
 func (c *stubSessionConn) Dialect() dto.EngineType                { return dto.EngineMySQL }
+func (c *stubSessionConn) WriteSent() bool                        { return c.writeSent.Load() }
 func (c *stubSessionConn) WriteSentWithoutResponse() bool         { return c.writeSent.Load() }
 func (c *stubSessionConn) ResetWireTracker()                      { c.writeSent.Store(false) }
 func (c *stubSessionConn) ClassifyError(err error, _ bool) *dto.AppError {

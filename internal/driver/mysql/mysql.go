@@ -286,6 +286,13 @@ func (c *Conn) ResetWireTracker() {
 	}
 }
 
+func (c *Conn) WriteSent() bool {
+	if c.tracked == nil {
+		return false
+	}
+	return c.tracked.WriteSent()
+}
+
 func (c *Conn) WriteSentWithoutResponse() bool {
 	if c.tracked == nil {
 		return false
@@ -332,6 +339,22 @@ func (c *Conn) Query(_ context.Context, stmt driver.BoundStatement) (driver.RowS
 func (c *Conn) Exec(_ context.Context, stmt driver.BoundStatement) (driver.ExecFact, error) {
 	c.ResetWireTracker()
 	res, err := c.conn.ExecContext(c.connCtx, stmt.SQL, stmt.Args...)
+	if err != nil {
+		return driver.ExecFact{}, err
+	}
+	aff, _ := res.RowsAffected()
+	lastID, _ := res.LastInsertId()
+	return driver.ExecFact{AffectedRows: aff, LastInsertID: lastID}, nil
+}
+
+// ExecWithContext executes a statement bound directly to ctx so dedicated OperationLease operations
+// abort promptly when the connection disconnects, without altering Track B SQL editor cancel behavior.
+func (c *Conn) ExecWithContext(ctx context.Context, stmt driver.BoundStatement) (driver.ExecFact, error) {
+	if err := ctx.Err(); err != nil {
+		return driver.ExecFact{}, err
+	}
+	c.ResetWireTracker()
+	res, err := c.conn.ExecContext(ctx, stmt.SQL, stmt.Args...)
 	if err != nil {
 		return driver.ExecFact{}, err
 	}
@@ -578,11 +601,34 @@ func (c *Conn) GetTableDetail(ctx context.Context, db, _, table string) (*dto.Ta
 
 func (c *Conn) GetTableDDL(ctx context.Context, db, _, table string) (string, error) {
 	q := fmt.Sprintf("SHOW CREATE TABLE %s.%s", QuoteIdent(db), QuoteIdent(table))
-	var tblName, ddl string
-	if err := c.conn.QueryRowContext(ctx, q).Scan(&tblName, &ddl); err != nil {
+	rows, err := c.conn.QueryContext(ctx, q)
+	if err != nil {
 		return "", classifyMySQLError(err, false)
 	}
-	return ddl, nil
+	defer rows.Close()
+
+	cols, err := rows.Columns()
+	if err != nil {
+		return "", classifyMySQLError(err, false)
+	}
+	if len(cols) < 2 {
+		return "", dto.NewAppError(dto.ErrInternal, "SHOW CREATE TABLE 返回列数不足", "")
+	}
+	if !rows.Next() {
+		if rerr := rows.Err(); rerr != nil {
+			return "", classifyMySQLError(rerr, false)
+		}
+		return "", dto.NewAppError(dto.ErrNotFound, "对象不存在或无法获取 DDL", table)
+	}
+	vals := make([]sql.NullString, len(cols))
+	ptrs := make([]any, len(cols))
+	for i := range vals {
+		ptrs[i] = &vals[i]
+	}
+	if err := rows.Scan(ptrs...); err != nil {
+		return "", classifyMySQLError(err, false)
+	}
+	return vals[1].String, nil
 }
 
 // InspectTableEditability computes 3-dimension editability (CanWrite, RowIdentity, BatchTransactional)

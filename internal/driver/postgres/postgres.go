@@ -238,6 +238,13 @@ func (c *Conn) ResetWireTracker() {
 	}
 }
 
+func (c *Conn) WriteSent() bool {
+	if c.tracked == nil {
+		return false
+	}
+	return c.tracked.WriteSent()
+}
+
 func (c *Conn) WriteSentWithoutResponse() bool {
 	if c.tracked == nil {
 		return false
@@ -289,6 +296,20 @@ func (c *Conn) Query(_ context.Context, stmt driver.BoundStatement) (driver.RowS
 func (c *Conn) Exec(_ context.Context, stmt driver.BoundStatement) (driver.ExecFact, error) {
 	c.ResetWireTracker()
 	tag, err := c.conn.Exec(c.connCtx, stmt.SQL, stmt.Args...)
+	if err != nil {
+		return driver.ExecFact{}, err
+	}
+	return driver.ExecFact{AffectedRows: tag.RowsAffected()}, nil
+}
+
+// ExecWithContext executes a statement bound directly to ctx so dedicated OperationLease operations
+// abort promptly when the connection disconnects, without altering Track B SQL editor cancel behavior.
+func (c *Conn) ExecWithContext(ctx context.Context, stmt driver.BoundStatement) (driver.ExecFact, error) {
+	if err := ctx.Err(); err != nil {
+		return driver.ExecFact{}, err
+	}
+	c.ResetWireTracker()
+	tag, err := c.conn.Exec(ctx, stmt.SQL, stmt.Args...)
 	if err != nil {
 		return driver.ExecFact{}, err
 	}
@@ -466,7 +487,45 @@ func (c *Conn) GetTableDetail(ctx context.Context, db, schema, table string) (*d
 }
 
 func (c *Conn) GetTableDDL(ctx context.Context, db, schema, table string) (string, error) {
-	detail, err := c.GetTableDetail(ctx, db, schema, table)
+	effSchema := schema
+	if effSchema == "" {
+		effSchema = "public"
+	}
+	var relkind string
+	var viewDef *string
+	err := c.conn.QueryRow(ctx, `
+		SELECT c.relkind::text,
+		       CASE WHEN c.relkind IN ('v', 'm') THEN pg_get_viewdef(c.oid, true) ELSE NULL END
+		FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = $1 AND c.relname = $2
+	`, pgx.QueryExecModeExec, effSchema, table).Scan(&relkind, &viewDef)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", dto.NewAppError(dto.ErrNotFound, fmt.Sprintf("对象 %s.%s 不存在", effSchema, table), "")
+		}
+		return "", c.classifyError(err)
+	}
+	switch relkind {
+	case "v":
+		def := ""
+		if viewDef != nil {
+			def = strings.TrimRight(strings.TrimSpace(*viewDef), ";")
+		}
+		return fmt.Sprintf("CREATE VIEW %s.%s AS\n%s;", QuoteIdent(effSchema), QuoteIdent(table), def), nil
+	case "m":
+		def := ""
+		if viewDef != nil {
+			def = strings.TrimRight(strings.TrimSpace(*viewDef), ";")
+		}
+		return fmt.Sprintf("CREATE MATERIALIZED VIEW %s.%s AS\n%s;", QuoteIdent(effSchema), QuoteIdent(table), def), nil
+	case "r", "p":
+		// Confirmed ordinary or partitioned table: proceed to CREATE TABLE synthesis below.
+	default:
+		return "", dto.NewAppError(dto.ErrUnsupported, fmt.Sprintf("对象 %s.%s (relkind=%s) 暂不支持生成 DDL", effSchema, table, relkind), relkind)
+	}
+
+	detail, err := c.GetTableDetail(ctx, db, effSchema, table)
 	if err != nil {
 		return "", err
 	}

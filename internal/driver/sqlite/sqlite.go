@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	sqldriver "database/sql/driver"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -17,15 +18,17 @@ import (
 	"time"
 	"unicode/utf8"
 
-	_ "modernc.org/sqlite"
+	moderncsqlite "modernc.org/sqlite"
 
 	"hesper/internal/driver"
 	"hesper/internal/dto"
 )
 
 const (
-	textTruncLimit = 64 * 1024
-	binPreviewLen  = 64
+	textTruncLimit          = 64 * 1024
+	binPreviewLen           = 64
+	sqlitePrimaryInterrupt  = 9  // SQLITE_INTERRUPT
+	sqlitePrimaryConstraint = 19 // SQLITE_CONSTRAINT
 )
 
 var connIDSeq atomic.Uint64
@@ -227,6 +230,7 @@ func (c *Conn) Capabilities(_ string) dto.Capabilities {
 }
 
 func (c *Conn) ResetWireTracker()              {}
+func (c *Conn) WriteSent() bool                { return false }
 func (c *Conn) WriteSentWithoutResponse() bool { return false }
 
 func (c *Conn) ClassifyError(err error, _ bool) *dto.AppError {
@@ -292,6 +296,14 @@ func (c *Conn) Exec(ctx context.Context, stmt driver.BoundStatement) (driver.Exe
 	}
 	affected, _ := res.RowsAffected()
 	return driver.ExecFact{AffectedRows: affected}, nil
+}
+
+// ExecWithContext ensures a canceled lease context aborts before dispatching SQLite statements.
+func (c *Conn) ExecWithContext(ctx context.Context, stmt driver.BoundStatement) (driver.ExecFact, error) {
+	if err := ctx.Err(); err != nil {
+		return driver.ExecFact{}, err
+	}
+	return c.Exec(ctx, stmt)
 }
 
 // --- ExecutionCanceler ---
@@ -1112,14 +1124,35 @@ func classifySQLiteError(err error) *dto.AppError {
 		return appErr
 	}
 	msg := err.Error()
-	lower := strings.ToLower(msg)
-	if errors.Is(err, context.Canceled) || strings.Contains(lower, "interrupted") || strings.Contains(lower, "sqlite_interrupt") {
+	var sqlErr *moderncsqlite.Error
+	primaryCode := 0
+	if errors.As(err, &sqlErr) {
+		primaryCode = sqlErr.Code() & 0xff
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || primaryCode == sqlitePrimaryInterrupt {
 		return &dto.AppError{
 			Code:    dto.ErrStatementCanceled,
 			Message: "当前语句已取消，原会话保持存活",
 			Detail:  msg,
 		}
 	}
+	if errors.Is(err, sql.ErrConnDone) || errors.Is(err, sqldriver.ErrBadConn) {
+		return &dto.AppError{
+			Code:    dto.ErrSessionLost,
+			Message: "SQLite 连接已关闭或失效",
+			Detail:  msg,
+		}
+	}
+	// Definite SQLite constraint errors (including trigger RAISE(FAIL/ABORT/ROLLBACK, ...))
+	// must never be misclassified by user-defined error message substrings.
+	if primaryCode == sqlitePrimaryConstraint {
+		return &dto.AppError{
+			Code:    dto.ErrInternal,
+			Message: "SQLite 约束或触发器拒绝执行",
+			Detail:  msg,
+		}
+	}
+	lower := strings.ToLower(msg)
 	if strings.Contains(lower, "readonly") || strings.Contains(lower, "read-only") {
 		return &dto.AppError{
 			Code:    dto.ErrReadOnlyDenied,
