@@ -1,0 +1,1102 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"strings"
+
+	"hesper/internal/driver"
+	"hesper/internal/dto"
+)
+
+const (
+	recoveryFactVerifyObjectExists = "verify_object_exists"
+	recoveryFactVerifyTableData    = "verify_table_data"
+)
+
+// cleanupExecStep binds one preview step to its exact execution metadata so PreviewCleanup,
+// TruncateTables, and DropObjects share a single backend source of truth.
+type cleanupExecStep struct {
+	preview             dto.CleanupPreviewStep
+	sqliteSingleTableTx bool
+	sqliteTableName     string
+	sqliteResetSequence bool
+	stmt                driver.BoundStatement
+}
+
+type cleanupBuildInput struct {
+	action          dto.CleanupAction
+	database        string
+	schema          string
+	tables          []string
+	objects         []dto.ObjectRef
+	restartIdentity bool
+	cascade         bool
+	continueOnError bool
+	connName        string
+}
+
+type cleanupPlan struct {
+	action               dto.CleanupAction
+	dialect              dto.EngineType
+	planAtomicity        dto.DDLAtomicity
+	steps                []cleanupExecStep
+	warnings             []string
+	mayAffectOtherTables bool
+	confirmTarget        string
+}
+
+// PreviewCleanup returns the authoritative backend cleanup SQL steps, warnings, and a
+// credential-free OperationTargetSnapshot without reading secrets, dialing SSH, or opening DB connections.
+func (s *SchemaService) PreviewCleanup(ctx context.Context, req dto.CleanupPreviewRequest) (dto.CleanupPreview, error) {
+	if s.inspectSnapshot == nil {
+		return dto.CleanupPreview{}, dto.NewAppError(dto.ErrInternal, "目标快照服务未初始化", "")
+	}
+	info, err := s.inspectSnapshot(ctx, req.ConnectionID, req.Database, req.Schema)
+	if err != nil {
+		return dto.CleanupPreview{}, err
+	}
+	if info.Snapshot.ReadOnly {
+		return dto.CleanupPreview{}, dto.NewAppError(dto.ErrReadOnlyDenied, "当前连接处于只读模式，已拦截清理操作", "")
+	}
+
+	plan, appErr := buildCleanupSteps(info.EffectiveDialect, cleanupBuildInput{
+		action:          req.Action,
+		database:        info.Snapshot.Database,
+		schema:          info.Snapshot.Schema,
+		tables:          req.Tables,
+		objects:         req.Objects,
+		restartIdentity: req.RestartIdentity,
+		cascade:         req.Cascade,
+		continueOnError: req.ContinueOnError,
+		connName:        info.ConnectionName,
+	})
+	if appErr != nil {
+		return dto.CleanupPreview{}, appErr
+	}
+
+	previewSteps := make([]dto.CleanupPreviewStep, len(plan.steps))
+	for i, st := range plan.steps {
+		previewSteps[i] = st.preview
+	}
+	return dto.CleanupPreview{
+		Action:               plan.action,
+		Engine:               plan.dialect,
+		TargetSnapshot:       info.Snapshot,
+		PlanAtomicity:        plan.planAtomicity,
+		Steps:                previewSteps,
+		Warnings:             plan.warnings,
+		MayAffectOtherTables: plan.mayAffectOtherTables,
+		ConfirmTarget:        plan.confirmTarget,
+	}, nil
+}
+
+// TruncateTables clears one or more tables after verifying TargetSnapshot against the live connection config.
+func (s *SchemaService) TruncateTables(ctx context.Context, req dto.TruncateTablesRequest) (dto.MigrationReport, error) {
+	return s.executeCleanupInternal(ctx, req.ConnectionID, req.Database, req.Schema, req.TargetSnapshot, cleanupBuildInput{
+		action:          dto.CleanupActionTruncate,
+		database:        req.Database,
+		schema:          req.Schema,
+		tables:          req.Tables,
+		restartIdentity: req.RestartIdentity,
+		cascade:         req.Cascade,
+		continueOnError: req.ContinueOnError,
+	}, nil)
+}
+
+// TruncateTablesWithSSHSecret executes TruncateTables supplying a runtime SSH password or passphrase.
+func (s *SchemaService) TruncateTablesWithSSHSecret(
+	ctx context.Context,
+	req dto.TruncateTablesRequest,
+	sshSecret string,
+	saveSecret bool,
+) (dto.MigrationReport, error) {
+	reqCtx, carrier := withRuntimeSSHSecret(ctx, sshSecret, saveSecret)
+	return s.executeCleanupInternal(reqCtx, req.ConnectionID, req.Database, req.Schema, req.TargetSnapshot, cleanupBuildInput{
+		action:          dto.CleanupActionTruncate,
+		database:        req.Database,
+		schema:          req.Schema,
+		tables:          req.Tables,
+		restartIdentity: req.RestartIdentity,
+		cascade:         req.Cascade,
+		continueOnError: req.ContinueOnError,
+	}, carrier)
+}
+
+// DropObjects drops one or more schema objects after verifying TargetSnapshot against the live connection config.
+func (s *SchemaService) DropObjects(ctx context.Context, req dto.DropObjectsRequest) (dto.MigrationReport, error) {
+	return s.executeCleanupInternal(ctx, req.ConnectionID, req.Database, req.Schema, req.TargetSnapshot, cleanupBuildInput{
+		action:          dto.CleanupActionDrop,
+		database:        req.Database,
+		schema:          req.Schema,
+		objects:         req.Objects,
+		cascade:         req.Cascade,
+		continueOnError: req.ContinueOnError,
+	}, nil)
+}
+
+// DropObjectsWithSSHSecret executes DropObjects supplying a runtime SSH password or passphrase.
+func (s *SchemaService) DropObjectsWithSSHSecret(
+	ctx context.Context,
+	req dto.DropObjectsRequest,
+	sshSecret string,
+	saveSecret bool,
+) (dto.MigrationReport, error) {
+	reqCtx, carrier := withRuntimeSSHSecret(ctx, sshSecret, saveSecret)
+	return s.executeCleanupInternal(reqCtx, req.ConnectionID, req.Database, req.Schema, req.TargetSnapshot, cleanupBuildInput{
+		action:          dto.CleanupActionDrop,
+		database:        req.Database,
+		schema:          req.Schema,
+		objects:         req.Objects,
+		cascade:         req.Cascade,
+		continueOnError: req.ContinueOnError,
+	}, carrier)
+}
+
+func (s *SchemaService) executeCleanupInternal(
+	ctx context.Context,
+	connID string,
+	database string,
+	schema string,
+	snapshot dto.OperationTargetSnapshot,
+	buildIn cleanupBuildInput,
+	carrier *runtimeSSHSecret,
+) (dto.MigrationReport, error) {
+	expected, snapErr := validateTargetSnapshot(connID, database, schema, snapshot)
+	if snapErr != nil {
+		attachSaveOutcomeToError(snapErr, carrier)
+		return dto.MigrationReport{}, snapErr
+	}
+	if snapshot.ReadOnly {
+		appErr := dto.NewAppError(dto.ErrReadOnlyDenied, "当前连接处于只读模式，已拦截清理操作", "")
+		attachSaveOutcomeToError(appErr, carrier)
+		return dto.MigrationReport{}, appErr
+	}
+
+	// Pin expectedConfigVersion BEFORE preparing SSH secrets or dialing so stale configs fail closed
+	// before accessing stored credentials or opening a tunnel to an edited host.
+	ctx = withExpectedConfigVersion(ctx, expected.ConfigVersion)
+	if carrier != nil {
+		carrier.expectedCfgVer = expected.ConfigVersion
+	}
+	if s.prepareSSHSecret != nil {
+		s.prepareSSHSecret(ctx, connID, carrier)
+	}
+
+	effectiveDB := database
+	if effectiveDB == "" {
+		effectiveDB = expected.Target.Database
+	}
+
+	lease, err := s.sessMgr.AcquireOperation(ctx, connID, effectiveDB, &expected)
+	if err != nil {
+		appErr := asAppError(err, dto.ErrConnectionFailed, "建立清理执行连接失败")
+		attachSaveOutcomeToError(appErr, carrier)
+		return dto.MigrationReport{}, appErr
+	}
+	defer lease.Release()
+
+	if lease.ReadOnly() {
+		appErr := dto.NewAppError(dto.ErrReadOnlyDenied, "当前连接处于只读模式，已拦截清理操作", "")
+		attachSaveOutcomeToError(appErr, carrier)
+		return dto.MigrationReport{}, appErr
+	}
+
+	execConn, ok := lease.Conn().(driver.QueryExecutor)
+	if !ok {
+		appErr := dto.NewAppError(dto.ErrUnsupported, "当前数据库驱动不支持 SQL 执行", string(lease.Conn().Dialect()))
+		attachSaveOutcomeToError(appErr, carrier)
+		return dto.MigrationReport{}, appErr
+	}
+	ctxExec, hasCtxExec := lease.Conn().(driver.ContextExecutor)
+
+	dialect := lease.Conn().Dialect()
+	if fact, factErr := lease.Conn().ServerFact(lease.Context()); factErr == nil && fact.DetectedType != "" {
+		dialect = fact.DetectedType
+	}
+
+	buildIn.database = lease.SourceRef().Target.Database
+	if buildIn.database == "" {
+		buildIn.database = effectiveDB
+	}
+	if buildIn.schema == "" {
+		buildIn.schema = snapshot.Schema
+	}
+
+	plan, appErr := buildCleanupSteps(dialect, buildIn)
+	if appErr != nil {
+		attachSaveOutcomeToError(appErr, carrier)
+		return dto.MigrationReport{}, appErr
+	}
+
+	report := dto.MigrationReport{
+		Action:               plan.action,
+		PlanAtomicity:        plan.planAtomicity,
+		StepResults:          make([]dto.MigrationStepResult, len(plan.steps)),
+		MayAffectOtherTables: plan.mayAffectOtherTables,
+	}
+	if carrier != nil {
+		report.CredentialSaved = carrier.credentialSaved.Load()
+		report.SaveWarning = carrier.getSaveWarning()
+	}
+
+	recoveryFact := recoveryFactVerifyObjectExists
+	if plan.action == dto.CleanupActionTruncate {
+		recoveryFact = recoveryFactVerifyTableData
+	}
+
+	execStmtWithLease := func(stmt driver.BoundStatement) error {
+		if hasCtxExec {
+			_, err := ctxExec.ExecWithContext(lease.Context(), stmt)
+			return err
+		}
+		_, err := execConn.Exec(lease.Context(), stmt)
+		return err
+	}
+
+	stopped := false
+	for i, step := range plan.steps {
+		res := dto.MigrationStepResult{
+			Index:   step.preview.Index,
+			Targets: append([]string(nil), step.preview.Targets...),
+			Title:   step.preview.Title,
+			SQL:     step.preview.SQL,
+		}
+		// Re-check lease cancellation BEFORE dispatching every step.
+		// This is the ONLY place where SQLite marks a step not_run (confirmed canceled pre-dispatch).
+		if stopped || lease.Context().Err() != nil {
+			res.Outcome = dto.StepNotRun
+			report.StepResults[i] = res
+			stopped = true
+			continue
+		}
+
+		if step.sqliteSingleTableTx {
+			sqRes := executeSQLiteTruncateStep(lease.Context(), lease.Conn(), execConn, ctxExec, step)
+			switch sqRes.outcome {
+			case dto.StepApplied:
+				res.Outcome = dto.StepApplied
+				report.SucceededCount++
+			case dto.StepNotRun:
+				res.Outcome = dto.StepNotRun
+				stopped = true
+			case dto.StepRolledBack:
+				res.Outcome = dto.StepRolledBack
+				classified, msg := formatCleanupStepError(lease.Conn(), sqRes.err, sqRes.rollbackErr)
+				if classified != nil && classified.Code != "" {
+					res.ErrorCode = classified.Code
+				} else {
+					res.ErrorCode = dto.ErrSessionLost
+				}
+				res.RawDBError = msg
+				stopped = true
+			case dto.StepOutcomeUnknown:
+				_, msg := formatCleanupStepError(lease.Conn(), sqRes.err, sqRes.rollbackErr)
+				res.Outcome = dto.StepOutcomeUnknown
+				res.ErrorCode = dto.ErrCommitOutcomeUnknown
+				res.RawDBError = msg
+				res.RecoveryFact = recoveryFact
+				report.UnknownCount++
+				report.RequireInspectDDL = true
+				stopped = true
+			default:
+				classified, msg := formatCleanupStepError(lease.Conn(), sqRes.err, sqRes.rollbackErr)
+				res.Outcome = dto.StepFailed
+				if classified != nil {
+					res.ErrorCode = classified.Code
+				} else {
+					res.ErrorCode = dto.ErrInternal
+				}
+				res.RawDBError = msg
+				report.FailedCount++
+				if sqRes.stopBatch || !buildIn.continueOnError || lease.Context().Err() != nil {
+					stopped = true
+				}
+			}
+			report.StepResults[i] = res
+			continue
+		}
+
+		lease.Conn().ResetWireTracker()
+		execErr := execStmtWithLease(step.stmt)
+		// Capture WriteSent() BEFORE any follow-up call so partial response bytes followed by disconnect
+		// are still faithfully classified as outcome_unknown.
+		writeSent := lease.Conn().WriteSent()
+
+		if execErr == nil {
+			res.Outcome = dto.StepApplied
+			report.SucceededCount++
+			report.StepResults[i] = res
+			continue
+		}
+
+		// For network databases (where WriteSent tracks TCP bytes), lease cancellation before any bytes
+		// reached the wire proves the statement was never sent -> not_run.
+		// For in-process SQLite (e.g. DROP TABLE/VIEW), WriteSent() is always false; once execution has
+		// been dispatched past the pre-dispatch check above, a cancellation/session-lost error cannot prove
+		// the DROP did not already complete and MUST be classified conservatively as outcome_unknown below.
+		if dialect != dto.EngineSQLite && !writeSent && lease.Context().Err() != nil {
+			res.Outcome = dto.StepNotRun
+			report.StepResults[i] = res
+			stopped = true
+			continue
+		}
+
+		classified := lease.Conn().ClassifyError(execErr, false)
+		if isCleanupOutcomeUnknown(dialect, execErr, classified, writeSent) ||
+			(writeSent && lease.Context().Err() != nil && (classified == nil || classified.SQLState == "")) {
+			res.Outcome = dto.StepOutcomeUnknown
+			res.ErrorCode = dto.ErrCommitOutcomeUnknown
+			res.RawDBError = formatCleanupRawError(execErr, classified)
+			res.RecoveryFact = recoveryFact
+			report.UnknownCount++
+			report.RequireInspectDDL = true
+			report.StepResults[i] = res
+			stopped = true
+			continue
+		}
+
+		res.Outcome = dto.StepFailed
+		if classified != nil {
+			res.ErrorCode = classified.Code
+		} else {
+			res.ErrorCode = dto.ErrInternal
+		}
+		res.RawDBError = formatCleanupRawError(execErr, classified)
+		report.FailedCount++
+		report.StepResults[i] = res
+		if !buildIn.continueOnError || lease.Context().Err() != nil {
+			stopped = true
+		}
+	}
+
+	report.OverallStatus = computeCleanupOverallStatus(report, len(plan.steps))
+	return report, nil
+}
+
+type sqliteTxStepResult struct {
+	err         error
+	rollbackErr error
+	outcome     dto.StepOutcome
+	stopBatch   bool
+}
+
+// executeSQLiteTruncateStep runs SQLite DELETE FROM (and optional sqlite_sequence cleanup) inside
+// an explicit single-table transaction so a RAISE(FAIL, ...) delete trigger never leaves partial deletions.
+// All post-DELETE errors funnel through one finalizer that distinguishes whether COMMIT was attempted
+// and whether the transaction is confirmed ended before allowing any subsequent step to run.
+func executeSQLiteTruncateStep(
+	ctx context.Context,
+	conn driver.Conn,
+	execConn driver.QueryExecutor,
+	ctxExec driver.ContextExecutor,
+	step cleanupExecStep,
+) sqliteTxStepResult {
+	if cerr := ctx.Err(); cerr != nil {
+		return sqliteTxStepResult{err: cerr, outcome: dto.StepNotRun, stopBatch: true}
+	}
+	runExec := func(runCtx context.Context, stmt driver.BoundStatement) error {
+		if ctxExec != nil {
+			_, e := ctxExec.ExecWithContext(runCtx, stmt)
+			return e
+		}
+		_, e := execConn.Exec(runCtx, stmt)
+		return e
+	}
+
+	cleanupBeforeDelete := func(cancelErr error) sqliteTxStepResult {
+		// DELETE has not been dispatched yet, so even if cleanup ROLLBACK fails we stop the batch
+		// and record the rollback error without falsely telling the user the table may be cleared.
+		rbErr := runExec(context.Background(), driver.BoundStatement{SQL: "ROLLBACK"})
+		if rbErr == nil || isSQLiteNoActiveTxErr(rbErr) {
+			return sqliteTxStepResult{err: cancelErr, outcome: dto.StepNotRun, stopBatch: true}
+		}
+		return sqliteTxStepResult{err: cancelErr, rollbackErr: rbErr, outcome: dto.StepFailed, stopBatch: true}
+	}
+
+	conn.ResetWireTracker()
+	if err := runExec(ctx, driver.BoundStatement{SQL: "BEGIN IMMEDIATE"}); err != nil {
+		if isSQLiteCancelErr(conn, err) {
+			return cleanupBeforeDelete(err)
+		}
+		return sqliteTxStepResult{err: err, outcome: dto.StepFailed, stopBatch: ctx.Err() != nil}
+	}
+
+	finishTx := func(stepErr error, commitAttempted bool) sqliteTxStepResult {
+		rbErr := runExec(context.Background(), driver.BoundStatement{SQL: "ROLLBACK"})
+		if commitAttempted {
+			// If explicit ROLLBACK succeeds, COMMIT definitively did not commit.
+			if rbErr == nil {
+				if isSQLiteCancelErr(conn, stepErr) {
+					return sqliteTxStepResult{err: stepErr, outcome: dto.StepRolledBack, stopBatch: true}
+				}
+				return sqliteTxStepResult{err: stepErr, outcome: dto.StepFailed, stopBatch: ctx.Err() != nil}
+			}
+			// Otherwise (including "no transaction is active"), COMMIT may already have succeeded -> unknown!
+			return sqliteTxStepResult{err: stepErr, rollbackErr: rbErr, outcome: dto.StepOutcomeUnknown, stopBatch: true}
+		}
+
+		// COMMIT was never attempted. Both explicit ROLLBACK success and "no transaction is active"
+		// (e.g. SQLite auto-rolled-back after sqlite3_interrupt) confirm the transaction has ended rolled back.
+		txConfirmedEnded := rbErr == nil || isSQLiteNoActiveTxErr(rbErr)
+		if !txConfirmedEnded {
+			// Transaction state on this connection cannot be confirmed -> never run further steps!
+			return sqliteTxStepResult{err: stepErr, rollbackErr: rbErr, outcome: dto.StepOutcomeUnknown, stopBatch: true}
+		}
+		if isSQLiteCancelErr(conn, stepErr) {
+			return sqliteTxStepResult{err: stepErr, outcome: dto.StepRolledBack, stopBatch: true}
+		}
+		// Engine returned an explicit non-cancel failure (e.g. trigger RAISE(FAIL, ...) or FK constraint)
+		// and rollback is confirmed: preserve StepFailed even if the connection also disconnected
+		// concurrently (stopBatch halts subsequent steps).
+		return sqliteTxStepResult{err: stepErr, outcome: dto.StepFailed, stopBatch: ctx.Err() != nil}
+	}
+
+	if cerr := ctx.Err(); cerr != nil {
+		return cleanupBeforeDelete(cerr)
+	}
+	if err := runExec(ctx, step.stmt); err != nil {
+		return finishTx(err, false)
+	}
+
+	if step.sqliteResetSequence {
+		if cerr := ctx.Err(); cerr != nil {
+			return finishTx(cerr, false)
+		}
+		hasSeq, qerr := sqliteSequenceTableExists(ctx, execConn)
+		if qerr != nil {
+			return finishTx(qerr, false)
+		}
+		if hasSeq {
+			seqStmt := driver.BoundStatement{
+				SQL:  "DELETE FROM sqlite_sequence WHERE name = ?",
+				Args: []any{step.sqliteTableName},
+			}
+			if err := runExec(ctx, seqStmt); err != nil {
+				return finishTx(err, false)
+			}
+		}
+	}
+
+	if cerr := ctx.Err(); cerr != nil {
+		return finishTx(cerr, false)
+	}
+	if err := runExec(ctx, driver.BoundStatement{SQL: "COMMIT"}); err != nil {
+		return finishTx(err, true)
+	}
+	return sqliteTxStepResult{outcome: dto.StepApplied}
+}
+
+func isSQLiteNoActiveTxErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "no transaction is active")
+}
+
+func isSQLiteCancelErr(conn driver.Conn, err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	classified := conn.ClassifyError(err, false)
+	return classified != nil && (classified.Code == dto.ErrStatementCanceled || classified.Code == dto.ErrSessionLost)
+}
+
+func sqliteSequenceTableExists(ctx context.Context, execConn driver.QueryExecutor) (bool, error) {
+	stream, err := execConn.Query(ctx, driver.BoundStatement{
+		SQL: "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence' LIMIT 1",
+	})
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = stream.Close() }()
+	_, ok, err := stream.Next(nil)
+	if err != nil {
+		return false, err
+	}
+	return ok, nil
+}
+
+func validateTargetSnapshot(
+	connID string,
+	database string,
+	schema string,
+	snap dto.OperationTargetSnapshot,
+) (driver.SourceRef, *dto.AppError) {
+	if strings.TrimSpace(connID) == "" {
+		return driver.SourceRef{}, dto.NewAppError(dto.ErrInvalidArgument, "连接 ID 不能为空", "")
+	}
+	if snap.ConnectionID == "" || snap.ConfigVersion == 0 {
+		return driver.SourceRef{}, dto.NewAppError(dto.ErrPlanInvalidated, "缺少预览目标快照，请重新预览后再执行", "")
+	}
+	if snap.ConnectionID != connID {
+		return driver.SourceRef{}, dto.NewAppError(dto.ErrPlanInvalidated, "目标快照所属连接与当前请求不一致，请重新预览", "")
+	}
+	if database != "" && (snap.Database == "" || !cleanupDBEqual(snap.Engine, database, snap.Database)) {
+		return driver.SourceRef{}, dto.NewAppError(dto.ErrPlanInvalidated, "目标快照所属数据库与当前请求不一致，请重新预览", "")
+	}
+	if schema != "" && (snap.Schema == "" || schema != snap.Schema) {
+		return driver.SourceRef{}, dto.NewAppError(dto.ErrPlanInvalidated, "目标快照所属 Schema 与当前请求不一致，请重新预览", "")
+	}
+	return driver.SourceRef{
+		ConnectionID:   snap.ConnectionID,
+		ConfigVersion:  snap.ConfigVersion,
+		LifecycleEpoch: snap.LifecycleEpoch,
+		Target: driver.ResolvedTarget{
+			Engine:   snap.Engine,
+			Host:     snap.Host,
+			Port:     snap.Port,
+			FilePath: snap.FilePath,
+			Database: snap.Database,
+			Schema:   snap.Schema,
+			ReadOnly: snap.ReadOnly,
+		},
+	}, nil
+}
+
+func cleanupDBEqual(engine dto.EngineType, a, b string) bool {
+	if engine == dto.EngineSQLite {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+// buildCleanupSteps is the single source of truth shared between PreviewCleanup and execution.
+func buildCleanupSteps(dialect dto.EngineType, in cleanupBuildInput) (cleanupPlan, *dto.AppError) {
+	switch in.action {
+	case dto.CleanupActionTruncate:
+		return buildTruncateSteps(dialect, in)
+	case dto.CleanupActionDrop:
+		return buildDropSteps(dialect, in)
+	default:
+		return cleanupPlan{}, dto.NewAppError(dto.ErrInvalidArgument, "不支持的清理操作类型", string(in.action))
+	}
+}
+
+func buildTruncateSteps(dialect dto.EngineType, in cleanupBuildInput) (cleanupPlan, *dto.AppError) {
+	tables, err := sanitizeUniqueNames(in.tables, "表名")
+	if err != nil {
+		return cleanupPlan{}, err
+	}
+	if len(tables) == 0 {
+		return cleanupPlan{}, dto.NewAppError(dto.ErrInvalidArgument, "请至少选择一张要清空的表", "")
+	}
+
+	schema := in.schema
+	if dialect == dto.EnginePostgres && schema == "" {
+		schema = "public"
+	}
+	db := in.database
+	if (dialect == dto.EngineMySQL || dialect == dto.EngineMariaDB) && db == "" {
+		return cleanupPlan{}, dto.NewAppError(dto.ErrInvalidArgument, "请先指定目标数据库", "")
+	}
+
+	plan := cleanupPlan{
+		action:        dto.CleanupActionTruncate,
+		dialect:       dialect,
+		confirmTarget: computeConfirmTarget(dialect, db, in.connName, tables),
+	}
+
+	switch dialect {
+	case dto.EnginePostgres:
+		// PostgreSQL: merge all selected tables into ONE statement so selecting parent + child tables
+		// succeeds under default RESTRICT without requiring CASCADE.
+		qualified := make([]string, len(tables))
+		for i, t := range tables {
+			qualified[i] = quoteDoubleIdent(schema) + "." + quoteDoubleIdent(t)
+		}
+		var sb strings.Builder
+		sb.WriteString("TRUNCATE TABLE ")
+		sb.WriteString(strings.Join(qualified, ", "))
+		if in.restartIdentity {
+			sb.WriteString(" RESTART IDENTITY")
+		}
+		if in.cascade {
+			sb.WriteString(" CASCADE")
+		} else {
+			sb.WriteString(" RESTRICT")
+		}
+		sqlStr := sb.String()
+		title := fmt.Sprintf("清空表 %s", tables[0])
+		if len(tables) > 1 {
+			title = fmt.Sprintf("合并清空 %d 张表 (%s)", len(tables), strings.Join(tables, ", "))
+		}
+		plan.steps = []cleanupExecStep{{
+			preview: dto.CleanupPreviewStep{
+				Index:   0,
+				Targets: tables,
+				Title:   title,
+				SQL:     sqlStr,
+			},
+			stmt: driver.BoundStatement{SQL: sqlStr},
+		}}
+		plan.planAtomicity = dto.AtomicitySingleStmt
+		// PG TRUNCATE without ONLY includes partitioned/inherited child tables even under RESTRICT.
+		plan.mayAffectOtherTables = true
+		if in.cascade {
+			plan.warnings = append(plan.warnings, "已勾选 CASCADE：PostgreSQL 将级联清空所有外键引用所选表的其他表 (可能包含未选中的表)")
+		}
+		plan.warnings = append(plan.warnings, "PostgreSQL 不带 ONLY 的 TRUNCATE 默认包含分区子表或继承子表，影响可能超出当前所选表")
+
+	case dto.EngineSQLite:
+		plan.steps = make([]cleanupExecStep, len(tables))
+		for i, t := range tables {
+			qTable := quoteDoubleIdent(t)
+			delSQL := fmt.Sprintf("DELETE FROM %s", qTable)
+			displaySQL := fmt.Sprintf("BEGIN IMMEDIATE;\n%s;\nCOMMIT;", delSQL)
+			var params []string
+			var notes []string
+			if in.restartIdentity {
+				displaySQL = fmt.Sprintf("BEGIN IMMEDIATE;\n%s;\nDELETE FROM sqlite_sequence WHERE name = ?;\nCOMMIT;", delSQL)
+				params = []string{t}
+				notes = []string{"仅在目标库存在 sqlite_sequence 表时执行自增序列重置"}
+			}
+			plan.steps[i] = cleanupExecStep{
+				preview: dto.CleanupPreviewStep{
+					Index:   i,
+					Targets: []string{t},
+					Title:   fmt.Sprintf("清空表 %s", t),
+					SQL:     displaySQL,
+					Params:  params,
+					Notes:   notes,
+				},
+				sqliteSingleTableTx: true,
+				sqliteTableName:     t,
+				sqliteResetSequence: in.restartIdentity,
+				stmt:                driver.BoundStatement{SQL: delSQL},
+			}
+		}
+		if len(tables) == 1 {
+			plan.planAtomicity = dto.AtomicityTransactional
+		} else {
+			plan.planAtomicity = dto.AtomicityNonAtomic
+		}
+		plan.mayAffectOtherTables = true
+		plan.warnings = append(plan.warnings, "SQLite 不支持 TRUNCATE TABLE，已改用单表显式事务内的 DELETE FROM；该操作会触发适用的删除触发器，启用外键 (PRAGMA foreign_keys = ON) 时还会执行 ON DELETE 动作，实际影响可能超出所选表")
+
+	case dto.EngineMySQL, dto.EngineMariaDB, dto.EngineFake:
+		plan.steps = make([]cleanupExecStep, len(tables))
+		for i, t := range tables {
+			targetSQL := quoteBacktickIdent(t)
+			if db != "" {
+				targetSQL = quoteBacktickIdent(db) + "." + targetSQL
+			}
+			sqlStr := fmt.Sprintf("TRUNCATE TABLE %s", targetSQL)
+			plan.steps[i] = cleanupExecStep{
+				preview: dto.CleanupPreviewStep{
+					Index:   i,
+					Targets: []string{t},
+					Title:   fmt.Sprintf("清空表 %s", t),
+					SQL:     sqlStr,
+				},
+				stmt: driver.BoundStatement{SQL: sqlStr},
+			}
+		}
+		if len(tables) == 1 {
+			plan.planAtomicity = dto.AtomicitySingleStmt
+		} else {
+			plan.planAtomicity = dto.AtomicityNonAtomic
+		}
+		plan.mayAffectOtherTables = false
+		plan.warnings = append(plan.warnings, "MySQL / MariaDB 的 TRUNCATE 属于 DDL，会触发隐式提交且无法回滚，并将重置自增计数")
+
+	default:
+		return cleanupPlan{}, dto.NewAppError(dto.ErrUnsupported, "当前引擎暂不支持清空表操作", string(dialect))
+	}
+
+	return plan, nil
+}
+
+func buildDropSteps(dialect dto.EngineType, in cleanupBuildInput) (cleanupPlan, *dto.AppError) {
+	objs, err := sanitizeUniqueObjects(dialect, in.objects)
+	if err != nil {
+		return cleanupPlan{}, err
+	}
+	if len(objs) == 0 {
+		return cleanupPlan{}, dto.NewAppError(dto.ErrInvalidArgument, "请至少选择一个要删除的对象", "")
+	}
+
+	schema := in.schema
+	if dialect == dto.EnginePostgres && schema == "" {
+		schema = "public"
+	}
+	db := in.database
+	if (dialect == dto.EngineMySQL || dialect == dto.EngineMariaDB) && db == "" {
+		return cleanupPlan{}, dto.NewAppError(dto.ErrInvalidArgument, "请先指定目标数据库", "")
+	}
+
+	allNames := make([]string, len(objs))
+	hasTable := false
+	for i, o := range objs {
+		allNames[i] = o.Name
+		if o.Kind == dto.ObjectTable {
+			hasTable = true
+		}
+	}
+
+	plan := cleanupPlan{
+		action:        dto.CleanupActionDrop,
+		dialect:       dialect,
+		confirmTarget: computeConfirmTarget(dialect, db, in.connName, allNames),
+	}
+
+	switch dialect {
+	case dto.EnginePostgres:
+		suffix := " RESTRICT"
+		if in.cascade {
+			suffix = " CASCADE"
+		}
+		if !in.continueOnError {
+			// Group objects of the same kind in first-seen kind order so selected parent + child tables
+			// can be dropped cleanly under RESTRICT without needing CASCADE.
+			var kindOrder []dto.ObjectKind
+			grouped := make(map[dto.ObjectKind][]string)
+			for _, o := range objs {
+				if _, exists := grouped[o.Kind]; !exists {
+					kindOrder = append(kindOrder, o.Kind)
+				}
+				grouped[o.Kind] = append(grouped[o.Kind], o.Name)
+			}
+			for idx, kind := range kindOrder {
+				names := grouped[kind]
+				qualified := make([]string, len(names))
+				for i, n := range names {
+					qualified[i] = quoteDoubleIdent(schema) + "." + quoteDoubleIdent(n)
+				}
+				kw := pgDropKeyword(kind)
+				sqlStr := fmt.Sprintf("DROP %s %s%s", kw, strings.Join(qualified, ", "), suffix)
+				title := fmt.Sprintf("删除%s %s", objectKindLabel(kind), names[0])
+				if len(names) > 1 {
+					title = fmt.Sprintf("合并删除 %d 个%s (%s)", len(names), objectKindLabel(kind), strings.Join(names, ", "))
+				}
+				plan.steps = append(plan.steps, cleanupExecStep{
+					preview: dto.CleanupPreviewStep{
+						Index:   idx,
+						Targets: names,
+						Title:   title,
+						SQL:     sqlStr,
+					},
+					stmt: driver.BoundStatement{SQL: sqlStr},
+				})
+			}
+		} else {
+			plan.steps = make([]cleanupExecStep, len(objs))
+			for i, o := range objs {
+				kw := pgDropKeyword(o.Kind)
+				sqlStr := fmt.Sprintf("DROP %s %s.%s%s", kw, quoteDoubleIdent(schema), quoteDoubleIdent(o.Name), suffix)
+				plan.steps[i] = cleanupExecStep{
+					preview: dto.CleanupPreviewStep{
+						Index:   i,
+						Targets: []string{o.Name},
+						Title:   fmt.Sprintf("删除%s %s", objectKindLabel(o.Kind), o.Name),
+						SQL:     sqlStr,
+					},
+					stmt: driver.BoundStatement{SQL: sqlStr},
+				}
+			}
+		}
+		if len(plan.steps) == 1 {
+			plan.planAtomicity = dto.AtomicitySingleStmt
+		} else {
+			plan.planAtomicity = dto.AtomicityNonAtomic
+		}
+		plan.mayAffectOtherTables = in.cascade
+		if in.cascade {
+			plan.warnings = append(plan.warnings, "已勾选 CASCADE：PostgreSQL 将级联删除依赖上述对象的视图、外键约束或其他对象 (可能包含未选中的对象)")
+		}
+
+	case dto.EngineSQLite:
+		plan.steps = make([]cleanupExecStep, len(objs))
+		for i, o := range objs {
+			kw := "TABLE"
+			if o.Kind == dto.ObjectView {
+				kw = "VIEW"
+			}
+			sqlStr := fmt.Sprintf("DROP %s %s", kw, quoteDoubleIdent(o.Name))
+			plan.steps[i] = cleanupExecStep{
+				preview: dto.CleanupPreviewStep{
+					Index:   i,
+					Targets: []string{o.Name},
+					Title:   fmt.Sprintf("删除%s %s", objectKindLabel(o.Kind), o.Name),
+					SQL:     sqlStr,
+				},
+				stmt: driver.BoundStatement{SQL: sqlStr},
+			}
+		}
+		if len(plan.steps) == 1 {
+			plan.planAtomicity = dto.AtomicitySingleStmt
+		} else {
+			plan.planAtomicity = dto.AtomicityNonAtomic
+		}
+		// SQLite DROP TABLE performs implicit row deletion and may trigger ON DELETE actions when foreign_keys = ON.
+		plan.mayAffectOtherTables = hasTable
+		if hasTable {
+			plan.warnings = append(plan.warnings, "SQLite 启用外键 (PRAGMA foreign_keys = ON) 时，DROP TABLE 会隐式删除表内行并可能触发 ON DELETE 动作波及其他表")
+		}
+
+	case dto.EngineMySQL, dto.EngineMariaDB, dto.EngineFake:
+		plan.steps = make([]cleanupExecStep, len(objs))
+		for i, o := range objs {
+			kw := mysqlDropKeyword(o.Kind)
+			targetSQL := quoteBacktickIdent(o.Name)
+			if db != "" {
+				targetSQL = quoteBacktickIdent(db) + "." + targetSQL
+			}
+			sqlStr := fmt.Sprintf("DROP %s %s", kw, targetSQL)
+			plan.steps[i] = cleanupExecStep{
+				preview: dto.CleanupPreviewStep{
+					Index:   i,
+					Targets: []string{o.Name},
+					Title:   fmt.Sprintf("删除%s %s", objectKindLabel(o.Kind), o.Name),
+					SQL:     sqlStr,
+				},
+				stmt: driver.BoundStatement{SQL: sqlStr},
+			}
+		}
+		if len(plan.steps) == 1 {
+			plan.planAtomicity = dto.AtomicitySingleStmt
+		} else {
+			plan.planAtomicity = dto.AtomicityNonAtomic
+		}
+		plan.mayAffectOtherTables = false
+		plan.warnings = append(plan.warnings, "MySQL / MariaDB 的 DROP 属于 DDL，会触发隐式提交且无法回滚")
+
+	default:
+		return cleanupPlan{}, dto.NewAppError(dto.ErrUnsupported, "当前引擎暂不支持删除对象操作", string(dialect))
+	}
+
+	return plan, nil
+}
+
+func sanitizeUniqueNames(names []string, label string) ([]string, *dto.AppError) {
+	seen := make(map[string]struct{}, len(names))
+	out := make([]string, 0, len(names))
+	for _, n := range names {
+		if n == "" {
+			return nil, dto.NewAppError(dto.ErrInvalidArgument, fmt.Sprintf("%s不能为空", label), "")
+		}
+		if strings.ContainsRune(n, '\x00') {
+			return nil, dto.NewAppError(dto.ErrInvalidArgument, fmt.Sprintf("%s包含非法空字符", label), "")
+		}
+		if _, dup := seen[n]; dup {
+			continue
+		}
+		seen[n] = struct{}{}
+		out = append(out, n)
+	}
+	return out, nil
+}
+
+func sanitizeUniqueObjects(dialect dto.EngineType, objs []dto.ObjectRef) ([]dto.ObjectRef, *dto.AppError) {
+	type key struct {
+		kind dto.ObjectKind
+		name string
+	}
+	seen := make(map[key]struct{}, len(objs))
+	out := make([]dto.ObjectRef, 0, len(objs))
+	for _, o := range objs {
+		if o.Name == "" {
+			return nil, dto.NewAppError(dto.ErrInvalidArgument, "对象名不能为空", "")
+		}
+		if strings.ContainsRune(o.Name, '\x00') {
+			return nil, dto.NewAppError(dto.ErrInvalidArgument, "对象名包含非法空字符", "")
+		}
+		if err := validateObjectKindForDialect(dialect, o.Kind); err != nil {
+			return nil, err
+		}
+		k := key{kind: o.Kind, name: o.Name}
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		out = append(out, o)
+	}
+	return out, nil
+}
+
+func validateObjectKindForDialect(dialect dto.EngineType, kind dto.ObjectKind) *dto.AppError {
+	switch kind {
+	case dto.ObjectTable, dto.ObjectView:
+		return nil
+	case dto.ObjectMatView:
+		if dialect == dto.EnginePostgres {
+			return nil
+		}
+		return dto.NewAppError(dto.ErrUnsupported, fmt.Sprintf("当前引擎 (%s) 不支持物化视图", dialect), string(kind))
+	case dto.ObjectSequence:
+		if dialect == dto.EnginePostgres || dialect == dto.EngineMariaDB {
+			return nil
+		}
+		return dto.NewAppError(dto.ErrUnsupported, fmt.Sprintf("当前引擎 (%s) 不支持序列对象", dialect), string(kind))
+	default:
+		return dto.NewAppError(dto.ErrInvalidArgument, "不支持的对象类型", string(kind))
+	}
+}
+
+func computeConfirmTarget(dialect dto.EngineType, db, connName string, names []string) string {
+	if len(names) == 1 {
+		return names[0]
+	}
+	if dialect == dto.EngineSQLite && strings.TrimSpace(connName) != "" {
+		return strings.TrimSpace(connName)
+	}
+	if db != "" {
+		return db
+	}
+	return strings.TrimSpace(connName)
+}
+
+func quoteBacktickIdent(ident string) string {
+	return "`" + strings.ReplaceAll(ident, "`", "``") + "`"
+}
+
+func quoteDoubleIdent(ident string) string {
+	return `"` + strings.ReplaceAll(ident, `"`, `""`) + `"`
+}
+
+func pgDropKeyword(kind dto.ObjectKind) string {
+	switch kind {
+	case dto.ObjectView:
+		return "VIEW"
+	case dto.ObjectMatView:
+		return "MATERIALIZED VIEW"
+	case dto.ObjectSequence:
+		return "SEQUENCE"
+	default:
+		return "TABLE"
+	}
+}
+
+func mysqlDropKeyword(kind dto.ObjectKind) string {
+	switch kind {
+	case dto.ObjectView:
+		return "VIEW"
+	case dto.ObjectSequence:
+		return "SEQUENCE"
+	default:
+		return "TABLE"
+	}
+}
+
+func objectKindLabel(kind dto.ObjectKind) string {
+	switch kind {
+	case dto.ObjectView:
+		return "视图"
+	case dto.ObjectMatView:
+		return "物化视图"
+	case dto.ObjectSequence:
+		return "序列"
+	default:
+		return "表"
+	}
+}
+
+// isCleanupOutcomeUnknown conservatively classifies a failed cleanup step as outcome_unknown whenever
+// bytes reached the wire (including partial response bytes received before disconnect) and no
+// definitive server rejection was returned.
+func isCleanupOutcomeUnknown(dialect dto.EngineType, rawErr error, appErr *dto.AppError, writeSent bool) bool {
+	if appErr != nil && appErr.Code == dto.ErrCommitOutcomeUnknown {
+		return true
+	}
+	if dialect == dto.EngineSQLite {
+		if appErr != nil && (appErr.Code == dto.ErrSessionLost || appErr.Code == dto.ErrStatementCanceled) {
+			return true
+		}
+		return errors.Is(rawErr, context.Canceled) || errors.Is(rawErr, context.DeadlineExceeded)
+	}
+	if !writeSent {
+		return false
+	}
+	if appErr == nil {
+		return true
+	}
+	switch appErr.Code {
+	case dto.ErrSessionLost, dto.ErrConnectionFailed, dto.ErrTunnelFailed, dto.ErrCommitOutcomeUnknown:
+		return true
+	}
+	if errors.Is(rawErr, io.EOF) || errors.Is(rawErr, io.ErrUnexpectedEOF) ||
+		errors.Is(rawErr, context.DeadlineExceeded) || errors.Is(rawErr, context.Canceled) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(rawErr, &netErr) {
+		return true
+	}
+	// Ambiguous SQLSTATEs: 40003 (statement_completion_unknown), 08* (connection exception),
+	// PG 57P01/57P02/57P03 (admin/crash shutdown), MySQL 1053/2006/2013 (shutdown / lost connection).
+	if appErr.SQLState == "40003" || strings.HasPrefix(appErr.SQLState, "08") ||
+		appErr.SQLState == "57P01" || appErr.SQLState == "57P02" || appErr.SQLState == "57P03" {
+		return true
+	}
+	if strings.Contains(appErr.Message, "(1053)") ||
+		strings.Contains(appErr.Message, "(2006)") ||
+		strings.Contains(appErr.Message, "(2013)") {
+		return true
+	}
+	// Unclassified non-SQL internal/protocol error after wire write is treated conservatively as unknown.
+	if appErr.Code == dto.ErrInternal && appErr.SQLState == "" {
+		return true
+	}
+	return false
+}
+
+func formatCleanupStepError(conn driver.Conn, rawErr error, rollbackErr error) (*dto.AppError, string) {
+	classified := conn.ClassifyError(rawErr, false)
+	msg := formatCleanupRawError(rawErr, classified)
+	if rollbackErr != nil {
+		rbClassified := conn.ClassifyError(rollbackErr, false)
+		rbMsg := formatCleanupRawError(rollbackErr, rbClassified)
+		if rbMsg != "" {
+			if msg != "" {
+				msg = fmt.Sprintf("%s; ROLLBACK 失败: %s", msg, rbMsg)
+			} else {
+				msg = fmt.Sprintf("ROLLBACK 失败: %s", rbMsg)
+			}
+		}
+	}
+	return classified, msg
+}
+
+func formatCleanupRawError(rawErr error, appErr *dto.AppError) string {
+	if appErr != nil {
+		if appErr.Detail != "" && !strings.Contains(appErr.Message, appErr.Detail) {
+			return fmt.Sprintf("%s (%s)", appErr.Message, appErr.Detail)
+		}
+		if appErr.Message != "" {
+			return appErr.Message
+		}
+	}
+	if rawErr != nil {
+		return rawErr.Error()
+	}
+	return ""
+}
+
+func computeCleanupOverallStatus(report dto.MigrationReport, totalSteps int) string {
+	if report.UnknownCount > 0 {
+		return "outcome_unknown"
+	}
+	if report.FailedCount == 0 && report.SucceededCount == totalSteps {
+		return "succeeded"
+	}
+	if report.SucceededCount > 0 {
+		return "partial_applied"
+	}
+	hasRolledBack := false
+	for _, st := range report.StepResults {
+		if st.Outcome == dto.StepRolledBack {
+			hasRolledBack = true
+			break
+		}
+	}
+	if report.FailedCount == 0 && hasRolledBack {
+		return "rolled_back"
+	}
+	return "failed"
+}

@@ -47,3 +47,33 @@ func (b *SchemaBinding) GetTableDDL(ctx context.Context, connID, db, schema, tab
 func (b *SchemaBinding) FetchCompletionCatalog(ctx context.Context, connID, db, schema string) (*dto.CompletionCatalog, error) {
 	return b.svc.FetchCompletionCatalog(ctx, connID, db, schema)
 }
+
+func (b *SchemaBinding) PreviewCleanup(ctx context.Context, req dto.CleanupPreviewRequest) (dto.CleanupPreview, error) {
+	return b.svc.PreviewCleanup(ctx, req)
+}
+
+func (b *SchemaBinding) TruncateTables(ctx context.Context, req dto.TruncateTablesRequest) (dto.MigrationReport, error) {
+	return b.svc.TruncateTables(ctx, req)
+}
+
+func (b *SchemaBinding) TruncateTablesWithSSHSecret(
+	ctx context.Context,
+	req dto.TruncateTablesRequest,
+	sshSecret string,
+	saveSecret bool,
+) (dto.MigrationReport, error) {
+	return b.svc.TruncateTablesWithSSHSecret(ctx, req, sshSecret, saveSecret)
+}
+
+func (b *SchemaBinding) DropObjects(ctx context.Context, req dto.DropObjectsRequest) (dto.MigrationReport, error) {
+	return b.svc.DropObjects(ctx, req)
+}
+
+func (b *SchemaBinding) DropObjectsWithSSHSecret(
+	ctx context.Context,
+	req dto.DropObjectsRequest,
+	sshSecret string,
+	saveSecret bool,
+) (dto.MigrationReport, error) {
+	return b.svc.DropObjectsWithSSHSecret(ctx, req, sshSecret, saveSecret)
+}

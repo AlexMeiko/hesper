@@ -13,11 +13,24 @@ import (
 // SchemaService uses Track A (independent metadata pool) to browse databases, schemas, tables, views,
 // optional sequences, DDL, and completion catalogs without interfering with query tab sessions.
 type SchemaService struct {
-	sessMgr *session.Manager
+	sessMgr          *session.Manager
+	inspectSnapshot  func(ctx context.Context, connID, overrideDB, schema string) (TargetSnapshotInfo, error)
+	prepareSSHSecret func(ctx context.Context, connID string, carrier *runtimeSSHSecret)
 }
 
 func NewSchemaService(sessMgr *session.Manager) *SchemaService {
 	return &SchemaService{sessMgr: sessMgr}
+}
+
+// SetTargetSnapshotInspector wires ConnectionService.InspectTargetSnapshot so PreviewCleanup
+// captures public physical target metadata without reading secrets or dialing SSH.
+func (s *SchemaService) SetTargetSnapshotInspector(fn func(ctx context.Context, connID, overrideDB, schema string) (TargetSnapshotInfo, error)) {
+	s.inspectSnapshot = fn
+}
+
+// SetSSHSecretPreparer wires ConnectionService.PrepareRuntimeSSHCredential for SSH-tunneled cleanup execution.
+func (s *SchemaService) SetSSHSecretPreparer(fn func(ctx context.Context, connID string, carrier *runtimeSSHSecret)) {
+	s.prepareSSHSecret = fn
 }
 
 func (s *SchemaService) ListDatabases(ctx context.Context, connID string) ([]dto.DatabaseInfo, error) {

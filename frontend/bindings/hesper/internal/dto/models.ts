@@ -182,6 +182,60 @@ export interface ChangeStepPreview {
 }
 
 /**
+ * CleanupAction identifies a database overview cleanup operation.
+ */
+export enum CleanupAction {
+    /**
+     * The Go zero value for the underlying type of the enum.
+     */
+    $zero = "",
+
+    CleanupActionTruncate = "truncate",
+    CleanupActionDrop = "drop",
+};
+
+/**
+ * CleanupPreview is the authoritative backend preview returned to the confirmation dialog.
+ */
+export interface CleanupPreview {
+    "action": CleanupAction;
+    "engine": EngineType;
+    "targetSnapshot": OperationTargetSnapshot;
+    "planAtomicity": DDLAtomicity;
+    "steps": CleanupPreviewStep[] | null;
+    "warnings"?: string[] | null;
+    "mayAffectOtherTables"?: boolean;
+    "confirmTarget": string;
+}
+
+/**
+ * CleanupPreviewRequest requests an authoritative backend preview of TRUNCATE or DROP steps.
+ */
+export interface CleanupPreviewRequest {
+    "action": CleanupAction;
+    "connectionId": string;
+    "database": string;
+    "schema"?: string;
+    "tables"?: string[] | null;
+    "objects"?: ObjectRef[] | null;
+    "restartIdentity"?: boolean;
+    "cascade"?: boolean;
+    "continueOnError"?: boolean;
+}
+
+/**
+ * CleanupPreviewStep describes one real database execution unit shared verbatim between preview and execution.
+ */
+export interface CleanupPreviewStep {
+    "index": number;
+    "targets": string[] | null;
+    "title": string;
+    "sql": string;
+    "params"?: string[] | null;
+    "notes"?: string[] | null;
+}
+
+/**
  * ColumnDetail describes a table column's structural metadata.
  */
 export interface ColumnDetail {
@@ -292,6 +346,20 @@ export interface ConnectionParams {
 }
 
 /**
+ * DDLAtomicity classifies the execution atomicity boundary of a DDL or cleanup plan.
+ */
+export enum DDLAtomicity {
+    /**
+     * The Go zero value for the underlying type of the enum.
+     */
+    $zero = "",
+
+    AtomicityTransactional = "transactional",
+    AtomicitySingleStmt = "single_stmt",
+    AtomicityNonAtomic = "non_atomic",
+};
+
+/**
  * DatabaseInfo represents a database entry in the explorer tree.
  */
 export interface DatabaseInfo {
@@ -299,6 +367,19 @@ export interface DatabaseInfo {
     "charset"?: string;
     "collation"?: string;
     "isSystem": boolean;
+}
+
+/**
+ * DropObjectsRequest executes object removal for one or more schema objects pinned to TargetSnapshot.
+ */
+export interface DropObjectsRequest {
+    "connectionId": string;
+    "database": string;
+    "schema"?: string;
+    "objects": ObjectRef[] | null;
+    "cascade"?: boolean;
+    "continueOnError"?: boolean;
+    "targetSnapshot": OperationTargetSnapshot;
 }
 
 /**
@@ -497,11 +578,73 @@ export interface IndexDetail {
 }
 
 /**
+ * MigrationReport is the shared five-state report for cleanup operations and table migrations.
+ */
+export interface MigrationReport {
+    "action"?: CleanupAction;
+    "planAtomicity": DDLAtomicity;
+
+    /**
+     * succeeded | rolled_back | partial_applied | failed | outcome_unknown
+     */
+    "overallStatus": string;
+    "stepResults": MigrationStepResult[] | null;
+    "mayAffectOtherTables"?: boolean;
+    "requireInspectDdl": boolean;
+    "succeededCount": number;
+    "failedCount": number;
+    "unknownCount": number;
+    "credentialSaved"?: boolean;
+    "saveWarning"?: string;
+}
+
+/**
+ * MigrationStepResult reports the five-state result of one execution unit.
+ */
+export interface MigrationStepResult {
+    "index": number;
+    "targets"?: string[] | null;
+    "title": string;
+    "sql": string;
+    "outcome": StepOutcome;
+    "errorCode"?: ErrorCode;
+    "rawDbError"?: string;
+
+    /**
+     * "verify_object_exists" | "verify_table_data"
+     */
+    "recoveryFact"?: string;
+}
+
+/**
  * NewCellValue carries one user-supplied target cell value.
  */
 export interface NewCellValue {
     "mode": CellInputMode;
     "text"?: string;
+}
+
+/**
+ * ObjectKind identifies the type of schema object targeted by DropObjects.
+ */
+export enum ObjectKind {
+    /**
+     * The Go zero value for the underlying type of the enum.
+     */
+    $zero = "",
+
+    ObjectTable = "table",
+    ObjectView = "view",
+    ObjectMatView = "matview",
+    ObjectSequence = "sequence",
+};
+
+/**
+ * ObjectRef identifies a single schema object by kind and name.
+ */
+export interface ObjectRef {
+    "kind": ObjectKind;
+    "name": string;
 }
 
 /**
@@ -517,6 +660,28 @@ export interface ObjectSummary {
      */
     "kind": string;
     "comment"?: string;
+}
+
+/**
+ * OperationTargetSnapshot captures public physical target metadata (never credentials) at preview time.
+ * Execution endpoints verify this snapshot via session.Manager.AcquireOperation(..., expected) and
+ * expectedConfigVersion so config edits after preview (e.g. SQLite a.db -> b.db) fail closed.
+ */
+export interface OperationTargetSnapshot {
+    "connectionId": string;
+    "configVersion": number;
+    "lifecycleEpoch": number;
+
+    /**
+     * configured driver type matching ResolvedConfig.Engine
+     */
+    "engine": EngineType;
+    "host"?: string;
+    "port"?: number;
+    "filePath"?: string;
+    "database": string;
+    "schema"?: string;
+    "readOnly": boolean;
 }
 
 /**
@@ -726,6 +891,22 @@ export interface StatementResult {
 }
 
 /**
+ * StepOutcome represents the authoritative five-state outcome of one DDL or cleanup execution unit.
+ */
+export enum StepOutcome {
+    /**
+     * The Go zero value for the underlying type of the enum.
+     */
+    $zero = "",
+
+    StepApplied = "applied",
+    StepRolledBack = "rolled_back",
+    StepFailed = "failed",
+    StepNotRun = "not_run",
+    StepOutcomeUnknown = "outcome_unknown",
+};
+
+/**
  * TLSConfig holds optional TLS/SSL connection parameters.
  */
 export interface TLSConfig {
@@ -802,6 +983,20 @@ export interface TestConnectionResult {
     "latencyMs": number;
     "capabilities": Capabilities;
     "error"?: AppError | null;
+}
+
+/**
+ * TruncateTablesRequest executes table truncation for one or more tables pinned to TargetSnapshot.
+ */
+export interface TruncateTablesRequest {
+    "connectionId": string;
+    "database": string;
+    "schema"?: string;
+    "tables": string[] | null;
+    "restartIdentity"?: boolean;
+    "cascade"?: boolean;
+    "continueOnError"?: boolean;
+    "targetSnapshot": OperationTargetSnapshot;
 }
 
 /**

@@ -69,6 +69,8 @@ func Run(paths config.Paths, assets fs.FS) error {
 	connSvc.SetTunnelManager(tunnelMgr)
 
 	schemaSvc := service.NewSchemaService(sessMgr)
+	schemaSvc.SetTargetSnapshotInspector(connSvc.InspectTargetSnapshot)
+	schemaSvc.SetSSHSecretPreparer(connSvc.PrepareRuntimeSSHCredential)
 	querySvc := service.NewQueryService(sessMgr, resMgr, localDB)
 	querySvc.SetSSHSecretPreparer(connSvc.PrepareRuntimeSSHCredential)
 	planStore := changeset.NewPlanStore(changeset.PlanStoreOptions{})

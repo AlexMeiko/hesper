@@ -3,11 +3,15 @@
 
 export {
     CellInputMode,
+    CleanupAction,
+    DDLAtomicity,
     EngineType,
     ErrorCode,
     GridApplyOutcome,
+    ObjectKind,
     RowIdentityKind,
     SessionState,
+    StepOutcome,
     ValueKind
 } from "./models.js";
 
@@ -21,6 +25,9 @@ export type {
     Capabilities,
     CellValue,
     ChangeStepPreview,
+    CleanupPreview,
+    CleanupPreviewRequest,
+    CleanupPreviewStep,
     ColumnDetail,
     ColumnMeta,
     CompletionCatalog,
@@ -28,6 +35,7 @@ export type {
     ConnectionDTO,
     ConnectionParams,
     DatabaseInfo,
+    DropObjectsRequest,
     ExecuteSQLRequest,
     ExecuteSQLResponse,
     FetchResultPageRequest,
@@ -37,8 +45,12 @@ export type {
     GridRowUpdate,
     HighRiskStatement,
     IndexDetail,
+    MigrationReport,
+    MigrationStepResult,
     NewCellValue,
+    ObjectRef,
     ObjectSummary,
+    OperationTargetSnapshot,
     OriginalCellValue,
     PreviewGridChangesRequest,
     PreviewGridChangesResponse,
@@ -56,5 +68,6 @@ export type {
     TableDetail,
     TableEditability,
     TableSummary,
-    TestConnectionResult
+    TestConnectionResult,
+    TruncateTablesRequest
 } from "./models.js";
