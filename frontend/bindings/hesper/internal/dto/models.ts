@@ -380,6 +380,7 @@ export interface DropObjectsRequest {
     "cascade"?: boolean;
     "continueOnError"?: boolean;
     "targetSnapshot": OperationTargetSnapshot;
+    "confirmText"?: string;
 }
 
 /**
@@ -997,6 +998,7 @@ export interface TruncateTablesRequest {
     "cascade"?: boolean;
     "continueOnError"?: boolean;
     "targetSnapshot": OperationTargetSnapshot;
+    "confirmText"?: string;
 }
 
 /**

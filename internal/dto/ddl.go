@@ -132,6 +132,7 @@ type TruncateTablesRequest struct {
 	Cascade         bool                    `json:"cascade,omitempty"`
 	ContinueOnError bool                    `json:"continueOnError,omitempty"`
 	TargetSnapshot  OperationTargetSnapshot `json:"targetSnapshot"`
+	ConfirmText     string                  `json:"confirmText,omitempty"`
 }
 
 // DropObjectsRequest executes object removal for one or more schema objects pinned to TargetSnapshot.
@@ -143,4 +144,5 @@ type DropObjectsRequest struct {
 	Cascade         bool                    `json:"cascade,omitempty"`
 	ContinueOnError bool                    `json:"continueOnError,omitempty"`
 	TargetSnapshot  OperationTargetSnapshot `json:"targetSnapshot"`
+	ConfirmText     string                  `json:"confirmText,omitempty"`
 }

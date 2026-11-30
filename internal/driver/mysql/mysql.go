@@ -628,6 +628,9 @@ func (c *Conn) GetTableDDL(ctx context.Context, db, _, table string) (string, er
 	if err := rows.Scan(ptrs...); err != nil {
 		return "", classifyMySQLError(err, false)
 	}
+	if err := rows.Close(); err != nil {
+		return "", classifyMySQLError(err, false)
+	}
 	return vals[1].String, nil
 }
 
@@ -992,20 +995,27 @@ func classifyMySQLError(err error, _ bool) *dto.AppError {
 				Detail:   me.Message,
 				SQLState: string(me.SQLState[:]),
 			}
+		case 1053, 2006, 2013:
+			return (&dto.AppError{
+				Code:     dto.ErrSessionLost,
+				Message:  fmt.Sprintf("数据库连接已断开 (%d): %s", me.Number, me.Message),
+				Detail:   me.Message,
+				SQLState: string(me.SQLState[:]),
+			}).WithCause(err)
 		case 1064:
-			return &dto.AppError{
+			return (&dto.AppError{
 				Code:     dto.ErrSQLSyntax,
 				Message:  "SQL 语法错误",
 				Detail:   me.Message,
 				SQLState: string(me.SQLState[:]),
-			}
+			}).WithCause(err)
 		default:
-			return &dto.AppError{
+			return (&dto.AppError{
 				Code:     dto.ErrInternal,
 				Message:  fmt.Sprintf("数据库错误 (%d): %s", me.Number, me.Message),
 				Detail:   me.Message,
 				SQLState: string(me.SQLState[:]),
-			}
+			}).WithCause(err)
 		}
 	}
 	lower := strings.ToLower(err.Error())

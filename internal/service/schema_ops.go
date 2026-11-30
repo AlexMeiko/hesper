@@ -8,6 +8,8 @@ import (
 	"net"
 	"strings"
 
+	mysqldrv "github.com/go-sql-driver/mysql"
+
 	"hesper/internal/driver"
 	"hesper/internal/dto"
 )
@@ -21,6 +23,7 @@ const (
 // TruncateTables, and DropObjects share a single backend source of truth.
 type cleanupExecStep struct {
 	preview             dto.CleanupPreviewStep
+	dropKind            dto.ObjectKind
 	sqliteSingleTableTx bool
 	sqliteTableName     string
 	sqliteResetSequence bool
@@ -37,6 +40,7 @@ type cleanupBuildInput struct {
 	cascade         bool
 	continueOnError bool
 	connName        string
+	confirmText     string
 }
 
 type cleanupPlan struct {
@@ -104,6 +108,7 @@ func (s *SchemaService) TruncateTables(ctx context.Context, req dto.TruncateTabl
 		restartIdentity: req.RestartIdentity,
 		cascade:         req.Cascade,
 		continueOnError: req.ContinueOnError,
+		confirmText:     req.ConfirmText,
 	}, nil)
 }
 
@@ -123,6 +128,7 @@ func (s *SchemaService) TruncateTablesWithSSHSecret(
 		restartIdentity: req.RestartIdentity,
 		cascade:         req.Cascade,
 		continueOnError: req.ContinueOnError,
+		confirmText:     req.ConfirmText,
 	}, carrier)
 }
 
@@ -135,6 +141,7 @@ func (s *SchemaService) DropObjects(ctx context.Context, req dto.DropObjectsRequ
 		objects:         req.Objects,
 		cascade:         req.Cascade,
 		continueOnError: req.ContinueOnError,
+		confirmText:     req.ConfirmText,
 	}, nil)
 }
 
@@ -153,6 +160,7 @@ func (s *SchemaService) DropObjectsWithSSHSecret(
 		objects:         req.Objects,
 		cascade:         req.Cascade,
 		continueOnError: req.ContinueOnError,
+		confirmText:     req.ConfirmText,
 	}, carrier)
 }
 
@@ -174,6 +182,51 @@ func (s *SchemaService) executeCleanupInternal(
 		appErr := dto.NewAppError(dto.ErrReadOnlyDenied, "当前连接处于只读模式，已拦截清理操作", "")
 		attachSaveOutcomeToError(appErr, carrier)
 		return dto.MigrationReport{}, appErr
+	}
+
+	isProduction := false
+	if s.inspectSnapshot != nil {
+		liveInfo, err := s.inspectSnapshot(ctx, connID, database, schema)
+		if err != nil {
+			appErr := asAppError(err, dto.ErrInternal, "读取连接配置失败")
+			attachSaveOutcomeToError(appErr, carrier)
+			return dto.MigrationReport{}, appErr
+		}
+		if liveInfo.Snapshot.ReadOnly {
+			appErr := dto.NewAppError(dto.ErrReadOnlyDenied, "当前连接处于只读模式，已拦截清理操作", "")
+			attachSaveOutcomeToError(appErr, carrier)
+			return dto.MigrationReport{}, appErr
+		}
+		if liveInfo.Snapshot.ConfigVersion != expected.ConfigVersion {
+			appErr := dto.NewAppError(dto.ErrPlanInvalidated, "连接配置在预览后已被修改，为确保目标安全已拒绝执行，请重新预览", "")
+			attachSaveOutcomeToError(appErr, carrier)
+			return dto.MigrationReport{}, appErr
+		}
+		isProduction = liveInfo.EnvColor == "red"
+		buildIn.connName = liveInfo.ConnectionName
+		if isProduction {
+			preInput := buildIn
+			if preInput.database == "" {
+				preInput.database = liveInfo.Snapshot.Database
+			}
+			if preInput.schema == "" {
+				preInput.schema = liveInfo.Snapshot.Schema
+			}
+			prePlan, preErr := buildCleanupSteps(liveInfo.EffectiveDialect, preInput)
+			if preErr != nil {
+				attachSaveOutcomeToError(preErr, carrier)
+				return dto.MigrationReport{}, preErr
+			}
+			if buildIn.confirmText == "" || buildIn.confirmText != prePlan.confirmTarget {
+				appErr := dto.NewAppError(
+					dto.ErrInvalidArgument,
+					fmt.Sprintf("生产环境连接必须准确输入确认文本 (%s) 才能执行清理操作", prePlan.confirmTarget),
+					"",
+				)
+				attachSaveOutcomeToError(appErr, carrier)
+				return dto.MigrationReport{}, appErr
+			}
+		}
 	}
 
 	// Pin expectedConfigVersion BEFORE preparing SSH secrets or dialing so stale configs fail closed
@@ -230,6 +283,25 @@ func (s *SchemaService) executeCleanupInternal(
 	if appErr != nil {
 		attachSaveOutcomeToError(appErr, carrier)
 		return dto.MigrationReport{}, appErr
+	}
+
+	// Re-verify stateless production confirmation against the exact plan right before dispatching step 0.
+	if isProduction && (buildIn.confirmText == "" || buildIn.confirmText != plan.confirmTarget) {
+		confirmErr := dto.NewAppError(
+			dto.ErrInvalidArgument,
+			fmt.Sprintf("生产环境连接必须准确输入确认文本 (%s) 才能执行清理操作", plan.confirmTarget),
+			"",
+		)
+		attachSaveOutcomeToError(confirmErr, carrier)
+		return dto.MigrationReport{}, confirmErr
+	}
+
+	// For multi-step PostgreSQL CASCADE drops, snapshot which targets existed before step 0 so
+	// objects already removed by an earlier successful CASCADE step in this batch are recognized
+	// without suppressing errors for unrelated missing objects.
+	var pgPreExisting map[pgObjectKey]bool
+	if dialect == dto.EnginePostgres && plan.action == dto.CleanupActionDrop && buildIn.cascade && len(plan.steps) > 1 {
+		pgPreExisting = snapshotPGSchemaObjects(lease.Context(), lease.Conn(), buildIn.database, buildIn.schema)
 	}
 
 	report := dto.MigrationReport{
@@ -359,6 +431,23 @@ func (s *SchemaService) executeCleanupInternal(
 			continue
 		}
 
+		// If a PostgreSQL CASCADE drop step fails with 42P01 (undefined_table) after an earlier step
+		// in this batch already applied, check whether EVERY target of this step existed before step 0
+		// and is now absent (meaning the earlier CASCADE step already removed it). Unrelated missing
+		// objects that did not exist before step 0 continue to fail normally.
+		if dialect == dto.EnginePostgres &&
+			plan.action == dto.CleanupActionDrop &&
+			buildIn.cascade &&
+			report.SucceededCount > 0 &&
+			classified != nil &&
+			classified.SQLState == "42P01" &&
+			pgTargetsAlreadyRemovedByCascade(lease.Context(), lease.Conn(), buildIn.database, buildIn.schema, step, pgPreExisting) {
+			res.Outcome = dto.StepApplied
+			report.SucceededCount++
+			report.StepResults[i] = res
+			continue
+		}
+
 		res.Outcome = dto.StepFailed
 		if classified != nil {
 			res.ErrorCode = classified.Code
@@ -385,7 +474,8 @@ type sqliteTxStepResult struct {
 }
 
 // executeSQLiteTruncateStep runs SQLite DELETE FROM (and optional sqlite_sequence cleanup) inside
-// an explicit single-table transaction so a RAISE(FAIL, ...) delete trigger never leaves partial deletions.
+// an explicit single-table transaction so a RAISE(FAIL, ...) or RAISE(IGNORE) delete trigger never
+// leaves partial deletions or unreported remaining rows.
 // All post-DELETE errors funnel through one finalizer that distinguishes whether COMMIT was attempted
 // and whether the transaction is confirmed ended before allowing any subsequent step to run.
 func executeSQLiteTruncateStep(
@@ -472,13 +562,30 @@ func executeSQLiteTruncateStep(
 		}
 		if hasSeq {
 			seqStmt := driver.BoundStatement{
-				SQL:  "DELETE FROM sqlite_sequence WHERE name = ?",
+				SQL:  "DELETE FROM sqlite_sequence WHERE name = ? COLLATE NOCASE",
 				Args: []any{step.sqliteTableName},
 			}
 			if err := runExec(ctx, seqStmt); err != nil {
 				return finishTx(err, false)
 			}
 		}
+	}
+
+	// Verify inside the transaction before COMMIT that no rows remain (e.g. BEFORE DELETE trigger
+	// calling RAISE(IGNORE) silently skips deleting a row without raising an error).
+	if cerr := ctx.Err(); cerr != nil {
+		return finishTx(cerr, false)
+	}
+	hasRemaining, checkErr := sqliteTableHasRemainingRows(ctx, execConn, step.sqliteTableName)
+	if checkErr != nil {
+		return finishTx(checkErr, false)
+	}
+	if hasRemaining {
+		return finishTx(dto.NewAppError(
+			dto.ErrInternal,
+			fmt.Sprintf("表 %s 清空后仍有残留行，可能被 BEFORE DELETE 触发器 (RAISE(IGNORE)) 拦截，事务已回滚", step.sqliteTableName),
+			"",
+		), false)
 	}
 
 	if cerr := ctx.Err(); cerr != nil {
@@ -521,6 +628,89 @@ func sqliteSequenceTableExists(ctx context.Context, execConn driver.QueryExecuto
 		return false, err
 	}
 	return ok, nil
+}
+
+func sqliteTableHasRemainingRows(ctx context.Context, execConn driver.QueryExecutor, tableName string) (bool, error) {
+	stream, err := execConn.Query(ctx, driver.BoundStatement{
+		SQL: fmt.Sprintf("SELECT 1 FROM %s LIMIT 1", quoteDoubleIdent(tableName)),
+	})
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = stream.Close() }()
+	_, ok, err := stream.Next(nil)
+	if err != nil {
+		return false, err
+	}
+	return ok, nil
+}
+
+type pgObjectKey struct {
+	kind dto.ObjectKind
+	name string
+}
+
+func snapshotPGSchemaObjects(ctx context.Context, conn driver.Conn, db, schema string) map[pgObjectKey]bool {
+	meta, ok := conn.(driver.MetaInspector)
+	if !ok {
+		return nil
+	}
+	out := make(map[pgObjectKey]bool)
+	if tables, err := meta.ListTables(ctx, db, schema); err == nil {
+		for _, t := range tables {
+			out[pgObjectKey{kind: dto.ObjectTable, name: t.Name}] = true
+		}
+	} else {
+		return nil
+	}
+	if views, err := meta.ListViews(ctx, db, schema); err == nil {
+		for _, v := range views {
+			k := dto.ObjectView
+			if v.Kind == string(dto.ObjectMatView) {
+				k = dto.ObjectMatView
+			}
+			out[pgObjectKey{kind: k, name: v.Name}] = true
+		}
+	} else {
+		return nil
+	}
+	if seqInsp, ok := conn.(driver.SequenceInspector); ok {
+		if seqs, err := seqInsp.ListSequences(ctx, db, schema); err == nil {
+			for _, s := range seqs {
+				out[pgObjectKey{kind: dto.ObjectSequence, name: s.Name}] = true
+			}
+		} else {
+			return nil
+		}
+	}
+	return out
+}
+
+func pgTargetsAlreadyRemovedByCascade(
+	ctx context.Context,
+	conn driver.Conn,
+	db, schema string,
+	step cleanupExecStep,
+	preExisting map[pgObjectKey]bool,
+) bool {
+	if len(preExisting) == 0 || step.dropKind == "" || len(step.preview.Targets) == 0 {
+		return false
+	}
+	for _, name := range step.preview.Targets {
+		if !preExisting[pgObjectKey{kind: step.dropKind, name: name}] {
+			return false
+		}
+	}
+	nowExisting := snapshotPGSchemaObjects(ctx, conn, db, schema)
+	if nowExisting == nil {
+		return false
+	}
+	for _, name := range step.preview.Targets {
+		if nowExisting[pgObjectKey{kind: step.dropKind, name: name}] {
+			return false
+		}
+	}
+	return true
 }
 
 func validateTargetSnapshot(
@@ -653,7 +843,7 @@ func buildTruncateSteps(dialect dto.EngineType, in cleanupBuildInput) (cleanupPl
 			var params []string
 			var notes []string
 			if in.restartIdentity {
-				displaySQL = fmt.Sprintf("BEGIN IMMEDIATE;\n%s;\nDELETE FROM sqlite_sequence WHERE name = ?;\nCOMMIT;", delSQL)
+				displaySQL = fmt.Sprintf("BEGIN IMMEDIATE;\n%s;\nDELETE FROM sqlite_sequence WHERE name = ? COLLATE NOCASE;\nCOMMIT;", delSQL)
 				params = []string{t}
 				notes = []string{"仅在目标库存在 sqlite_sequence 表时执行自增序列重置"}
 			}
@@ -753,18 +943,25 @@ func buildDropSteps(dialect dto.EngineType, in cleanupBuildInput) (cleanupPlan, 
 			suffix = " CASCADE"
 		}
 		if !in.continueOnError {
-			// Group objects of the same kind in first-seen kind order so selected parent + child tables
-			// can be dropped cleanly under RESTRICT without needing CASCADE.
-			var kindOrder []dto.ObjectKind
+			// Group objects of the same kind in dependency-safe order (view -> matview -> table -> sequence)
+			// so dependent views/matviews are dropped before underlying tables, parent+child tables drop
+			// together cleanly, and sequences drop after tables referencing them.
 			grouped := make(map[dto.ObjectKind][]string)
 			for _, o := range objs {
-				if _, exists := grouped[o.Kind]; !exists {
-					kindOrder = append(kindOrder, o.Kind)
-				}
 				grouped[o.Kind] = append(grouped[o.Kind], o.Name)
 			}
-			for idx, kind := range kindOrder {
+			kindPriority := []dto.ObjectKind{
+				dto.ObjectView,
+				dto.ObjectMatView,
+				dto.ObjectTable,
+				dto.ObjectSequence,
+			}
+			idx := 0
+			for _, kind := range kindPriority {
 				names := grouped[kind]
+				if len(names) == 0 {
+					continue
+				}
 				qualified := make([]string, len(names))
 				for i, n := range names {
 					qualified[i] = quoteDoubleIdent(schema) + "." + quoteDoubleIdent(n)
@@ -782,8 +979,10 @@ func buildDropSteps(dialect dto.EngineType, in cleanupBuildInput) (cleanupPlan, 
 						Title:   title,
 						SQL:     sqlStr,
 					},
-					stmt: driver.BoundStatement{SQL: sqlStr},
+					dropKind: kind,
+					stmt:     driver.BoundStatement{SQL: sqlStr},
 				})
+				idx++
 			}
 		} else {
 			plan.steps = make([]cleanupExecStep, len(objs))
@@ -797,7 +996,8 @@ func buildDropSteps(dialect dto.EngineType, in cleanupBuildInput) (cleanupPlan, 
 						Title:   fmt.Sprintf("删除%s %s", objectKindLabel(o.Kind), o.Name),
 						SQL:     sqlStr,
 					},
-					stmt: driver.BoundStatement{SQL: sqlStr},
+					dropKind: o.Kind,
+					stmt:     driver.BoundStatement{SQL: sqlStr},
 				}
 			}
 		}
@@ -1034,9 +1234,8 @@ func isCleanupOutcomeUnknown(dialect dto.EngineType, rawErr error, appErr *dto.A
 		appErr.SQLState == "57P01" || appErr.SQLState == "57P02" || appErr.SQLState == "57P03" {
 		return true
 	}
-	if strings.Contains(appErr.Message, "(1053)") ||
-		strings.Contains(appErr.Message, "(2006)") ||
-		strings.Contains(appErr.Message, "(2013)") {
+	var myErr *mysqldrv.MySQLError
+	if errors.As(rawErr, &myErr) && (myErr.Number == 1053 || myErr.Number == 2006 || myErr.Number == 2013) {
 		return true
 	}
 	// Unclassified non-SQL internal/protocol error after wire write is treated conservatively as unknown.

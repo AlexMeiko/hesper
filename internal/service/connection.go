@@ -647,6 +647,14 @@ func (s *ConnectionService) connectInternal(ctx context.Context, connID string, 
 	// (which skips ResolveConfig when an idle connection is already warm).
 	s.PrepareRuntimeSSHCredential(ctx, connID, carrier)
 
+	s.cfgMu.RLock()
+	startCfgVer := s.configVerLocked(connID)
+	s.cfgMu.RUnlock()
+	var startEpoch uint64
+	if s.sessMgr != nil {
+		startEpoch = s.sessMgr.CurrentLifecycleEpoch(connID)
+	}
+
 	var res dto.ConnectResult
 	err := s.sessMgr.WithMetaConn(ctx, connID, "", func(conn driver.Conn) error {
 		fact, err := conn.ServerFact(ctx)
@@ -669,7 +677,11 @@ func (s *ConnectionService) connectInternal(ctx context.Context, connID string, 
 	}
 	if res.DetectedType != "" {
 		s.cfgMu.Lock()
-		s.detectedEngines[connID] = res.DetectedType
+		sameCfg := s.configVerLocked(connID) == startCfgVer
+		sameEpoch := s.sessMgr == nil || s.sessMgr.CurrentLifecycleEpoch(connID) == startEpoch
+		if sameCfg && sameEpoch {
+			s.detectedEngines[connID] = res.DetectedType
+		}
 		s.cfgMu.Unlock()
 	}
 	if carrier != nil {

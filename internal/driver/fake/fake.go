@@ -206,6 +206,10 @@ func (c *Conn) Exec(_ context.Context, stmt driver.BoundStatement) (driver.ExecF
 	b := c.behavior
 	c.mu.Unlock()
 
+	return c.applyExecFaultLockedStep(stepNum, b)
+}
+
+func (c *Conn) applyExecFaultLockedStep(stepNum int, b FaultBehavior) (driver.ExecFact, error) {
 	if b.ReturnReadOnlyErr {
 		return driver.ExecFact{}, dto.NewAppError(dto.ErrReadOnlyDenied, "fake read-only denied", "")
 	}
@@ -271,15 +275,7 @@ func (c *Conn) ExecWithContext(ctx context.Context, stmt driver.BoundStatement) 
 				return driver.ExecFact{}, err
 			}
 		}
-		if b.ExecErrAtStep != nil {
-			if stepErr, ok := b.ExecErrAtStep[stepNum]; ok && stepErr != nil {
-				c.mu.Lock()
-				c.partialResp = true
-				c.mu.Unlock()
-				return driver.ExecFact{}, stepErr
-			}
-		}
-		return driver.ExecFact{AffectedRows: 1}, nil
+		return c.applyExecFaultLockedStep(stepNum, b)
 	}
 	return c.Exec(ctx, stmt)
 }

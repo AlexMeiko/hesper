@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	mysqldrv "github.com/go-sql-driver/mysql"
+
 	"hesper/internal/driver"
 	"hesper/internal/driver/fake"
 	sqlitedrv "hesper/internal/driver/sqlite"
@@ -263,13 +265,16 @@ func TestPreviewCleanup_DialectsSemanticsAndQuoting(t *testing.T) {
 		t.Fatalf("PG DROP RESTRICT should have MayAffectOtherTables=false")
 	}
 	if len(pgDropRestrict.Steps) != 4 {
-		t.Fatalf("expected 4 grouped PG drop steps (view, 2 tables, matview, sequence), got %d", len(pgDropRestrict.Steps))
+		t.Fatalf("expected 4 grouped PG drop steps (view, matview, 2 tables, sequence), got %d", len(pgDropRestrict.Steps))
 	}
-	if pgDropRestrict.Steps[1].SQL != `DROP TABLE "public"."child", "public"."parent" RESTRICT` {
-		t.Fatalf("unexpected grouped PG DROP TABLE SQL: %s", pgDropRestrict.Steps[1].SQL)
+	if pgDropRestrict.Steps[0].SQL != `DROP VIEW "public"."v_summary" RESTRICT` {
+		t.Fatalf("unexpected PG DROP VIEW SQL: %s", pgDropRestrict.Steps[0].SQL)
 	}
-	if pgDropRestrict.Steps[2].SQL != `DROP MATERIALIZED VIEW "public"."mv_daily" RESTRICT` {
-		t.Fatalf("unexpected PG DROP MATERIALIZED VIEW SQL: %s", pgDropRestrict.Steps[2].SQL)
+	if pgDropRestrict.Steps[1].SQL != `DROP MATERIALIZED VIEW "public"."mv_daily" RESTRICT` {
+		t.Fatalf("unexpected PG DROP MATERIALIZED VIEW SQL: %s", pgDropRestrict.Steps[1].SQL)
+	}
+	if pgDropRestrict.Steps[2].SQL != `DROP TABLE "public"."child", "public"."parent" RESTRICT` {
+		t.Fatalf("unexpected grouped PG DROP TABLE SQL: %s", pgDropRestrict.Steps[2].SQL)
 	}
 	if pgDropRestrict.Steps[3].SQL != `DROP SEQUENCE "public"."seq_order" RESTRICT` {
 		t.Fatalf("unexpected PG DROP SEQUENCE SQL: %s", pgDropRestrict.Steps[3].SQL)
@@ -428,14 +433,19 @@ func TestCleanup_ReadOnlyDenied(t *testing.T) {
 	if err != nil {
 		t.Fatalf("preview failed: %v", err)
 	}
-	// Mark read-only with forged snapshot ReadOnly=true:
-	roSnap := prev.TargetSnapshot
-	roSnap.ReadOnly = true
+	// Persist ReadOnly: true on the SAME connection ID after previewing writable, then execute with original writable snapshot.
+	_ = saveTestConn(t, st.connSvc, dto.SaveConnectionRequest{
+		ID:       rwConn.ID,
+		Name:     "rw-then-ro",
+		Driver:   dto.EngineFake,
+		ReadOnly: true,
+		Params:   dto.ConnectionParams{Host: "127.0.0.1", Port: 3306, DefaultDatabase: "db1"},
+	})
 	_, err = st.schemaSvc.TruncateTables(ctx, dto.TruncateTablesRequest{
 		ConnectionID:   rwConn.ID,
 		Database:       "db1",
 		Tables:         []string{"users"},
-		TargetSnapshot: roSnap,
+		TargetSnapshot: prev.TargetSnapshot,
 	})
 	assertAppErrorCode(t, err, dto.ErrReadOnlyDenied)
 	if st.fakeOpener.Opened.Load() != 0 {
@@ -1070,7 +1080,17 @@ func (c *sqliteSimConn) ClassifyError(err error, _ bool) *dto.AppError {
 	}
 	return dto.NewAppError(dto.ErrSQLSyntax, err.Error(), "")
 }
-func (c *sqliteSimConn) Query(context.Context, driver.BoundStatement) (driver.RowStream, error) {
+
+type emptyRowStream struct{}
+
+func (emptyRowStream) Columns() []dto.ColumnMeta                                { return nil }
+func (emptyRowStream) Next(driver.BlobRegistrar) ([]dto.CellValue, bool, error) { return nil, false, nil }
+func (emptyRowStream) Close() error                                             { return nil }
+
+func (c *sqliteSimConn) Query(_ context.Context, stmt driver.BoundStatement) (driver.RowStream, error) {
+	if strings.HasPrefix(stmt.SQL, "SELECT 1 FROM ") {
+		return emptyRowStream{}, nil
+	}
 	return nil, errors.New("unexpected query")
 }
 func (c *sqliteSimConn) Exec(ctx context.Context, stmt driver.BoundStatement) (driver.ExecFact, error) {
@@ -1522,5 +1542,285 @@ func TestRealSQLite_CleanupTriggerMessageWithInterruptedContinueOnError(t *testi
 	}
 	if failCnt != 2 || okCnt != 0 {
 		t.Fatalf("expected t_fail rolled back (2 rows) and t_ok emptied (0 rows), got t_fail=%d t_ok=%d", failCnt, okCnt)
+	}
+}
+
+func TestCleanup_ProductionConfirmTextValidation(t *testing.T) {
+	ctx := context.Background()
+	st := newCleanupTestStack(t, fake.FaultBehavior{})
+
+	prodConn := saveTestConn(t, st.connSvc, dto.SaveConnectionRequest{
+		Name:     "prod-main",
+		Driver:   dto.EngineFake,
+		EnvColor: "red",
+		Params:   dto.ConnectionParams{Host: "127.0.0.1", Port: 3306, DefaultDatabase: "billing"},
+	})
+	prevSingle, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action:       dto.CleanupActionTruncate,
+		ConnectionID: prodConn.ID,
+		Database:     "billing",
+		Tables:       []string{"orders"},
+	})
+	if err != nil {
+		t.Fatalf("preview prod single: %v", err)
+	}
+	if prevSingle.ConfirmTarget != "orders" {
+		t.Fatalf("expected confirmTarget=orders, got %q", prevSingle.ConfirmTarget)
+	}
+
+	// Empty confirmText MUST be rejected BEFORE opening any DB connection!
+	_, err = st.schemaSvc.TruncateTables(ctx, dto.TruncateTablesRequest{
+		ConnectionID:   prodConn.ID,
+		Database:       "billing",
+		Tables:         []string{"orders"},
+		TargetSnapshot: prevSingle.TargetSnapshot,
+	})
+	assertAppErrorCode(t, err, dto.ErrInvalidArgument)
+
+	// Wrong / padded confirmText MUST be rejected BEFORE opening any DB connection!
+	_, err = st.schemaSvc.TruncateTables(ctx, dto.TruncateTablesRequest{
+		ConnectionID:   prodConn.ID,
+		Database:       "billing",
+		Tables:         []string{"orders"},
+		TargetSnapshot: prevSingle.TargetSnapshot,
+		ConfirmText:    " orders ",
+	})
+	assertAppErrorCode(t, err, dto.ErrInvalidArgument)
+	if st.fakeOpener.Opened.Load() != 0 {
+		t.Fatalf("expected 0 DB opens on missing/mismatched production confirmText, got %d", st.fakeOpener.Opened.Load())
+	}
+
+	// Exact confirmText succeeds!
+	rep, err := st.schemaSvc.TruncateTables(ctx, dto.TruncateTablesRequest{
+		ConnectionID:   prodConn.ID,
+		Database:       "billing",
+		Tables:         []string{"orders"},
+		TargetSnapshot: prevSingle.TargetSnapshot,
+		ConfirmText:    "orders",
+	})
+	if err != nil || rep.OverallStatus != "succeeded" {
+		t.Fatalf("expected production truncate with exact confirmText to succeed, err=%v rep=%+v", err, rep)
+	}
+
+	// Multi-object DROP requires database name ("billing") verbatim.
+	prevBatchDrop, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action:       dto.CleanupActionDrop,
+		ConnectionID: prodConn.ID,
+		Database:     "billing",
+		Objects: []dto.ObjectRef{
+			{Kind: dto.ObjectTable, Name: "orders"},
+			{Kind: dto.ObjectTable, Name: "items"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("preview prod batch drop: %v", err)
+	}
+	_, err = st.schemaSvc.DropObjects(ctx, dto.DropObjectsRequest{
+		ConnectionID:   prodConn.ID,
+		Database:       "billing",
+		Objects:        []dto.ObjectRef{{Kind: dto.ObjectTable, Name: "orders"}, {Kind: dto.ObjectTable, Name: "items"}},
+		TargetSnapshot: prevBatchDrop.TargetSnapshot,
+		ConfirmText:    "orders",
+	})
+	assertAppErrorCode(t, err, dto.ErrInvalidArgument)
+
+	repDrop, err := st.schemaSvc.DropObjects(ctx, dto.DropObjectsRequest{
+		ConnectionID:   prodConn.ID,
+		Database:       "billing",
+		Objects:        []dto.ObjectRef{{Kind: dto.ObjectTable, Name: "orders"}, {Kind: dto.ObjectTable, Name: "items"}},
+		TargetSnapshot: prevBatchDrop.TargetSnapshot,
+		ConfirmText:    "billing",
+	})
+	if err != nil || repDrop.OverallStatus != "succeeded" {
+		t.Fatalf("expected production batch drop with exact db confirmText to succeed, err=%v rep=%+v", err, repDrop)
+	}
+}
+
+func TestRealSQLite_CleanupRaiseIgnoreAndCaseInsensitiveSequence(t *testing.T) {
+	ctx := context.Background()
+	st := newCleanupTestStack(t, fake.FaultBehavior{})
+
+	dbPath := filepath.Join(t.TempDir(), "raise_ignore_and_nocase.db")
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open sqlite db: %v", err)
+	}
+	t.Cleanup(func() { _ = rawDB.Close() })
+
+	for _, q := range []string{
+		`CREATE TABLE guarded_ignore (id INTEGER PRIMARY KEY, val TEXT);`,
+		`INSERT INTO guarded_ignore VALUES (1, 'r1'), (2, 'protected'), (3, 'r3');`,
+		`CREATE TRIGGER trg_ignore_row2 BEFORE DELETE ON guarded_ignore WHEN OLD.id = 2 BEGIN SELECT RAISE(IGNORE); END;`,
+		`CREATE TABLE MixedCaseSeq (id INTEGER PRIMARY KEY AUTOINCREMENT, val TEXT);`,
+		`INSERT INTO MixedCaseSeq (val) VALUES ('a'), ('b'), ('c');`,
+	} {
+		if _, err := rawDB.Exec(q); err != nil {
+			t.Fatalf("setup %q: %v", q, err)
+		}
+	}
+
+	conn := saveTestConn(t, st.connSvc, dto.SaveConnectionRequest{
+		Name:   "sqlite-ignore-nocase",
+		Driver: dto.EngineSQLite,
+		Params: dto.ConnectionParams{FilePath: dbPath},
+	})
+
+	// 1. BEFORE DELETE trigger with RAISE(IGNORE) leaves row 2 -> MUST roll back ALL rows and report StepFailed (never StepApplied)!
+	prevIgnore, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action:       dto.CleanupActionTruncate,
+		ConnectionID: conn.ID,
+		Database:     "main",
+		Tables:       []string{"guarded_ignore"},
+	})
+	if err != nil {
+		t.Fatalf("preview guarded_ignore: %v", err)
+	}
+	repIgnore, err := st.schemaSvc.TruncateTables(ctx, dto.TruncateTablesRequest{
+		ConnectionID:   conn.ID,
+		Database:       "main",
+		Tables:         []string{"guarded_ignore"},
+		TargetSnapshot: prevIgnore.TargetSnapshot,
+	})
+	if err != nil {
+		t.Fatalf("TruncateTables guarded_ignore transport err: %v", err)
+	}
+	if repIgnore.OverallStatus != "failed" || repIgnore.StepResults[0].Outcome != dto.StepFailed {
+		t.Fatalf("RAISE(IGNORE) leaving rows MUST roll back and report StepFailed, got %+v", repIgnore)
+	}
+	var remaining int
+	if err := rawDB.QueryRow(`SELECT COUNT(*) FROM guarded_ignore`).Scan(&remaining); err != nil {
+		t.Fatalf("count guarded_ignore: %v", err)
+	}
+	if remaining != 3 {
+		t.Fatalf("expected all 3 rows preserved after RAISE(IGNORE) rollback, got %d", remaining)
+	}
+
+	// 2. Truncating "mixedcaseseq" (different casing from catalog "MixedCaseSeq") with RestartIdentity=true MUST reset sqlite_sequence!
+	prevCase, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action:          dto.CleanupActionTruncate,
+		ConnectionID:    conn.ID,
+		Database:        "main",
+		Tables:          []string{"mixedcaseseq"},
+		RestartIdentity: true,
+	})
+	if err != nil {
+		t.Fatalf("preview mixedcaseseq: %v", err)
+	}
+	repCase, err := st.schemaSvc.TruncateTables(ctx, dto.TruncateTablesRequest{
+		ConnectionID:    conn.ID,
+		Database:        "main",
+		Tables:          []string{"mixedcaseseq"},
+		RestartIdentity: true,
+		TargetSnapshot:  prevCase.TargetSnapshot,
+	})
+	if err != nil || repCase.OverallStatus != "succeeded" {
+		t.Fatalf("truncate mixedcaseseq failed: err=%v rep=%+v", err, repCase)
+	}
+	if _, err := rawDB.Exec(`INSERT INTO MixedCaseSeq (val) VALUES ('after_nocase_reset')`); err != nil {
+		t.Fatalf("re-insert MixedCaseSeq: %v", err)
+	}
+	var nextID int
+	if err := rawDB.QueryRow(`SELECT id FROM MixedCaseSeq WHERE val = 'after_nocase_reset'`).Scan(&nextID); err != nil {
+		t.Fatalf("query nextID: %v", err)
+	}
+	if nextID != 1 {
+		t.Fatalf("expected sqlite_sequence reset via COLLATE NOCASE to restart id at 1, got %d", nextID)
+	}
+}
+
+func TestCleanup_MySQLTableNameWith2013NotMisclassifiedUnknown(t *testing.T) {
+	ctx := context.Background()
+	err1146 := (&dto.AppError{
+		Code:     dto.ErrInternal,
+		Message:  "数据库错误 (1146): Table 'shop.archive(2013)' doesn't exist",
+		Detail:   "Table 'shop.archive(2013)' doesn't exist",
+		SQLState: "42S02",
+	}).WithCause(&mysqldrv.MySQLError{
+		Number:   1146,
+		SQLState: [5]byte{'4', '2', 'S', '0', '2'},
+		Message:  "Table 'shop.archive(2013)' doesn't exist",
+	})
+
+	st := newCleanupTestStack(t, fake.FaultBehavior{
+		ExecErrAtStep: map[int]error{
+			1: err1146,
+		},
+	})
+	conn := saveTestConn(t, st.connSvc, dto.SaveConnectionRequest{
+		Name:   "my-2013-name",
+		Driver: dto.EngineFake,
+		Params: dto.ConnectionParams{Host: "127.0.0.1", Port: 3306, DefaultDatabase: "shop"},
+	})
+	prev, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action:          dto.CleanupActionTruncate,
+		ConnectionID:    conn.ID,
+		Database:        "shop",
+		Tables:          []string{"archive(2013)", "other_tbl"},
+		ContinueOnError: true,
+	})
+	if err != nil {
+		t.Fatalf("preview: %v", err)
+	}
+	rep, err := st.schemaSvc.TruncateTables(ctx, dto.TruncateTablesRequest{
+		ConnectionID:    conn.ID,
+		Database:        "shop",
+		Tables:          []string{"archive(2013)", "other_tbl"},
+		ContinueOnError: true,
+		TargetSnapshot:  prev.TargetSnapshot,
+	})
+	if err != nil {
+		t.Fatalf("TruncateTables: %v", err)
+	}
+	if rep.OverallStatus != "partial_applied" || rep.RequireInspectDDL || rep.UnknownCount != 0 {
+		t.Fatalf("1146 on table archive(2013) MUST NOT be misclassified as outcome_unknown, got %+v", rep)
+	}
+	if rep.StepResults[0].Outcome != dto.StepFailed || rep.StepResults[1].Outcome != dto.StepApplied {
+		t.Fatalf("expected [failed, applied] under continueOnError, got %+v", rep.StepResults)
+	}
+
+	// Genuine typed MySQL 2013 error MUST still be classified as outcome_unknown.
+	err2013 := (&dto.AppError{
+		Code:     dto.ErrInternal,
+		Message:  "数据库错误 (2013): Lost connection to MySQL server during query",
+		Detail:   "Lost connection to MySQL server during query",
+		SQLState: "HY000",
+	}).WithCause(&mysqldrv.MySQLError{
+		Number:   2013,
+		SQLState: [5]byte{'H', 'Y', '0', '0', '0'},
+		Message:  "Lost connection to MySQL server during query",
+	})
+	st2 := newCleanupTestStack(t, fake.FaultBehavior{
+		ExecErrAtStep: map[int]error{
+			1: err2013,
+		},
+	})
+	conn2 := saveTestConn(t, st2.connSvc, dto.SaveConnectionRequest{
+		Name:   "my-real-2013",
+		Driver: dto.EngineFake,
+		Params: dto.ConnectionParams{Host: "127.0.0.1", Port: 3306, DefaultDatabase: "shop"},
+	})
+	prev2, err := st2.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action:          dto.CleanupActionTruncate,
+		ConnectionID:    conn2.ID,
+		Database:        "shop",
+		Tables:          []string{"t1", "t2"},
+		ContinueOnError: true,
+	})
+	if err != nil {
+		t.Fatalf("preview2: %v", err)
+	}
+	rep2, err := st2.schemaSvc.TruncateTables(ctx, dto.TruncateTablesRequest{
+		ConnectionID:    conn2.ID,
+		Database:        "shop",
+		Tables:          []string{"t1", "t2"},
+		ContinueOnError: true,
+		TargetSnapshot:  prev2.TargetSnapshot,
+	})
+	if err != nil {
+		t.Fatalf("TruncateTables2: %v", err)
+	}
+	if rep2.OverallStatus != "outcome_unknown" || !rep2.RequireInspectDDL ||
+		rep2.StepResults[0].Outcome != dto.StepOutcomeUnknown || rep2.StepResults[1].Outcome != dto.StepNotRun {
+		t.Fatalf("typed MySQL 2013 MUST report [outcome_unknown, not_run], got %+v", rep2)
 	}
 }

@@ -493,13 +493,15 @@ func (c *Conn) GetTableDDL(ctx context.Context, db, schema, table string) (strin
 	}
 	var relkind string
 	var viewDef *string
+	var relOptions []string
 	err := c.conn.QueryRow(ctx, `
 		SELECT c.relkind::text,
-		       CASE WHEN c.relkind IN ('v', 'm') THEN pg_get_viewdef(c.oid, true) ELSE NULL END
+		       CASE WHEN c.relkind IN ('v', 'm') THEN pg_get_viewdef(c.oid, true) ELSE NULL END,
+		       COALESCE(c.reloptions, ARRAY[]::text[])
 		FROM pg_class c
 		JOIN pg_namespace n ON n.oid = c.relnamespace
 		WHERE n.nspname = $1 AND c.relname = $2
-	`, pgx.QueryExecModeExec, effSchema, table).Scan(&relkind, &viewDef)
+	`, pgx.QueryExecModeExec, effSchema, table).Scan(&relkind, &viewDef, &relOptions)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return "", dto.NewAppError(dto.ErrNotFound, fmt.Sprintf("对象 %s.%s 不存在", effSchema, table), "")
@@ -512,7 +514,16 @@ func (c *Conn) GetTableDDL(ctx context.Context, db, schema, table string) (strin
 		if viewDef != nil {
 			def = strings.TrimRight(strings.TrimSpace(*viewDef), ";")
 		}
-		return fmt.Sprintf("CREATE VIEW %s.%s AS\n%s;", QuoteIdent(effSchema), QuoteIdent(table), def), nil
+		checkClause := ""
+		for _, opt := range relOptions {
+			switch strings.ToLower(strings.TrimSpace(opt)) {
+			case "check_option=local":
+				checkClause = "\nWITH LOCAL CHECK OPTION"
+			case "check_option=cascaded":
+				checkClause = "\nWITH CASCADED CHECK OPTION"
+			}
+		}
+		return fmt.Sprintf("CREATE VIEW %s.%s AS\n%s%s;", QuoteIdent(effSchema), QuoteIdent(table), def, checkClause), nil
 	case "m":
 		def := ""
 		if viewDef != nil {
