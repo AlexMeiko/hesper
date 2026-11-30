@@ -11,9 +11,12 @@ import { useWorkspaceStore, type WorkspaceTab } from '@/stores/workspace'
 import { envColorHex } from '@/utils/format'
 import { formatTablePath } from '@/utils/tableMeta'
 import ChangePlanModal from './components/ChangePlanModal.vue'
+import CleanupConfirmModal from './components/CleanupConfirmModal.vue'
 import CommandPalette from './components/CommandPalette.vue'
 import ConfirmDialog from './components/ConfirmDialog.vue'
 import ConnectionModal from './components/ConnectionModal.vue'
+import DatabaseOverviewView from './components/DatabaseOverviewView.vue'
+import DDLReportModal from './components/DDLReportModal.vue'
 import ExplorerSidebar from './components/ExplorerSidebar.vue'
 import QueryTabView from './components/QueryTabView.vue'
 import SettingsModal from './components/SettingsModal.vue'
@@ -50,6 +53,10 @@ function tabTooltip(tab: WorkspaceTab): string {
   if (tab.kind === 'browse') {
     const active = connStore.getActive(tab.connectionId)
     return formatTablePath(tab.database, tab.schema, tab.table, active?.capabilities.hasDatabases !== false)
+  }
+  if (tab.kind === 'overview') {
+    const c = connStore.getConnection(tab.connectionId)
+    return `库管理总览 · ${c?.name || tab.connectionId} · ${tab.title}`
   }
   return tab.title
 }
@@ -114,6 +121,7 @@ onUnmounted(() => {
 
             <Loader2 v-if="tab.kind === 'query' && tab.running" class="w-3.5 h-3.5 shrink-0 animate-spin text-accent" />
             <Table2 v-else-if="tab.kind === 'browse'" class="w-3.5 h-3.5 shrink-0 text-success" />
+            <Database v-else-if="tab.kind === 'overview'" class="w-3.5 h-3.5 shrink-0 text-accent" />
             <TerminalSquare v-else class="w-3.5 h-3.5 shrink-0 text-accent" />
 
             <span class="truncate font-medium">{{ tab.title }}</span>
@@ -147,6 +155,7 @@ onUnmounted(() => {
                 class="flex-1 min-h-0 flex flex-col overflow-hidden"
               >
                 <TableBrowseView v-if="tab.kind === 'browse'" :tab="tab" :active="wsStore.activeTabId === tab.id" />
+                <DatabaseOverviewView v-else-if="tab.kind === 'overview'" :tab="tab" :active="wsStore.activeTabId === tab.id" />
                 <QueryTabView v-else :tab="tab" :active="wsStore.activeTabId === tab.id" />
               </div>
             </template>
@@ -194,6 +203,8 @@ onUnmounted(() => {
     <TableDdlModal />
     <CommandPalette />
     <ChangePlanModal />
+    <CleanupConfirmModal />
+    <DDLReportModal />
     <ValueInspector />
     <ConfirmDialog />
     <SSHSecretModal />

@@ -1,6 +1,17 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
-import type { CellInputMode, CellValue, ColumnMeta, ConnectionDTO, NewCellValue, SSHAuthPrompt } from '@/api/types'
+import type {
+  CellInputMode,
+  CellValue,
+  CleanupAction,
+  ColumnMeta,
+  ConnectionDTO,
+  MigrationReport,
+  NewCellValue,
+  ObjectRef,
+  OperationTargetSnapshot,
+  SSHAuthPrompt,
+} from '@/api/types'
 import { useGridEditStore } from './gridEdit'
 import { useSettingsStore } from './settings'
 
@@ -51,6 +62,25 @@ export interface ConfirmDialogState extends ConfirmOptions {
   cancelLabel: string
 }
 
+export interface CleanupModalRequest {
+  action: CleanupAction
+  connectionId: string
+  database: string
+  schema: string
+  tables?: string[]
+  objects?: ObjectRef[]
+}
+
+export interface DDLReportModalState {
+  connectionId: string
+  database: string
+  schema: string
+  report: MigrationReport
+  targetSnapshot?: OperationTargetSnapshot
+  connEpoch: number
+  targetSummary: string
+}
+
 export interface SSHSecretSubmission {
   secret: string
   saveSecret: boolean
@@ -85,6 +115,9 @@ export const useUiStore = defineStore('ui', () => {
   const ddlTarget = ref<DdlTarget | null>(null)
   const inspectedCell = ref<InspectedCell | null>(null)
   const changePlanTabId = ref<string | null>(null)
+  const cleanupModal = ref<CleanupModalRequest | null>(null)
+  const cleanupExecuting = ref(false)
+  const ddlReportModal = ref<DDLReportModalState | null>(null)
   const confirmDialog = ref<ConfirmDialogState | null>(null)
   let confirmResolver: ((ok: boolean) => void) | null = null
   const sshSecretPrompt = ref<SSHAuthPrompt | null>(null)
@@ -156,6 +189,28 @@ export const useUiStore = defineStore('ui', () => {
     changePlanTabId.value = null
   }
 
+  function openCleanupModal(req: CleanupModalRequest) {
+    cleanupExecuting.value = false
+    cleanupModal.value = req
+  }
+
+  function closeCleanupModal() {
+    if (cleanupExecuting.value) return
+    cleanupModal.value = null
+  }
+
+  function setCleanupExecuting(executing: boolean) {
+    cleanupExecuting.value = executing
+  }
+
+  function openDdlReportModal(state: DDLReportModalState) {
+    ddlReportModal.value = state
+  }
+
+  function closeDdlReportModal() {
+    ddlReportModal.value = null
+  }
+
   function requestConfirm(opts: ConfirmOptions): Promise<boolean> {
     if (confirmResolver) {
       confirmResolver(false)
@@ -208,6 +263,8 @@ export const useUiStore = defineStore('ui', () => {
       Boolean(confirmDialog.value) ||
       Boolean(sshSecretPrompt.value) ||
       Boolean(changePlanTabId.value) ||
+      Boolean(cleanupModal.value) ||
+      Boolean(ddlReportModal.value) ||
       Boolean(inspectedCell.value) ||
       gridEdit.activeEditor?.surface === 'modal' ||
       commandPaletteOpen.value ||
@@ -237,6 +294,17 @@ export const useUiStore = defineStore('ui', () => {
         return true
       }
       closeChangePlanModal()
+      return true
+    }
+    if (cleanupModal.value) {
+      if (cleanupExecuting.value) {
+        return true
+      }
+      closeCleanupModal()
+      return true
+    }
+    if (ddlReportModal.value) {
+      closeDdlReportModal()
       return true
     }
     if (inspectedCell.value) {
@@ -308,6 +376,9 @@ export const useUiStore = defineStore('ui', () => {
     ddlTarget,
     inspectedCell,
     changePlanTabId,
+    cleanupModal,
+    cleanupExecuting,
+    ddlReportModal,
     confirmDialog,
     sshSecretPrompt,
     sshSecretSaveMode,
@@ -326,6 +397,11 @@ export const useUiStore = defineStore('ui', () => {
     closeInspector,
     openChangePlanModal,
     closeChangePlanModal,
+    openCleanupModal,
+    closeCleanupModal,
+    setCleanupExecuting,
+    openDdlReportModal,
+    closeDdlReportModal,
     requestConfirm,
     resolveConfirm,
     requestSSHSecret,

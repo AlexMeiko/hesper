@@ -2,11 +2,14 @@ import { defineStore } from 'pinia'
 import { computed, markRaw, reactive, ref } from 'vue'
 import { api, parseAppError } from '@/api/client'
 import {
+  CleanupAction,
   ErrorCode,
   SessionState,
+  StepOutcome,
   type AppError,
   type BrowseTableResponse,
   type ExecuteSQLResponse,
+  type MigrationReport,
   type QueryHistoryItem,
   type SessionStateEvent,
   type StatementResult,
@@ -47,6 +50,17 @@ export interface BrowseTab {
   droppedNotice?: string
 }
 
+export interface OverviewTab {
+  id: string
+  kind: 'overview'
+  title: string
+  connectionId: string
+  database: string
+  schema: string
+  activeSection: 'tables' | 'views' | 'sequences'
+  searchQuery: string
+}
+
 export interface QueryStatementView extends StatementResult {
   snapshotExpired?: boolean
   expiredMessage?: string
@@ -82,7 +96,7 @@ export interface QueryTab {
   history: QueryHistoryItem[]
 }
 
-export type WorkspaceTab = BrowseTab | QueryTab
+export type WorkspaceTab = BrowseTab | QueryTab | OverviewTab
 
 function makeId(prefix: string): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -188,6 +202,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     return tabs.value.find((t): t is QueryTab => t.id === tabId && t.kind === 'query')
   }
 
+  function findOverviewTab(tabId: string): OverviewTab | undefined {
+    return tabs.value.find((t): t is OverviewTab => t.id === tabId && t.kind === 'overview')
+  }
+
   function isQueryTabDirty(tab: QueryTab): boolean {
     return tab.running || tab.sql !== tab.cleanSql
   }
@@ -236,7 +254,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     return tabs.value.some((t) => {
       if (t.connectionId !== connectionId) return false
       if (t.kind === 'query') return isQueryTabDirty(t)
-      return isBrowseTabDirty(t)
+      if (t.kind === 'browse') return isBrowseTabDirty(t)
+      return false
     })
   }
 
@@ -1345,9 +1364,260 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       } catch {
         // ignore close errors on already-closed sessions
       }
-    } else {
+    } else if (tab.kind === 'browse') {
       delete browseLoadSeq[tab.id]
       gridEdit.clearTab(tab.id)
+    }
+  }
+
+  // --- Database Management Overview Tab (PR #10) ---
+
+  function computeOverviewTitle(connectionId: string, database: string, schema: string): string {
+    const connStore = useConnectionsStore()
+    const active = connStore.getActive(connectionId)
+    const conn = connStore.getConnection(connectionId)
+    if (active && !active.capabilities.hasDatabases) {
+      return conn?.name || database || '数据库总览'
+    }
+    if (active?.capabilities.hasSchemas && schema) {
+      return `${database}.${schema}`
+    }
+    return database || conn?.name || '数据库总览'
+  }
+
+  async function openDatabaseOverview(
+    connectionId: string,
+    database = '',
+    schema = '',
+  ): Promise<OverviewTab | null> {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+
+    let active = connStore.getActive(connectionId)
+    if (!active) {
+      const connected = await connStore.connect(connectionId)
+      if (!connected) return null
+      active = connected
+    }
+
+    const connEpoch = connStore.getConnectionEpoch(connectionId)
+    const targetDb = schemaStore.resolveEffectiveDatabase(connectionId, database)
+    let targetSchema = active.capabilities.hasSchemas ? schema : ''
+
+    if (active.capabilities.hasSchemas && targetDb) {
+      const dKey = schemaStore.dbKey(connectionId, targetDb)
+      let schemas: string[] | null | undefined = schemaStore.schemasMap[dKey]
+      if (!schemas) {
+        try {
+          schemas = await schemaStore.loadSchemas(connectionId, targetDb)
+        } catch {
+          schemas = []
+        }
+      }
+      if (schemas === null || !connStore.isConnectionCurrent(connectionId, connEpoch)) {
+        return null
+      }
+      if (!targetSchema && schemas.length > 0) {
+        targetSchema = schemaStore.resolveDefaultSchema(schemas)
+      }
+    }
+
+    const existing = tabs.value.find(
+      (t): t is OverviewTab =>
+        t.kind === 'overview' &&
+        t.connectionId === connectionId &&
+        (active && !active.capabilities.hasDatabases ? true : t.database === targetDb),
+    )
+
+    if (existing) {
+      if (active.capabilities.hasSchemas && schema) {
+        existing.schema = schema
+        existing.title = computeOverviewTitle(connectionId, existing.database, existing.schema)
+      } else if (active.capabilities.hasSchemas && !existing.schema && targetSchema) {
+        existing.schema = targetSchema
+        existing.title = computeOverviewTitle(connectionId, existing.database, existing.schema)
+      }
+      setActiveTab(existing.id)
+      const oKey = schemaStore.objKey(connectionId, existing.database, existing.schema)
+      if (!schemaStore.objectsMap[oKey]?.loaded) {
+        void schemaStore.loadObjects(connectionId, existing.database, existing.schema).catch(() => {})
+      }
+      return existing
+    }
+
+    const tab: OverviewTab = reactive({
+      id: makeId('overview'),
+      kind: 'overview',
+      title: computeOverviewTitle(connectionId, targetDb, targetSchema),
+      connectionId,
+      database: targetDb,
+      schema: targetSchema,
+      activeSection: 'tables',
+      searchQuery: '',
+    })
+    tabs.value.push(tab)
+    setActiveTab(tab.id)
+
+    const oKey = schemaStore.objKey(connectionId, tab.database, tab.schema)
+    if (!schemaStore.objectsMap[oKey]?.loaded) {
+      void schemaStore.loadObjects(connectionId, tab.database, tab.schema).catch(() => {})
+    }
+    return tab
+  }
+
+  function setOverviewSchema(tabId: string, schema: string) {
+    const tab = findOverviewTab(tabId)
+    if (!tab || !schema || tab.schema === schema) return
+    tab.schema = schema
+    tab.title = computeOverviewTitle(tab.connectionId, tab.database, tab.schema)
+    const schemaStore = useSchemaStore()
+    const oKey = schemaStore.objKey(tab.connectionId, tab.database, tab.schema)
+    if (!schemaStore.objectsMap[oKey]?.loaded) {
+      void schemaStore.loadObjects(tab.connectionId, tab.database, tab.schema).catch(() => {})
+    }
+  }
+
+  function setOverviewSection(tabId: string, section: OverviewTab['activeSection']) {
+    const tab = findOverviewTab(tabId)
+    if (!tab) return
+    tab.activeSection = section
+  }
+
+  function setOverviewSearch(tabId: string, query: string) {
+    const tab = findOverviewTab(tabId)
+    if (!tab) return
+    tab.searchQuery = query
+  }
+
+  function isSameDatabaseBrowseTab(tab: BrowseTab, connectionId: string, database: string): boolean {
+    if (tab.connectionId !== connectionId) return false
+    const active = useConnectionsStore().getActive(connectionId)
+    if (active && !active.capabilities.hasDatabases) {
+      return true
+    }
+    if (!database) return true
+    return tab.database === database
+  }
+
+  /**
+   * Checks open BrowseTabs that must block a cleanup execution:
+   * - Only tabs actively submitting a grid write or holding an unresolved commit-unknown batch block cleanup.
+   * - Ordinary uncommitted drafts do NOT block cleanup (they are preserved and marked stale if affected).
+   * - When mayAffectOtherTables is true, ALL open BrowseTabs in the same database are checked.
+   */
+  function findBlockingBrowseTabsForCleanup(
+    connectionId: string,
+    database: string,
+    schema: string,
+    explicitTargets: string[],
+    mayAffectOtherTables: boolean,
+  ): { submitting: BrowseTab[]; commitUnknown: BrowseTab[] } {
+    const gridEdit = useGridEditStore()
+    const targetSet = new Set(explicitTargets)
+    const submitting: BrowseTab[] = []
+    const commitUnknown: BrowseTab[] = []
+
+    for (const t of tabs.value) {
+      if (t.kind !== 'browse') continue
+      if (!isSameDatabaseBrowseTab(t, connectionId, database)) continue
+      if (!mayAffectOtherTables && (t.schema !== schema || !targetSet.has(t.table))) {
+        continue
+      }
+      if (gridEdit.isSubmitting(t.id)) {
+        submitting.push(t)
+      } else if (gridEdit.isCommitUnknown(t.id)) {
+        commitUnknown.push(t)
+      }
+    }
+    return { submitting, commitUnknown }
+  }
+
+  /**
+   * Two-step post-cleanup UI synchronization:
+   * Step 1: Process explicit step.targets per five-state outcome (Applied / OutcomeUnknown).
+   *         Failed / RolledBack / NotRun targets are NOT added to handledTabIds.
+   * Step 2: If report.mayAffectOtherTables and any step reached Applied or OutcomeUnknown,
+   *         mark ALL remaining open same-DB BrowseTabs (unselected tables AND explicit failed/not_run/rolled_back
+   *         targets) as stale while preserving ordinary drafts and NEVER setting droppedNotice.
+   * Step 3: Refresh cached schema objects & completion catalog when any step may have mutated metadata.
+   */
+  async function applyCleanupReport(
+    connectionId: string,
+    database: string,
+    schema: string,
+    report: MigrationReport,
+  ): Promise<void> {
+    const gridEdit = useGridEditStore()
+    const schemaStore = useSchemaStore()
+    const handledTabIds = new Set<string>()
+    let anyAppliedOrUnknown = false
+
+    const findMatchingTabs = (targetName: string): BrowseTab[] =>
+      tabs.value.filter(
+        (t): t is BrowseTab =>
+          t.kind === 'browse' &&
+          isSameDatabaseBrowseTab(t, connectionId, database) &&
+          t.schema === schema &&
+          t.table === targetName,
+      )
+
+    for (const step of report.stepResults ?? []) {
+      if (step.outcome === StepOutcome.StepApplied) {
+        anyAppliedOrUnknown = true
+        for (const targetName of step.targets ?? []) {
+          for (const tab of findMatchingTabs(targetName)) {
+            handledTabIds.add(tab.id)
+            if (report.action === CleanupAction.CleanupActionDrop) {
+              browseLoadSeq[tab.id] = (browseLoadSeq[tab.id] ?? 0) + 1
+              tab.loading = false
+              tab.droppedNotice = `对象「${targetName}」已被删除，当前保留的是历史缓存数据。`
+              gridEdit.closeCellEditor(tab.id)
+            } else {
+              // Mark stale BEFORE auto-refreshing so if reload fails, stale rows remain locked from editing
+              // until a fresh readback succeeds (which clears staleConnectionNotice atomically).
+              markBrowseTabStale(
+                tab.id,
+                `表「${targetName}」已被清空，当前页数据已过期，请重新读取表数据后再编辑。`,
+              )
+              if (!gridEdit.hasChanges(tab.id) && !gridEdit.isCommitUnknown(tab.id) && !gridEdit.isSubmitting(tab.id)) {
+                void refreshBrowseTab(tab.id, { force: true, reloadDetail: false })
+              }
+            }
+          }
+        }
+      } else if (step.outcome === StepOutcome.StepOutcomeUnknown) {
+        anyAppliedOrUnknown = true
+        for (const targetName of step.targets ?? []) {
+          for (const tab of findMatchingTabs(targetName)) {
+            handledTabIds.add(tab.id)
+            markBrowseTabStale(
+              tab.id,
+              `对「${targetName}」的清理操作结果未知，本地草稿已保留，请先核对数据库现状，切勿直接重试。`,
+            )
+          }
+        }
+      }
+    }
+
+    if (report.mayAffectOtherTables && anyAppliedOrUnknown) {
+      for (const tab of tabs.value) {
+        if (tab.kind !== 'browse') continue
+        if (!isSameDatabaseBrowseTab(tab, connectionId, database)) continue
+        if (handledTabIds.has(tab.id) || tab.droppedNotice) continue
+        markBrowseTabStale(
+          tab.id,
+          '同库执行了可能波及其他表的清理操作，当前页数据可能已变化，已保留本地草稿，请重新读取表数据。',
+        )
+      }
+    }
+
+    if (anyAppliedOrUnknown) {
+      const effectiveDb = schemaStore.resolveEffectiveDatabase(connectionId, database)
+      const oKey = schemaStore.objKey(connectionId, effectiveDb, schema)
+      await schemaStore.loadObjects(connectionId, effectiveDb, schema, true).catch(() => {})
+      if (schemaStore.catalogMap[oKey]) {
+        void schemaStore.loadCompletionCatalog(connectionId, effectiveDb, schema, true).catch(() => {})
+      }
     }
   }
 
@@ -1384,6 +1654,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     activeTabId,
     activeTab,
     findBrowseTab,
+    findOverviewTab,
     isQueryTabDirty,
     isBrowseTabDirty,
     hasSubmittingTabs,
@@ -1396,6 +1667,12 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     markBrowseTabStale,
     applySessionStateEvent,
     openTableBrowse,
+    openDatabaseOverview,
+    setOverviewSchema,
+    setOverviewSection,
+    setOverviewSearch,
+    findBlockingBrowseTabsForCleanup,
+    applyCleanupReport,
     refreshBrowseTab,
     refreshBrowseForUnknownVerify,
     setBrowseFilterInput,

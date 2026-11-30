@@ -22,7 +22,15 @@ import {
   Trash2,
 } from 'lucide-vue-next'
 import { parseAppError } from '@/api/client'
-import type { ConnectionDTO, ConnectResult, DatabaseInfo, ObjectSummary, TableSummary } from '@/api/types'
+import {
+  CleanupAction,
+  ObjectKind,
+  type ConnectionDTO,
+  type ConnectResult,
+  type DatabaseInfo,
+  type ObjectSummary,
+  type TableSummary,
+} from '@/api/types'
 import { useConnectionsStore } from '@/stores/connections'
 import { useSchemaStore } from '@/stores/schema'
 import { useSettingsStore } from '@/stores/settings'
@@ -210,6 +218,33 @@ function isActiveBrowseNode(node: TreeNode): boolean {
   return node.db === target.db
 }
 
+const activeOverviewTarget = computed(() => {
+  const tab = wsStore.activeTab
+  if (!tab || tab.kind !== 'overview') return null
+  return {
+    connId: tab.connectionId,
+    db: tab.database,
+    schema: tab.schema,
+  }
+})
+
+function isActiveOverviewNode(node: TreeNode): boolean {
+  const target = activeOverviewTarget.value
+  if (!target) return false
+  if (node.kind === 'connection') {
+    return Boolean(node.active && !node.active.capabilities.hasDatabases && node.conn.id === target.connId)
+  }
+  if (node.kind === 'database') {
+    const active = connStore.getActive(node.connId)
+    if (active?.capabilities.hasSchemas) return false
+    return node.connId === target.connId && node.db.name === target.db
+  }
+  if (node.kind === 'schema') {
+    return node.connId === target.connId && node.db === target.db && node.schema === target.schema
+  }
+  return false
+}
+
 function scrollNodeIntoView(idx: number) {
   if (idx < 0) return
   const el = treeScrollRef.value
@@ -306,7 +341,11 @@ function indentPx(depth: number): number {
   return depth === 0 ? 8 : 8 + depth * 14
 }
 
-async function toggleConn(conn: ConnectionDTO) {
+function toggleConnExpandOnly(connId: string) {
+  expandedConns.value[connId] = !expandedConns.value[connId]
+}
+
+async function onClickConnNode(conn: ConnectionDTO) {
   const active = connStore.getActive(conn.id)
   if (!active) {
     const res = await connStore.connect(conn.id)
@@ -320,6 +359,12 @@ async function toggleConn(conn: ConnectionDTO) {
         await expandDatabase(conn.id, match.name)
       }
     }
+    return
+  }
+  if (!active.capabilities.hasDatabases) {
+    expandedConns.value[conn.id] = true
+    const db = schemaStore.resolveEffectiveDatabase(conn.id)
+    void wsStore.openDatabaseOverview(conn.id, db)
     return
   }
   expandedConns.value[conn.id] = !expandedConns.value[conn.id]
@@ -352,6 +397,14 @@ async function toggleDatabase(connId: string, dbName: string) {
   await expandDatabase(connId, dbName)
 }
 
+async function openDatabaseNode(connId: string, dbName: string) {
+  const key = schemaStore.dbKey(connId, dbName)
+  if (!expandedDbs.value[key]) {
+    void expandDatabase(connId, dbName)
+  }
+  await wsStore.openDatabaseOverview(connId, dbName)
+}
+
 async function toggleSchema(connId: string, dbName: string, schemaName: string) {
   const key = schemaStore.objKey(connId, dbName, schemaName)
   if (expandedSchemas.value[key]) {
@@ -360,6 +413,14 @@ async function toggleSchema(connId: string, dbName: string, schemaName: string) 
   }
   expandedSchemas.value[key] = true
   await schemaStore.loadObjects(connId, dbName, schemaName)
+}
+
+async function openSchemaNode(connId: string, dbName: string, schemaName: string) {
+  const key = schemaStore.objKey(connId, dbName, schemaName)
+  if (!expandedSchemas.value[key]) {
+    expandedSchemas.value[key] = true
+  }
+  await wsStore.openDatabaseOverview(connId, dbName, schemaName)
 }
 
 function refreshConnectionDatabases(connId: string) {
@@ -502,6 +563,21 @@ async function copyTableName(schema: string, table: string) {
   closeContextMenu()
 }
 
+const ctxMenuReadOnly = computed(() =>
+  ctxMenu.value ? Boolean(connStore.getConnection(ctxMenu.value.connId)?.readOnly) : false,
+)
+
+function openCleanupFromMenu(action: CleanupAction) {
+  if (!ctxMenu.value || ctxMenuReadOnly.value) return
+  const { connId, db, schema, table } = ctxMenu.value
+  uiStore.openCleanupModal(
+    action === CleanupAction.CleanupActionTruncate
+      ? { action, connectionId: connId, database: db, schema, tables: [table] }
+      : { action, connectionId: connId, database: db, schema, objects: [{ kind: ObjectKind.ObjectTable, name: table }] },
+  )
+  closeContextMenu()
+}
+
 onMounted(() => window.addEventListener('click', closeContextMenu))
 onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
 </script>
@@ -571,16 +647,26 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
           <!-- 1. Connection Node -->
           <div
             v-if="node.kind === 'connection'"
-            class="group w-full h-full flex items-center gap-1.5 px-2 rounded-md cursor-pointer transition-colors hover:bg-subtle"
-            @click="toggleConn(node.conn)"
+            data-testid="explorer-conn-row"
+            :data-selected="isActiveOverviewNode(node) ? 'true' : undefined"
+            class="group w-full h-full flex items-center gap-1.5 px-2 rounded-md cursor-pointer transition-colors"
+            :class="isActiveOverviewNode(node) ? 'bg-accent-soft text-accent-text' : 'hover:bg-subtle'"
+            @click="onClickConnNode(node.conn)"
           >
             <span class="w-1.5 h-4 rounded-full shrink-0" :style="{ background: envColorHex(node.conn.envColor) }" />
 
             <Loader2 v-if="connStore.connectingMap[node.conn.id]" class="w-3.5 h-3.5 shrink-0 animate-spin text-accent" />
-            <template v-else-if="node.active">
-              <ChevronDown v-if="expandedConns[node.conn.id]" class="w-3.5 h-3.5 shrink-0 text-ink-muted" />
-              <ChevronRight v-else class="w-3.5 h-3.5 shrink-0 text-ink-muted" />
-            </template>
+            <button
+              v-else-if="node.active"
+              type="button"
+              data-testid="explorer-conn-chevron"
+              class="w-4 h-4 -ml-0.5 flex items-center justify-center rounded border-0 bg-transparent text-ink-muted hover:bg-hover cursor-pointer shrink-0"
+              title="展开 / 折叠节点"
+              @click.stop="toggleConnExpandOnly(node.conn.id)"
+            >
+              <ChevronDown v-if="expandedConns[node.conn.id]" class="w-3.5 h-3.5" />
+              <ChevronRight v-else class="w-3.5 h-3.5" />
+            </button>
             <Plug v-else class="w-3.5 h-3.5 shrink-0 text-ink-faint" />
 
             <div class="min-w-0 flex-1">
@@ -661,17 +747,37 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
           <!-- 2. Database Node -->
           <div
             v-else-if="node.kind === 'database'"
-            class="group w-full h-full flex items-center gap-1.5 pr-2 rounded-md cursor-pointer hover:bg-subtle"
+            data-testid="explorer-db-row"
+            :data-selected="isActiveOverviewNode(node) ? 'true' : undefined"
+            class="group w-full h-full flex items-center gap-1.5 pr-2 rounded-md cursor-pointer transition-colors"
+            :class="isActiveOverviewNode(node) ? 'bg-accent-soft text-accent-text font-medium' : 'hover:bg-subtle'"
             :style="{ paddingLeft: `${indentPx(node.depth)}px` }"
-            @click="toggleDatabase(node.connId, node.db.name)"
+            @click="openDatabaseNode(node.connId, node.db.name)"
           >
-            <ChevronDown
-              v-if="expandedDbs[schemaStore.dbKey(node.connId, node.db.name)]"
-              class="w-3.5 h-3.5 shrink-0 text-ink-muted"
-            />
-            <ChevronRight v-else class="w-3.5 h-3.5 shrink-0 text-ink-muted" />
+            <button
+              type="button"
+              data-testid="explorer-db-chevron"
+              class="w-4 h-4 -ml-0.5 flex items-center justify-center rounded border-0 bg-transparent text-ink-muted hover:bg-hover cursor-pointer shrink-0"
+              title="展开 / 折叠数据库节点"
+              @click.stop="toggleDatabase(node.connId, node.db.name)"
+            >
+              <ChevronDown
+                v-if="expandedDbs[schemaStore.dbKey(node.connId, node.db.name)]"
+                class="w-3.5 h-3.5"
+              />
+              <ChevronRight v-else class="w-3.5 h-3.5" />
+            </button>
             <Database class="w-3.5 h-3.5 shrink-0 text-accent" />
-            <span class="truncate flex-1" :class="node.db.isSystem ? 'text-ink-muted' : 'text-ink'">
+            <span
+              class="truncate flex-1"
+              :class="
+                isActiveOverviewNode(node)
+                  ? 'text-accent-text'
+                  : node.db.isSystem
+                    ? 'text-ink-muted'
+                    : 'text-ink'
+              "
+            >
               {{ node.db.name }}
             </span>
             <div class="hidden group-hover:flex items-center gap-0.5 shrink-0" @click.stop>
@@ -697,17 +803,33 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
           <!-- 3. Schema Node (PostgreSQL) -->
           <div
             v-else-if="node.kind === 'schema'"
-            class="group w-full h-full flex items-center gap-1.5 pr-2 rounded-md cursor-pointer hover:bg-subtle"
+            data-testid="explorer-schema-row"
+            :data-selected="isActiveOverviewNode(node) ? 'true' : undefined"
+            class="group w-full h-full flex items-center gap-1.5 pr-2 rounded-md cursor-pointer transition-colors"
+            :class="isActiveOverviewNode(node) ? 'bg-accent-soft text-accent-text font-medium' : 'hover:bg-subtle'"
             :style="{ paddingLeft: `${indentPx(node.depth)}px` }"
-            @click="toggleSchema(node.connId, node.db, node.schema)"
+            @click="openSchemaNode(node.connId, node.db, node.schema)"
           >
-            <ChevronDown
-              v-if="expandedSchemas[schemaStore.objKey(node.connId, node.db, node.schema)]"
-              class="w-3.5 h-3.5 shrink-0 text-ink-muted"
+            <button
+              type="button"
+              data-testid="explorer-schema-chevron"
+              class="w-4 h-4 -ml-0.5 flex items-center justify-center rounded border-0 bg-transparent text-ink-muted hover:bg-hover cursor-pointer shrink-0"
+              title="展开 / 折叠 Schema 节点"
+              @click.stop="toggleSchema(node.connId, node.db, node.schema)"
+            >
+              <ChevronDown
+                v-if="expandedSchemas[schemaStore.objKey(node.connId, node.db, node.schema)]"
+                class="w-3.5 h-3.5"
+              />
+              <ChevronRight v-else class="w-3.5 h-3.5" />
+            </button>
+            <Layers
+              class="w-3.5 h-3.5 shrink-0"
+              :class="isActiveOverviewNode(node) ? 'text-accent-text' : 'text-ink-secondary'"
             />
-            <ChevronRight v-else class="w-3.5 h-3.5 shrink-0 text-ink-muted" />
-            <Layers class="w-3.5 h-3.5 shrink-0 text-ink-secondary" />
-            <span class="truncate flex-1 text-ink">{{ node.schema }}</span>
+            <span class="truncate flex-1" :class="isActiveOverviewNode(node) ? 'text-accent-text' : 'text-ink'">
+              {{ node.schema }}
+            </span>
             <div class="hidden group-hover:flex items-center gap-0.5 shrink-0" @click.stop>
               <button
                 type="button"
@@ -852,6 +974,27 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
         @click="copyTableName(ctxMenu.schema, ctxMenu.table)"
       >
         复制表名
+      </button>
+      <div class="my-1 border-t border-border" />
+      <button
+        type="button"
+        class="w-full text-left px-3 py-1.5 text-xs border-0 bg-transparent"
+        :class="ctxMenuReadOnly ? 'text-ink-faint cursor-not-allowed' : 'text-danger hover:bg-danger-soft cursor-pointer'"
+        :disabled="ctxMenuReadOnly"
+        :title="ctxMenuReadOnly ? '当前连接处于只读模式，已禁用破坏性操作' : ''"
+        @click="openCleanupFromMenu(CleanupAction.CleanupActionTruncate)"
+      >
+        清空表
+      </button>
+      <button
+        type="button"
+        class="w-full text-left px-3 py-1.5 text-xs border-0 bg-transparent"
+        :class="ctxMenuReadOnly ? 'text-ink-faint cursor-not-allowed' : 'text-danger hover:bg-danger-soft cursor-pointer'"
+        :disabled="ctxMenuReadOnly"
+        :title="ctxMenuReadOnly ? '当前连接处于只读模式，已禁用破坏性操作' : ''"
+        @click="openCleanupFromMenu(CleanupAction.CleanupActionDrop)"
+      >
+        删除表
       </button>
     </div>
   </aside>

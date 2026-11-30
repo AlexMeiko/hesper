@@ -1,6 +1,7 @@
 import { onBeforeUnmount, onMounted } from 'vue'
 import { useConnectionsStore } from '@/stores/connections'
 import { useGridEditStore } from '@/stores/gridEdit'
+import { useSchemaStore } from '@/stores/schema'
 import { useUiStore } from '@/stores/ui'
 import { useWorkspaceStore } from '@/stores/workspace'
 
@@ -44,9 +45,17 @@ export function useShortcuts() {
       return
     }
 
-    // 2. Mod+K: Command Palette (blocked while confirm / SSH secret / ChangePlanModal is active)
+    // 2. Mod+K: Command Palette (blocked while confirm / SSH secret / ChangePlanModal / cleanup modals are active)
     if (mod && !ev.shiftKey && !ev.altKey && key === 'k') {
-      if (uiStore.confirmDialog || uiStore.sshSecretPrompt || uiStore.changePlanTabId) return
+      if (
+        uiStore.confirmDialog ||
+        uiStore.sshSecretPrompt ||
+        uiStore.changePlanTabId ||
+        uiStore.cleanupModal ||
+        uiStore.ddlReportModal
+      ) {
+        return
+      }
       ev.preventDefault()
       uiStore.toggleCommandPalette()
       return
@@ -59,6 +68,8 @@ export function useShortcuts() {
         Boolean(uiStore.confirmDialog) ||
         Boolean(uiStore.sshSecretPrompt) ||
         Boolean(uiStore.changePlanTabId) ||
+        Boolean(uiStore.cleanupModal) ||
+        Boolean(uiStore.ddlReportModal) ||
         Boolean(uiStore.inspectedCell) ||
         uiStore.commandPaletteOpen ||
         uiStore.settingsModalOpen ||
@@ -89,17 +100,16 @@ export function useShortcuts() {
       return
     }
 
-    // 4. F5: Always suppress native webview/browser page reload on active browse tabs OR whenever ANY background
+    // 4. F5: Always suppress native webview/browser page reload on active browse/overview tabs OR whenever ANY background
     // browse tab has uncommitted drafts, in-flight Apply, or an unresolved commit-unknown summary.
-    // Only trigger a live table refresh on the active browse tab when no modal is open, focus is outside form controls,
-    // and no commit lock is active.
     if (ev.key === 'F5' && !mod && !ev.altKey) {
       const tab = wsStore.activeTab
       const browseTab = tab && tab.kind === 'browse' ? tab : null
+      const overviewTab = tab && tab.kind === 'overview' ? tab : null
       const hasProtectedBrowseState =
         wsStore.hasSubmittingTabs() ||
         wsStore.tabs.some((t) => t.kind === 'browse' && wsStore.isBrowseTabDirty(t))
-      if (browseTab || Boolean(uiStore.changePlanTabId) || hasProtectedBrowseState) {
+      if (browseTab || overviewTab || Boolean(uiStore.changePlanTabId) || Boolean(uiStore.cleanupModal) || hasProtectedBrowseState) {
         ev.preventDefault()
         if (
           browseTab &&
@@ -110,6 +120,8 @@ export function useShortcuts() {
           !gridEdit.isCommitUnknown(browseTab.id)
         ) {
           void wsStore.refreshBrowseTab(browseTab.id)
+        } else if (overviewTab && !uiStore.hasOpenModal && !isEditableTarget(ev.target)) {
+          void useSchemaStore().loadObjects(overviewTab.connectionId, overviewTab.database, overviewTab.schema, true)
         }
         return
       }

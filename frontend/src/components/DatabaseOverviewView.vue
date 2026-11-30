@@ -1,0 +1,797 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useVirtualizer } from '@tanstack/vue-virtual'
+import {
+  Copy,
+  Database,
+  Eraser,
+  Eye,
+  FileCode2,
+  Hash,
+  Layers,
+  Loader2,
+  MoreVertical,
+  Play,
+  RefreshCw,
+  Search,
+  Shield,
+  Table2,
+  Trash2,
+  X,
+} from 'lucide-vue-next'
+import { api, parseAppError } from '@/api/client'
+import {
+  CleanupAction,
+  ObjectKind,
+  type DatabaseInfo,
+  type ObjectRef,
+  type ObjectSummary,
+  type TableSummary,
+} from '@/api/types'
+import { useConnectionsStore } from '@/stores/connections'
+import { useSchemaStore } from '@/stores/schema'
+import { useUiStore } from '@/stores/ui'
+import { useWorkspaceStore, type OverviewTab } from '@/stores/workspace'
+import { copyToClipboard } from '@/utils/clipboard'
+import { engineLabel, envColorHex } from '@/utils/format'
+import { buildQuickSelectSQL } from '@/utils/tableMeta'
+
+const props = defineProps<{
+  tab: OverviewTab
+  active: boolean
+}>()
+
+const connStore = useConnectionsStore()
+const schemaStore = useSchemaStore()
+const wsStore = useWorkspaceStore()
+const uiStore = useUiStore()
+
+const scrollRef = ref<HTMLElement | null>(null)
+const selectedSet = ref<Set<string>>(new Set())
+const copyingDdl = ref(false)
+const rowMenu = ref<{
+  x: number
+  y: number
+  kind: ObjectKind
+  name: string
+  isTable: boolean
+  isView: boolean
+} | null>(null)
+
+const conn = computed(() => connStore.getConnection(props.tab.connectionId))
+const activeConn = computed(() => connStore.getActive(props.tab.connectionId))
+const caps = computed(() => activeConn.value?.capabilities)
+const dialect = computed(() => activeConn.value?.detectedType || conn.value?.driver)
+const isReadOnly = computed(() => Boolean(conn.value?.readOnly))
+const isMultiDb = computed(() => caps.value?.hasDatabases !== false)
+const hasSchemas = computed(() => Boolean(caps.value?.hasSchemas))
+const supportsViews = computed(() => caps.value?.supportsViews !== false)
+const supportsSequences = computed(() => Boolean(caps.value?.supportsSequences))
+
+const dbInfo = computed<DatabaseInfo | undefined>(() => {
+  const list = schemaStore.databasesMap[props.tab.connectionId] ?? []
+  return list.find((d) => d.name === props.tab.database)
+})
+
+const availableSchemas = computed<string[]>(() => {
+  if (!hasSchemas.value) return []
+  return schemaStore.schemasMap[schemaStore.dbKey(props.tab.connectionId, props.tab.database)] ?? []
+})
+
+const objectKey = computed(() =>
+  schemaStore.objKey(props.tab.connectionId, props.tab.database, props.tab.schema),
+)
+const objs = computed(() => schemaStore.objectsMap[objectKey.value])
+const isLoading = computed(() => Boolean(objs.value?.loading))
+
+const allTables = computed<TableSummary[]>(() => objs.value?.tables ?? [])
+const allViews = computed<ObjectSummary[]>(() => objs.value?.views ?? [])
+const allSequences = computed<ObjectSummary[]>(() => objs.value?.sequences ?? [])
+
+const queryLower = computed(() => props.tab.searchQuery.trim().toLowerCase())
+
+function matchesSearch(name: string, comment?: string): boolean {
+  if (!queryLower.value) return true
+  if (name.toLowerCase().includes(queryLower.value)) return true
+  return Boolean(comment && comment.toLowerCase().includes(queryLower.value))
+}
+
+type OverviewRow =
+  | { section: 'tables'; name: string; kind: ObjectKind; table: TableSummary }
+  | { section: 'views'; name: string; kind: ObjectKind; view: ObjectSummary }
+  | { section: 'sequences'; name: string; kind: ObjectKind; sequence: ObjectSummary }
+
+const filteredTables = computed(() =>
+  allTables.value.filter((t) => matchesSearch(t.name, t.comment)),
+)
+const filteredViews = computed(() =>
+  allViews.value.filter((v) => matchesSearch(v.name, v.comment)),
+)
+const filteredSequences = computed(() =>
+  allSequences.value.filter((s) => matchesSearch(s.name, s.comment)),
+)
+
+const activeRows = computed<OverviewRow[]>(() => {
+  if (props.tab.activeSection === 'views') {
+    return filteredViews.value.map((view) => ({
+      section: 'views',
+      name: view.name,
+      kind: view.kind === 'matview' ? ObjectKind.ObjectMatView : ObjectKind.ObjectView,
+      view,
+    }))
+  }
+  if (props.tab.activeSection === 'sequences') {
+    return filteredSequences.value.map((sequence) => ({
+      section: 'sequences',
+      name: sequence.name,
+      kind: ObjectKind.ObjectSequence,
+      sequence,
+    }))
+  }
+  return filteredTables.value.map((table) => ({
+    section: 'tables',
+    name: table.name,
+    kind: ObjectKind.ObjectTable,
+    table,
+  }))
+})
+
+const rowVirtualizer = useVirtualizer(
+  computed(() => ({
+    count: activeRows.value.length,
+    getScrollElement: () => scrollRef.value,
+    getItemKey: (index: number) => `${props.tab.activeSection}::${activeRows.value[index]?.name ?? index}`,
+    estimateSize: () => 38,
+    overscan: 14,
+    initialRect: { width: 880, height: 520 },
+  })),
+)
+
+const visibleRows = computed(() => {
+  const rows = activeRows.value
+  return rowVirtualizer.value
+    .getVirtualItems()
+    .flatMap((vItem) => {
+      const row = rows[vItem.index]
+      return row ? [{ vItem, row }] : []
+    })
+})
+
+const totalRowsHeight = computed(() => rowVirtualizer.value.getTotalSize())
+
+// Reset selection whenever section, schema, or underlying object list changes
+watch(
+  [() => props.tab.activeSection, () => props.tab.schema, () => props.tab.database, objs],
+  () => {
+    selectedSet.value = new Set()
+    rowMenu.value = null
+  },
+)
+
+watch(
+  () => [props.tab.activeSection, activeRows.value.length],
+  () => {
+    rowVirtualizer.value.measure()
+  },
+)
+
+// Ensure invalid section falls back to 'tables' if engine lacks views/sequences
+watch([supportsViews, supportsSequences], () => {
+  if (props.tab.activeSection === 'views' && !supportsViews.value) {
+    wsStore.setOverviewSection(props.tab.id, 'tables')
+  } else if (props.tab.activeSection === 'sequences' && !supportsSequences.value) {
+    wsStore.setOverviewSection(props.tab.id, 'tables')
+  }
+})
+
+const selectedRows = computed<OverviewRow[]>(() =>
+  activeRows.value.filter((r) => selectedSet.value.has(r.name)),
+)
+
+const allVisibleSelected = computed(() => {
+  if (activeRows.value.length === 0) return false
+  return activeRows.value.every((r) => selectedSet.value.has(r.name))
+})
+
+const someVisibleSelected = computed(() => {
+  if (activeRows.value.length === 0) return false
+  return activeRows.value.some((r) => selectedSet.value.has(r.name)) && !allVisibleSelected.value
+})
+
+function toggleSelectAll() {
+  const next = new Set(selectedSet.value)
+  if (allVisibleSelected.value) {
+    for (const r of activeRows.value) next.delete(r.name)
+  } else {
+    for (const r of activeRows.value) next.add(r.name)
+  }
+  selectedSet.value = next
+}
+
+function toggleSelectRow(name: string) {
+  const next = new Set(selectedSet.value)
+  if (next.has(name)) {
+    next.delete(name)
+  } else {
+    next.add(name)
+  }
+  selectedSet.value = next
+}
+
+function clearSelection() {
+  selectedSet.value = new Set()
+}
+
+function formatRowCount(rows?: number): string {
+  if (typeof rows !== 'number' || !Number.isFinite(rows) || rows < 0) return '—'
+  return rows.toLocaleString()
+}
+
+async function refreshObjects() {
+  if (hasSchemas.value) {
+    await schemaStore.loadSchemas(props.tab.connectionId, props.tab.database, true).catch(() => {})
+  }
+  await schemaStore.loadObjects(props.tab.connectionId, props.tab.database, props.tab.schema, true).catch(() => {})
+}
+
+function onSchemaChange(ev: Event) {
+  const nextSchema = (ev.target as HTMLSelectElement).value
+  wsStore.setOverviewSchema(props.tab.id, nextSchema)
+}
+
+function openBrowse(name: string) {
+  void wsStore.openTableBrowse(props.tab.connectionId, props.tab.database, props.tab.schema, name)
+}
+
+function openDdl(name: string) {
+  uiStore.openTableDdl({
+    connectionId: props.tab.connectionId,
+    database: props.tab.database,
+    schema: props.tab.schema,
+    table: name,
+  })
+}
+
+function openQuickQuery(name?: string) {
+  if (name) {
+    void wsStore.openQueryTab(
+      props.tab.connectionId,
+      props.tab.database,
+      props.tab.schema,
+      buildQuickSelectSQL(props.tab.schema, name, dialect.value),
+      `查询 ${name}`,
+    )
+    return
+  }
+  void wsStore.openQueryTab(props.tab.connectionId, props.tab.database, props.tab.schema)
+}
+
+async function copyNames(names: string[]) {
+  if (names.length === 0) return
+  const formatted = names.map((n) => (props.tab.schema ? `${props.tab.schema}.${n}` : n)).join('\n')
+  if (await copyToClipboard(formatted)) {
+    uiStore.notify('success', names.length > 1 ? `已复制 ${names.length} 个对象名` : `已复制 ${formatted}`)
+  } else {
+    uiStore.notify('warning', '复制失败', '当前环境不支持剪贴板写入')
+  }
+}
+
+async function copyDdls(names: string[]) {
+  if (names.length === 0 || copyingDdl.value) return
+  copyingDdl.value = true
+  try {
+    const parts: string[] = []
+    for (const name of names) {
+      const ddl = await api.getTableDDL(props.tab.connectionId, props.tab.database, props.tab.schema, name)
+      parts.push(ddl.trim())
+    }
+    const combined = parts.filter(Boolean).join('\n\n')
+    if (combined && (await copyToClipboard(combined))) {
+      uiStore.notify('success', names.length > 1 ? `已复制 ${names.length} 个对象的 DDL` : `已复制 ${names[0]} 的 DDL`)
+    } else {
+      uiStore.notify('warning', '未获取到可复制的 DDL')
+    }
+  } catch (err) {
+    const appErr = parseAppError(err)
+    uiStore.notify('error', '获取 DDL 失败', appErr.message)
+  } finally {
+    copyingDdl.value = false
+  }
+}
+
+function requestTruncate(tables: string[]) {
+  if (tables.length === 0) return
+  if (isReadOnly.value) {
+    uiStore.notify('warning', '只读连接已禁用清空表操作')
+    return
+  }
+  uiStore.openCleanupModal({
+    action: CleanupAction.CleanupActionTruncate,
+    connectionId: props.tab.connectionId,
+    database: props.tab.database,
+    schema: props.tab.schema,
+    tables,
+  })
+}
+
+function requestDrop(objects: ObjectRef[]) {
+  if (objects.length === 0) return
+  if (isReadOnly.value) {
+    uiStore.notify('warning', '只读连接已禁用删除对象操作')
+    return
+  }
+  uiStore.openCleanupModal({
+    action: CleanupAction.CleanupActionDrop,
+    connectionId: props.tab.connectionId,
+    database: props.tab.database,
+    schema: props.tab.schema,
+    objects,
+  })
+}
+
+function openRowMenu(ev: MouseEvent, row: OverviewRow) {
+  ev.stopPropagation()
+  const rect = (ev.currentTarget as HTMLElement).getBoundingClientRect()
+  rowMenu.value = {
+    x: Math.min(rect.right - 160, window.innerWidth - 176),
+    y: Math.min(rect.bottom + 4, window.innerHeight - 180),
+    kind: row.kind,
+    name: row.name,
+    isTable: row.section === 'tables',
+    isView: row.section === 'views',
+  }
+}
+
+function closeRowMenu() {
+  rowMenu.value = null
+}
+
+onMounted(() => {
+  window.addEventListener('click', closeRowMenu)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('click', closeRowMenu)
+})
+</script>
+
+<template>
+  <div data-testid="database-overview-view" class="flex flex-col flex-1 min-h-0 overflow-hidden bg-canvas">
+    <!-- Top Header & Metadata Bar -->
+    <div class="px-4 py-2.5 border-b border-border bg-surface flex flex-wrap items-center justify-between gap-3 shrink-0">
+      <div class="flex flex-wrap items-center gap-2 min-w-0">
+        <span
+          class="w-2.5 h-2.5 rounded-full shrink-0"
+          :style="{ background: envColorHex(conn?.envColor) }"
+        />
+        <Database class="w-4 h-4 shrink-0 text-accent" />
+        <span class="font-semibold text-sm text-ink truncate">
+          {{ isMultiDb ? tab.database : conn?.name || tab.database }}
+        </span>
+        <span v-if="conn" class="text-xs text-ink-muted truncate">
+          {{ engineLabel(dialect || conn.driver) }} · {{ conn.name }}
+        </span>
+
+        <!-- PostgreSQL Schema Switcher -->
+        <div v-if="hasSchemas" class="flex items-center gap-1 ml-1">
+          <Layers class="w-3.5 h-3.5 text-ink-muted shrink-0" />
+          <select
+            :value="tab.schema"
+            data-testid="overview-schema-select"
+            class="input-field input-field-sm h-7 py-0 text-xs font-mono-tabular"
+            @change="onSchemaChange"
+          >
+            <option v-for="sch in availableSchemas" :key="sch" :value="sch">
+              {{ sch }}
+            </option>
+          </select>
+        </div>
+
+        <!-- Charset / Collation Badge -->
+        <span
+          v-if="dbInfo?.charset || dbInfo?.collation"
+          class="px-2 py-0.5 rounded-full text-[11px] font-mono-tabular bg-subtle text-ink-secondary shrink-0"
+        >
+          {{ [dbInfo?.charset, dbInfo?.collation].filter(Boolean).join(' / ') }}
+        </span>
+
+        <!-- SQLite File Path Badge -->
+        <span
+          v-if="!isMultiDb && conn?.params.filePath"
+          class="px-2 py-0.5 rounded-full text-[11px] font-mono-tabular bg-subtle text-ink-secondary max-w-[320px] truncate"
+          :title="conn.params.filePath"
+        >
+          {{ conn.params.filePath }}
+        </span>
+
+        <!-- Read-only Badge -->
+        <span
+          v-if="isReadOnly"
+          class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-warning-soft text-warning shrink-0"
+        >
+          <Shield class="w-3 h-3" />
+          只读连接
+        </span>
+      </div>
+
+      <div class="flex items-center gap-1.5 shrink-0">
+        <button
+          type="button"
+          data-testid="overview-new-query-btn"
+          class="btn btn-sm"
+          @click="openQuickQuery()"
+        >
+          <Play class="w-3.5 h-3.5" />
+          新建查询
+        </button>
+        <button
+          type="button"
+          data-testid="overview-refresh-btn"
+          class="btn btn-sm"
+          :disabled="isLoading"
+          title="刷新当前库对象列表 (F5)"
+          @click="refreshObjects"
+        >
+          <RefreshCw class="w-3.5 h-3.5" :class="isLoading ? 'animate-spin' : ''" />
+          刷新
+        </button>
+      </div>
+    </div>
+
+    <!-- Section Tabs & Search Toolbar -->
+    <div class="px-4 py-2 border-b border-border bg-surface/60 flex flex-wrap items-center justify-between gap-2 shrink-0">
+      <div class="flex items-center gap-1">
+        <button
+          type="button"
+          data-testid="overview-section-tables"
+          class="px-3 py-1.5 rounded-md text-xs font-medium border-0 cursor-pointer transition-colors flex items-center gap-1.5"
+          :class="
+            tab.activeSection === 'tables'
+              ? 'bg-accent-soft text-accent-text'
+              : 'bg-transparent text-ink-secondary hover:bg-subtle'
+          "
+          @click="wsStore.setOverviewSection(tab.id, 'tables')"
+        >
+          <Table2 class="w-3.5 h-3.5" />
+          <span>表</span>
+          <span class="font-mono-tabular text-[11px] opacity-80">{{ allTables.length }}</span>
+        </button>
+
+        <button
+          v-if="supportsViews"
+          type="button"
+          data-testid="overview-section-views"
+          class="px-3 py-1.5 rounded-md text-xs font-medium border-0 cursor-pointer transition-colors flex items-center gap-1.5"
+          :class="
+            tab.activeSection === 'views'
+              ? 'bg-accent-soft text-accent-text'
+              : 'bg-transparent text-ink-secondary hover:bg-subtle'
+          "
+          @click="wsStore.setOverviewSection(tab.id, 'views')"
+        >
+          <Eye class="w-3.5 h-3.5" />
+          <span>视图</span>
+          <span class="font-mono-tabular text-[11px] opacity-80">{{ allViews.length }}</span>
+        </button>
+
+        <button
+          v-if="supportsSequences"
+          type="button"
+          data-testid="overview-section-sequences"
+          class="px-3 py-1.5 rounded-md text-xs font-medium border-0 cursor-pointer transition-colors flex items-center gap-1.5"
+          :class="
+            tab.activeSection === 'sequences'
+              ? 'bg-accent-soft text-accent-text'
+              : 'bg-transparent text-ink-secondary hover:bg-subtle'
+          "
+          @click="wsStore.setOverviewSection(tab.id, 'sequences')"
+        >
+          <Hash class="w-3.5 h-3.5" />
+          <span>序列</span>
+          <span class="font-mono-tabular text-[11px] opacity-80">{{ allSequences.length }}</span>
+        </button>
+      </div>
+
+      <!-- Search Filter -->
+      <div class="relative w-64 max-w-full">
+        <Search class="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none text-ink-faint" />
+        <input
+          :value="tab.searchQuery"
+          data-testid="overview-search-input"
+          type="text"
+          class="input-field input-field-sm w-full pl-8 pr-7"
+          placeholder="搜索名称或注释..."
+          @input="wsStore.setOverviewSearch(tab.id, ($event.target as HTMLInputElement).value)"
+        />
+        <button
+          v-if="tab.searchQuery"
+          type="button"
+          class="absolute right-1.5 top-1/2 -translate-y-1/2 w-5 h-5 rounded flex items-center justify-center border-0 bg-transparent text-ink-muted hover:text-ink cursor-pointer"
+          title="清除搜索"
+          @click="wsStore.setOverviewSearch(tab.id, '')"
+        >
+          <X class="w-3 h-3" />
+        </button>
+      </div>
+    </div>
+
+    <!-- Column Header -->
+    <div class="px-4 h-8 border-b border-border bg-subtle/60 flex items-center gap-3 text-[11px] font-medium text-ink-muted shrink-0 select-none">
+      <div class="w-6 flex items-center justify-center shrink-0">
+        <input
+          type="checkbox"
+          data-testid="overview-select-all"
+          :checked="allVisibleSelected"
+          :indeterminate="someVisibleSelected"
+          :disabled="activeRows.length === 0"
+          @change="toggleSelectAll"
+        />
+      </div>
+      <div class="w-60 min-w-[160px] shrink-0">名称</div>
+      <div v-if="tab.activeSection === 'tables'" class="w-24 shrink-0">引擎</div>
+      <div v-if="tab.activeSection === 'tables'" class="w-24 text-right shrink-0">估算行数</div>
+      <div v-if="tab.activeSection === 'views'" class="w-24 shrink-0">类型</div>
+      <div class="flex-1 min-w-0">注释</div>
+      <div class="w-44 text-right shrink-0">操作</div>
+    </div>
+
+    <!-- Virtualized Object List Body -->
+    <div ref="scrollRef" class="flex-1 min-h-0 overflow-y-auto">
+      <div v-if="isLoading && activeRows.length === 0" class="py-16 flex items-center justify-center gap-2 text-xs text-ink-muted">
+        <Loader2 class="w-4 h-4 animate-spin" />
+        <span>正在加载对象列表...</span>
+      </div>
+
+      <div v-else-if="activeRows.length === 0" class="py-16 text-center text-xs text-ink-muted space-y-1">
+        <div>{{ tab.searchQuery ? '未找到匹配的对象' : '当前分类暂无对象' }}</div>
+      </div>
+
+      <div v-else class="relative w-full" :style="{ height: `${totalRowsHeight}px` }">
+        <div
+          v-for="{ vItem, row } in visibleRows"
+          :key="`${row.section}::${row.name}`"
+          data-testid="overview-object-row"
+          :data-object-name="row.name"
+          class="absolute left-0 top-0 w-full px-4 border-b border-border/60 flex items-center gap-3 text-xs transition-colors"
+          :class="selectedSet.has(row.name) ? 'bg-accent-soft/50' : 'hover:bg-subtle/60'"
+          :style="{
+            height: `${vItem.size}px`,
+            transform: `translateY(${vItem.start}px)`,
+          }"
+          @dblclick="row.section !== 'sequences' && openBrowse(row.name)"
+        >
+          <div class="w-6 flex items-center justify-center shrink-0" @click.stop>
+            <input
+              type="checkbox"
+              :data-testid="`overview-row-check-${row.name}`"
+              :checked="selectedSet.has(row.name)"
+              @change="toggleSelectRow(row.name)"
+            />
+          </div>
+
+          <div class="w-60 min-w-[160px] shrink-0 flex items-center gap-1.5 min-w-0">
+            <Table2 v-if="row.section === 'tables'" class="w-3.5 h-3.5 shrink-0 text-ink-muted" />
+            <Eye v-else-if="row.section === 'views'" class="w-3.5 h-3.5 shrink-0 text-accent-text" />
+            <Hash v-else class="w-3.5 h-3.5 shrink-0 text-ink-muted" />
+            <span class="truncate font-medium text-ink" :title="row.name">{{ row.name }}</span>
+          </div>
+
+          <div v-if="row.section === 'tables'" class="w-24 shrink-0 text-ink-secondary font-mono-tabular truncate">
+            {{ row.table.engine || '—' }}
+          </div>
+          <div v-if="row.section === 'tables'" class="w-24 shrink-0 text-right text-ink-secondary font-mono-tabular">
+            {{ formatRowCount(row.table.estimatedRows) }}
+          </div>
+          <div v-if="row.section === 'views'" class="w-24 shrink-0">
+            <span
+              class="px-1.5 py-0.5 rounded text-[11px]"
+              :class="
+                row.kind === ObjectKind.ObjectMatView
+                  ? 'bg-accent-soft text-accent-text'
+                  : 'bg-subtle text-ink-secondary'
+              "
+            >
+              {{ row.kind === ObjectKind.ObjectMatView ? '物化视图' : '视图' }}
+            </span>
+          </div>
+
+          <div
+            class="flex-1 min-w-0 truncate text-ink-muted"
+            :title="
+              row.section === 'tables'
+                ? row.table.comment
+                : row.section === 'views'
+                  ? row.view.comment
+                  : row.sequence.comment
+            "
+          >
+            {{
+              (row.section === 'tables'
+                ? row.table.comment
+                : row.section === 'views'
+                  ? row.view.comment
+                  : row.sequence.comment) || '—'
+            }}
+          </div>
+
+          <div class="w-44 shrink-0 flex items-center justify-end gap-1" @click.stop>
+            <button
+              v-if="row.section !== 'sequences'"
+              type="button"
+              class="btn btn-ghost btn-xs"
+              title="实时浏览数据"
+              @click="openBrowse(row.name)"
+            >
+              浏览
+            </button>
+            <button
+              v-if="row.section !== 'sequences'"
+              type="button"
+              class="btn btn-ghost btn-xs"
+              title="查看结构与 DDL"
+              @click="openDdl(row.name)"
+            >
+              DDL
+            </button>
+            <button
+              v-if="row.section !== 'sequences'"
+              type="button"
+              class="btn btn-ghost btn-xs"
+              title="以此表新建查询"
+              @click="openQuickQuery(row.name)"
+            >
+              查询
+            </button>
+            <button
+              v-if="row.section === 'sequences'"
+              type="button"
+              class="btn btn-ghost btn-xs"
+              title="复制序列名"
+              @click="copyNames([row.name])"
+            >
+              复制
+            </button>
+            <button
+              v-if="row.section === 'sequences'"
+              type="button"
+              class="btn btn-ghost btn-xs text-danger"
+              :disabled="isReadOnly"
+              :title="isReadOnly ? '当前连接处于只读模式，已禁用破坏性操作' : '删除序列'"
+              @click="requestDrop([{ kind: row.kind, name: row.name }])"
+            >
+              删除
+            </button>
+            <button
+              v-if="row.section !== 'sequences'"
+              type="button"
+              :data-testid="`overview-row-menu-btn-${row.name}`"
+              class="btn btn-ghost btn-icon-xs"
+              title="更多操作"
+              @click="openRowMenu($event, row)"
+            >
+              <MoreVertical class="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Bottom Contextual Batch Action Bar -->
+    <div
+      v-if="selectedRows.length > 0"
+      data-testid="overview-batch-bar"
+      class="px-4 py-2 border-t border-border-strong bg-elevated flex flex-wrap items-center justify-between gap-2 text-xs shrink-0"
+    >
+      <div class="font-medium text-ink">
+        已选择 <span class="font-mono-tabular text-accent-text">{{ selectedRows.length }}</span> 项
+      </div>
+
+      <div class="flex flex-wrap items-center gap-1.5">
+        <button
+          type="button"
+          data-testid="overview-batch-copy-names"
+          class="btn btn-sm"
+          @click="copyNames(selectedRows.map((r) => r.name))"
+        >
+          <Copy class="w-3.5 h-3.5" />
+          复制名称
+        </button>
+
+        <button
+          v-if="tab.activeSection !== 'sequences'"
+          type="button"
+          data-testid="overview-batch-copy-ddl"
+          class="btn btn-sm"
+          :disabled="copyingDdl"
+          @click="copyDdls(selectedRows.map((r) => r.name))"
+        >
+          <Loader2 v-if="copyingDdl" class="w-3.5 h-3.5 animate-spin" />
+          <FileCode2 v-else class="w-3.5 h-3.5" />
+          复制 DDL
+        </button>
+
+        <button
+          v-if="tab.activeSection === 'tables'"
+          type="button"
+          data-testid="overview-batch-truncate"
+          class="btn btn-danger btn-sm"
+          :disabled="isReadOnly"
+          :title="isReadOnly ? '当前连接处于只读模式，已禁用破坏性操作' : '清空所选表的数据'"
+          @click="requestTruncate(selectedRows.map((r) => r.name))"
+        >
+          <Eraser class="w-3.5 h-3.5" />
+          批量清空
+        </button>
+
+        <button
+          type="button"
+          data-testid="overview-batch-drop"
+          class="btn btn-danger btn-sm"
+          :disabled="isReadOnly"
+          :title="isReadOnly ? '当前连接处于只读模式，已禁用破坏性操作' : '删除所选对象'"
+          @click="requestDrop(selectedRows.map((r) => ({ kind: r.kind, name: r.name })))"
+        >
+          <Trash2 class="w-3.5 h-3.5" />
+          批量删除
+        </button>
+
+        <button
+          type="button"
+          data-testid="overview-batch-clear"
+          class="btn btn-ghost btn-sm"
+          @click="clearSelection"
+        >
+          取消选择
+        </button>
+      </div>
+    </div>
+
+    <!-- Row Overflow Action Menu -->
+    <div
+      v-if="rowMenu"
+      data-testid="overview-row-menu"
+      class="fixed z-50 w-40 rounded-lg border border-border-strong bg-elevated py-1 shadow-xl"
+      :style="{ left: `${rowMenu.x}px`, top: `${rowMenu.y}px` }"
+      @click.stop
+    >
+      <button
+        type="button"
+        class="w-full text-left px-3 py-1.5 text-xs text-ink hover:bg-subtle border-0 bg-transparent cursor-pointer"
+        @click="copyNames([rowMenu.name]); closeRowMenu()"
+      >
+        复制名称
+      </button>
+      <button
+        type="button"
+        class="w-full text-left px-3 py-1.5 text-xs text-ink hover:bg-subtle border-0 bg-transparent cursor-pointer"
+        @click="copyDdls([rowMenu.name]); closeRowMenu()"
+      >
+        复制 DDL
+      </button>
+      <div class="my-1 border-t border-border" />
+      <button
+        v-if="rowMenu.isTable"
+        type="button"
+        data-testid="overview-row-menu-truncate"
+        class="w-full text-left px-3 py-1.5 text-xs border-0 bg-transparent"
+        :class="isReadOnly ? 'text-ink-faint cursor-not-allowed' : 'text-danger hover:bg-danger-soft cursor-pointer'"
+        :disabled="isReadOnly"
+        :title="isReadOnly ? '当前连接处于只读模式，已禁用破坏性操作' : ''"
+        @click="!isReadOnly && (requestTruncate([rowMenu.name]), closeRowMenu())"
+      >
+        清空表
+      </button>
+      <button
+        type="button"
+        data-testid="overview-row-menu-drop"
+        class="w-full text-left px-3 py-1.5 text-xs border-0 bg-transparent"
+        :class="isReadOnly ? 'text-ink-faint cursor-not-allowed' : 'text-danger hover:bg-danger-soft cursor-pointer'"
+        :disabled="isReadOnly"
+        :title="isReadOnly ? '当前连接处于只读模式，已禁用破坏性操作' : ''"
+        @click="!isReadOnly && (requestDrop([{ kind: rowMenu.kind, name: rowMenu.name }]), closeRowMenu())"
+      >
+        删除{{ rowMenu.isTable ? '表' : rowMenu.kind === ObjectKind.ObjectMatView ? '物化视图' : '视图' }}
+      </button>
+    </div>
+  </div>
+</template>

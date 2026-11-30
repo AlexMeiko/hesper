@@ -7,14 +7,18 @@ import {
   type BrowseTableRequest,
   type BrowseTableResponse,
   type CancelExecutionResponse,
+  type CleanupPreview,
+  type CleanupPreviewRequest,
   type CompletionCatalog,
   type ConnectionDTO,
   type ConnectResult,
   type DatabaseInfo,
+  type DropObjectsRequest,
   type ExecuteSQLRequest,
   type ExecuteSQLResponse,
   type FetchResultPageRequest,
   type FetchResultPageResponse,
+  type MigrationReport,
   type ObjectSummary,
   type PreviewGridChangesRequest,
   type PreviewGridChangesResponse,
@@ -25,6 +29,7 @@ import {
   type TableSummary,
   type TabSessionInfo,
   type TestConnectionResult,
+  type TruncateTablesRequest,
 } from './types'
 
 export * from './types'
@@ -206,6 +211,29 @@ export const api = {
   },
   fetchCompletionCatalog(connID: string, db: string, schema: string): Promise<CompletionCatalog | null> {
     return call(async () => (await schemaBinding()).FetchCompletionCatalog(connID, db, schema))
+  },
+  previewCleanup(req: CleanupPreviewRequest): Promise<CleanupPreview> {
+    return call(async () => (await schemaBinding()).PreviewCleanup(req))
+  },
+  truncateTables(req: TruncateTablesRequest): Promise<MigrationReport> {
+    return call(async () => (await schemaBinding()).TruncateTables(req))
+  },
+  truncateTablesWithSSHSecret(
+    req: TruncateTablesRequest,
+    sshSecret: string,
+    saveSecret: boolean,
+  ): Promise<MigrationReport> {
+    return call(async () => (await schemaBinding()).TruncateTablesWithSSHSecret(req, sshSecret, saveSecret))
+  },
+  dropObjects(req: DropObjectsRequest): Promise<MigrationReport> {
+    return call(async () => (await schemaBinding()).DropObjects(req))
+  },
+  dropObjectsWithSSHSecret(
+    req: DropObjectsRequest,
+    sshSecret: string,
+    saveSecret: boolean,
+  ): Promise<MigrationReport> {
+    return call(async () => (await schemaBinding()).DropObjectsWithSSHSecret(req, sshSecret, saveSecret))
   },
 
   // --- Query & Live Browse (Track A Browse + Track B Dedicated Query Session) ---

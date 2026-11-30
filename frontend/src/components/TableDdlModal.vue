@@ -62,7 +62,7 @@ watch(
 async function copyDdl() {
   if (!ddl.value) return
   if (await copyToClipboard(ddl.value)) {
-    uiStore.notify('success', '已复制建表 DDL')
+    uiStore.notify('success', '已复制对象 DDL')
   }
 }
 </script>

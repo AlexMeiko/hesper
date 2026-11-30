@@ -1,0 +1,612 @@
+<script setup lang="ts">
+import { computed, ref, watch } from 'vue'
+import { AlertOctagon, AlertTriangle, Loader2, RefreshCw, ShieldAlert, Trash2 } from 'lucide-vue-next'
+import { api, parseAppError } from '@/api/client'
+import {
+  CleanupAction,
+  DDLAtomicity,
+  EngineType,
+  ErrorCode,
+  type AppError,
+  type CleanupPreview,
+  type MigrationReport,
+} from '@/api/types'
+import { useConnectionsStore } from '@/stores/connections'
+import { useUiStore } from '@/stores/ui'
+import { useWorkspaceStore } from '@/stores/workspace'
+import { envColorHex } from '@/utils/format'
+import { runWithSSHChallenges } from '@/utils/sshChallenge'
+import BaseModal from './BaseModal.vue'
+
+const uiStore = useUiStore()
+const connStore = useConnectionsStore()
+const wsStore = useWorkspaceStore()
+
+const req = computed(() => uiStore.cleanupModal)
+const conn = computed(() => (req.value ? connStore.getConnection(req.value.connectionId) : undefined))
+const connEpoch = computed(() => (req.value ? connStore.getConnectionEpoch(req.value.connectionId) : 0))
+const isProduction = computed(() => conn.value?.envColor === 'red')
+
+const restartIdentity = ref(false)
+const cascade = ref(false)
+const continueOnError = ref(false)
+const typedConfirm = ref('')
+
+const preview = ref<CleanupPreview | null>(null)
+const previewLoading = ref(false)
+const previewError = ref<AppError | null>(null)
+const invalidatedNotice = ref('')
+const execError = ref<AppError | null>(null)
+
+let previewSeq = 0
+
+const explicitTargetNames = computed<string[]>(() => {
+  if (!req.value) return []
+  if (req.value.action === CleanupAction.CleanupActionTruncate) {
+    return req.value.tables ?? []
+  }
+  return (req.value.objects ?? []).map((o) => o.name)
+})
+
+const effectiveEngine = computed<EngineType | undefined>(() => {
+  if (preview.value?.engine) return preview.value.engine
+  const active = req.value ? connStore.getActive(req.value.connectionId) : undefined
+  return active?.detectedType || conn.value?.driver
+})
+
+const showRestartIdentity = computed(() => {
+  if (req.value?.action !== CleanupAction.CleanupActionTruncate) return false
+  return effectiveEngine.value === EngineType.EnginePostgres || effectiveEngine.value === EngineType.EngineSQLite
+})
+
+const showCascade = computed(() => {
+  return effectiveEngine.value === EngineType.EnginePostgres
+})
+
+const showContinueOnError = computed(() => {
+  if (explicitTargetNames.value.length <= 1) return false
+  if (
+    req.value?.action === CleanupAction.CleanupActionTruncate &&
+    effectiveEngine.value === EngineType.EnginePostgres
+  ) {
+    return false
+  }
+  return true
+})
+
+const blockingTabs = computed(() => {
+  if (!req.value) return { submitting: [], commitUnknown: [] }
+  return wsStore.findBlockingBrowseTabsForCleanup(
+    req.value.connectionId,
+    req.value.database,
+    req.value.schema,
+    explicitTargetNames.value,
+    Boolean(preview.value?.mayAffectOtherTables),
+  )
+})
+
+const hasBlockingTabs = computed(
+  () => blockingTabs.value.submitting.length > 0 || blockingTabs.value.commitUnknown.length > 0,
+)
+
+const isConfirmTextValid = computed(() => {
+  if (!isProduction.value) return true
+  const expected = preview.value?.confirmTarget ?? ''
+  if (!expected) return true
+  return typedConfirm.value === expected
+})
+
+const canExecute = computed(() => {
+  return Boolean(
+    req.value &&
+      preview.value &&
+      !previewLoading.value &&
+      !previewError.value &&
+      !uiStore.cleanupExecuting &&
+      !hasBlockingTabs.value &&
+      isConfirmTextValid.value,
+  )
+})
+
+const modalTitle = computed(() => {
+  const count = explicitTargetNames.value.length
+  if (req.value?.action === CleanupAction.CleanupActionTruncate) {
+    return count > 1 ? `批量清空 ${count} 张表` : `清空表 ${explicitTargetNames.value[0] ?? ''}`
+  }
+  return count > 1 ? `批量删除 ${count} 个对象` : `删除对象 ${explicitTargetNames.value[0] ?? ''}`
+})
+
+const atomicityLabel = computed(() => {
+  switch (preview.value?.planAtomicity) {
+    case DDLAtomicity.AtomicityTransactional:
+      return '单表事务保护'
+    case DDLAtomicity.AtomicitySingleStmt:
+      return '单语句原子执行'
+    case DDLAtomicity.AtomicityNonAtomic:
+      return '非原子逐项执行 (不支持整批回滚)'
+    default:
+      return ''
+  }
+})
+
+const targetSummary = computed(() => {
+  if (!req.value) return ''
+  const snap = preview.value?.targetSnapshot
+  if (snap?.filePath) {
+    return snap.filePath
+  }
+  const parts: string[] = []
+  if (snap?.host) {
+    parts.push(snap.port ? `${snap.host}:${snap.port}` : snap.host)
+  }
+  if (snap?.database || req.value.database) {
+    parts.push(snap?.database || req.value.database)
+  }
+  if (snap?.schema || req.value.schema) {
+    parts.push(snap?.schema || req.value.schema)
+  }
+  return parts.join(' / ')
+})
+
+async function loadPreview() {
+  const currentReq = req.value
+  if (!currentReq) return
+  const seq = ++previewSeq
+  previewLoading.value = true
+  previewError.value = null
+  execError.value = null
+
+  try {
+    const res = await api.previewCleanup({
+      action: currentReq.action,
+      connectionId: currentReq.connectionId,
+      database: currentReq.database,
+      schema: currentReq.schema,
+      tables: currentReq.tables,
+      objects: currentReq.objects,
+      restartIdentity: restartIdentity.value,
+      cascade: cascade.value,
+      continueOnError: continueOnError.value,
+    })
+    if (seq !== previewSeq || !req.value) return
+    const prevConfirmTarget = preview.value?.confirmTarget ?? ''
+    preview.value = res
+    if (prevConfirmTarget && prevConfirmTarget !== res.confirmTarget) {
+      typedConfirm.value = ''
+    }
+  } catch (err) {
+    if (seq !== previewSeq || !req.value) return
+    preview.value = null
+    previewError.value = parseAppError(err)
+  } finally {
+    if (seq === previewSeq) {
+      previewLoading.value = false
+    }
+  }
+}
+
+watch(
+  req,
+  (next) => {
+    previewSeq++
+    preview.value = null
+    previewError.value = null
+    execError.value = null
+    invalidatedNotice.value = ''
+    typedConfirm.value = ''
+    restartIdentity.value = false
+    cascade.value = false
+    continueOnError.value = false
+    if (next) {
+      void loadPreview()
+    }
+  },
+  { immediate: true },
+)
+
+watch([restartIdentity, cascade, continueOnError], () => {
+  if (!req.value) return
+  invalidatedNotice.value = ''
+  void loadPreview()
+})
+
+watch(connEpoch, (next, prev) => {
+  if (!req.value || next === prev || uiStore.cleanupExecuting) return
+  invalidatedNotice.value = '检测到连接配置或状态已变化，已自动重新拉取最新预览，请核对目标与 SQL。'
+  typedConfirm.value = ''
+  void loadPreview()
+})
+
+function handleClose() {
+  if (uiStore.cleanupExecuting) return
+  uiStore.closeCleanupModal()
+}
+
+async function handleExecute() {
+  const currentReq = req.value
+  const currentPreview = preview.value
+  if (!currentReq || !currentPreview || !canExecute.value) return
+
+  // Re-verify blocking tabs right before RPC dispatch
+  const latestBlock = wsStore.findBlockingBrowseTabsForCleanup(
+    currentReq.connectionId,
+    currentReq.database,
+    currentReq.schema,
+    explicitTargetNames.value,
+    Boolean(currentPreview.mayAffectOtherTables),
+  )
+  if (latestBlock.submitting.length > 0 || latestBlock.commitUnknown.length > 0) {
+    return
+  }
+
+  uiStore.setCleanupExecuting(true)
+  execError.value = null
+  invalidatedNotice.value = ''
+
+  const capturedConnEpoch = connStore.getConnectionEpoch(currentReq.connectionId)
+  const snapshot = currentPreview.targetSnapshot
+
+  try {
+    const outcome = await runWithSSHChallenges<MigrationReport>({
+      run: async (secret) => {
+        if (currentReq.action === CleanupAction.CleanupActionTruncate) {
+          const payload = {
+            connectionId: currentReq.connectionId,
+            database: currentReq.database,
+            schema: currentReq.schema,
+            tables: currentReq.tables ?? [],
+            restartIdentity: restartIdentity.value,
+            cascade: cascade.value,
+            continueOnError: continueOnError.value,
+            targetSnapshot: snapshot,
+          }
+          return secret
+            ? api.truncateTablesWithSSHSecret(payload, secret.secret, secret.saveSecret)
+            : api.truncateTables(payload)
+        }
+        const payload = {
+          connectionId: currentReq.connectionId,
+          database: currentReq.database,
+          schema: currentReq.schema,
+          objects: currentReq.objects ?? [],
+          cascade: cascade.value,
+          continueOnError: continueOnError.value,
+          targetSnapshot: snapshot,
+        }
+        return secret
+          ? api.dropObjectsWithSSHSecret(payload, secret.secret, secret.saveSecret)
+          : api.dropObjects(payload)
+      },
+      isStillCurrent: () => Boolean(uiStore.cleanupModal),
+      onTrustHostKey: (hostPort, algorithm, fingerprint) =>
+        api.trustSSHHostKey(hostPort, algorithm, fingerprint),
+      onCredentialSaved: () => {
+        void connStore.loadConnections()
+      },
+    })
+
+    if (!outcome.ok) {
+      if (outcome.canceled || outcome.aborted) {
+        return
+      }
+      const appErr = outcome.error
+      if (appErr?.code === ErrorCode.ErrPlanInvalidated) {
+        invalidatedNotice.value = `${appErr.message}。已自动重新预览最新目标，请核对后再确认。`
+        typedConfirm.value = ''
+        void loadPreview()
+        return
+      }
+      execError.value = appErr ?? parseAppError(new Error('执行清理操作失败'))
+      return
+    }
+
+    const report = outcome.value
+    const capturedTargetSummary = [conn.value?.name || currentReq.connectionId, targetSummary.value]
+      .filter(Boolean)
+      .join(' · ')
+    uiStore.setCleanupExecuting(false)
+    uiStore.closeCleanupModal()
+
+    if (connStore.getConnectionEpoch(currentReq.connectionId) === capturedConnEpoch) {
+      await wsStore.applyCleanupReport(currentReq.connectionId, currentReq.database, currentReq.schema, report)
+    }
+
+    if (report.saveWarning) {
+      uiStore.notify('warning', 'SSH 凭据保存提示', report.saveWarning, 6000)
+    }
+
+    if (report.overallStatus === 'succeeded') {
+      const verb = currentReq.action === CleanupAction.CleanupActionTruncate ? '清空' : '删除'
+      uiStore.notify('success', `${verb}完成`, `共执行 ${report.succeededCount} 步，已刷新对象列表`)
+    } else {
+      uiStore.openDdlReportModal({
+        connectionId: currentReq.connectionId,
+        database: currentReq.database,
+        schema: currentReq.schema,
+        report,
+        targetSnapshot: snapshot,
+        connEpoch: capturedConnEpoch,
+        targetSummary: capturedTargetSummary,
+      })
+    }
+  } finally {
+    uiStore.setCleanupExecuting(false)
+  }
+}
+</script>
+
+<template>
+  <BaseModal
+    :open="Boolean(req)"
+    max-width-class="max-w-2xl"
+    max-height-class="max-h-[86vh]"
+    z-index-class="z-50"
+    test-id="cleanup-confirm-modal"
+    @close="handleClose"
+  >
+    <template #header>
+      <div class="flex items-center gap-2 min-w-0">
+        <span
+          class="w-2.5 h-2.5 rounded-full shrink-0"
+          :style="{ background: envColorHex(conn?.envColor) }"
+        />
+        <AlertOctagon v-if="isProduction || cascade" class="w-4 h-4 shrink-0 text-danger" />
+        <Trash2 v-else class="w-4 h-4 shrink-0 text-warning" />
+        <span class="font-semibold text-sm text-ink truncate">{{ modalTitle }}</span>
+        <span
+          v-if="isProduction"
+          class="px-1.5 py-0.5 rounded text-[11px] font-semibold bg-danger-soft text-danger shrink-0"
+        >
+          生产环境
+        </span>
+      </div>
+    </template>
+
+    <div v-if="req" class="p-5 space-y-4 overflow-y-auto text-xs">
+      <!-- Target Identity Strip -->
+      <div class="rounded-lg border border-border bg-subtle px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+        <div class="min-w-0">
+          <span class="text-ink-muted">执行目标：</span>
+          <span class="font-medium text-ink">{{ conn?.name || req.connectionId }}</span>
+          <span v-if="targetSummary" class="font-mono-tabular text-ink-secondary"> · {{ targetSummary }}</span>
+        </div>
+        <span
+          v-if="atomicityLabel"
+          data-testid="cleanup-atomicity-badge"
+          class="px-2 py-0.5 rounded-full text-[11px] font-medium bg-canvas border border-border text-ink-secondary shrink-0"
+        >
+          {{ atomicityLabel }}
+        </span>
+      </div>
+
+      <!-- Plan Invalidated Notice -->
+      <div
+        v-if="invalidatedNotice"
+        data-testid="cleanup-invalidated-banner"
+        class="rounded-lg border border-warning bg-warning-soft text-warning px-3 py-2 flex items-start gap-2"
+      >
+        <AlertTriangle class="w-4 h-4 shrink-0 mt-0.5" />
+        <span>{{ invalidatedNotice }}</span>
+      </div>
+
+      <!-- Pre-execution Blocking Open Browse Tabs -->
+      <div
+        v-if="hasBlockingTabs"
+        data-testid="cleanup-blocking-tabs-banner"
+        class="rounded-lg border border-danger bg-danger-soft text-danger px-3 py-2.5 space-y-1"
+      >
+        <div class="font-semibold flex items-center gap-1.5">
+          <ShieldAlert class="w-4 h-4 shrink-0" />
+          已阻断执行：当前存在未收尾的表格提交状态
+        </div>
+        <p v-if="blockingTabs.submitting.length > 0" class="m-0">
+          正在提交中的表：{{ blockingTabs.submitting.map((t) => t.title).join(', ') }} (请等待提交完成后再操作)。
+        </p>
+        <p v-if="blockingTabs.commitUnknown.length > 0" class="m-0">
+          存在提交结果未知待核对的表：{{ blockingTabs.commitUnknown.map((t) => t.title).join(', ') }} (请先在该标签页核对并结束未知批次)。
+        </p>
+      </div>
+
+      <!-- Execution Options (re-queries backend PreviewCleanup on every toggle) -->
+      <div
+        v-if="showRestartIdentity || showCascade || showContinueOnError"
+        class="flex flex-wrap items-center gap-4 rounded-lg border border-border bg-canvas px-3 py-2"
+      >
+        <label v-if="showRestartIdentity" class="inline-flex items-center gap-1.5 cursor-pointer select-none text-ink">
+          <input
+            v-model="restartIdentity"
+            data-testid="cleanup-opt-restart-identity"
+            type="checkbox"
+            :disabled="uiStore.cleanupExecuting"
+          />
+          <span>重置自增序列 (RESTART IDENTITY / sqlite_sequence)</span>
+        </label>
+
+        <label
+          v-if="showCascade"
+          class="inline-flex items-center gap-1.5 cursor-pointer select-none"
+          :class="cascade ? 'text-danger font-semibold' : 'text-ink'"
+        >
+          <input
+            v-model="cascade"
+            data-testid="cleanup-opt-cascade"
+            type="checkbox"
+            :disabled="uiStore.cleanupExecuting"
+          />
+          <span>级联 CASCADE (高风险，默认关闭)</span>
+        </label>
+
+        <label v-if="showContinueOnError" class="inline-flex items-center gap-1.5 cursor-pointer select-none text-ink">
+          <input
+            v-model="continueOnError"
+            data-testid="cleanup-opt-continue-on-error"
+            type="checkbox"
+            :disabled="uiStore.cleanupExecuting"
+          />
+          <span>遇错继续执行后续项</span>
+        </label>
+      </div>
+
+      <!-- Loading State -->
+      <div
+        v-if="previewLoading && !preview"
+        class="py-8 flex items-center justify-center gap-2 text-ink-muted"
+      >
+        <Loader2 class="w-4 h-4 animate-spin" />
+        <span>正在向后端生成精确执行 SQL...</span>
+      </div>
+
+      <!-- Preview Error -->
+      <div
+        v-else-if="previewError"
+        data-testid="cleanup-preview-error"
+        class="rounded-lg border border-danger bg-danger-soft text-danger px-3 py-2.5 flex items-center justify-between gap-3"
+      >
+        <div class="flex items-start gap-2 min-w-0">
+          <AlertOctagon class="w-4 h-4 shrink-0 mt-0.5" />
+          <div class="min-w-0">
+            <div class="font-semibold">预览生成失败</div>
+            <div class="mt-0.5 break-all">{{ previewError.message }}</div>
+          </div>
+        </div>
+        <button type="button" class="btn btn-xs shrink-0" @click="loadPreview">
+          <RefreshCw class="w-3 h-3" />
+          重试预览
+        </button>
+      </div>
+
+      <!-- Authoritative Preview Body -->
+      <template v-else-if="preview">
+        <!-- Warnings -->
+        <ul
+          v-if="preview.warnings && preview.warnings.length > 0"
+          data-testid="cleanup-warnings"
+          class="m-0 pl-5 pr-3 py-2.5 space-y-1 rounded-lg border"
+          :class="
+            cascade || isProduction
+              ? 'bg-danger-soft border-danger text-danger'
+              : 'bg-warning-soft border-warning text-warning'
+          "
+        >
+          <li v-for="(w, idx) in preview.warnings" :key="idx" class="leading-relaxed font-medium">
+            {{ w }}
+          </li>
+        </ul>
+
+        <!-- Exact SQL Steps -->
+        <div class="space-y-2">
+          <div class="flex items-center justify-between text-ink-secondary">
+            <span class="font-medium">待执行的精确 SQL (共 {{ (preview.steps ?? []).length }} 步，预览与执行同源生成)</span>
+            <span v-if="previewLoading" class="inline-flex items-center gap-1 text-[11px] text-ink-muted">
+              <Loader2 class="w-3 h-3 animate-spin" />
+              更新预览中...
+            </span>
+          </div>
+
+          <div
+            v-for="step in preview.steps ?? []"
+            :key="step.index"
+            data-testid="cleanup-preview-step"
+            class="rounded-lg border border-border bg-canvas p-3 space-y-1.5"
+          >
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="font-medium text-ink">步骤 {{ step.index + 1 }} · {{ step.title }}</span>
+              <div class="flex flex-wrap items-center gap-1">
+                <span
+                  v-for="tgt in step.targets ?? []"
+                  :key="tgt"
+                  class="px-1.5 py-0.5 rounded bg-subtle text-ink-secondary font-mono-tabular text-[11px]"
+                >
+                  {{ tgt }}
+                </span>
+              </div>
+            </div>
+
+            <pre
+              data-testid="cleanup-preview-sql"
+              class="m-0 p-2.5 rounded border border-border bg-surface text-ink font-mono-tabular text-[12px] whitespace-pre-wrap break-all max-h-40 overflow-auto select-text"
+            >{{ step.sql }}</pre>
+
+            <div
+              v-if="step.params && step.params.length > 0"
+              class="text-[11px] font-mono-tabular text-ink-muted"
+            >
+              绑定参数：{{ JSON.stringify(step.params) }}
+            </div>
+
+            <div
+              v-for="(note, nIdx) in step.notes ?? []"
+              :key="nIdx"
+              class="text-[11px] text-ink-muted"
+            >
+              说明：{{ note }}
+            </div>
+          </div>
+        </div>
+
+        <!-- Execution Transport / Validation Error -->
+        <div
+          v-if="execError"
+          data-testid="cleanup-exec-error"
+          class="rounded-lg border border-danger bg-danger-soft text-danger px-3 py-2 flex items-start gap-2"
+        >
+          <AlertOctagon class="w-4 h-4 shrink-0 mt-0.5" />
+          <div class="min-w-0 break-all">{{ execError.message }}</div>
+        </div>
+
+        <!-- Production Environment Double Confirmation Input -->
+        <div
+          v-if="isProduction && preview.confirmTarget"
+          class="rounded-lg border border-danger bg-danger-soft/50 p-3 space-y-1.5"
+        >
+          <label class="block font-semibold text-danger">
+            生产环境高危确认：请输入「<span class="font-mono-tabular select-text">{{ preview.confirmTarget }}</span>」以启用执行按钮
+          </label>
+          <input
+            v-model="typedConfirm"
+            data-testid="cleanup-confirm-input"
+            type="text"
+            autocomplete="off"
+            spellcheck="false"
+            class="input-field w-full font-mono-tabular"
+            :placeholder="preview.confirmTarget"
+            :disabled="uiStore.cleanupExecuting"
+          />
+        </div>
+      </template>
+    </div>
+
+    <template #footer>
+      <div class="ml-auto flex items-center gap-2">
+        <button
+          type="button"
+          data-testid="cleanup-cancel-btn"
+          data-modal-initial-focus
+          class="btn"
+          :disabled="uiStore.cleanupExecuting"
+          @click="handleClose"
+        >
+          取消
+        </button>
+        <button
+          type="button"
+          data-testid="cleanup-confirm-btn"
+          class="btn btn-danger"
+          :disabled="!canExecute"
+          @click="handleExecute"
+        >
+          <Loader2 v-if="uiStore.cleanupExecuting" class="w-3.5 h-3.5 animate-spin" />
+          <span>
+            {{
+              uiStore.cleanupExecuting
+                ? '执行中...'
+                : req?.action === CleanupAction.CleanupActionTruncate
+                  ? '确认清空'
+                  : '确认删除'
+            }}
+          </span>
+        </button>
+      </div>
+    </template>
+  </BaseModal>
+</template>
