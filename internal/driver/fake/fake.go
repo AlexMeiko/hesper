@@ -39,14 +39,29 @@ type FaultBehavior struct {
 	DetectedType        dto.EngineType
 	ViewDependencies    []driver.ViewDependency
 	ViewDependenciesErr error
-	// ReadDropEvidence serves DropOIDs (targets that exist before step 0) and DropRemoves (dropping the key
+	// ReadDropEvidence serves DropTargets (targets that exist before step 0) and DropRemoves (dropping the key
 	// also removes these names) unless DropEvidenceErr is set; ExistingRelations reports ExistingOIDs unless
 	// ExistingRelationsErr is set.
-	DropOIDs             map[string]int64
+	DropTargets          map[string]driver.RelationIdentity
 	DropRemoves          map[string][]string
 	DropEvidenceErr      error
 	ExistingOIDs         map[int64]bool
 	ExistingRelationsErr error
+	// ExecGuardedDrop fails to lock its first target with GuardLockErr when that is set, and otherwise resolves
+	// every guarded name through GuardIdentity, or through DropTargets when only that is set (a missing name
+	// fails like locking a missing relation); with neither set every guard passes. After
+	// the DROP, GuardSurvivor names a guarded target that is still there and GuardSchemaMoved reports that the
+	// schema name moved to another schema. GuardCommitErr fails the COMMIT (GuardCommitSent: it reached the
+	// wire), GuardCommitRolledBack makes the server answer COMMIT with ROLLBACK, and GuardRollbackErr is
+	// reported as the failed ROLLBACK of every guarded DROP that does not commit.
+	GuardIdentity         func(name string) (driver.RelationIdentity, bool)
+	GuardLockErr          error
+	GuardSurvivor         string
+	GuardSchemaMoved      bool
+	GuardCommitErr        error
+	GuardCommitSent       bool
+	GuardCommitRolledBack bool
+	GuardRollbackErr      error
 }
 
 type Opener struct {
@@ -330,7 +345,7 @@ func (c *Conn) SwitchDatabase(_ context.Context, db string) error {
 	return nil
 }
 
-// ReadDropEvidence implements optional driver.DropEvidenceInspector from FaultBehavior.DropOIDs / DropRemoves.
+// ReadDropEvidence implements optional driver.DropEvidenceInspector from FaultBehavior.DropTargets / DropRemoves.
 func (c *Conn) ReadDropEvidence(ctx context.Context, _ string, _ bool, stepTargets [][]string) (driver.DropEvidence, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -343,12 +358,12 @@ func (c *Conn) ReadDropEvidence(ctx context.Context, _ string, _ bool, stepTarge
 	if b.DropEvidenceErr != nil {
 		return driver.DropEvidence{}, b.DropEvidenceErr
 	}
-	evidence := driver.DropEvidence{OIDs: map[string]int64{}, Removes: make([][]string, len(stepTargets))}
+	evidence := driver.DropEvidence{Targets: map[string]driver.RelationIdentity{}, Removes: make([][]string, len(stepTargets))}
 	stepOf := make(map[string]int)
 	for k, targets := range stepTargets {
 		for _, name := range targets {
-			if oid, ok := b.DropOIDs[name]; ok {
-				evidence.OIDs[name] = oid
+			if identity, ok := b.DropTargets[name]; ok {
+				evidence.Targets[name] = identity
 			}
 			if _, seen := stepOf[name]; !seen {
 				stepOf[name] = k
@@ -382,6 +397,69 @@ func (c *Conn) ExistingRelations(_ context.Context, oids []int64) (map[int64]boo
 		}
 	}
 	return out, nil
+}
+
+// ExecGuardedDrop implements optional driver.GuardedDropExecutor. The guards are checked as described on
+// FaultBehavior.GuardIdentity; the DROP itself goes through ExecWithContext, so ExecErrAtStep and the drop
+// faults apply to it and only the DROP shows up in the exec log.
+func (c *Conn) ExecGuardedDrop(ctx context.Context, _ string, guards []driver.RelationGuard, stmt driver.BoundStatement) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return &driver.GuardedDropError{Phase: driver.GuardedDropBeforeDrop, Err: err}
+		}
+	}
+	c.mu.Lock()
+	b := c.behavior
+	c.mu.Unlock()
+	if b.GuardLockErr != nil && len(guards) > 0 {
+		return &driver.GuardedDropError{Phase: driver.GuardedDropBeforeDrop, Err: b.GuardLockErr, LockFailed: guards[0].Name, RollbackErr: b.GuardRollbackErr}
+	}
+	if b.GuardIdentity != nil || b.DropTargets != nil {
+		for _, g := range guards {
+			current, ok := b.DropTargets[g.Name]
+			if b.GuardIdentity != nil {
+				current, ok = b.GuardIdentity(g.Name)
+			}
+			switch {
+			case !ok:
+				return &driver.GuardedDropError{
+					Phase:       driver.GuardedDropBeforeDrop,
+					Err:         &dto.AppError{Code: dto.ErrInternal, Message: fmt.Sprintf(`relation "%s" does not exist`, g.Name), SQLState: "42P01"},
+					LockFailed:  g.Name,
+					RollbackErr: b.GuardRollbackErr,
+				}
+			case current.OID != g.OID || current.Kind != g.Kind:
+				return &driver.GuardedDropError{Phase: driver.GuardedDropBeforeDrop, Changed: g.Name, Current: current, RollbackErr: b.GuardRollbackErr}
+			}
+		}
+	}
+	c.ResetWireTracker()
+	if _, err := c.ExecWithContext(ctx, stmt); err != nil {
+		phase := driver.GuardedDropInDrop
+		if !c.WriteSent() {
+			phase = driver.GuardedDropBeforeDrop
+		}
+		return &driver.GuardedDropError{Phase: phase, Err: err, RollbackErr: b.GuardRollbackErr}
+	}
+	for _, g := range guards {
+		if g.Name == b.GuardSurvivor {
+			return &driver.GuardedDropError{Phase: driver.GuardedDropAfterDrop, Changed: g.Name, Current: driver.RelationIdentity{OID: g.OID, Kind: g.Kind}, RollbackErr: b.GuardRollbackErr}
+		}
+	}
+	if b.GuardSchemaMoved {
+		return &driver.GuardedDropError{Phase: driver.GuardedDropAfterDrop, SchemaChanged: true, RollbackErr: b.GuardRollbackErr}
+	}
+	if b.GuardCommitRolledBack {
+		return &driver.GuardedDropError{Phase: driver.GuardedDropInCommit, Err: errors.New("COMMIT returned ROLLBACK"), CommitSent: true, RolledBack: true}
+	}
+	if b.GuardCommitErr != nil {
+		gdErr := &driver.GuardedDropError{Phase: driver.GuardedDropInCommit, Err: b.GuardCommitErr, CommitSent: b.GuardCommitSent}
+		if !b.GuardCommitSent {
+			gdErr.RollbackErr = b.GuardRollbackErr
+		}
+		return gdErr
+	}
+	return nil
 }
 
 // ListViewDependencies implements optional driver.ViewDependencyInspector from FaultBehavior.ViewDependencies.

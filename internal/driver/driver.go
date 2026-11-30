@@ -2,6 +2,7 @@ package driver
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -151,14 +152,22 @@ type ViewDependency struct {
 	Referenced string
 }
 
-// DropEvidence is read before step 0 of a multi-step DROP batch so a later step that finds its target
-// already gone can be told apart from a target that was missing, renamed or dropped by another session.
+// RelationIdentity is the catalog identity of one relation: its OID and the kind of object it is. Kind is
+// empty for relation kinds cleanup never drops (an index, a composite type, a foreign table, ...).
+type RelationIdentity struct {
+	OID  int64
+	Kind dto.ObjectKind
+}
+
+// DropEvidence is read in one catalog snapshot before step 0 of a DROP batch. Every step checks its targets
+// against Targets before its DROP, and a later step that finds its target already gone can be told apart from
+// a target that was missing, renamed or dropped by another session.
 type DropEvidence struct {
-	// OIDs maps every target relation that exists before step 0 to its catalog OID.
-	OIDs map[string]int64
+	// Targets maps every target that exists before step 0 to its identity.
+	Targets map[string]RelationIdentity
 	// Removes[k] lists the targets of later steps that dropping the targets of step k removes as well:
 	// objects depending on them automatically or internally (owned sequences, partitions, ...) and, under
-	// CASCADE, also through normal dependencies, directly or via other objects.
+	// CASCADE, also through normal dependencies, directly or via other objects. Targets are matched by OID.
 	Removes [][]string
 }
 
@@ -170,6 +179,83 @@ type DropEvidenceInspector interface {
 	// ExistingRelations reports which of oids still exist.
 	ExistingRelations(ctx context.Context, oids []int64) (map[int64]bool, error)
 }
+
+// RelationGuard is the identity a target of a guarded DROP must still have when its step runs. OID is 0 for a
+// target that did not exist when the batch read its drop evidence.
+type RelationGuard struct {
+	Name string
+	Kind dto.ObjectKind
+	OID  int64
+}
+
+// GuardedDropExecutor is an optional interface implemented by drivers with transactional DDL (PostgreSQL).
+// ExecGuardedDrop runs stmt in a transaction of its own: it first locks every guarded relation so its name
+// stays bound to it until the transaction ends, checks that each name still is the guarded relation, sends
+// stmt, and before committing checks that the guarded relations are gone and that the schema name still
+// belongs to the schema checked before stmt. A failure is reported as *GuardedDropError.
+type GuardedDropExecutor interface {
+	ExecGuardedDrop(ctx context.Context, schema string, guards []RelationGuard, stmt BoundStatement) error
+}
+
+// GuardedDropPhase tells how far a failed guarded DROP got.
+type GuardedDropPhase int
+
+const (
+	// GuardedDropBeforeDrop means BEGIN, a lock or the identity check failed, or the DROP failed before
+	// reaching the wire: the DROP was not sent.
+	GuardedDropBeforeDrop GuardedDropPhase = iota
+	// GuardedDropInDrop means the DROP statement failed after it was sent. COMMIT was not sent, so nothing
+	// took effect.
+	GuardedDropInDrop
+	// GuardedDropAfterDrop means the DROP ran but the check before COMMIT failed or found that it removed
+	// something else than the guarded relations. COMMIT was not sent, so nothing took effect.
+	GuardedDropAfterDrop
+	// GuardedDropInCommit means COMMIT failed; CommitSent tells whether it reached the wire.
+	GuardedDropInCommit
+)
+
+// GuardedDropError reports a failed guarded DROP. Nothing can have taken effect before the commit phase.
+type GuardedDropError struct {
+	Phase GuardedDropPhase
+	// Err is the error of the failing statement. It is nil when Changed or SchemaChanged is set.
+	Err error
+	// Changed names a guarded target whose name now resolves to Current instead of the guarded relation
+	// (before the DROP), or that still exists after the DROP (Current then is the guarded identity).
+	Changed string
+	Current RelationIdentity
+	// SchemaChanged reports that after the DROP the schema name no longer belongs to the schema checked
+	// before it, so the DROP may have resolved its names in another schema.
+	SchemaChanged bool
+	// LockFailed names the guarded target whose lock could not be taken; Err tells why. LockNeedsPrivilege
+	// reports that the target can only be locked with LOCK TABLE, which needs a privilege on it: its
+	// definition or a row security policy reaches it again, so it cannot even be parsed.
+	LockFailed         string
+	LockNeedsPrivilege bool
+	// CommitSent reports, in the commit phase, whether COMMIT reached the wire.
+	CommitSent bool
+	// RolledBack reports, in the commit phase, that the server answered COMMIT by rolling back.
+	RolledBack bool
+	// RollbackErr is set when ROLLBACK failed while the connection stayed open, so the end of the
+	// transaction is not confirmed and nothing else may be sent on this connection.
+	RollbackErr error
+}
+
+func (e *GuardedDropError) Error() string {
+	switch {
+	case e.SchemaChanged:
+		return "guarded drop: the schema name was moved to another schema during the DROP"
+	case e.Changed != "" && e.Phase == GuardedDropAfterDrop:
+		return fmt.Sprintf("guarded drop: %q (relation %d) still exists after the DROP", e.Changed, e.Current.OID)
+	case e.Changed != "":
+		return fmt.Sprintf("guarded drop: %q now resolves to relation %d of kind %q", e.Changed, e.Current.OID, e.Current.Kind)
+	case e.Err != nil:
+		return e.Err.Error()
+	default:
+		return "guarded drop failed"
+	}
+}
+
+func (e *GuardedDropError) Unwrap() error { return e.Err }
 
 // ViewDependencyInspector is an optional interface implemented by drivers whose views and materialized
 // views can depend on each other in either direction (PostgreSQL). Cleanup uses it on the operation lease

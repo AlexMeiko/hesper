@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -2310,10 +2311,14 @@ func TestCleanup_PGImplicitlyRemovedTargetsNeedEvidence(t *testing.T) {
 	// The table drop has already taken the owned sequence along, so its own DROP SEQUENCE reports 42P01.
 	seqGone := &dto.AppError{Code: dto.ErrInternal, Message: `sequence "orders_id_seq" does not exist`, SQLState: "42P01"}
 
-	allOIDs := map[string]int64{"orders": 11, "orders_id_seq": 12, "free_seq": 13}
+	allTargets := map[string]driver.RelationIdentity{
+		"orders":        {OID: 11, Kind: dto.ObjectTable},
+		"orders_id_seq": {OID: 12, Kind: dto.ObjectSequence},
+		"free_seq":      {OID: 13, Kind: dto.ObjectSequence},
+	}
 	cases := []struct {
 		name         string
-		oids         map[string]int64
+		targets      map[string]driver.RelationIdentity
 		removes      map[string][]string
 		stillThere   map[int64]bool
 		recheckErr   error
@@ -2322,27 +2327,30 @@ func TestCleanup_PGImplicitlyRemovedTargetsNeedEvidence(t *testing.T) {
 	}{
 		{
 			name:         "owned sequence removed together with the table of step 0",
-			oids:         allOIDs,
+			targets:      allTargets,
 			removes:      map[string][]string{"orders": {"orders_id_seq"}},
 			wantStatus:   "succeeded",
 			wantOutcomes: []dto.StepOutcome{dto.StepApplied, dto.StepApplied, dto.StepApplied},
 		},
 		{
-			name:         "missing before step 0",
-			oids:         map[string]int64{"orders": 11, "free_seq": 13},
+			name: "missing before step 0",
+			targets: map[string]driver.RelationIdentity{
+				"orders":   {OID: 11, Kind: dto.ObjectTable},
+				"free_seq": {OID: 13, Kind: dto.ObjectSequence},
+			},
 			removes:      map[string][]string{"orders": {"orders_id_seq"}},
 			wantStatus:   "partial_applied",
 			wantOutcomes: []dto.StepOutcome{dto.StepApplied, dto.StepFailed, dto.StepNotRun},
 		},
 		{
 			name:         "gone without any earlier step removing it",
-			oids:         allOIDs,
+			targets:      allTargets,
 			wantStatus:   "partial_applied",
 			wantOutcomes: []dto.StepOutcome{dto.StepApplied, dto.StepFailed, dto.StepNotRun},
 		},
 		{
 			name:         "original object still exists under another name",
-			oids:         allOIDs,
+			targets:      allTargets,
 			removes:      map[string][]string{"orders": {"orders_id_seq"}},
 			stillThere:   map[int64]bool{12: true},
 			wantStatus:   "partial_applied",
@@ -2350,7 +2358,7 @@ func TestCleanup_PGImplicitlyRemovedTargetsNeedEvidence(t *testing.T) {
 		},
 		{
 			name:         "OID re-check failure",
-			oids:         allOIDs,
+			targets:      allTargets,
 			removes:      map[string][]string{"orders": {"orders_id_seq"}},
 			recheckErr:   dto.NewAppError(dto.ErrSessionLost, "fake session lost", "EOF"),
 			wantStatus:   "partial_applied",
@@ -2361,7 +2369,7 @@ func TestCleanup_PGImplicitlyRemovedTargetsNeedEvidence(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			st := newCleanupTestStack(t, fake.FaultBehavior{
 				DetectedType:         dto.EnginePostgres,
-				DropOIDs:             tc.oids,
+				DropTargets:          tc.targets,
 				DropRemoves:          tc.removes,
 				ExistingOIDs:         tc.stillThere,
 				ExistingRelationsErr: tc.recheckErr,
@@ -2407,7 +2415,10 @@ func TestCleanup_PGImplicitlyRemovedTargetsNeedEvidence(t *testing.T) {
 	t.Run("independent target renamed during a CASCADE batch", func(t *testing.T) {
 		st := newCleanupTestStack(t, fake.FaultBehavior{
 			DetectedType: dto.EnginePostgres,
-			DropOIDs:     map[string]int64{"rr_t": 21, "rr_seq": 22},
+			DropTargets: map[string]driver.RelationIdentity{
+				"rr_t":   {OID: 21, Kind: dto.ObjectTable},
+				"rr_seq": {OID: 22, Kind: dto.ObjectSequence},
+			},
 			// rr_seq is still there under its new name, and dropping rr_t would not remove it anyway.
 			ExistingOIDs:  map[int64]bool{22: true},
 			ExecErrAtStep: map[int]error{2: &dto.AppError{Code: dto.ErrInternal, Message: `sequence "rr_seq" does not exist`, SQLState: "42P01"}},
@@ -2470,21 +2481,19 @@ func TestCleanup_PGImplicitlyRemovedTargetsNeedEvidence(t *testing.T) {
 			})
 			return err
 		}
-		// A single merged step has nothing to recognize and never reads evidence.
-		if err := drop([]dto.ObjectRef{{Kind: dto.ObjectSequence, Name: "s_a"}, {Kind: dto.ObjectSequence, Name: "s_b"}}, false); err != nil {
-			t.Fatalf("a single-step plan must not depend on the evidence read: %v", err)
-		}
-		if got := len(st.fakeOpener.ExecutedStatements()); got != 1 {
-			t.Fatalf("expected 1 merged DROP SEQUENCE, got %d", got)
-		}
-		for _, cascade := range []bool{false, true} {
-			err := drop(objs, cascade)
+		// Every step checks its targets against the evidence, so even a single merged step depends on the read.
+		singleStep := []dto.ObjectRef{{Kind: dto.ObjectSequence, Name: "s_a"}, {Kind: dto.ObjectSequence, Name: "s_b"}}
+		for _, tc := range []struct {
+			objs    []dto.ObjectRef
+			cascade bool
+		}{{singleStep, false}, {objs, false}, {objs, true}} {
+			err := drop(tc.objs, tc.cascade)
 			assertAppErrorCode(t, err, dto.ErrSessionLost)
 			if !strings.Contains(err.Error(), "读取删除依据失败") || !strings.Contains(err.Error(), "尚未执行任何删除语句") {
-				t.Fatalf("cascade=%v: unexpected error: %v", cascade, err)
+				t.Fatalf("%v cascade=%v: unexpected error: %v", tc.objs, tc.cascade, err)
 			}
-			if got := len(st.fakeOpener.ExecutedStatements()); got != 1 {
-				t.Fatalf("cascade=%v: an evidence read failure must dispatch no DROP, exec log grew to %d", cascade, got)
+			if got := len(st.fakeOpener.ExecutedStatements()); got != 0 {
+				t.Fatalf("%v cascade=%v: an evidence read failure must dispatch no DROP, exec log grew to %d", tc.objs, tc.cascade, got)
 			}
 		}
 	})
@@ -2536,5 +2545,338 @@ func TestCleanup_PGDependencyReadFailureDispatchesNothing(t *testing.T) {
 	}
 	if got := len(st.fakeOpener.ExecutedStatements()); got != 1 {
 		t.Fatalf("dependency read failure must dispatch no DROP, exec log grew to %d", got)
+	}
+}
+
+// pgFakeDrop previews and executes a DROP of objs on a fake PostgreSQL connection of st.
+func pgFakeDrop(t *testing.T, st *cleanupTestStack, connID string, objs []dto.ObjectRef, cascade, continueOnError bool) (dto.MigrationReport, error) {
+	t.Helper()
+	ctx := context.Background()
+	prev, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action:          dto.CleanupActionDrop,
+		ConnectionID:    connID,
+		Database:        "app_db",
+		Schema:          "public",
+		Objects:         objs,
+		Cascade:         cascade,
+		ContinueOnError: continueOnError,
+	})
+	if err != nil {
+		t.Fatalf("preview failed: %v", err)
+	}
+	return st.schemaSvc.DropObjects(ctx, dto.DropObjectsRequest{
+		ConnectionID:    connID,
+		Database:        "app_db",
+		Schema:          "public",
+		Objects:         objs,
+		Cascade:         cascade,
+		ContinueOnError: continueOnError,
+		TargetSnapshot:  prev.TargetSnapshot,
+	})
+}
+
+func fakeExecutedSQL(st *cleanupTestStack) []string {
+	stmts := st.fakeOpener.ExecutedStatements()
+	out := make([]string, len(stmts))
+	for i, s := range stmts {
+		out[i] = s.SQL
+	}
+	return out
+}
+
+func reportOutcomes(rep dto.MigrationReport) []dto.StepOutcome {
+	out := make([]dto.StepOutcome, len(rep.StepResults))
+	for i, res := range rep.StepResults {
+		out[i] = res.Outcome
+	}
+	return out
+}
+
+func TestCleanup_PGGuardedDropChecksIdentityBeforeEachStep(t *testing.T) {
+	objs := []dto.ObjectRef{
+		{Kind: dto.ObjectTable, Name: "rp_t"},
+		{Kind: dto.ObjectSequence, Name: "rp_seq"},
+	}
+	baseline := map[string]driver.RelationIdentity{
+		"rp_t":   {OID: 31, Kind: dto.ObjectTable},
+		"rp_seq": {OID: 32, Kind: dto.ObjectSequence},
+	}
+	// What each name resolves to when its step runs: rp_seq got renamed away and a new object took the name.
+	nameNowIs := func(current driver.RelationIdentity) func(string) (driver.RelationIdentity, bool) {
+		return func(name string) (driver.RelationIdentity, bool) {
+			if name == "rp_seq" {
+				return current, true
+			}
+			id, ok := baseline[name]
+			return id, ok
+		}
+	}
+	tableOnly := []string{`DROP TABLE "public"."rp_t" RESTRICT`}
+
+	for _, tc := range []struct {
+		name         string
+		current      driver.RelationIdentity
+		removes      map[string][]string
+		wantOutcomes []dto.StepOutcome
+		wantCode     dto.ErrorCode
+		wantRaw      string
+	}{
+		{
+			name:         "a new sequence took the name",
+			current:      driver.RelationIdentity{OID: 99, Kind: dto.ObjectSequence},
+			wantOutcomes: []dto.StepOutcome{dto.StepApplied, dto.StepFailed},
+			wantCode:     dto.ErrSchemaChanged,
+			wantRaw:      "目标对象已变化：rp_seq",
+		},
+		{
+			name:         "an object of another kind took the name",
+			current:      driver.RelationIdentity{OID: 99, Kind: dto.ObjectTable},
+			wantOutcomes: []dto.StepOutcome{dto.StepApplied, dto.StepFailed},
+			wantCode:     dto.ErrSchemaChanged,
+			wantRaw:      "目标对象已变化：rp_seq",
+		},
+		{
+			// The original sequence was removed by the table of step 0, so the step is done and the new
+			// object that took the name is left alone.
+			name:         "the original was removed by an earlier step before the name was reused",
+			current:      driver.RelationIdentity{OID: 99, Kind: dto.ObjectSequence},
+			removes:      map[string][]string{"rp_t": {"rp_seq"}},
+			wantOutcomes: []dto.StepOutcome{dto.StepApplied, dto.StepApplied},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := newCleanupTestStack(t, fake.FaultBehavior{
+				DetectedType:  dto.EnginePostgres,
+				DropTargets:   baseline,
+				DropRemoves:   tc.removes,
+				GuardIdentity: nameNowIs(tc.current),
+			}, withPGTypedFake)
+			pgConn := savePGFakeConn(t, st, "pg-guard")
+			rep, err := pgFakeDrop(t, st, pgConn.ID, objs, false, false)
+			if err != nil {
+				t.Fatalf("DropObjects failed: %v", err)
+			}
+			if got := reportOutcomes(rep); !slices.Equal(got, tc.wantOutcomes) {
+				t.Fatalf("outcomes = %v, want %v (report %+v)", got, tc.wantOutcomes, rep)
+			}
+			if got := fakeExecutedSQL(st); !slices.Equal(got, tableOnly) {
+				t.Fatalf("the sequence step must never send its DROP, executed %q", got)
+			}
+			last := rep.StepResults[1]
+			if last.ErrorCode != tc.wantCode || !strings.Contains(last.RawDBError, tc.wantRaw) {
+				t.Fatalf("step 1: code=%q raw=%q, want code %q containing %q", last.ErrorCode, last.RawDBError, tc.wantCode, tc.wantRaw)
+			}
+			if tc.wantCode != "" && !strings.Contains(last.RawDBError, "没有删除任何对象") {
+				t.Fatalf("the message must say nothing was dropped: %q", last.RawDBError)
+			}
+		})
+	}
+
+	t.Run("continue on error keeps going after a changed target", func(t *testing.T) {
+		st := newCleanupTestStack(t, fake.FaultBehavior{
+			DetectedType: dto.EnginePostgres,
+			DropTargets: map[string]driver.RelationIdentity{
+				"rp_seq":   {OID: 32, Kind: dto.ObjectSequence},
+				"free_seq": {OID: 33, Kind: dto.ObjectSequence},
+			},
+			GuardIdentity: func(name string) (driver.RelationIdentity, bool) {
+				if name == "rp_seq" {
+					return driver.RelationIdentity{OID: 99, Kind: dto.ObjectSequence}, true
+				}
+				return driver.RelationIdentity{OID: 33, Kind: dto.ObjectSequence}, true
+			},
+		}, withPGTypedFake)
+		pgConn := savePGFakeConn(t, st, "pg-guard-continue")
+		rep, err := pgFakeDrop(t, st, pgConn.ID, []dto.ObjectRef{
+			{Kind: dto.ObjectSequence, Name: "rp_seq"},
+			{Kind: dto.ObjectSequence, Name: "free_seq"},
+		}, false, true)
+		if err != nil {
+			t.Fatalf("DropObjects failed: %v", err)
+		}
+		if got := reportOutcomes(rep); !slices.Equal(got, []dto.StepOutcome{dto.StepFailed, dto.StepApplied}) || rep.OverallStatus != "partial_applied" {
+			t.Fatalf("expected [failed, applied], got %+v", rep)
+		}
+		if got := fakeExecutedSQL(st); !slices.Equal(got, []string{`DROP SEQUENCE "public"."free_seq" RESTRICT`}) {
+			t.Fatalf("only free_seq may be dropped, executed %q", got)
+		}
+	})
+
+	t.Run("an unconfirmed rollback stops even a continue-on-error batch", func(t *testing.T) {
+		st := newCleanupTestStack(t, fake.FaultBehavior{
+			DetectedType: dto.EnginePostgres,
+			DropTargets: map[string]driver.RelationIdentity{
+				"rp_seq":   {OID: 32, Kind: dto.ObjectSequence},
+				"free_seq": {OID: 33, Kind: dto.ObjectSequence},
+			},
+			GuardIdentity: func(name string) (driver.RelationIdentity, bool) {
+				return driver.RelationIdentity{OID: 99, Kind: dto.ObjectSequence}, true
+			},
+			GuardRollbackErr: errors.New("rollback timed out"),
+		}, withPGTypedFake)
+		pgConn := savePGFakeConn(t, st, "pg-guard-rollback")
+		rep, err := pgFakeDrop(t, st, pgConn.ID, []dto.ObjectRef{
+			{Kind: dto.ObjectSequence, Name: "rp_seq"},
+			{Kind: dto.ObjectSequence, Name: "free_seq"},
+		}, false, true)
+		if err != nil {
+			t.Fatalf("DropObjects failed: %v", err)
+		}
+		if got := reportOutcomes(rep); !slices.Equal(got, []dto.StepOutcome{dto.StepFailed, dto.StepNotRun}) {
+			t.Fatalf("expected [failed, not_run], got %+v", rep)
+		}
+		if !strings.Contains(rep.StepResults[0].RawDBError, "ROLLBACK 失败") {
+			t.Fatalf("the report must mention the failed ROLLBACK: %q", rep.StepResults[0].RawDBError)
+		}
+	})
+}
+
+func TestCleanup_PGTargetOfAnotherKindRejectedBeforeDispatch(t *testing.T) {
+	// The matview m was replaced by a view m reading t after the selection was made.
+	targets := map[string]driver.RelationIdentity{
+		"t": {OID: 41, Kind: dto.ObjectTable},
+		"m": {OID: 42, Kind: dto.ObjectView},
+	}
+	for _, tc := range []struct {
+		name            string
+		cascade         bool
+		continueOnError bool
+	}{
+		{name: "stop on error"},
+		{name: "continue on error with CASCADE, table first", cascade: true, continueOnError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := newCleanupTestStack(t, fake.FaultBehavior{
+				DetectedType: dto.EnginePostgres,
+				DropTargets:  targets,
+				DropRemoves:  map[string][]string{"t": {"m"}},
+			}, withPGTypedFake)
+			pgConn := savePGFakeConn(t, st, "pg-kind-changed")
+			_, err := pgFakeDrop(t, st, pgConn.ID, []dto.ObjectRef{
+				{Kind: dto.ObjectTable, Name: "t"},
+				{Kind: dto.ObjectMatView, Name: "m"},
+			}, tc.cascade, tc.continueOnError)
+			assertAppErrorCode(t, err, dto.ErrSchemaChanged)
+			if msg := err.Error(); !strings.Contains(msg, "m 现在是视图，不是所选的物化视图") || !strings.Contains(msg, "尚未执行任何删除语句") {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got := fakeExecutedSQL(st); len(got) != 0 {
+				t.Fatalf("nothing may be dispatched, executed %q", got)
+			}
+		})
+	}
+}
+
+func TestCleanup_PGGuardedDropOutcomes(t *testing.T) {
+	seq := []dto.ObjectRef{{Kind: dto.ObjectSequence, Name: "gs"}}
+	for _, tc := range []struct {
+		name        string
+		behavior    fake.FaultBehavior
+		wantOutcome dto.StepOutcome
+		wantStatus  string
+		wantInspect bool
+		wantCode    dto.ErrorCode
+		wantRaw     string
+		// wantDropSent tells whether the DROP statement itself reached the (fake) server.
+		wantDropSent bool
+	}{
+		{
+			// The DROP ran inside the step's transaction; losing the session before COMMIT rolls it back.
+			name:         "session lost after the DROP was sent",
+			behavior:     fake.FaultBehavior{DropAfterWrite: true},
+			wantOutcome:  dto.StepRolledBack,
+			wantStatus:   "rolled_back",
+			wantDropSent: true,
+		},
+		{
+			name:         "COMMIT sent without an answer",
+			behavior:     fake.FaultBehavior{GuardCommitErr: errors.New("unexpected EOF"), GuardCommitSent: true},
+			wantOutcome:  dto.StepOutcomeUnknown,
+			wantStatus:   "outcome_unknown",
+			wantInspect:  true,
+			wantDropSent: true,
+		},
+		{
+			name:         "canceled before COMMIT was sent",
+			behavior:     fake.FaultBehavior{GuardCommitErr: dto.NewAppError(dto.ErrStatementCanceled, "fake canceled", "")},
+			wantOutcome:  dto.StepRolledBack,
+			wantStatus:   "rolled_back",
+			wantDropSent: true,
+		},
+		{
+			name: "COMMIT rejected by the server",
+			behavior: fake.FaultBehavior{
+				GuardCommitErr:  &dto.AppError{Code: dto.ErrInternal, Message: "could not serialize access", SQLState: "40001"},
+				GuardCommitSent: true,
+			},
+			wantOutcome:  dto.StepFailed,
+			wantStatus:   "failed",
+			wantDropSent: true,
+		},
+		{
+			// A definitive answer, so there is nothing to verify.
+			name:         "the server answers COMMIT with ROLLBACK",
+			behavior:     fake.FaultBehavior{GuardCommitRolledBack: true},
+			wantOutcome:  dto.StepRolledBack,
+			wantStatus:   "rolled_back",
+			wantCode:     dto.ErrTxAborted,
+			wantRaw:      "服务端对 COMMIT 回复了 ROLLBACK",
+			wantDropSent: true,
+		},
+		{
+			// The DROP resolved its name in another schema: the guarded sequence is still there afterwards.
+			name:         "the guarded relation survives the DROP",
+			behavior:     fake.FaultBehavior{GuardSurvivor: "gs"},
+			wantOutcome:  dto.StepFailed,
+			wantStatus:   "failed",
+			wantCode:     dto.ErrSchemaChanged,
+			wantRaw:      "DROP 执行后 gs 仍然存在",
+			wantDropSent: true,
+		},
+		{
+			name:         "the schema name moved to another schema during the DROP",
+			behavior:     fake.FaultBehavior{GuardSchemaMoved: true},
+			wantOutcome:  dto.StepFailed,
+			wantStatus:   "failed",
+			wantCode:     dto.ErrSchemaChanged,
+			wantRaw:      "执行期间 Schema public 被改名或替换",
+			wantDropSent: true,
+		},
+		{
+			// Told apart from a failed DROP: the DROP was never sent.
+			name:        "the lock on the target cannot be taken",
+			behavior:    fake.FaultBehavior{GuardLockErr: &dto.AppError{Code: dto.ErrInternal, Message: "canceling statement due to lock timeout", SQLState: "55P03"}},
+			wantOutcome: dto.StepFailed,
+			wantStatus:  "failed",
+			wantRaw:     "删除前未能锁定 gs，为避免删错对象没有发出 DROP 语句",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := tc.behavior
+			b.DetectedType = dto.EnginePostgres
+			st := newCleanupTestStack(t, b, withPGTypedFake)
+			pgConn := savePGFakeConn(t, st, "pg-guard-outcome")
+			rep, err := pgFakeDrop(t, st, pgConn.ID, seq, false, false)
+			if err != nil {
+				t.Fatalf("DropObjects failed: %v", err)
+			}
+			res := rep.StepResults[0]
+			if res.Outcome != tc.wantOutcome || rep.OverallStatus != tc.wantStatus || rep.RequireInspectDDL != tc.wantInspect {
+				t.Fatalf("got outcome=%s status=%s inspect=%v, want %s %s %v (report %+v)",
+					res.Outcome, rep.OverallStatus, rep.RequireInspectDDL, tc.wantOutcome, tc.wantStatus, tc.wantInspect, rep)
+			}
+			if tc.wantInspect && res.RecoveryFact != "verify_object_exists" {
+				t.Fatalf("an unknown DROP outcome must ask to verify the object, got %q", res.RecoveryFact)
+			}
+			if tc.wantCode != "" && res.ErrorCode != tc.wantCode {
+				t.Fatalf("error code = %q, want %q", res.ErrorCode, tc.wantCode)
+			}
+			if !strings.Contains(res.RawDBError, tc.wantRaw) {
+				t.Fatalf("raw error %q must contain %q", res.RawDBError, tc.wantRaw)
+			}
+			if sent := len(fakeExecutedSQL(st)) > 0; sent != tc.wantDropSent {
+				t.Fatalf("DROP sent = %v, want %v", sent, tc.wantDropSent)
+			}
+		})
 	}
 }

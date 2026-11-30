@@ -309,14 +309,16 @@ func (s *SchemaService) executeCleanupInternal(
 		}
 	}
 
-	// A multi-step PostgreSQL DROP can remove a later target implicitly: a table takes its owned sequences and
-	// partitions along, and under CASCADE a dropped object takes its dependents along. Read before step 0
-	// which later targets each step removes and the OIDs of all targets, so a later "does not exist" counts
-	// as applied only with that evidence and once the original object is really gone; a target renamed or
-	// dropped by another session is never mistaken for it. Nothing has been dispatched yet, so a failed read
-	// aborts the request.
+	// Before step 0, read in one catalog snapshot the identity (OID and kind) of every PostgreSQL DROP target
+	// and which later targets each step removes implicitly: a table takes its owned sequences and partitions
+	// along, and under CASCADE a dropped object takes its dependents along. Every step then checks under lock,
+	// right before its DROP, that each target name still is the relation read here, so a name another session
+	// gave to a new object is never dropped; and a later target found gone counts as applied only when an
+	// earlier step of this batch removes the original object according to the evidence and its OID is gone.
+	// Nothing has been dispatched yet, so a failed read, or a target that already is an object of another kind
+	// than the one selected, aborts the request.
 	var pgEvidence *driver.DropEvidence
-	if dialect == dto.EnginePostgres && plan.action == dto.CleanupActionDrop && len(plan.steps) > 1 {
+	if dialect == dto.EnginePostgres && plan.action == dto.CleanupActionDrop {
 		evidence, evidenceErr := readPGDropEvidence(lease.Context(), lease.Conn(), buildIn.schema, buildIn.cascade, plan.steps)
 		if evidenceErr != nil {
 			attachSaveOutcomeToError(evidenceErr, carrier)
@@ -414,6 +416,30 @@ func (s *SchemaService) executeCleanupInternal(
 			continue
 		}
 
+		if pgEvidence != nil {
+			pgRes := executePGGuardedDropStep(lease.Context(), lease.Conn(), buildIn.schema, i, step, pgEvidence, appliedSteps, report.SucceededCount > 0)
+			res.Outcome = pgRes.outcome
+			res.ErrorCode = pgRes.code
+			res.RawDBError = pgRes.rawError
+			switch pgRes.outcome {
+			case dto.StepApplied:
+				res.ErrorCode, res.RawDBError = "", ""
+				report.SucceededCount++
+				appliedSteps[i] = true
+			case dto.StepFailed:
+				report.FailedCount++
+			case dto.StepOutcomeUnknown:
+				res.RecoveryFact = recoveryFact
+				report.UnknownCount++
+				report.RequireInspectDDL = true
+			}
+			report.StepResults[i] = res
+			if pgRes.stop || (pgRes.outcome == dto.StepFailed && !buildIn.continueOnError) || lease.Context().Err() != nil {
+				stopped = true
+			}
+			continue
+		}
+
 		lease.Conn().ResetWireTracker()
 		execErr := execStmtWithLease(step.stmt)
 		// Capture WriteSent() BEFORE any follow-up call so partial response bytes followed by disconnect
@@ -451,22 +477,6 @@ func (s *SchemaService) executeCleanupInternal(
 			report.RequireInspectDDL = true
 			report.StepResults[i] = res
 			stopped = true
-			continue
-		}
-
-		// If a later step of a multi-step PostgreSQL DROP fails with 42P01 (undefined_table), its targets count
-		// as dropped only when every one of them existed before step 0, an applied earlier step of this batch
-		// removes it according to the evidence, and its original OID is gone. A target that was missing
-		// before, or vanished for any other reason (renamed, dropped by another session), still fails.
-		if pgEvidence != nil &&
-			report.SucceededCount > 0 &&
-			classified != nil &&
-			classified.SQLState == "42P01" &&
-			pgStepTargetsRemovedEarlier(lease.Context(), lease.Conn(), i, step, pgEvidence, appliedSteps) {
-			res.Outcome = dto.StepApplied
-			report.SucceededCount++
-			report.StepResults[i] = res
-			appliedSteps[i] = true
 			continue
 		}
 
@@ -667,11 +677,15 @@ func sqliteTableHasRemainingRows(ctx context.Context, execConn driver.QueryExecu
 	return ok, nil
 }
 
-// readPGDropEvidence reads the DropEvidence of a multi-step PostgreSQL DROP plan before step 0.
+// readPGDropEvidence reads the DropEvidence of a PostgreSQL DROP plan before step 0 and rejects the plan when a
+// target name already belongs to an object of another kind than the one selected.
 func readPGDropEvidence(ctx context.Context, conn driver.Conn, schema string, cascade bool, steps []cleanupExecStep) (*driver.DropEvidence, *dto.AppError) {
 	inspector, ok := conn.(driver.DropEvidenceInspector)
 	if !ok {
 		return nil, dto.NewAppError(dto.ErrUnsupported, "当前数据库驱动无法读取删除依据，尚未执行任何删除语句", string(conn.Dialect()))
+	}
+	if _, ok := conn.(driver.GuardedDropExecutor); !ok {
+		return nil, dto.NewAppError(dto.ErrUnsupported, "当前数据库驱动无法在删除前核对对象身份，尚未执行任何删除语句", string(conn.Dialect()))
 	}
 	stepTargets := make([][]string, len(steps))
 	for i, st := range steps {
@@ -686,7 +700,163 @@ func readPGDropEvidence(ctx context.Context, conn driver.Conn, schema string, ca
 		}
 		return nil, dto.NewAppError(code, "读取删除依据失败，尚未执行任何删除语句", formatCleanupRawError(err, classified)).WithCause(err)
 	}
+	for _, st := range steps {
+		for _, name := range st.preview.Targets {
+			if identity, ok := evidence.Targets[name]; ok && identity.Kind != st.dropKind {
+				return nil, dto.NewAppError(dto.ErrSchemaChanged, fmt.Sprintf(
+					"目标对象已变化：%s 现在是%s，不是所选的%s。尚未执行任何删除语句，请刷新对象列表后重新选择",
+					name, pgCurrentKindLabel(identity.Kind), objectKindLabel(st.dropKind)), "")
+			}
+		}
+	}
 	return &evidence, nil
+}
+
+func pgCurrentKindLabel(kind dto.ObjectKind) string {
+	if kind == "" {
+		return "其他类型的对象"
+	}
+	return objectKindLabel(kind)
+}
+
+// pgDropStepResult is the outcome of one guarded PostgreSQL DROP step.
+type pgDropStepResult struct {
+	outcome  dto.StepOutcome
+	code     dto.ErrorCode
+	rawError string
+	// stop ends the batch whatever continueOnError says: the session is gone, the step was canceled, or the
+	// end of its transaction is not confirmed.
+	stop bool
+}
+
+// executePGGuardedDropStep runs one PostgreSQL DROP step through driver.GuardedDropExecutor: in a transaction of
+// its own, every target name is locked and checked against the identity read before step 0, and only then is
+// the previewed DROP sent and committed. A name that now is another object stops the step without dropping
+// anything. Nothing takes effect before COMMIT, so only a COMMIT sent without a definitive answer leaves the
+// outcome unknown. A target found missing or replaced counts as applied only when an applied earlier step of
+// this batch removes the original object according to the evidence and its OID is gone.
+func executePGGuardedDropStep(
+	ctx context.Context,
+	conn driver.Conn,
+	schema string,
+	idx int,
+	step cleanupExecStep,
+	evidence *driver.DropEvidence,
+	applied map[int]bool,
+	anyApplied bool,
+) pgDropStepResult {
+	guards := make([]driver.RelationGuard, len(step.preview.Targets))
+	for i, name := range step.preview.Targets {
+		guards[i] = driver.RelationGuard{Name: name, Kind: step.dropKind, OID: evidence.Targets[name].OID}
+	}
+	err := conn.(driver.GuardedDropExecutor).ExecGuardedDrop(ctx, schema, guards, step.stmt)
+	if err == nil {
+		return pgDropStepResult{outcome: dto.StepApplied}
+	}
+	var gdErr *driver.GuardedDropError
+	if !errors.As(err, &gdErr) {
+		// Without a phase nothing tells whether COMMIT was sent.
+		classified := conn.ClassifyError(err, false)
+		return pgDropStepResult{outcome: dto.StepOutcomeUnknown, code: dto.ErrCommitOutcomeUnknown, rawError: formatCleanupRawError(err, classified), stop: true}
+	}
+
+	var classified *dto.AppError
+	if gdErr.Err != nil {
+		classified = conn.ClassifyError(gdErr.Err, false)
+	}
+	_, rawMsg := formatCleanupStepError(conn, gdErr.Err, gdErr.RollbackErr)
+	txUnconfirmed := gdErr.RollbackErr != nil
+	transportLost := gdErr.Err != nil && isCleanupOutcomeUnknown(dto.EnginePostgres, gdErr.Err, classified, true)
+	sqlState := ""
+	if classified != nil {
+		sqlState = classified.SQLState
+	}
+	codeOr := func(fallback dto.ErrorCode) dto.ErrorCode {
+		if classified != nil && classified.Code != "" {
+			return classified.Code
+		}
+		return fallback
+	}
+	// Nothing else may be sent on the connection while the end of the transaction is not confirmed.
+	removedEarlier := func() bool {
+		return anyApplied && !txUnconfirmed && pgStepTargetsRemovedEarlier(ctx, conn, idx, step, evidence, applied)
+	}
+
+	withRaw := func(msg string) string {
+		if rawMsg != "" {
+			return msg + " (" + rawMsg + ")"
+		}
+		return msg
+	}
+
+	switch gdErr.Phase {
+	case driver.GuardedDropBeforeDrop:
+		changed := gdErr.Changed != "" || sqlState == "42809"
+		if (changed || sqlState == "42P01") && removedEarlier() {
+			return pgDropStepResult{outcome: dto.StepApplied}
+		}
+		if ctx.Err() != nil {
+			return pgDropStepResult{outcome: dto.StepNotRun, stop: true}
+		}
+		if changed {
+			name := gdErr.Changed
+			if name == "" {
+				name = strings.Join(step.preview.Targets, "、")
+			}
+			msg := fmt.Sprintf("目标对象已变化：%s 已不是本次执行开始时的那个%s，可能被其他会话改名后重建。这一步已停止，没有删除任何对象，请刷新对象列表后重新预览",
+				name, objectKindLabel(step.dropKind))
+			return pgDropStepResult{outcome: dto.StepFailed, code: dto.ErrSchemaChanged, rawError: withRaw(msg), stop: txUnconfirmed}
+		}
+		stop := txUnconfirmed || transportLost
+		if sqlState == "42P01" {
+			return pgDropStepResult{outcome: dto.StepFailed, code: codeOr(dto.ErrInternal), rawError: rawMsg, stop: stop}
+		}
+		if gdErr.LockFailed != "" {
+			// Not a failed DROP: the lock that keeps the name on the checked relation could not be taken.
+			msg := fmt.Sprintf("删除前未能锁定 %s，为避免删错对象没有发出 DROP 语句", gdErr.LockFailed)
+			if gdErr.LockNeedsPrivilege {
+				msg = fmt.Sprintf("删除前未能锁定 %s：它的定义或行安全策略会再次引用自身，无法解析，只能用 LOCK TABLE 加锁，而这需要对它的 SELECT 权限。为避免删错对象没有发出 DROP 语句", gdErr.LockFailed)
+			}
+			return pgDropStepResult{outcome: dto.StepFailed, code: codeOr(dto.ErrInternal), rawError: withRaw(msg), stop: stop}
+		}
+		return pgDropStepResult{outcome: dto.StepFailed, code: codeOr(dto.ErrInternal), rawError: withRaw("删除前的核对没有完成，没有发出 DROP 语句"), stop: stop}
+	case driver.GuardedDropInDrop:
+		if sqlState == "42P01" && removedEarlier() {
+			return pgDropStepResult{outcome: dto.StepApplied}
+		}
+		if ctx.Err() != nil || transportLost {
+			// The DROP may have run, but its transaction never committed.
+			return pgDropStepResult{outcome: dto.StepRolledBack, code: codeOr(dto.ErrSessionLost), rawError: rawMsg, stop: true}
+		}
+		return pgDropStepResult{outcome: dto.StepFailed, code: codeOr(dto.ErrInternal), rawError: rawMsg, stop: txUnconfirmed}
+	case driver.GuardedDropAfterDrop:
+		switch {
+		case gdErr.Changed != "":
+			msg := fmt.Sprintf("目标对象已变化：DROP 执行后 %s 仍然存在，说明这条语句删除的不是核对过的对象 (Schema %s 可能在执行期间被改名或替换)。整步已回滚，没有删除任何对象，请刷新对象列表后重新预览",
+				gdErr.Changed, schema)
+			return pgDropStepResult{outcome: dto.StepFailed, code: dto.ErrSchemaChanged, rawError: withRaw(msg), stop: txUnconfirmed}
+		case gdErr.SchemaChanged:
+			msg := fmt.Sprintf("目标对象已变化：执行期间 Schema %s 被改名或替换，DROP 可能解析到了其他 Schema 中的同名对象。整步已回滚，没有删除任何对象，请刷新对象列表后重新预览", schema)
+			return pgDropStepResult{outcome: dto.StepFailed, code: dto.ErrSchemaChanged, rawError: withRaw(msg), stop: txUnconfirmed}
+		case ctx.Err() != nil || transportLost:
+			return pgDropStepResult{outcome: dto.StepRolledBack, code: codeOr(dto.ErrSessionLost), rawError: rawMsg, stop: true}
+		default:
+			return pgDropStepResult{outcome: dto.StepFailed, code: codeOr(dto.ErrInternal), rawError: withRaw("删除后的复查没有完成，整步已回滚"), stop: txUnconfirmed}
+		}
+	default:
+		if gdErr.RolledBack {
+			// A definitive answer: the server ended the transaction without committing it.
+			return pgDropStepResult{outcome: dto.StepRolledBack, code: dto.ErrTxAborted, rawError: "服务端对 COMMIT 回复了 ROLLBACK，这一步没有生效", stop: true}
+		}
+		if isCleanupOutcomeUnknown(dto.EnginePostgres, gdErr.Err, classified, gdErr.CommitSent) {
+			return pgDropStepResult{outcome: dto.StepOutcomeUnknown, code: dto.ErrCommitOutcomeUnknown, rawError: rawMsg, stop: true}
+		}
+		if !gdErr.CommitSent {
+			return pgDropStepResult{outcome: dto.StepRolledBack, code: codeOr(dto.ErrStatementCanceled), rawError: rawMsg, stop: true}
+		}
+		// The server rejected COMMIT, so the transaction is over and nothing took effect.
+		return pgDropStepResult{outcome: dto.StepFailed, code: codeOr(dto.ErrInternal), rawError: rawMsg, stop: txUnconfirmed}
+	}
 }
 
 // pgStepTargetsRemovedEarlier reports whether every target of the step at position idx existed before step 0,
@@ -705,11 +875,11 @@ func pgStepTargetsRemovedEarlier(
 	}
 	oids := make([]int64, 0, len(step.preview.Targets))
 	for _, name := range step.preview.Targets {
-		oid, existed := evidence.OIDs[name]
+		identity, existed := evidence.Targets[name]
 		if !existed || !removedByAppliedEarlierStep(name, idx, evidence, applied) {
 			return false
 		}
-		oids = append(oids, oid)
+		oids = append(oids, identity.OID)
 	}
 	stillThere, err := inspector.ExistingRelations(ctx, oids)
 	if err != nil {

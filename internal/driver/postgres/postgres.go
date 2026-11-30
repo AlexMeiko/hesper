@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -162,7 +163,7 @@ func configureTLS(pgCfg *pgx.ConnConfig, tlsCfg dto.TLSConfig, host string, port
 // Notably:
 //   - Does NOT implement driver.DatabaseSwitcher (PG switches DB by reconnecting to target database).
 //   - Implements optional driver.SchemaSwitcher (SET search_path), driver.SequenceInspector,
-//     driver.DropEvidenceInspector and driver.ViewDependencyInspector.
+//     driver.DropEvidenceInspector, driver.GuardedDropExecutor and driver.ViewDependencyInspector.
 type Conn struct {
 	mu            sync.Mutex
 	conn          *pgx.Conn
@@ -460,16 +461,18 @@ func (c *Conn) ListSequences(ctx context.Context, db, schema string) ([]dto.Obje
 	return out, c.rowsError(rows)
 }
 
-// ReadDropEvidence implements optional driver.DropEvidenceInspector. It follows pg_depend the way DROP does:
-// dropping an object also removes everything depending on it automatically or internally (owned sequences,
-// partitions, indexes, rules, row types, ...) and, under CASCADE, through normal dependencies as well; an
-// object whose internal part is removed (a view whose rewrite rule goes) is removed too. A dependency of a
-// single column only removes that column, never the whole relation.
+// ReadDropEvidence implements optional driver.DropEvidenceInspector. One statement, so one catalog snapshot,
+// returns the identity of every target and the relations each step removes. It follows pg_depend the way DROP
+// does: dropping an object also removes everything depending on it automatically or internally (owned
+// sequences, partitions, indexes, rules, row types, ...) and, under CASCADE, through normal dependencies as
+// well; an object whose internal part is removed (a view whose rewrite rule goes) is removed too. A dependency
+// of a single column only removes that column, never the whole relation. Removed relations are matched to
+// targets by OID, so a relation that took over a target's name is never counted.
 func (c *Conn) ReadDropEvidence(ctx context.Context, schema string, cascade bool, stepTargets [][]string) (driver.DropEvidence, error) {
 	if schema == "" {
 		schema = "public"
 	}
-	evidence := driver.DropEvidence{OIDs: map[string]int64{}, Removes: make([][]string, len(stepTargets))}
+	evidence := driver.DropEvidence{Targets: map[string]driver.RelationIdentity{}, Removes: make([][]string, len(stepTargets))}
 	var steps []int32
 	var names []string
 	stepOf := make(map[string]int)
@@ -486,35 +489,13 @@ func (c *Conn) ReadDropEvidence(ctx context.Context, schema string, cascade bool
 		return evidence, nil
 	}
 
-	oidRows, err := c.conn.Query(ctx, `
-		SELECT c.relname, c.oid::bigint
-		FROM pg_catalog.pg_class c
-		JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-		WHERE n.nspname = $1 AND c.relname::text = ANY($2::text[])`, pgx.QueryExecModeExec, schema, names)
-	if err != nil {
-		return driver.DropEvidence{}, c.classifyError(err)
-	}
-	for oidRows.Next() {
-		var name string
-		var oid int64
-		if err := oidRows.Scan(&name, &oid); err != nil {
-			oidRows.Close()
-			return driver.DropEvidence{}, err
-		}
-		evidence.OIDs[name] = oid
-	}
-	oidRows.Close()
-	if err := c.rowsError(oidRows); err != nil {
-		return driver.DropEvidence{}, err
-	}
-
 	rows, err := c.conn.Query(ctx, `
 		WITH RECURSIVE input AS (
-			SELECT t.step, c.oid
+			SELECT t.step, t.name, c.oid, c.relkind
 			FROM unnest($2::int[], $3::text[]) AS t(step, name)
-			JOIN pg_catalog.pg_class c ON c.relname::text = t.name
-			JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-			WHERE n.nspname = $1
+			LEFT JOIN (pg_catalog.pg_class c
+			           JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace AND n.nspname = $1)
+			       ON c.relname::text = t.name
 		), edges(fromclass, fromobj, fromsub, toclass, toobj, tosub) AS (
 			-- Dropping an object removes what depends on it automatically, internally or as a partition,
 			-- and under CASCADE through normal dependencies too.
@@ -527,38 +508,306 @@ func (c *Conn) ReadDropEvidence(ctx context.Context, schema string, cascade bool
 			FROM pg_catalog.pg_depend d
 			WHERE d.deptype = 'i'
 		), doomed(step, classid, objid, objsubid) AS (
-			SELECT input.step, 'pg_catalog.pg_class'::regclass::oid, input.oid, 0 FROM input
+			SELECT input.step, 'pg_catalog.pg_class'::regclass::oid, input.oid, 0 FROM input WHERE input.oid IS NOT NULL
 			UNION
 			SELECT x.step, e.toclass, e.toobj, e.tosub
 			FROM doomed x
 			JOIN edges e ON e.fromclass = x.classid AND e.fromobj = x.objid
 			            AND (x.objsubid = 0 OR e.fromsub = x.objsubid)
 		)
-		SELECT DISTINCT x.step, c.relname
+		SELECT i.step, i.name, i.oid::bigint, i.relkind::text, false
+		FROM input i
+		WHERE i.oid IS NOT NULL
+		UNION ALL
+		SELECT DISTINCT x.step, NULL::text, x.objid::bigint, NULL::text, true
 		FROM doomed x
-		JOIN pg_catalog.pg_class c ON c.oid = x.objid
-		JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-		WHERE x.classid = 'pg_catalog.pg_class'::regclass AND x.objsubid = 0 AND n.nspname = $1
-		ORDER BY 1, 2`, pgx.QueryExecModeExec, schema, steps, names, cascade)
+		WHERE x.classid = 'pg_catalog.pg_class'::regclass AND x.objsubid = 0
+		  AND x.objid IN (SELECT input.oid FROM input)`, pgx.QueryExecModeExec, schema, steps, names, cascade)
 	if err != nil {
 		return driver.DropEvidence{}, c.classifyError(err)
 	}
 	defer rows.Close()
+	type removal struct {
+		step int
+		oid  int64
+	}
+	var removals []removal
+	nameOf := make(map[int64]string)
 	for rows.Next() {
 		var step int32
-		var name string
-		if err := rows.Scan(&step, &name); err != nil {
+		var name, relkind *string
+		var oid int64
+		var removed bool
+		if err := rows.Scan(&step, &name, &oid, &relkind, &removed); err != nil {
 			return driver.DropEvidence{}, err
 		}
-		// Only later steps can find a target already removed by this one.
-		if later, ok := stepOf[name]; ok && later > int(step) {
-			evidence.Removes[step] = append(evidence.Removes[step], name)
+		if removed {
+			removals = append(removals, removal{step: int(step), oid: oid})
+			continue
+		}
+		if name != nil && relkind != nil {
+			evidence.Targets[*name] = driver.RelationIdentity{OID: oid, Kind: pgRelationKind(*relkind)}
+			nameOf[oid] = *name
 		}
 	}
 	if err := c.rowsError(rows); err != nil {
 		return driver.DropEvidence{}, err
 	}
+	for _, r := range removals {
+		name, ok := nameOf[r.oid]
+		// Only later steps can find a target already removed by this one.
+		if later, seen := stepOf[name]; ok && seen && later > r.step {
+			evidence.Removes[r.step] = append(evidence.Removes[r.step], name)
+		}
+	}
+	for _, removed := range evidence.Removes {
+		slices.Sort(removed)
+	}
 	return evidence, nil
+}
+
+// pgRelationKind maps pg_class.relkind to the object kinds cleanup drops. Every other kind maps to "".
+func pgRelationKind(relkind string) dto.ObjectKind {
+	switch relkind {
+	case "r", "p":
+		return dto.ObjectTable
+	case "v":
+		return dto.ObjectView
+	case "m":
+		return dto.ObjectMatView
+	case "S":
+		return dto.ObjectSequence
+	default:
+		return ""
+	}
+}
+
+// relationIdentities returns the identity of every relation of schema named in names.
+func (c *Conn) relationIdentities(ctx context.Context, schema string, names []string) (map[string]driver.RelationIdentity, error) {
+	rows, err := c.conn.Query(ctx, `
+		SELECT c.relname::text, c.oid::bigint, c.relkind::text
+		FROM pg_catalog.pg_class c
+		JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = $1 AND c.relname::text = ANY($2::text[])`, pgx.QueryExecModeExec, schema, names)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]driver.RelationIdentity, len(names))
+	for rows.Next() {
+		var name, relkind string
+		var oid int64
+		if err := rows.Scan(&name, &oid, &relkind); err != nil {
+			return nil, err
+		}
+		out[name] = driver.RelationIdentity{OID: oid, Kind: pgRelationKind(relkind)}
+	}
+	return out, rows.Err()
+}
+
+// pgNamespaceIdentity is the pg_namespace row a schema name resolves to. Renaming a schema rewrites its row, so
+// the row keeps its xmin only as long as nobody renamed it, even if it was renamed back since.
+type pgNamespaceIdentity struct {
+	oid  int64
+	xmin string
+}
+
+// namespaceIdentity returns the identity of the schema named schema; found is false when there is none.
+func (c *Conn) namespaceIdentity(ctx context.Context, schema string) (id pgNamespaceIdentity, found bool, err error) {
+	err = c.conn.QueryRow(ctx, `SELECT n.oid::bigint, n.xmin::text FROM pg_catalog.pg_namespace n WHERE n.nspname = $1`,
+		pgx.QueryExecModeExec, schema).Scan(&id.oid, &id.xmin)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return pgNamespaceIdentity{}, false, nil
+	}
+	return id, err == nil, err
+}
+
+// lockRelationForDrop takes an ACCESS SHARE lock on the relation schema.name resolves to by only parsing a query
+// that reads it (protocol Parse of the unnamed statement): parse analysis locks the relations it reads until
+// the transaction ends, but privileges are checked only when a query runs. Like DROP it then needs no more than
+// USAGE on the schema, so the schema owner can still drop a relation owned by another role, and nothing in the
+// catalog changes, so no DDL event trigger fires. It works for tables, views, materialized views and sequences
+// alike; LOCK TABLE refuses the last two. A view also gets its base relations locked in ACCESS SHARE mode.
+//
+// A view whose definition reaches itself again, or a table with a row security policy that does, cannot be
+// parsed (42P17). useLockTable then locks it with LOCK TABLE ONLY instead, which never rewrites the relation and
+// stops at views it already locked, but needs a privilege on it (SELECT is enough for ACCESS SHARE).
+func (c *Conn) lockRelationForDrop(ctx context.Context, schema, name string, useLockTable bool) error {
+	qualified := QuoteIdent(schema) + "." + QuoteIdent(name)
+	c.ResetWireTracker()
+	if useLockTable {
+		_, err := c.conn.Exec(ctx, "LOCK TABLE ONLY "+qualified+" IN ACCESS SHARE MODE")
+		return err
+	}
+	_, err := c.conn.PgConn().Prepare(ctx, "", "SELECT 1 FROM "+qualified, nil)
+	return err
+}
+
+// isRecursionError reports whether err is PostgreSQL's infinite recursion error (42P17).
+func isRecursionError(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "42P17"
+}
+
+// errLockTableFallback marks a failed LOCK TABLE fallback: the relation cannot be parsed, so only LOCK TABLE can
+// lock it, and that needs a privilege on it.
+var errLockTableFallback = errors.New("LOCK TABLE fallback failed")
+
+// lockGuardedRelation locks one guarded relation until the transaction ends (see lockRelationForDrop). Tables
+// and views get a savepoint first: when parsing them hits infinite recursion, the savepoint is rolled back,
+// which also releases whatever the failed parse locked, and LOCK TABLE takes the lock instead.
+func (c *Conn) lockGuardedRelation(ctx context.Context, schema string, g driver.RelationGuard) error {
+	if g.Kind != dto.ObjectTable && g.Kind != dto.ObjectView {
+		return c.lockRelationForDrop(ctx, schema, g.Name, false)
+	}
+	exec := func(sql string) error {
+		c.ResetWireTracker()
+		_, err := c.conn.Exec(ctx, sql)
+		return err
+	}
+	if err := exec("SAVEPOINT hesper_drop_guard"); err != nil {
+		return err
+	}
+	err := c.lockRelationForDrop(ctx, schema, g.Name, false)
+	if isRecursionError(err) {
+		if err = exec("ROLLBACK TO SAVEPOINT hesper_drop_guard"); err != nil {
+			return err
+		}
+		if err = c.lockRelationForDrop(ctx, schema, g.Name, true); err != nil {
+			return fmt.Errorf("%w: %w", errLockTableFallback, err)
+		}
+	}
+	if err != nil {
+		return err
+	}
+	return exec("RELEASE SAVEPOINT hesper_drop_guard")
+}
+
+// commitTagRolledBack reports whether the server answered COMMIT with ROLLBACK, i.e. definitively did not commit.
+func commitTagRolledBack(tag pgconn.CommandTag) bool {
+	return strings.EqualFold(tag.String(), "ROLLBACK")
+}
+
+// ExecGuardedDrop implements optional driver.GuardedDropExecutor. lockRelationForDrop takes an ACCESS SHARE lock
+// on the relation each guarded name resolves to. Until the transaction ends nobody can rename, move or drop a
+// locked relation and no other relation of its schema can take its name, so the identity check that follows
+// stays true for the relation names. A lock cannot pin the schema name the same way: renaming a schema takes
+// no lock. So the DROP is followed, before COMMIT, by a check that every guarded relation is gone and that the
+// schema name still belongs to the same, never renamed pg_namespace row; otherwise the whole step rolls back.
+func (c *Conn) ExecGuardedDrop(ctx context.Context, schema string, guards []driver.RelationGuard, stmt driver.BoundStatement) error {
+	if schema == "" {
+		schema = "public"
+	}
+	if err := ctx.Err(); err != nil {
+		return &driver.GuardedDropError{Phase: driver.GuardedDropBeforeDrop, Err: err}
+	}
+	exec := func(sql string, args ...any) error {
+		c.ResetWireTracker()
+		_, err := c.conn.Exec(ctx, sql, args...)
+		return err
+	}
+	abort := func(phase driver.GuardedDropPhase, err error) *driver.GuardedDropError {
+		return &driver.GuardedDropError{Phase: phase, Err: err, RollbackErr: c.rollbackGuardedDrop()}
+	}
+
+	if err := exec("BEGIN"); err != nil {
+		return abort(driver.GuardedDropBeforeDrop, err)
+	}
+	names := make([]string, len(guards))
+	oids := make([]int64, len(guards))
+	for i, g := range guards {
+		names[i], oids[i] = g.Name, g.OID
+		if err := c.lockGuardedRelation(ctx, schema, g); err != nil {
+			gdErr := abort(driver.GuardedDropBeforeDrop, err)
+			gdErr.LockFailed = g.Name
+			gdErr.LockNeedsPrivilege = errors.Is(err, errLockTableFallback)
+			return gdErr
+		}
+	}
+	current, err := c.relationIdentities(ctx, schema, names)
+	if err != nil {
+		return abort(driver.GuardedDropBeforeDrop, err)
+	}
+	for _, g := range guards {
+		if cur := current[g.Name]; cur.OID != g.OID || cur.Kind != g.Kind {
+			gdErr := abort(driver.GuardedDropBeforeDrop, nil)
+			gdErr.Changed = g.Name
+			gdErr.Current = cur
+			return gdErr
+		}
+	}
+	nspBefore, found, err := c.namespaceIdentity(ctx, schema)
+	if err == nil && !found {
+		err = fmt.Errorf("schema %q does not exist", schema)
+	}
+	if err != nil {
+		return abort(driver.GuardedDropBeforeDrop, err)
+	}
+
+	if err := exec(stmt.SQL, stmt.Args...); err != nil {
+		phase := driver.GuardedDropInDrop
+		if !c.WriteSent() {
+			phase = driver.GuardedDropBeforeDrop
+		}
+		return abort(phase, err)
+	}
+
+	// The DROP resolved its names again. Inside this transaction a relation it removed is gone, so a guarded
+	// relation still there, or a schema row that changed meanwhile, means it may have removed something else.
+	remaining, err := c.ExistingRelations(ctx, oids)
+	if err != nil {
+		return abort(driver.GuardedDropAfterDrop, err)
+	}
+	for _, g := range guards {
+		if remaining[g.OID] {
+			gdErr := abort(driver.GuardedDropAfterDrop, nil)
+			gdErr.Changed = g.Name
+			gdErr.Current = driver.RelationIdentity{OID: g.OID, Kind: g.Kind}
+			return gdErr
+		}
+	}
+	nspAfter, found, err := c.namespaceIdentity(ctx, schema)
+	if err != nil {
+		return abort(driver.GuardedDropAfterDrop, err)
+	}
+	if !found || nspAfter != nspBefore {
+		gdErr := abort(driver.GuardedDropAfterDrop, nil)
+		gdErr.SchemaChanged = true
+		return gdErr
+	}
+
+	c.ResetWireTracker()
+	tag, err := c.conn.Exec(ctx, "COMMIT")
+	if err != nil {
+		gdErr := &driver.GuardedDropError{Phase: driver.GuardedDropInCommit, Err: err, CommitSent: c.WriteSent()}
+		if !gdErr.CommitSent {
+			gdErr.RollbackErr = c.rollbackGuardedDrop()
+		}
+		return gdErr
+	}
+	switch {
+	case strings.EqualFold(tag.String(), "COMMIT"):
+		return nil
+	case commitTagRolledBack(tag):
+		return &driver.GuardedDropError{Phase: driver.GuardedDropInCommit, Err: errors.New("COMMIT returned ROLLBACK"), CommitSent: true, RolledBack: true}
+	default:
+		// No other answer is defined for COMMIT; without a definitive one the outcome stays unknown.
+		return &driver.GuardedDropError{Phase: driver.GuardedDropInCommit, Err: fmt.Errorf("COMMIT returned %q", tag.String()), CommitSent: true}
+	}
+}
+
+// rollbackGuardedDrop ends a guarded DROP transaction that is not going to commit. A closed connection needs no
+// ROLLBACK: the server aborts the transaction together with the session.
+func (c *Conn) rollbackGuardedDrop() error {
+	if c.conn.IsClosed() {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := c.conn.Exec(ctx, "ROLLBACK"); err != nil && !c.conn.IsClosed() {
+		return err
+	}
+	return nil
 }
 
 // ExistingRelations implements optional driver.DropEvidenceInspector.
