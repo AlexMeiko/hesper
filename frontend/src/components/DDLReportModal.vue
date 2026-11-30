@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, shallowRef } from 'vue'
 import {
   AlertOctagon,
   AlertTriangle,
@@ -26,7 +26,10 @@ const wsStore = useWorkspaceStore()
 
 const state = computed(() => uiStore.ddlReportModal)
 const report = computed(() => state.value?.report ?? null)
-const verifying = ref(false)
+// The modal instance is shared by every report, so the busy state belongs to the report that started the
+// verification: a slow request of a closed or replaced report must not disable the report shown now.
+const verifyingFor = shallowRef<typeof uiStore.ddlReportModal>(null)
+const verifying = computed(() => verifyingFor.value !== null && verifyingFor.value === state.value)
 
 const isTargetChanged = computed(() => {
   const cur = state.value
@@ -127,23 +130,24 @@ function stepBadge(outcome: StepOutcome) {
 
 async function handleVerifyObjectExists() {
   const cur = state.value
-  if (!cur || verifying.value || isTargetChanged.value) return
-  verifying.value = true
+  if (!cur || verifyingFor.value === cur || isTargetChanged.value) return
+  verifyingFor.value = cur
   try {
     const res = await schemaStore.loadObjects(cur.connectionId, cur.database, cur.schema, true)
-    if (!res || isTargetChanged.value) return
+    // Only report back to the report that asked; a closed or replaced report must not get this notice.
+    if (!res || uiStore.ddlReportModal !== cur || isTargetChanged.value) return
     uiStore.notify('info', '已刷新原目标对象列表', '请核对目标对象是否仍存在于当前数据库')
   } catch {
     // schemaStore.loadObjects already notifies on error; keep report open
   } finally {
-    verifying.value = false
+    if (verifyingFor.value === cur) verifyingFor.value = null
   }
 }
 
 async function handleVerifyTableData() {
   const cur = state.value
-  if (!cur || verifying.value || isTargetChanged.value) return
-  verifying.value = true
+  if (!cur || verifyingFor.value === cur || isTargetChanged.value) return
+  verifyingFor.value = cur
   try {
     const targets: string[] = []
     for (const s of unknownSteps.value) {
@@ -156,7 +160,8 @@ async function handleVerifyTableData() {
     const isMultiDb = connStore.getActive(cur.connectionId)?.capabilities.hasDatabases !== false
     let allVerified = true
     for (const table of targets) {
-      if (isTargetChanged.value) {
+      // Stop as soon as this report was replaced or closed so old targets are never refreshed or opened.
+      if (isTargetChanged.value || uiStore.ddlReportModal !== cur) {
         allVerified = false
         break
       }
@@ -191,7 +196,7 @@ async function handleVerifyTableData() {
       uiStore.closeDdlReportModal()
     }
   } finally {
-    verifying.value = false
+    if (verifyingFor.value === cur) verifyingFor.value = null
   }
 }
 </script>

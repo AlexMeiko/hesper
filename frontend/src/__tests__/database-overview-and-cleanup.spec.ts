@@ -876,4 +876,342 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
     expect(f5Ev.defaultPrevented).toBe(true)
     scWrapper.unmount()
   })
+
+  it('stops table-data verification once its report is closed or replaced, never reading the old targets', async () => {
+    const connStore = useConnectionsStore()
+    const wsStore = useWorkspaceStore()
+    const uiStore = useUiStore()
+
+    const conn = makeConn({ id: 'pg-verify-id', name: 'pg-verify-id', driver: EngineType.EnginePostgres })
+    connStore.connections = [conn]
+    connStore.activeMap['pg-verify-id'] = makeConnectResult({ connectionId: 'pg-verify-id', currentDb: 'app_db' })
+
+    vi.spyOn(api, 'listTables').mockResolvedValue([])
+    vi.spyOn(api, 'listViews').mockResolvedValue([])
+    vi.spyOn(api, 'listSequences').mockResolvedValue([])
+    vi.spyOn(api, 'getTableDetail').mockResolvedValue(null)
+    let releaseOrders!: () => void
+    const browseSpy = vi.spyOn(api, 'browseTable').mockImplementation((req) => {
+      if (req.table === 'orders') {
+        return new Promise((resolve) => {
+          releaseOrders = () => resolve(makeBrowseResponse('orders'))
+        })
+      }
+      return Promise.resolve(makeBrowseResponse(req.table))
+    })
+    const browsedTables = () => browseSpy.mock.calls.map(([req]) => req.table)
+
+    const truncReport: MigrationReport = {
+      action: CleanupAction.CleanupActionTruncate,
+      planAtomicity: DDLAtomicity.AtomicitySingleStmt,
+      overallStatus: 'outcome_unknown',
+      stepResults: [
+        {
+          index: 0,
+          targets: ['orders', 'items'],
+          title: '合并清空 2 张表 (orders, items)',
+          sql: 'TRUNCATE TABLE "public"."orders", "public"."items" RESTRICT',
+          outcome: StepOutcome.StepOutcomeUnknown,
+          recoveryFact: 'verify_table_data',
+          rawDbError: 'EOF',
+        },
+      ],
+      requireInspectDdl: true,
+      succeededCount: 0,
+      failedCount: 0,
+      unknownCount: 1,
+    }
+    const openReport = (summary: string) =>
+      uiStore.openDdlReportModal({
+        connectionId: 'pg-verify-id',
+        database: 'app_db',
+        schema: 'public',
+        report: truncReport,
+        targetSnapshot: makeSnapshot({ connectionId: 'pg-verify-id', database: 'app_db', schema: 'public' }),
+        connEpoch: connStore.getConnectionEpoch('pg-verify-id'),
+        targetSummary: summary,
+      })
+
+    const modal = mount(DDLReportModal, { global: { stubs: { teleport: true } } })
+
+    // 1. Report closed while the first target is still loading -> the second target is never opened.
+    openReport('first report')
+    await nextTick()
+    await modal.find('[data-testid="ddl-verify-table-data-btn"]').trigger('click')
+    await flushPromises()
+    expect(browsedTables()).toEqual(['orders'])
+    uiStore.closeDdlReportModal()
+    releaseOrders()
+    await flushPromises()
+    expect(browsedTables()).toEqual(['orders'])
+    expect(wsStore.tabs.some((t) => t.kind === 'browse' && t.table === 'items')).toBe(false)
+
+    // 2. Report replaced while refreshing the existing first-target tab -> stop, and keep the new report open.
+    openReport('second report')
+    await nextTick()
+    await modal.find('[data-testid="ddl-verify-table-data-btn"]').trigger('click')
+    await flushPromises()
+    expect(browsedTables()).toEqual(['orders', 'orders'])
+    openReport('replacement report')
+    const replacement = uiStore.ddlReportModal
+    releaseOrders()
+    await flushPromises()
+    expect(browsedTables()).toEqual(['orders', 'orders'])
+    expect(wsStore.tabs.some((t) => t.kind === 'browse' && t.table === 'items')).toBe(false)
+    expect(uiStore.ddlReportModal).toBe(replacement)
+  })
+
+  it('shows the object-existence notice only to the report that asked, never after it was closed or replaced', async () => {
+    const connStore = useConnectionsStore()
+    const uiStore = useUiStore()
+
+    const conn = makeConn({ id: 'pg-verify-obj', name: 'pg-verify-obj', driver: EngineType.EnginePostgres })
+    connStore.connections = [conn]
+    connStore.activeMap['pg-verify-obj'] = makeConnectResult({ connectionId: 'pg-verify-obj', currentDb: 'app_db' })
+
+    let releaseTables!: () => void
+    vi.spyOn(api, 'listTables').mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          releaseTables = () => resolve([])
+        }),
+    )
+    vi.spyOn(api, 'listViews').mockResolvedValue([])
+    vi.spyOn(api, 'listSequences').mockResolvedValue([])
+    const notifySpy = vi.spyOn(uiStore, 'notify')
+    const refreshedNotices = () => notifySpy.mock.calls.filter(([, title]) => title === '已刷新原目标对象列表').length
+
+    const dropReport: MigrationReport = {
+      action: CleanupAction.CleanupActionDrop,
+      planAtomicity: DDLAtomicity.AtomicitySingleStmt,
+      overallStatus: 'outcome_unknown',
+      stepResults: [
+        {
+          index: 0,
+          targets: ['t1'],
+          title: '删除表 t1',
+          sql: 'DROP TABLE "public"."t1" RESTRICT',
+          outcome: StepOutcome.StepOutcomeUnknown,
+          recoveryFact: 'verify_object_exists',
+          rawDbError: 'EOF',
+        },
+      ],
+      requireInspectDdl: true,
+      succeededCount: 0,
+      failedCount: 0,
+      unknownCount: 1,
+    }
+    const openReport = (summary: string) =>
+      uiStore.openDdlReportModal({
+        connectionId: 'pg-verify-obj',
+        database: 'app_db',
+        schema: 'public',
+        report: dropReport,
+        targetSnapshot: makeSnapshot({ connectionId: 'pg-verify-obj', database: 'app_db', schema: 'public' }),
+        connEpoch: connStore.getConnectionEpoch('pg-verify-obj'),
+        targetSummary: summary,
+      })
+
+    const modal = mount(DDLReportModal, { global: { stubs: { teleport: true } } })
+
+    // 1. Report A is replaced by report B while A's object reload is in flight -> B gets no notice.
+    openReport('report A')
+    await nextTick()
+    await modal.find('[data-testid="ddl-verify-objects-btn"]').trigger('click')
+    await flushPromises()
+    openReport('report B')
+    releaseTables()
+    await flushPromises()
+    expect(refreshedNotices()).toBe(0)
+
+    // 2. Report B is closed while its own reload is in flight -> no notice either.
+    await modal.find('[data-testid="ddl-verify-objects-btn"]').trigger('click')
+    await flushPromises()
+    uiStore.closeDdlReportModal()
+    releaseTables()
+    await flushPromises()
+    expect(refreshedNotices()).toBe(0)
+
+    // 3. The report that asked is still open when the reload returns -> the notice is shown.
+    openReport('report C')
+    await nextTick()
+    await modal.find('[data-testid="ddl-verify-objects-btn"]').trigger('click')
+    await flushPromises()
+    releaseTables()
+    await flushPromises()
+    expect(refreshedNotices()).toBe(1)
+  })
+
+  it('keeps a new report verifiable while an older report is still verifying, and a late old request does not unlock it', async () => {
+    const connStore = useConnectionsStore()
+    const uiStore = useUiStore()
+
+    const conn = makeConn({ id: 'pg-verify-busy', name: 'pg-verify-busy', driver: EngineType.EnginePostgres })
+    connStore.connections = [conn]
+    connStore.activeMap['pg-verify-busy'] = makeConnectResult({ connectionId: 'pg-verify-busy', currentDb: 'app_db' })
+
+    const releases: Array<() => void> = []
+    const listTablesSpy = vi.spyOn(api, 'listTables').mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          releases.push(() => resolve([]))
+        }),
+    )
+    vi.spyOn(api, 'listViews').mockResolvedValue([])
+    vi.spyOn(api, 'listSequences').mockResolvedValue([])
+    const notifySpy = vi.spyOn(uiStore, 'notify')
+    const refreshedNotices = () => notifySpy.mock.calls.filter(([, title]) => title === '已刷新原目标对象列表').length
+
+    const openReport = (summary: string) =>
+      uiStore.openDdlReportModal({
+        connectionId: 'pg-verify-busy',
+        database: 'app_db',
+        schema: 'public',
+        report: {
+          action: CleanupAction.CleanupActionDrop,
+          planAtomicity: DDLAtomicity.AtomicitySingleStmt,
+          overallStatus: 'outcome_unknown',
+          stepResults: [
+            {
+              index: 0,
+              targets: ['t1'],
+              title: '删除表 t1',
+              sql: 'DROP TABLE "public"."t1" RESTRICT',
+              outcome: StepOutcome.StepOutcomeUnknown,
+              recoveryFact: 'verify_object_exists',
+              rawDbError: 'EOF',
+            },
+          ],
+          requireInspectDdl: true,
+          succeededCount: 0,
+          failedCount: 0,
+          unknownCount: 1,
+        },
+        targetSnapshot: makeSnapshot({ connectionId: 'pg-verify-busy', database: 'app_db', schema: 'public' }),
+        connEpoch: connStore.getConnectionEpoch('pg-verify-busy'),
+        targetSummary: summary,
+      })
+
+    const modal = mount(DDLReportModal, { global: { stubs: { teleport: true } } })
+    const verifyBtn = () => modal.find('[data-testid="ddl-verify-objects-btn"]')
+
+    openReport('report A')
+    await nextTick()
+    await verifyBtn().trigger('click')
+    await flushPromises()
+    expect(verifyBtn().attributes('disabled')).toBeDefined()
+
+    // Report B is usable at once, even though A's request has not returned yet.
+    openReport('report B')
+    await nextTick()
+    expect(verifyBtn().attributes('disabled')).toBeUndefined()
+    await verifyBtn().trigger('click')
+    await flushPromises()
+    expect(listTablesSpy).toHaveBeenCalledTimes(2)
+    expect(verifyBtn().attributes('disabled')).toBeDefined()
+
+    // A returns late: B must stay busy until its own request finishes.
+    releases[0]()
+    await flushPromises()
+    expect(verifyBtn().attributes('disabled')).toBeDefined()
+    expect(refreshedNotices()).toBe(0)
+
+    releases[1]()
+    await flushPromises()
+    expect(verifyBtn().attributes('disabled')).toBeUndefined()
+    expect(refreshedNotices()).toBe(1)
+  })
+
+  it('discards first loads that were still in flight when database or sibling-schema caches were invalidated', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+
+    connStore.connections = [makeConn({ id: 'pg-cat', name: 'pg-cat', driver: EngineType.EnginePostgres })]
+    connStore.activeMap['pg-cat'] = makeConnectResult({ connectionId: 'pg-cat', currentDb: 'app_db' })
+
+    const releaseCatalog: Array<() => void> = []
+    vi.spyOn(api, 'fetchCompletionCatalog').mockImplementation(
+      (_connId, db, schema) =>
+        new Promise((resolve) => {
+          releaseCatalog.push(() => resolve({ database: db, schema, tables: { dropped_view: ['id'] } }))
+        }),
+    )
+    const releaseTables: Array<() => void> = []
+    vi.spyOn(api, 'listTables').mockImplementation(
+      (_connId, db, schema) =>
+        new Promise((resolve) => {
+          releaseTables.push(() =>
+            resolve([{ database: db, schema, name: 'dropped_table', engine: 'heap', estimatedRows: 1, comment: '' }]),
+          )
+        }),
+    )
+    vi.spyOn(api, 'listViews').mockResolvedValue([])
+    vi.spyOn(api, 'listSequences').mockResolvedValue([])
+    const reportingKey = schemaStore.objKey('pg-cat', 'app_db', 'reporting')
+    const publicKey = schemaStore.objKey('pg-cat', 'app_db', 'public')
+
+    // 1. Sibling-schema invalidation (PG DROP ... CASCADE) while 'reporting' loads for the first time
+    const siblingCatalog = schemaStore.loadCompletionCatalog('pg-cat', 'app_db', 'reporting')
+    const siblingObjects = schemaStore.loadObjects('pg-cat', 'app_db', 'reporting')
+    schemaStore.invalidateDatabaseOtherSchemas('pg-cat', 'app_db', 'public')
+    releaseCatalog.shift()!()
+    releaseTables.shift()!()
+    expect(await siblingCatalog).toBeNull()
+    expect(await siblingObjects).toBeNull()
+    expect(schemaStore.catalogMap[reportingKey]).toBeUndefined()
+    expect(schemaStore.objectsMap[reportingKey]).toBeUndefined()
+
+    // 2. Whole-database eviction while 'public' loads for the first time
+    const dbCatalog = schemaStore.loadCompletionCatalog('pg-cat', 'app_db', 'public')
+    schemaStore.evictDatabaseCache('pg-cat', 'app_db')
+    releaseCatalog.shift()!()
+    expect(await dbCatalog).toBeNull()
+    expect(schemaStore.catalogMap[publicKey]).toBeUndefined()
+
+    // 3. A load started after the invalidation is current and caches normally
+    const freshCatalog = schemaStore.loadCompletionCatalog('pg-cat', 'app_db', 'public')
+    releaseCatalog.shift()!()
+    expect(await freshCatalog).not.toBeNull()
+    expect(schemaStore.catalogMap[publicKey]).toBeDefined()
+  })
+
+  it('lets the latest overview open win across connections while an earlier one is still loading schemas', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const wsStore = useWorkspaceStore()
+
+    connStore.connections = [
+      makeConn({ id: 'pg-a', name: 'pg-a', driver: EngineType.EnginePostgres }),
+      makeConn({ id: 'pg-b', name: 'pg-b', driver: EngineType.EnginePostgres }),
+    ]
+    connStore.activeMap['pg-a'] = makeConnectResult({ connectionId: 'pg-a', currentDb: 'db_a' })
+    connStore.activeMap['pg-b'] = makeConnectResult({ connectionId: 'pg-b', currentDb: 'db_b' })
+    schemaStore.schemasMap[schemaStore.dbKey('pg-b', 'db_b')] = ['public']
+
+    let releaseSchemasA!: () => void
+    vi.spyOn(api, 'listSchemas').mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          releaseSchemasA = () => resolve(['public'])
+        }),
+    )
+    vi.spyOn(api, 'listTables').mockResolvedValue([])
+    vi.spyOn(api, 'listViews').mockResolvedValue([])
+    vi.spyOn(api, 'listSequences').mockResolvedValue([])
+
+    const openA = wsStore.openDatabaseOverview('pg-a', 'db_a')
+    const tabB = await wsStore.openDatabaseOverview('pg-b', 'db_b')
+    expect(tabB?.connectionId).toBe('pg-b')
+    expect(wsStore.activeTab?.id).toBe(tabB!.id)
+
+    releaseSchemasA()
+    expect(await openA).toBeNull()
+    expect(wsStore.activeTab?.id).toBe(tabB!.id)
+    expect(wsStore.tabs.some((t) => t.kind === 'overview' && t.connectionId === 'pg-a')).toBe(false)
+
+    // Once it is the latest selection again, connection A opens normally from the cached schemas.
+    const tabA = await wsStore.openDatabaseOverview('pg-a', 'db_a')
+    expect(tabA?.connectionId).toBe('pg-a')
+    expect(wsStore.activeTab?.id).toBe(tabA!.id)
+  })
 })

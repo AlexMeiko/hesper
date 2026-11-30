@@ -301,11 +301,19 @@ export const useSchemaStore = defineStore('schema', () => {
         nextSeq(`cat::${k}`)
       }
     }
+    // A first catalog load still in flight has no cache entry above, so advance in-flight sequences here
+    // as well; otherwise its checkCurrent() still passes and the stale result is written back.
     for (const k of inflightObjects.keys()) {
-      if (matchesDbObjKey(k)) inflightObjects.delete(k)
+      if (matchesDbObjKey(k)) {
+        nextSeq(`obj::${k}`)
+        inflightObjects.delete(k)
+      }
     }
     for (const k of inflightCatalog.keys()) {
-      if (matchesDbObjKey(k)) inflightCatalog.delete(k)
+      if (matchesDbObjKey(k)) {
+        nextSeq(`cat::${k}`)
+        inflightCatalog.delete(k)
+      }
     }
   }
 
@@ -333,11 +341,18 @@ export const useSchemaStore = defineStore('schema', () => {
         nextSeq(`cat::${k}`)
       }
     }
+    // Same as evictDatabaseCache: invalidate first loads that are still in flight, not just cached keys.
     for (const k of inflightObjects.keys()) {
-      if (matchesOtherSchema(k)) inflightObjects.delete(k)
+      if (matchesOtherSchema(k)) {
+        nextSeq(`obj::${k}`)
+        inflightObjects.delete(k)
+      }
     }
     for (const k of inflightCatalog.keys()) {
-      if (matchesOtherSchema(k)) inflightCatalog.delete(k)
+      if (matchesOtherSchema(k)) {
+        nextSeq(`cat::${k}`)
+        inflightCatalog.delete(k)
+      }
     }
   }
 

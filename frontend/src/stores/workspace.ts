@@ -1385,7 +1385,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     return database || conn?.name || '数据库总览'
   }
 
-  const overviewOpenSeq = new Map<string, number>()
+  // Shared across connections: opening any overview supersedes a still-pending open for another connection.
+  let overviewOpenSeq = 0
 
   async function openDatabaseOverview(
     connectionId: string,
@@ -1394,9 +1395,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   ): Promise<OverviewTab | null> {
     const connStore = useConnectionsStore()
     const schemaStore = useSchemaStore()
-    const openToken = (overviewOpenSeq.get(connectionId) ?? 0) + 1
-    overviewOpenSeq.set(connectionId, openToken)
-    const isLatestSelection = () => overviewOpenSeq.get(connectionId) === openToken
+    const openToken = ++overviewOpenSeq
+    const isLatestSelection = () => overviewOpenSeq === openToken
 
     let active = connStore.getActive(connectionId)
     if (!active) {
