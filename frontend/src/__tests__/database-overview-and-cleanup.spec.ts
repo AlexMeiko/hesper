@@ -15,7 +15,9 @@ import {
   ValueKind,
   type BrowseTableResponse,
   type CleanupPreview,
+  type CompletionCatalog,
   type MigrationReport,
+  type MigrationStepResult,
   type OperationTargetSnapshot,
 } from '@/api/types'
 import CleanupConfirmModal from '@/components/CleanupConfirmModal.vue'
@@ -49,6 +51,34 @@ function makeSnapshot(overrides: Partial<CleanupPreview['targetSnapshot']> = {})
     schema: 'public',
     readOnly: false,
     ...overrides,
+  }
+}
+
+// Preview of a DROP selection on a PG connection: one RESTRICT step per selected table.
+function mockPerTableDropPreview(connectionId: string) {
+  return vi.spyOn(api, 'previewCleanup').mockImplementation(async (req) => ({
+    action: req.action,
+    engine: EngineType.EnginePostgres,
+    targetSnapshot: makeSnapshot({ connectionId }),
+    planAtomicity: DDLAtomicity.AtomicityNonAtomic,
+    steps: (req.objects ?? []).map((o, index) => ({
+      index,
+      targets: [o.name],
+      title: `删除表 ${o.name}`,
+      sql: `DROP TABLE "public"."${o.name}" RESTRICT`,
+    })),
+    confirmTarget: 'app_db',
+  }))
+}
+
+function dropTableStep(index: number, name: string, outcome: StepOutcome): MigrationStepResult {
+  return {
+    index,
+    targets: [name],
+    title: `删除表 ${name}`,
+    sql: `DROP TABLE "public"."${name}" RESTRICT`,
+    outcome,
+    ...(outcome === StepOutcome.StepOutcomeUnknown ? { recoveryFact: 'verify_object_exists', rawDbError: 'EOF' } : {}),
   }
 }
 
@@ -1213,5 +1243,391 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
     const tabA = await wsStore.openDatabaseOverview('pg-a', 'db_a')
     expect(tabA?.connectionId).toBe('pg-a')
     expect(wsStore.activeTab?.id).toBe(tabA!.id)
+  })
+
+  it('publishes each cleanup report before releasing the lock, so a slow catalog refresh of an older cleanup never replaces a newer report', async () => {
+    const connStore = useConnectionsStore()
+    const uiStore = useUiStore()
+
+    connStore.connections = [makeConn({ id: 'pg-order', name: 'pg-order', driver: EngineType.EnginePostgres, envColor: 'green' })]
+    connStore.activeMap['pg-order'] = makeConnectResult({ connectionId: 'pg-order', currentDb: 'app_db' })
+    mockPerTableDropPreview('pg-order')
+
+    const reportA: MigrationReport = {
+      action: CleanupAction.CleanupActionDrop,
+      planAtomicity: DDLAtomicity.AtomicityNonAtomic,
+      overallStatus: 'partial_applied',
+      stepResults: [dropTableStep(0, 'a1', StepOutcome.StepApplied), dropTableStep(1, 'a2', StepOutcome.StepFailed)],
+      requireInspectDdl: false,
+      succeededCount: 1,
+      failedCount: 1,
+      unknownCount: 0,
+    }
+    const reportB: MigrationReport = {
+      action: CleanupAction.CleanupActionDrop,
+      planAtomicity: DDLAtomicity.AtomicityNonAtomic,
+      overallStatus: 'outcome_unknown',
+      stepResults: [dropTableStep(0, 'b1', StepOutcome.StepOutcomeUnknown)],
+      requireInspectDdl: true,
+      succeededCount: 0,
+      failedCount: 0,
+      unknownCount: 1,
+    }
+    vi.spyOn(api, 'dropObjects').mockImplementation(async (req) => (req.objects?.[0]?.name === 'a1' ? reportA : reportB))
+    // The catalog refresh after cleanup A hangs until released; later reloads answer at once.
+    let releaseA!: () => void
+    const listTablesSpy = vi.spyOn(api, 'listTables').mockImplementation(() => {
+      if (listTablesSpy.mock.calls.length === 1) {
+        return new Promise((resolve) => {
+          releaseA = () => resolve([])
+        })
+      }
+      return Promise.resolve([])
+    })
+    vi.spyOn(api, 'listViews').mockResolvedValue([])
+    vi.spyOn(api, 'listSequences').mockResolvedValue([])
+    const shownReportTarget = () => uiStore.ddlReportModal?.report.stepResults?.[0]?.targets?.[0]
+
+    const modal = mount(CleanupConfirmModal, { global: { stubs: { teleport: true } } })
+    const runCleanup = async (names: string[]) => {
+      uiStore.openCleanupModal({
+        action: CleanupAction.CleanupActionDrop,
+        connectionId: 'pg-order',
+        database: 'app_db',
+        schema: 'public',
+        objects: names.map((name) => ({ kind: ObjectKind.ObjectTable, name })),
+      })
+      await flushPromises()
+      await modal.find('[data-testid="cleanup-confirm-btn"]').trigger('click')
+      await flushPromises()
+    }
+
+    // A's report is shown while its catalog refresh is still running, and the lock is already released.
+    await runCleanup(['a1', 'a2'])
+    expect(listTablesSpy).toHaveBeenCalledTimes(1)
+    expect(shownReportTarget()).toBe('a1')
+    expect(uiStore.cleanupExecuting).toBe(false)
+    expect(uiStore.cleanupModal).toBeNull()
+
+    // B reports an unknown outcome; A's refresh returning afterwards must not bring A's report back.
+    await runCleanup(['b1'])
+    expect(shownReportTarget()).toBe('b1')
+    releaseA()
+    await flushPromises()
+    expect(shownReportTarget()).toBe('b1')
+    expect(uiStore.ddlReportModal?.report.overallStatus).toBe('outcome_unknown')
+  })
+
+  it('reports a successful cleanup at once and says the object list was refreshed only after that refresh succeeded', async () => {
+    const connStore = useConnectionsStore()
+    const uiStore = useUiStore()
+
+    connStore.connections = [makeConn({ id: 'pg-ok', name: 'pg-ok', driver: EngineType.EnginePostgres, envColor: 'green' })]
+    connStore.activeMap['pg-ok'] = makeConnectResult({ connectionId: 'pg-ok', currentDb: 'app_db' })
+    mockPerTableDropPreview('pg-ok')
+    vi.spyOn(api, 'dropObjects').mockImplementation(async (req) => ({
+      action: CleanupAction.CleanupActionDrop,
+      planAtomicity: DDLAtomicity.AtomicityNonAtomic,
+      overallStatus: 'succeeded',
+      stepResults: [dropTableStep(0, req.objects?.[0]?.name ?? '', StepOutcome.StepApplied)],
+      requireInspectDdl: false,
+      succeededCount: 1,
+      failedCount: 0,
+      unknownCount: 0,
+    }))
+    const tableLoads: Array<{ resolve: () => void; reject: () => void }> = []
+    vi.spyOn(api, 'listTables').mockImplementation(
+      () =>
+        new Promise((resolve, reject) => {
+          tableLoads.push({
+            resolve: () => resolve([]),
+            reject: () => reject({ code: ErrorCode.ErrInternal, message: 'list tables failed', retrySafe: true }),
+          })
+        }),
+    )
+    vi.spyOn(api, 'listViews').mockResolvedValue([])
+    vi.spyOn(api, 'listSequences').mockResolvedValue([])
+    const notifySpy = vi.spyOn(uiStore, 'notify')
+    const notices = () => notifySpy.mock.calls.map(([kind, title, detail]) => `${kind}|${title}|${detail ?? ''}`)
+
+    const modal = mount(CleanupConfirmModal, { global: { stubs: { teleport: true } } })
+    const runCleanup = async (name: string) => {
+      uiStore.openCleanupModal({
+        action: CleanupAction.CleanupActionDrop,
+        connectionId: 'pg-ok',
+        database: 'app_db',
+        schema: 'public',
+        objects: [{ kind: ObjectKind.ObjectTable, name }],
+      })
+      await flushPromises()
+      await modal.find('[data-testid="cleanup-confirm-btn"]').trigger('click')
+      await flushPromises()
+    }
+
+    // The database result is reported at once, without claiming a refresh that has not finished.
+    await runCleanup('t1')
+    expect(tableLoads).toHaveLength(1)
+    expect(notices()).toEqual(['success|删除完成|共执行 1 步'])
+    tableLoads[0].resolve()
+    await flushPromises()
+    expect(notices()).toHaveLength(2)
+    expect(notices()[1]).toMatch(/^info\|已刷新对象列表\|pg-ok/)
+
+    // A failed refresh asks for a manual refresh instead of claiming the list is current.
+    await runCleanup('t2')
+    expect(notices()).toHaveLength(3)
+    expect(notices()[2]).toBe('success|删除完成|共执行 1 步')
+    tableLoads[1].reject()
+    await flushPromises()
+    const refreshWarnings = notices().filter((n) => n.startsWith('warning|对象列表未能自动刷新|'))
+    expect(refreshWarnings).toHaveLength(1)
+    expect(refreshWarnings[0]).toContain('请手动刷新')
+    expect(notices().filter((n) => n.startsWith('info|已刷新对象列表|'))).toHaveLength(1)
+  })
+
+  it('stops a verification refresh that waited on the draft confirm once its report was replaced or the connection changed', async () => {
+    const connStore = useConnectionsStore()
+    const wsStore = useWorkspaceStore()
+    const gridEdit = useGridEditStore()
+    const uiStore = useUiStore()
+
+    connStore.connections = [makeConn({ id: 'pg-draft', name: 'pg-draft', driver: EngineType.EnginePostgres })]
+    connStore.activeMap['pg-draft'] = makeConnectResult({ connectionId: 'pg-draft', currentDb: 'app_db' })
+    vi.spyOn(api, 'getTableDetail').mockResolvedValue(null)
+    const browseSpy = vi.spyOn(api, 'browseTable').mockImplementation(async (req) => makeBrowseResponse(req.table))
+    vi.spyOn(api, 'disconnect').mockResolvedValue()
+
+    const tab = await wsStore.openTableBrowse('pg-draft', 'app_db', 'public', 'orders')
+    gridEdit.addInsertRow(tab.id)
+    expect(browseSpy).toHaveBeenCalledTimes(1)
+
+    const truncReport: MigrationReport = {
+      action: CleanupAction.CleanupActionTruncate,
+      planAtomicity: DDLAtomicity.AtomicitySingleStmt,
+      overallStatus: 'outcome_unknown',
+      stepResults: [
+        {
+          index: 0,
+          targets: ['orders'],
+          title: '清空表 orders',
+          sql: 'TRUNCATE TABLE "public"."orders" RESTRICT',
+          outcome: StepOutcome.StepOutcomeUnknown,
+          recoveryFact: 'verify_table_data',
+          rawDbError: 'EOF',
+        },
+      ],
+      requireInspectDdl: true,
+      succeededCount: 0,
+      failedCount: 0,
+      unknownCount: 1,
+    }
+    const openReport = (summary: string) =>
+      uiStore.openDdlReportModal({
+        connectionId: 'pg-draft',
+        database: 'app_db',
+        schema: 'public',
+        report: truncReport,
+        targetSnapshot: makeSnapshot({ connectionId: 'pg-draft', database: 'app_db', schema: 'public' }),
+        connEpoch: connStore.getConnectionEpoch('pg-draft'),
+        targetSummary: summary,
+      })
+
+    const modal = mount(DDLReportModal, { global: { stubs: { teleport: true } } })
+
+    // 1. The report is replaced while the discard-draft confirm is open: confirming sends nothing.
+    openReport('report A')
+    await nextTick()
+    await modal.find('[data-testid="ddl-verify-table-data-btn"]').trigger('click')
+    await flushPromises()
+    expect(uiStore.confirmDialog).not.toBeNull()
+    openReport('report B')
+    const reportB = uiStore.ddlReportModal
+    uiStore.resolveConfirm(true)
+    await flushPromises()
+    expect(browseSpy).toHaveBeenCalledTimes(1)
+    expect(gridEdit.hasChanges(tab.id)).toBe(true)
+
+    // 2. The connection is switched while the confirm of report B is open: nothing reaches the new target.
+    await nextTick()
+    await modal.find('[data-testid="ddl-verify-table-data-btn"]').trigger('click')
+    await flushPromises()
+    expect(uiStore.confirmDialog).not.toBeNull()
+    await connStore.disconnect('pg-draft')
+    connStore.activeMap['pg-draft'] = makeConnectResult({ connectionId: 'pg-draft', currentDb: 'other_db' })
+    uiStore.resolveConfirm(true)
+    await flushPromises()
+    expect(browseSpy).toHaveBeenCalledTimes(1)
+    expect(gridEdit.hasChanges(tab.id)).toBe(true)
+    expect(uiStore.ddlReportModal).toBe(reportB)
+  })
+
+  it('discards first loads still in flight when a cleanup or a SQL DDL refreshes their schema', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const wsStore = useWorkspaceStore()
+
+    connStore.connections = [makeConn({ id: 'pg-ddl', name: 'pg-ddl', driver: EngineType.EnginePostgres })]
+    connStore.activeMap['pg-ddl'] = makeConnectResult({ connectionId: 'pg-ddl', currentDb: 'app_db' })
+
+    // Each response lists the table that existed when its request was sent; every DDL bumps the generation.
+    let generation = 0
+    const pendingCatalogs: Array<() => void> = []
+    const catalogSpy = vi.spyOn(api, 'fetchCompletionCatalog').mockImplementation((_connId, db, schema) => {
+      const table = `t_gen${generation}`
+      return new Promise((resolve) => {
+        pendingCatalogs.push(() => resolve({ database: db, schema, tables: { [table]: ['id'] } }))
+      })
+    })
+    const pendingTables: Array<() => void> = []
+    const tablesSpy = vi.spyOn(api, 'listTables').mockImplementation((_connId, db, schema) => {
+      const table = `t_gen${generation}`
+      return new Promise((resolve) => {
+        pendingTables.push(() => resolve([{ database: db, schema, name: table, engine: 'heap', estimatedRows: 0, comment: '' }]))
+      })
+    })
+    vi.spyOn(api, 'listViews').mockResolvedValue([])
+    vi.spyOn(api, 'listSequences').mockResolvedValue([])
+    const releaseAll = async () => {
+      while (pendingCatalogs.length > 0 || pendingTables.length > 0) {
+        pendingCatalogs.shift()?.()
+        pendingTables.shift()?.()
+        await flushPromises()
+      }
+    }
+    const cachedTables = (schema: string) => {
+      const key = schemaStore.objKey('pg-ddl', 'app_db', schema)
+      return {
+        catalog: Object.keys(schemaStore.catalogMap[key]?.tables ?? {}),
+        objects: (schemaStore.objectsMap[key]?.tables ?? []).map((t) => t.name),
+      }
+    }
+
+    // 1. Cleanup: the first completion catalog load of 'public' is still in flight when the DROP report arrives.
+    const firstCatalog = schemaStore.loadCompletionCatalog('pg-ddl', 'app_db', 'public')
+    generation = 1
+    const refreshed = wsStore.applyCleanupReport('pg-ddl', 'app_db', 'public', {
+      action: CleanupAction.CleanupActionDrop,
+      planAtomicity: DDLAtomicity.AtomicitySingleStmt,
+      overallStatus: 'succeeded',
+      stepResults: [dropTableStep(0, 't_gen0', StepOutcome.StepApplied)],
+      requireInspectDdl: false,
+      succeededCount: 1,
+      failedCount: 0,
+      unknownCount: 0,
+    })
+    // Both reloads are dispatched before applyCleanupReport returns, so the old response is already stale.
+    expect(catalogSpy).toHaveBeenCalledTimes(2)
+    expect(tablesSpy).toHaveBeenCalledTimes(1)
+    pendingCatalogs.shift()!()
+    expect(await firstCatalog).toBeNull()
+    expect(cachedTables('public').catalog).toEqual([])
+    await releaseAll()
+    expect(await refreshed).toEqual({ objects: true, catalog: true })
+    expect(cachedTables('public')).toEqual({ catalog: ['t_gen1'], objects: ['t_gen1'] })
+
+    // 2. SQL DDL: first loads of the schema list and of the 'reporting' objects and catalog are in flight
+    // when the DDL result arrives.
+    const pendingSchemas: Array<() => void> = []
+    const schemasSpy = vi.spyOn(api, 'listSchemas').mockImplementation(() => {
+      const schemas = generation >= 2 ? ['public', 'reporting', 'staging'] : ['public', 'reporting']
+      return new Promise((resolve) => {
+        pendingSchemas.push(() => resolve(schemas))
+      })
+    })
+    const firstSchemas = schemaStore.loadSchemas('pg-ddl', 'app_db')
+    const firstObjects = schemaStore.loadObjects('pg-ddl', 'app_db', 'reporting')
+    const firstReportingCatalog = schemaStore.loadCompletionCatalog('pg-ddl', 'app_db', 'reporting')
+    generation = 2
+    const applied = schemaStore.applySchemaChanges('pg-ddl', {
+      changedSchemas: ['app_db'],
+      changedObjects: [{ database: 'app_db', schema: 'reporting' }],
+    })
+    expect(schemasSpy).toHaveBeenCalledTimes(2)
+    expect(tablesSpy).toHaveBeenCalledTimes(3)
+    expect(catalogSpy).toHaveBeenCalledTimes(4)
+    pendingSchemas.shift()!()
+    pendingTables.shift()!()
+    pendingCatalogs.shift()!()
+    expect(await firstSchemas).toBeNull()
+    expect(await firstObjects).toBeNull()
+    expect(await firstReportingCatalog).toBeNull()
+    pendingSchemas.shift()!()
+    await releaseAll()
+    await applied
+    expect(schemaStore.schemasMap[schemaStore.dbKey('pg-ddl', 'app_db')]).toEqual(['public', 'reporting', 'staging'])
+    expect(cachedTables('reporting')).toEqual({ catalog: ['t_gen2'], objects: ['t_gen2'] })
+  })
+
+  it('drops the stale completion catalog before the DDL refresh and names a failed catalog refresh as such', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const uiStore = useUiStore()
+
+    connStore.connections = [makeConn({ id: 'pg-cat-fail', name: 'pg-cat-fail', driver: EngineType.EnginePostgres, envColor: 'green' })]
+    connStore.activeMap['pg-cat-fail'] = makeConnectResult({ connectionId: 'pg-cat-fail', currentDb: 'app_db' })
+    mockPerTableDropPreview('pg-cat-fail')
+    vi.spyOn(api, 'dropObjects').mockResolvedValue({
+      action: CleanupAction.CleanupActionDrop,
+      planAtomicity: DDLAtomicity.AtomicitySingleStmt,
+      overallStatus: 'succeeded',
+      stepResults: [dropTableStep(0, 'gone_t', StepOutcome.StepApplied)],
+      requireInspectDdl: false,
+      succeededCount: 1,
+      failedCount: 0,
+      unknownCount: 0,
+    })
+    vi.spyOn(api, 'listTables').mockResolvedValue([])
+    vi.spyOn(api, 'listViews').mockResolvedValue([])
+    vi.spyOn(api, 'listSequences').mockResolvedValue([])
+    // 1st load: the catalog before the DROP. 2nd: the refresh after it fails. 3rd: the next access.
+    const catalogAnswers: Array<() => Promise<CompletionCatalog>> = [
+      async () => ({ database: 'app_db', schema: 'public', tables: { gone_t: ['id'] } }),
+      async () => {
+        throw { code: ErrorCode.ErrInternal, message: 'catalog read failed', retrySafe: true }
+      },
+      async () => ({ database: 'app_db', schema: 'public', tables: {} }),
+    ]
+    let releaseRefresh!: () => void
+    const refreshGate = new Promise<void>((resolve) => {
+      releaseRefresh = resolve
+    })
+    const catalogSpy = vi.spyOn(api, 'fetchCompletionCatalog').mockImplementation(async () => {
+      const call = catalogSpy.mock.calls.length
+      if (call === 2) await refreshGate
+      return catalogAnswers[call - 1]()
+    })
+    const notifySpy = vi.spyOn(uiStore, 'notify')
+    const notices = () => notifySpy.mock.calls.map(([kind, title]) => `${kind}|${title}`)
+    const key = schemaStore.objKey('pg-cat-fail', 'app_db', 'public')
+
+    await schemaStore.loadCompletionCatalog('pg-cat-fail', 'app_db', 'public')
+    expect(Object.keys(schemaStore.catalogMap[key]?.tables ?? {})).toEqual(['gone_t'])
+
+    const modal = mount(CleanupConfirmModal, { global: { stubs: { teleport: true } } })
+    uiStore.openCleanupModal({
+      action: CleanupAction.CleanupActionDrop,
+      connectionId: 'pg-cat-fail',
+      database: 'app_db',
+      schema: 'public',
+      objects: [{ kind: ObjectKind.ObjectTable, name: 'gone_t' }],
+    })
+    await flushPromises()
+    await modal.find('[data-testid="cleanup-confirm-btn"]').trigger('click')
+    await flushPromises()
+
+    // The editor stops offering the dropped table as soon as the DROP is reported, while the refresh runs.
+    expect(catalogSpy).toHaveBeenCalledTimes(2)
+    expect(schemaStore.catalogMap[key]).toBeUndefined()
+
+    releaseRefresh()
+    await flushPromises()
+    // The object list refreshed, only the catalog failed, and the notice says exactly that.
+    expect(notices()).toEqual(['success|删除完成', 'warning|SQL 补全目录未能自动刷新'])
+    expect(schemaStore.catalogMap[key]).toBeUndefined()
+
+    // The next access loads the catalog again instead of reusing anything stale.
+    const next = await schemaStore.loadCompletionCatalog('pg-cat-fail', 'app_db', 'public')
+    expect(catalogSpy).toHaveBeenCalledTimes(3)
+    expect(Object.keys(next?.tables ?? {})).toEqual([])
   })
 })

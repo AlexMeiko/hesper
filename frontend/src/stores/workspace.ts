@@ -19,7 +19,7 @@ import {
 import { runWithSSHChallenges } from '@/utils/sshChallenge'
 import { useConnectionsStore } from './connections'
 import { useGridEditStore } from './gridEdit'
-import { useSchemaStore } from './schema'
+import { useSchemaStore, type SchemaRefreshResult } from './schema'
 import { useSettingsStore } from './settings'
 import { useUiStore } from './ui'
 
@@ -408,6 +408,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     actionLabel?: string
     postCommit?: boolean
     forUnknownVerify?: boolean
+    /**
+     * For a caller bound to one target, e.g. verifying the targets of a report: the connection epoch of that
+     * target, and a check that the caller still wants the load (the report is still shown and unchanged).
+     * Both are checked before the draft-discard confirm and again after it returns, right before the request;
+     * if either fails the load stops without sending anything and keeps the drafts.
+     */
+    expectedConnEpoch?: number
+    guard?: () => boolean
   }
 
   /**
@@ -460,6 +468,12 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       }
     }
 
+    const callerTargetValid = (connectionId: string) =>
+      (opts?.expectedConnEpoch === undefined ||
+        connStore.getConnectionEpoch(connectionId) === opts.expectedConnEpoch) &&
+      (!opts?.guard || opts.guard())
+    if (!callerTargetValid(initialTab.connectionId)) return false
+
     if (!opts?.force && !opts?.forUnknownVerify) {
       const ok = await confirmDiscardBrowseDrafts(tabId, opts?.actionLabel ?? '刷新当前表')
       if (!ok) return false
@@ -469,6 +483,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     if (!tab) return false
     if (gridEdit.isSubmitting(tabId)) return false
     if (gridEdit.isCommitUnknown(tabId) && !opts?.forUnknownVerify) return false
+    // The confirm may have waited on the user while the connection was switched or the caller's report was
+    // replaced; stop before the request instead of loading whatever the connection points to now.
+    if (!callerTargetValid(tab.connectionId)) return false
 
     const nextPage = patch.page ?? tab.page
     const nextPageSize = patch.pageSize ?? tab.pageSize
@@ -586,7 +603,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   async function refreshBrowseTab(
     tabId: string,
-    opts?: { force?: boolean; reloadDetail?: boolean; actionLabel?: string; postCommit?: boolean },
+    opts?: Omit<LoadBrowseOptions, 'forUnknownVerify'>,
   ): Promise<boolean> {
     return loadBrowsePage(tabId, {}, { reloadDetail: true, ...opts })
   }
@@ -1542,20 +1559,23 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   /**
-   * Two-step post-cleanup UI synchronization:
+   * Post-cleanup UI synchronization. Steps 1 and 2 update the tabs synchronously before this returns, so the
+   * caller can publish its report right afterwards, while it still holds the cleanup lock:
    * Step 1: Process explicit step.targets per five-state outcome (Applied / OutcomeUnknown).
    *         Failed / RolledBack / NotRun targets are NOT added to handledTabIds.
    * Step 2: If report.mayAffectOtherTables and any step reached Applied or OutcomeUnknown,
    *         mark ALL remaining open same-DB BrowseTabs (unselected tables AND explicit failed/not_run/rolled_back
    *         targets) as stale while preserving ordinary drafts and NEVER setting droppedNotice.
-   * Step 3: Refresh cached schema objects & completion catalog when any step may have mutated metadata.
+   * Step 3: When any step may have mutated metadata, reload cached schema objects & completion catalog in the
+   *         background. The reload only updates caches; the returned promise resolves to the outcome per
+   *         cache, with both null when nothing needed reloading.
    */
-  async function applyCleanupReport(
+  function applyCleanupReport(
     connectionId: string,
     database: string,
     schema: string,
     report: MigrationReport,
-  ): Promise<void> {
+  ): Promise<SchemaRefreshResult> {
     const gridEdit = useGridEditStore()
     const schemaStore = useSchemaStore()
     const handledTabIds = new Set<string>()
@@ -1620,17 +1640,12 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       }
     }
 
-    if (anyAppliedOrUnknown) {
-      const effectiveDb = schemaStore.resolveEffectiveDatabase(connectionId, database)
-      if (report.action === CleanupAction.CleanupActionDrop && report.mayAffectOtherTables) {
-        schemaStore.invalidateDatabaseOtherSchemas(connectionId, effectiveDb, schema)
-      }
-      const oKey = schemaStore.objKey(connectionId, effectiveDb, schema)
-      await schemaStore.loadObjects(connectionId, effectiveDb, schema, true).catch(() => {})
-      if (schemaStore.catalogMap[oKey]) {
-        void schemaStore.loadCompletionCatalog(connectionId, effectiveDb, schema, true).catch(() => {})
-      }
+    if (!anyAppliedOrUnknown) return Promise.resolve({ objects: null, catalog: null })
+    const effectiveDb = schemaStore.resolveEffectiveDatabase(connectionId, database)
+    if (report.action === CleanupAction.CleanupActionDrop && report.mayAffectOtherTables) {
+      schemaStore.invalidateDatabaseOtherSchemas(connectionId, effectiveDb, schema)
     }
+    return schemaStore.refreshSchemaAfterDDL(connectionId, effectiveDb, schema, { reloadObjects: true })
   }
 
   async function closeTabsByConnection(connectionId: string) {

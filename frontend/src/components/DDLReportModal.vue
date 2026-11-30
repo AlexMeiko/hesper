@@ -175,9 +175,13 @@ async function handleVerifyTableData() {
       )
       if (existing) {
         wsStore.setActiveTab(existing.id)
+        // The draft-discard confirm can keep this refresh waiting; bind it to this report's target so it
+        // sends nothing once the connection changed or this report was replaced or closed meanwhile.
         const refreshed = await wsStore.refreshBrowseTab(existing.id, {
           reloadDetail: false,
           actionLabel: '核对目标表数据',
+          expectedConnEpoch: cur.connEpoch,
+          guard: () => uiStore.ddlReportModal === cur && !isTargetChanged.value,
         })
         if (!refreshed || isTargetChanged.value || existing.loadedConnEpoch !== cur.connEpoch) {
           allVerified = false

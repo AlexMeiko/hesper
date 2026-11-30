@@ -12,6 +12,7 @@ import {
   type MigrationReport,
 } from '@/api/types'
 import { useConnectionsStore } from '@/stores/connections'
+import type { SchemaRefreshResult } from '@/stores/schema'
 import { useUiStore } from '@/stores/ui'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { envColorHex } from '@/utils/format'
@@ -307,12 +308,14 @@ async function handleExecute() {
     const capturedTargetSummary = [conn.value?.name || currentReq.connectionId, targetSummary.value]
       .filter(Boolean)
       .join(' · ')
-    uiStore.endCleanupExecution(execToken)
-    uiStore.closeCleanupModal()
 
-    if (connStore.getConnectionEpoch(currentReq.connectionId) === capturedConnEpoch) {
-      await wsStore.applyCleanupReport(currentReq.connectionId, currentReq.database, currentReq.schema, report)
-    }
+    // Update the affected tabs and publish this report synchronously, while the cleanup lock is still held:
+    // another cleanup can only start after the release below, so its report can never be replaced by this
+    // one. The catalog reload continues in the background and only updates caches.
+    const catalogRefresh =
+      connStore.getConnectionEpoch(currentReq.connectionId) === capturedConnEpoch
+        ? wsStore.applyCleanupReport(currentReq.connectionId, currentReq.database, currentReq.schema, report)
+        : null
 
     if (report.saveWarning) {
       uiStore.notify('warning', 'SSH 凭据保存提示', report.saveWarning, 6000)
@@ -320,7 +323,8 @@ async function handleExecute() {
 
     if (report.overallStatus === 'succeeded') {
       const verb = currentReq.action === CleanupAction.CleanupActionTruncate ? '清空' : '删除'
-      uiStore.notify('success', `${verb}完成`, `共执行 ${report.succeededCount} 步，已刷新对象列表`)
+      uiStore.notify('success', `${verb}完成`, `共执行 ${report.succeededCount} 步`)
+      void notifyCatalogRefresh(catalogRefresh, capturedTargetSummary)
     } else {
       uiStore.openDdlReportModal({
         connectionId: currentReq.connectionId,
@@ -332,8 +336,32 @@ async function handleExecute() {
         targetSummary: capturedTargetSummary,
       })
     }
+    uiStore.endCleanupExecution(execToken)
+    uiStore.closeCleanupModal()
   } finally {
     uiStore.endCleanupExecution(execToken)
+  }
+}
+
+// The database result of a successful cleanup is already reported; this only tells which caches were
+// refreshed after it, naming whatever actually failed. No reload at all (the connection changed meanwhile)
+// counts as an object list that was not refreshed.
+async function notifyCatalogRefresh(refresh: Promise<SchemaRefreshResult> | null, target: string) {
+  const res = refresh ? await refresh : null
+  const objectsFailed = !res || res.objects === false
+  const catalogFailed = res?.catalog === false
+  if (objectsFailed && catalogFailed) {
+    uiStore.notify(
+      'warning',
+      '对象列表与 SQL 补全目录未能自动刷新',
+      `数据库操作已完成，请手动刷新 ${target} 的对象列表；补全目录会在下次使用时重新加载`,
+    )
+  } else if (objectsFailed) {
+    uiStore.notify('warning', '对象列表未能自动刷新', `数据库操作已完成，请手动刷新 ${target} 的对象列表`)
+  } else if (catalogFailed) {
+    uiStore.notify('warning', 'SQL 补全目录未能自动刷新', `对象列表已刷新；${target} 的补全目录会在下次使用时重新加载`)
+  } else {
+    uiStore.notify('info', '已刷新对象列表', target)
   }
 }
 </script>

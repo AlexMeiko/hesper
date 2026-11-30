@@ -14,6 +14,15 @@ export interface SchemaObjects {
 }
 
 /**
+ * Outcome of reloading one schema after DDL, per cache: true when the reload stored fresh data, false when it
+ * failed or a newer load took over, null when that cache was not reloaded.
+ */
+export interface SchemaRefreshResult {
+  objects: boolean | null
+  catalog: boolean | null
+}
+
+/**
  * Dedicated metadata & explorer cache store (per docs/03).
  * Deduplicates concurrent in-flight requests and guards writes with per-connection epochs
  * and per-key request tokens so stale refreshes or post-disconnect responses never corrupt state.
@@ -357,9 +366,43 @@ export const useSchemaStore = defineStore('schema', () => {
   }
 
   /**
+   * Reloads the cached metadata of one schema after DDL changed its objects, for every entry point that
+   * runs DDL. Object lists and completion catalogs are reloaded when they are cached OR still loading: a
+   * first load has no cache entry yet, but its response predates the DDL as well. The forced reloads are
+   * dispatched before this returns, and dispatching advances the request sequence of the key, so a response
+   * of any load started before the DDL can no longer write back. The old completion catalog is dropped first:
+   * the editor must not offer objects the DDL removed, and if the reload fails the next access loads it again
+   * instead of reusing the stale entry. A failed object list reload already leaves its entry unloaded. Scopes
+   * that are neither cached nor loading are left alone so unopened databases are never connected in the
+   * background; `reloadObjects` reloads the object list regardless.
+   */
+  function refreshSchemaAfterDDL(
+    connId: string,
+    db: string,
+    schema: string,
+    opts?: { reloadObjects?: boolean },
+  ): Promise<SchemaRefreshResult> {
+    const effectiveDb = resolveEffectiveDatabase(connId, db)
+    const key = objKey(connId, effectiveDb, schema)
+    let objects: Promise<boolean | null> = Promise.resolve(null)
+    let catalog: Promise<boolean | null> = Promise.resolve(null)
+    if (opts?.reloadObjects || objectsMap.value[key]?.loaded || inflightObjects.has(key)) {
+      objects = loadObjects(connId, effectiveDb, schema, true).then(
+        (res) => res !== null,
+        () => false,
+      )
+    }
+    if (catalogMap.value[key] || inflightCatalog.has(key)) {
+      delete catalogMap.value[key]
+      catalog = loadCompletionCatalog(connId, effectiveDb, schema, true).then((res) => res !== null)
+    }
+    return Promise.all([objects, catalog]).then(([objectsOk, catalogOk]) => ({ objects: objectsOk, catalog: catalogOk }))
+  }
+
+  /**
    * Applies backend-reported structural DDL changes to cached Explorer metadata.
-   * Only refreshes already-loaded schema/object nodes so unopened PG databases are never
-   * needlessly connected in the background.
+   * Only refreshes schema/object nodes that are already loaded or loading so unopened PG databases are
+   * never needlessly connected in the background.
    */
   async function applySchemaChanges(connId: string, changes: SchemaChanges | null | undefined) {
     if (!connId || !changes) return
@@ -386,7 +429,8 @@ export const useSchemaStore = defineStore('schema', () => {
       for (const db of changes.changedSchemas ?? []) {
         if (!db || droppedSet.has(db)) continue
         const dKey = dbKey(connId, db)
-        if (schemasMap.value[dKey] !== undefined) {
+        // Same rule as refreshSchemaAfterDDL: a first load still in flight predates the DDL too.
+        if (schemasMap.value[dKey] !== undefined || inflightSchemas.has(dKey)) {
           tasks.push(loadSchemas(connId, db, true).catch(() => {}))
         }
       }
@@ -396,13 +440,7 @@ export const useSchemaStore = defineStore('schema', () => {
       const effectiveDb = resolveEffectiveDatabase(connId, scope.database)
       if (effectiveDb && droppedSet.has(effectiveDb)) continue
       const effectiveSchema = active.capabilities.hasSchemas ? (scope.schema ?? '') : ''
-      const oKey = objKey(connId, effectiveDb, effectiveSchema)
-      if (objectsMap.value[oKey]?.loaded) {
-        tasks.push(loadObjects(connId, effectiveDb, effectiveSchema, true).catch(() => {}))
-      }
-      if (catalogMap.value[oKey]) {
-        tasks.push(loadCompletionCatalog(connId, effectiveDb, effectiveSchema, true).catch(() => {}))
-      }
+      tasks.push(refreshSchemaAfterDDL(connId, effectiveDb, effectiveSchema))
     }
 
     if (tasks.length > 0) {
@@ -457,6 +495,7 @@ export const useSchemaStore = defineStore('schema', () => {
     loadCompletionCatalog,
     evictDatabaseCache,
     invalidateDatabaseOtherSchemas,
+    refreshSchemaAfterDDL,
     applySchemaChanges,
     clearConnectionCache,
   }
