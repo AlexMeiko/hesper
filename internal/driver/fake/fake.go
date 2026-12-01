@@ -39,6 +39,9 @@ type FaultBehavior struct {
 	DetectedType        dto.EngineType
 	ViewDependencies    []driver.ViewDependency
 	ViewDependenciesErr error
+	// QueryAnswer, if set, answers every Query with the returned rows (or error) instead of the default two
+	// rows; every Query is recorded in the opener's QueryLog either way.
+	QueryAnswer func(stmt driver.BoundStatement) ([][]dto.CellValue, error)
 	// ReadDropEvidence serves DropTargets (targets that exist before step 0) and DropRemoves (dropping the key
 	// also removes these names) unless DropEvidenceErr is set; ExistingRelations reports ExistingOIDs unless
 	// ExistingRelationsErr is set.
@@ -58,6 +61,13 @@ type FaultBehavior struct {
 	// GuardCommitErr fails the COMMIT (GuardCommitSent: it reached the wire), GuardCommitRolledBack makes the
 	// server answer COMMIT with ROLLBACK, and GuardRollbackErr is reported as the failed ROLLBACK of every
 	// guarded DROP that does not commit.
+	//
+	// CheckTableRows answers each table with TableRowChecks[table], TableHasRows when it has no entry, or fails it
+	// with TableRowCheckErrs[table]. OnTableRowCheck runs first with the check's context and may block on it (a
+	// lock wait, say); an error it returns fails the check. Every table checked is logged, in order.
+	TableRowChecks             map[string]driver.TableRowCheck
+	TableRowCheckErrs          map[string]error
+	OnTableRowCheck            func(ctx context.Context, table string) error
 	GuardIdentity              func(name string) (driver.RelationIdentity, bool)
 	GuardCheckErr              error
 	GuardSchemaMissing         bool
@@ -72,11 +82,20 @@ type FaultBehavior struct {
 }
 
 type Opener struct {
-	mu       sync.Mutex
-	Behavior FaultBehavior
-	Opened   atomic.Int32
-	Closed   atomic.Int32
-	ExecLog  []driver.BoundStatement
+	mu          sync.Mutex
+	Behavior    FaultBehavior
+	Opened      atomic.Int32
+	Closed      atomic.Int32
+	ExecLog     []driver.BoundStatement
+	QueryLog    []driver.BoundStatement
+	RowCheckLog []string
+}
+
+// CheckedTables returns every table CheckTableRows was called for, in order.
+func (o *Opener) CheckedTables() []string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return append([]string(nil), o.RowCheckLog...)
 }
 
 func NewOpener(b FaultBehavior) *Opener {
@@ -94,6 +113,15 @@ func (o *Opener) ExecutedStatements() []driver.BoundStatement {
 	defer o.mu.Unlock()
 	out := make([]driver.BoundStatement, len(o.ExecLog))
 	copy(out, o.ExecLog)
+	return out
+}
+
+// QueriedStatements returns every statement sent through Query, in order.
+func (o *Opener) QueriedStatements() []driver.BoundStatement {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	out := make([]driver.BoundStatement, len(o.QueryLog))
+	copy(out, o.QueryLog)
 	return out
 }
 
@@ -218,11 +246,23 @@ func (c *Conn) ClassifyError(err error, _ bool) *dto.AppError {
 
 func (c *Conn) Query(_ context.Context, stmt driver.BoundStatement) (driver.RowStream, error) {
 	c.QueryCount.Add(1)
+	c.opener.mu.Lock()
+	c.opener.QueryLog = append(c.opener.QueryLog, stmt)
+	c.opener.mu.Unlock()
 	c.mu.Lock()
 	ch := make(chan struct{})
 	c.cancelCh = ch
 	delay := c.behavior.QueryDelay
+	answer := c.behavior.QueryAnswer
 	c.mu.Unlock()
+	if answer != nil {
+		rows, err := answer(stmt)
+		if err != nil {
+			return nil, err
+		}
+		cols := []dto.ColumnMeta{{Name: "val", DatabaseType: "VARCHAR", Kind: dto.KindString}}
+		return &fakeStream{cols: cols, rows: rows}, nil
+	}
 
 	if delay > 0 {
 		select {
@@ -476,6 +516,32 @@ func (c *Conn) ExecGuardedDrop(ctx context.Context, _ string, guards []driver.Re
 		return gdErr
 	}
 	return nil
+}
+
+// CheckTableRows implements optional driver.TableRowChecker from FaultBehavior.TableRowChecks, TableRowCheckErrs
+// and OnTableRowCheck. It sends no statement.
+func (c *Conn) CheckTableRows(ctx context.Context, _, _, table string) (driver.TableRowCheck, error) {
+	if err := ctx.Err(); err != nil {
+		return driver.TableRowCheck{}, err
+	}
+	c.opener.mu.Lock()
+	c.opener.RowCheckLog = append(c.opener.RowCheckLog, table)
+	c.opener.mu.Unlock()
+	c.mu.Lock()
+	b := c.behavior
+	c.mu.Unlock()
+	if b.OnTableRowCheck != nil {
+		if err := b.OnTableRowCheck(ctx, table); err != nil {
+			return driver.TableRowCheck{}, err
+		}
+	}
+	if err := b.TableRowCheckErrs[table]; err != nil {
+		return driver.TableRowCheck{}, err
+	}
+	if check, ok := b.TableRowChecks[table]; ok {
+		return check, nil
+	}
+	return driver.TableRowCheck{Finding: driver.TableHasRows}, nil
 }
 
 // ListViewDependencies implements optional driver.ViewDependencyInspector from FaultBehavior.ViewDependencies.

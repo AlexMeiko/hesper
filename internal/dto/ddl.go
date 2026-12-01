@@ -146,3 +146,63 @@ type DropObjectsRequest struct {
 	TargetSnapshot  OperationTargetSnapshot `json:"targetSnapshot"`
 	ConfirmText     string                  `json:"confirmText,omitempty"`
 }
+
+// CleanupVerifyRequest asks, after a TRUNCATE whose outcome is unknown, whether each target table still has a
+// row the connection's account can see. It names the targets of the report only and is pinned to the report's
+// TargetSnapshot: it accepts no SQL, filter, offset or order.
+type CleanupVerifyRequest struct {
+	ConnectionID   string                  `json:"connectionId"`
+	Database       string                  `json:"database"`
+	Schema         string                  `json:"schema,omitempty"`
+	Tables         []string                `json:"tables"`
+	TargetSnapshot OperationTargetSnapshot `json:"targetSnapshot"`
+}
+
+// CleanupVerifyStatus is what checking one target found at the time of the check. Only the two "rows" statuses
+// come from a read, and only from a read of the object the check confirmed to be a table.
+type CleanupVerifyStatus string
+
+const (
+	// VerifyHasVisibleRows: the table has at least one row the current account can see.
+	VerifyHasVisibleRows CleanupVerifyStatus = "has_visible_rows"
+	// VerifyNoVisibleRows: the table has no row the current account can see (row security may hide some).
+	VerifyNoVisibleRows CleanupVerifyStatus = "no_visible_rows"
+	// VerifyTargetMissing: no object exists under the name.
+	VerifyTargetMissing CleanupVerifyStatus = "target_missing"
+	// VerifyKindChanged: the name now belongs to another kind of object; no row of it was read.
+	VerifyKindChanged CleanupVerifyStatus = "kind_changed"
+	// VerifyKindUnconfirmed: the catalog does not show the name to the current account (MySQL and MariaDB list
+	// only what an account may access), so it could not be confirmed to be a table; nothing under it was read.
+	VerifyKindUnconfirmed CleanupVerifyStatus = "kind_unconfirmed"
+	// VerifySchemaChanged: the schema name was renamed or replaced while the check ran (PostgreSQL), so the check
+	// could not confirm which object it had bound; nothing was read.
+	VerifySchemaChanged CleanupVerifyStatus = "schema_changed"
+	// VerifyNoPrivilege: the current account may not check the target: it may not resolve the name (no USAGE on
+	// the schema, say) or read the object. RawDBError keeps the server's own text.
+	VerifyNoPrivilege CleanupVerifyStatus = "no_privilege"
+	// VerifyFailed: the check failed for another reason; ErrorCode and RawDBError tell which.
+	VerifyFailed CleanupVerifyStatus = "failed"
+	// VerifyNotChecked: the check of this target did not complete, or never started because the check of an
+	// earlier target stopped the run. Disconnected tells whether a lost connection is the confirmed reason.
+	VerifyNotChecked CleanupVerifyStatus = "not_checked"
+)
+
+// CleanupVerifyTargetResult is the check of one target table.
+type CleanupVerifyTargetResult struct {
+	Table      string              `json:"table"`
+	Status     CleanupVerifyStatus `json:"status"`
+	ActualKind ObjectKind          `json:"actualKind,omitempty"`
+	ErrorCode  ErrorCode           `json:"errorCode,omitempty"`
+	RawDBError string              `json:"rawDbError,omitempty"`
+	// Disconnected reports, on a target that was not checked, that the run stopped because the connection is
+	// confirmed gone: the operation was disconnected, or the session was lost. False means an earlier check
+	// stopped the run for another reason (a canceled statement, a transaction whose end is not confirmed, ...).
+	Disconnected bool `json:"disconnected,omitempty"`
+}
+
+// CleanupVerifyResult lists the check of every requested target, in request order.
+type CleanupVerifyResult struct {
+	Targets         []CleanupVerifyTargetResult `json:"targets"`
+	CredentialSaved bool                        `json:"credentialSaved,omitempty"`
+	SaveWarning     string                      `json:"saveWarning,omitempty"`
+}

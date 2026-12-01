@@ -65,3 +65,11 @@ export function TruncateTables(req: dto$0.TruncateTablesRequest): $CancellablePr
 export function TruncateTablesWithSSHSecret(req: dto$0.TruncateTablesRequest, sshSecret: string, saveSecret: boolean): $CancellablePromise<dto$0.MigrationReport> {
     return $Call.ByID(2584147435, req, sshSecret, saveSecret);
 }
+
+export function VerifyCleanupTargets(req: dto$0.CleanupVerifyRequest): $CancellablePromise<dto$0.CleanupVerifyResult> {
+    return $Call.ByID(4157095243, req);
+}
+
+export function VerifyCleanupTargetsWithSSHSecret(req: dto$0.CleanupVerifyRequest, sshSecret: string, saveSecret: boolean): $CancellablePromise<dto$0.CleanupVerifyResult> {
+    return $Call.ByID(1839855411, req, sshSecret, saveSecret);
+}

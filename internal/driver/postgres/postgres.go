@@ -163,7 +163,8 @@ func configureTLS(pgCfg *pgx.ConnConfig, tlsCfg dto.TLSConfig, host string, port
 // Notably:
 //   - Does NOT implement driver.DatabaseSwitcher (PG switches DB by reconnecting to target database).
 //   - Implements optional driver.SchemaSwitcher (SET search_path), driver.SequenceInspector,
-//     driver.DropEvidenceInspector, driver.GuardedDropExecutor and driver.ViewDependencyInspector.
+//     driver.DropEvidenceInspector, driver.GuardedDropExecutor,
+//     driver.ViewDependencyInspector and driver.TableRowChecker.
 type Conn struct {
 	mu            sync.Mutex
 	conn          *pgx.Conn
@@ -731,7 +732,7 @@ func (c *Conn) ExecGuardedDrop(ctx context.Context, schema string, guards []driv
 		return err
 	}
 	abort := func(phase driver.GuardedDropPhase, err error) *driver.GuardedDropError {
-		return &driver.GuardedDropError{Phase: phase, Err: err, RollbackErr: c.rollbackGuardedDrop()}
+		return &driver.GuardedDropError{Phase: phase, Err: err, RollbackErr: c.rollbackTx()}
 	}
 
 	// Every later statement must see what other sessions committed meanwhile, whatever isolation level the role or
@@ -830,7 +831,7 @@ func (c *Conn) ExecGuardedDrop(ctx context.Context, schema string, guards []driv
 	if err != nil {
 		gdErr := &driver.GuardedDropError{Phase: driver.GuardedDropInCommit, Err: err, CommitSent: c.WriteSent()}
 		if !gdErr.CommitSent {
-			gdErr.RollbackErr = c.rollbackGuardedDrop()
+			gdErr.RollbackErr = c.rollbackTx()
 		}
 		return gdErr
 	}
@@ -845,9 +846,9 @@ func (c *Conn) ExecGuardedDrop(ctx context.Context, schema string, guards []driv
 	}
 }
 
-// rollbackGuardedDrop ends a guarded DROP transaction that is not going to commit. A closed connection needs no
-// ROLLBACK: the server aborts the transaction together with the session.
-func (c *Conn) rollbackGuardedDrop() error {
+// rollbackTx ends a transaction of this driver's own (a cleanup step or a table check) that is not going to
+// commit. A closed connection needs no ROLLBACK: the server aborts the transaction together with the session.
+func (c *Conn) rollbackTx() error {
 	if c.conn.IsClosed() {
 		return nil
 	}
@@ -857,6 +858,95 @@ func (c *Conn) rollbackGuardedDrop() error {
 		return err
 	}
 	return nil
+}
+
+// checkCursor is the cursor CheckTableRows binds its read to. It lives in the check's own transaction only.
+const checkCursor = "hesper_table_check"
+
+// CheckTableRows implements optional driver.TableRowChecker in a READ ONLY transaction at READ COMMITTED, so each
+// statement sees what other sessions committed. It reads the schema row (OID and xmin) first, then declares a
+// cursor for SELECT 1 FROM schema.table LIMIT 1. Declaring parses and plans the query, which binds the name to
+// one relation and locks it in ACCESS SHARE mode until the transaction ends, so nobody can drop, rename or
+// replace it meanwhile. It fetches no row, although planning may evaluate an immutable function with constant
+// arguments, in a view say. One catalog read then returns the kind of the relation the name resolves to and the
+// schema row it was found in. That row being the one read before the cursor rules out a schema name moved in
+// between, so the relation found is the one the cursor is bound to. Only a table or partitioned table is then
+// fetched from, once, through the cursor, which reads its bound relation and resolves no name again. A 42501 at
+// any point means the account may not check the target. Every statement is bound to ctx.
+func (c *Conn) CheckTableRows(ctx context.Context, _, schema, table string) (driver.TableRowCheck, error) {
+	if schema == "" {
+		schema = "public"
+	}
+	if err := ctx.Err(); err != nil {
+		return driver.TableRowCheck{}, err
+	}
+	var check driver.TableRowCheck
+	c.ResetWireTracker()
+	_, err := c.conn.Exec(ctx, "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY")
+	if err == nil {
+		check, err = c.checkTableRowsInTx(ctx, schema, table)
+	}
+	if rbErr := c.rollbackTx(); rbErr != nil {
+		return driver.TableRowCheck{}, &driver.TableRowCheckError{Err: err, RollbackErr: rbErr}
+	}
+	return check, err
+}
+
+func (c *Conn) checkTableRowsInTx(ctx context.Context, schema, table string) (driver.TableRowCheck, error) {
+	check, err := c.checkBoundTableRows(ctx, schema, table)
+	var pgErr *pgconn.PgError
+	if err != nil && errors.As(err, &pgErr) && pgErr.Code == "42501" {
+		// Whichever statement it came from: no USAGE on the schema while resolving the name, no SELECT on the
+		// relation when the cursor is declared, or no access to a catalog.
+		return driver.TableRowCheck{Finding: driver.TableNoPrivilege, Err: err}, nil
+	}
+	return check, err
+}
+
+func (c *Conn) checkBoundTableRows(ctx context.Context, schema, table string) (driver.TableRowCheck, error) {
+	nspBefore, found, err := c.namespaceIdentity(ctx, schema)
+	if err != nil {
+		return driver.TableRowCheck{}, err
+	}
+	if !found {
+		return driver.TableRowCheck{Finding: driver.TableMissing}, nil
+	}
+	c.ResetWireTracker()
+	declare := "DECLARE " + checkCursor + " NO SCROLL CURSOR FOR SELECT 1 FROM " + QuoteIdent(schema) + "." + QuoteIdent(table) + " LIMIT 1"
+	if _, err := c.conn.Exec(ctx, declare); err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && (pgErr.Code == "42P01" || pgErr.Code == "3F000") {
+			return driver.TableRowCheck{Finding: driver.TableMissing, Err: err}, nil
+		}
+		return driver.TableRowCheck{}, err
+	}
+	ids, err := c.guardedIdentities(ctx, schema, []string{table})
+	if err != nil {
+		return driver.TableRowCheck{}, err
+	}
+	id, ok := ids[table]
+	if !ok || id.namespace != nspBefore {
+		// The cursor's relation is locked, so within its schema the name still leads to it: finding nothing, or
+		// another schema row, means the schema name itself moved, and what the cursor is bound to is unknown.
+		return driver.TableRowCheck{Finding: driver.TableSchemaChanged}, nil
+	}
+	if id.relation.Kind != dto.ObjectTable {
+		return driver.TableRowCheck{Finding: driver.TableOtherKind, Kind: id.relation.Kind}, nil
+	}
+	c.ResetWireTracker()
+	rows, err := c.conn.Query(ctx, "FETCH 1 FROM "+checkCursor)
+	if err != nil {
+		return driver.TableRowCheck{}, err
+	}
+	hasRow := rows.Next()
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return driver.TableRowCheck{}, err
+	}
+	if hasRow {
+		return driver.TableRowCheck{Finding: driver.TableHasRows}, nil
+	}
+	return driver.TableRowCheck{Finding: driver.TableNoRows}, nil
 }
 
 // ExistingRelations implements optional driver.DropEvidenceInspector.

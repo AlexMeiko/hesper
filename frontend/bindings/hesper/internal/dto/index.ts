@@ -4,6 +4,7 @@
 export {
     CellInputMode,
     CleanupAction,
+    CleanupVerifyStatus,
     DDLAtomicity,
     EngineType,
     ErrorCode,
@@ -28,6 +29,9 @@ export type {
     CleanupPreview,
     CleanupPreviewRequest,
     CleanupPreviewStep,
+    CleanupVerifyRequest,
+    CleanupVerifyResult,
+    CleanupVerifyTargetResult,
     ColumnDetail,
     ColumnMeta,
     CompletionCatalog,

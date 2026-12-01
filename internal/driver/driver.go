@@ -270,6 +270,74 @@ func (e *GuardedDropError) Error() string {
 
 func (e *GuardedDropError) Unwrap() error { return e.Err }
 
+// TableRowChecker is an optional interface for the read-only check, after a TRUNCATE whose outcome is unknown, of
+// whether a table still has a row the account can see. CheckTableRows works in a read-only transaction of its
+// own on the given connection and always ends it. Inside it the name is first bound to one object so nobody can
+// drop, rename or replace that object until the transaction ends, then that object is confirmed to be a table,
+// and only then is at most one constant row read from it: never a business column, never through a view or any
+// other object that took the name. Every statement is bound to ctx, so canceling ctx (a disconnect, say) ends a
+// wait at once, a lock wait included.
+//
+// What the check found is returned with a nil error, including a missing name or a table the account may not
+// read. A non-nil error means the check could not be completed; it is a *TableRowCheckError when the end of the
+// transaction is not confirmed, after which nothing else may be sent on the connection.
+type TableRowChecker interface {
+	CheckTableRows(ctx context.Context, db, schema, table string) (TableRowCheck, error)
+}
+
+// TableRowFinding is what CheckTableRows found under a name.
+type TableRowFinding string
+
+const (
+	// TableHasRows: the name is a table, and reading it returned a row.
+	TableHasRows TableRowFinding = "has_rows"
+	// TableNoRows: the name is a table, and reading it returned no row.
+	TableNoRows TableRowFinding = "no_rows"
+	// TableMissing: nothing has the name.
+	TableMissing TableRowFinding = "missing"
+	// TableOtherKind: the name belongs to another kind of object, TableRowCheck.Kind; no row of it was read.
+	TableOtherKind TableRowFinding = "other_kind"
+	// TableKindUnconfirmed: the catalog does not show the name to the account (MySQL and MariaDB list only what an
+	// account may access), so it cannot be confirmed to be a table; nothing under it was read.
+	TableKindUnconfirmed TableRowFinding = "kind_unconfirmed"
+	// TableNoPrivilege: the account may not check the target, whichever step refused it (resolving the name,
+	// reading the catalog or the object); TableRowCheck.Err is the server's error.
+	TableNoPrivilege TableRowFinding = "no_privilege"
+	// TableSchemaChanged: the schema name was renamed or replaced while the check ran (PostgreSQL). Relation locks
+	// do not pin a schema name, so the check cannot tell which object it bound; nothing was read.
+	TableSchemaChanged TableRowFinding = "schema_changed"
+)
+
+// TableRowCheck is what CheckTableRows found.
+type TableRowCheck struct {
+	Finding TableRowFinding
+	// Kind is the kind of object the name belongs to for TableOtherKind, "" for a kind cleanup does not handle.
+	Kind dto.ObjectKind
+	// Err is the server's error behind TableNoPrivilege, and behind a TableMissing that a statement reported.
+	Err error
+}
+
+// TableRowCheckError reports a check that could not be completed and whose transaction could not be ended
+// either: RollbackErr failed while the connection stayed open.
+type TableRowCheckError struct {
+	Err         error
+	RollbackErr error
+}
+
+func (e *TableRowCheckError) Error() string {
+	if e.Err != nil {
+		return fmt.Sprintf("%v; ROLLBACK failed: %v", e.Err, e.RollbackErr)
+	}
+	return fmt.Sprintf("ROLLBACK failed: %v", e.RollbackErr)
+}
+
+func (e *TableRowCheckError) Unwrap() error {
+	if e.Err != nil {
+		return e.Err
+	}
+	return e.RollbackErr
+}
+
 // ViewDependencyInspector is an optional interface implemented by drivers whose views and materialized
 // views can depend on each other in either direction (PostgreSQL). Cleanup uses it on the operation lease
 // connection to order per-object DROP ... RESTRICT steps before dispatching any of them.

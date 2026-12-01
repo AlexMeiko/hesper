@@ -77,3 +77,16 @@ func (b *SchemaBinding) DropObjectsWithSSHSecret(
 ) (dto.MigrationReport, error) {
 	return b.svc.DropObjectsWithSSHSecret(ctx, req, sshSecret, saveSecret)
 }
+
+func (b *SchemaBinding) VerifyCleanupTargets(ctx context.Context, req dto.CleanupVerifyRequest) (dto.CleanupVerifyResult, error) {
+	return b.svc.VerifyCleanupTargets(ctx, req)
+}
+
+func (b *SchemaBinding) VerifyCleanupTargetsWithSSHSecret(
+	ctx context.Context,
+	req dto.CleanupVerifyRequest,
+	sshSecret string,
+	saveSecret bool,
+) (dto.CleanupVerifyResult, error) {
+	return b.svc.VerifyCleanupTargetsWithSSHSecret(ctx, req, sshSecret, saveSecret)
+}
