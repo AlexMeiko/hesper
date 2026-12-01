@@ -259,7 +259,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     })
   }
 
+  // Selection sequence of overview opens, shared across connections: opening any overview supersedes a
+  // still-pending open for another connection, and so does any explicit tab selection.
+  let overviewOpenSeq = 0
+
   function setActiveTab(tabId: string) {
+    // An explicit selection wins over an overview that is still opening, even when the selected tab is the one
+    // already shown: the late overview must not take the focus back.
+    overviewOpenSeq++
     const gridEdit = useGridEditStore()
     const ed = gridEdit.activeEditor
     if (ed && ed.surface === 'drawer' && ed.tabId !== tabId) {
@@ -529,12 +536,15 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
       const [browseRes, detailRes] = await Promise.allSettled([browsePromise, detailPromise])
 
-      // Verify seq, tab existence, connection epoch, and unknown-target validity BEFORE touching any tab data!
+      // Verify seq, tab existence, connection epoch, the caller's target, and unknown-target validity BEFORE
+      // touching any tab data: a caller bound to a report that was closed, replaced or retargeted while the read
+      // was in flight gets neither its rows, page, error nor the draft discard applied.
       const curTab = findBrowseTab(tabId)
       if (
         browseLoadSeq[tabId] !== seq ||
         !curTab ||
-        connStore.getConnectionEpoch(curTab.connectionId) !== reqConnEpoch
+        connStore.getConnectionEpoch(curTab.connectionId) !== reqConnEpoch ||
+        !callerTargetValid(curTab.connectionId)
       ) {
         return false
       }
@@ -1402,8 +1412,45 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     return database || conn?.name || '数据库总览'
   }
 
-  // Shared across connections: opening any overview supersedes a still-pending open for another connection.
-  let overviewOpenSeq = 0
+  // How many loads of one schema list an overview open waits for when SQL DDL keeps superseding them.
+  const OVERVIEW_SCHEMA_TAKEOVERS = 3
+
+  /**
+   * Resolves the schema list an overview opens with when it is not simply cached. A forced reload after SQL
+   * DDL supersedes an earlier load, which then returns null: while the open is still wanted, wait for the
+   * latest load of the same list in flight, and only when none is in flight use the cache that load filled.
+   * While a forced reload runs the cache still holds the list from before the DDL, so it is not read first.
+   * Returns null once the open is no longer wanted (another selection, or the connection changed), and []
+   * after a real load failure, which it reports.
+   */
+  async function settleOverviewSchemas(
+    connectionId: string,
+    db: string,
+    stillWanted: () => boolean,
+  ): Promise<string[] | null> {
+    const schemaStore = useSchemaStore()
+    const dKey = schemaStore.dbKey(connectionId, db)
+    for (let attempt = 0; attempt < OVERVIEW_SCHEMA_TAKEOVERS; attempt++) {
+      let list: string[] | null
+      try {
+        const inflight = schemaStore.pendingSchemas(connectionId, db)
+        list = inflight ? await inflight : (schemaStore.schemasMap[dKey] ?? (await schemaStore.loadSchemas(connectionId, db)))
+      } catch (err) {
+        if (!stillWanted()) return null
+        useUiStore().notify(
+          'error',
+          '加载 Schema 列表失败',
+          `${schemaStore.describeScope(connectionId, db, '')}：${parseAppError(err).message}`,
+        )
+        return []
+      }
+      if (!stillWanted()) return null
+      if (list !== null) return list
+      // That load was superseded by a newer one of the same list: wait for the newer one instead.
+    }
+    // Superseded again and again: open without choosing a schema rather than waiting without end.
+    return []
+  }
 
   async function openDatabaseOverview(
     connectionId: string,
@@ -1427,14 +1474,16 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     let targetSchema = active.capabilities.hasSchemas ? schema : ''
 
     if (active.capabilities.hasSchemas && targetDb) {
-      const dKey = schemaStore.dbKey(connectionId, targetDb)
-      let schemas: string[] | null | undefined = schemaStore.schemasMap[dKey]
+      // Use the cached list directly only while no reload of it is in flight.
+      let schemas: string[] | null | undefined = schemaStore.pendingSchemas(connectionId, targetDb)
+        ? undefined
+        : schemaStore.schemasMap[schemaStore.dbKey(connectionId, targetDb)]
       if (!schemas) {
-        try {
-          schemas = await schemaStore.loadSchemas(connectionId, targetDb)
-        } catch {
-          schemas = []
-        }
+        schemas = await settleOverviewSchemas(
+          connectionId,
+          targetDb,
+          () => isLatestSelection() && connStore.isConnectionCurrent(connectionId, connEpoch),
+        )
       }
       if (schemas === null || !connStore.isConnectionCurrent(connectionId, connEpoch) || !isLatestSelection()) {
         return null
@@ -1640,7 +1689,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       }
     }
 
-    if (!anyAppliedOrUnknown) return Promise.resolve({ objects: null, catalog: null })
+    if (!anyAppliedOrUnknown) {
+      const skipped = { objects: 'skipped', catalog: 'skipped' } as const
+      return Promise.resolve({ ...skipped, current: () => skipped })
+    }
     const effectiveDb = schemaStore.resolveEffectiveDatabase(connectionId, database)
     if (report.action === CleanupAction.CleanupActionDrop && report.mayAffectOtherTables) {
       schemaStore.invalidateDatabaseOtherSchemas(connectionId, effectiveDb, schema)

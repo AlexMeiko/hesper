@@ -14,13 +14,28 @@ export interface SchemaObjects {
 }
 
 /**
- * Outcome of reloading one schema after DDL, per cache: true when the reload stored fresh data, false when it
- * failed or a newer load took over, null when that cache was not reloaded.
+ * What reloading one cache after DDL achieved:
+ * - `refreshed`: the reload stored fresh data;
+ * - `failed`: the reload itself failed (the object list loader has already announced such a failure, naming
+ *   its scope);
+ * - `superseded`: a later load of the same cache took over, and whoever started that load owns its outcome;
+ * - `skipped`: the cache was neither cached nor loading, so it was not reloaded.
+ */
+export type CacheRefreshOutcome = 'refreshed' | 'failed' | 'superseded' | 'skipped'
+
+/**
+ * Outcome of reloading one schema after DDL, per cache, as of when each reload settled. `current()` judges the
+ * outcomes again at the moment they are reported: a cache that another load of the same connection, database
+ * and schema has taken over since (or whose connection was reset) counts as superseded, so an older task never
+ * reports a state that a newer load replaced.
  */
 export interface SchemaRefreshResult {
-  objects: boolean | null
-  catalog: boolean | null
+  objects: CacheRefreshOutcome
+  catalog: CacheRefreshOutcome
+  current(): { objects: CacheRefreshOutcome; catalog: CacheRefreshOutcome }
 }
+
+type LoadOutcome = 'stored' | 'failed' | 'superseded'
 
 /**
  * Dedicated metadata & explorer cache store (per docs/03).
@@ -171,6 +186,29 @@ export const useSchemaStore = defineStore('schema', () => {
     })
   }
 
+  /**
+   * Names the object tree a load belongs to so a failure notice cannot be mistaken for another one: the
+   * connection, then the database and schema where the engine has them, or the file of a SQLite connection.
+   */
+  function describeScope(connId: string, db: string, schema: string): string {
+    const connStore = useConnectionsStore()
+    const conn = connStore.getConnection(connId)
+    const caps = connStore.getActive(connId)?.capabilities
+    const parts = [`连接 ${conn?.name || connId}`]
+    if (caps?.hasDatabases === false) {
+      if (conn?.params.filePath) parts.push(`文件 ${conn.params.filePath}`)
+    } else if (db) {
+      parts.push(`库 ${db}`)
+    }
+    if (caps?.hasSchemas && schema) parts.push(`Schema ${schema}`)
+    return parts.join(' · ')
+  }
+
+  /** The schema list load of one database still in flight, if any. */
+  function pendingSchemas(connId: string, db: string): Promise<string[] | null> | undefined {
+    return inflightSchemas.get(dbKey(connId, db))
+  }
+
   async function loadSchemas(connId: string, db: string, force = false): Promise<string[] | null> {
     const key = dbKey(connId, db)
     if (!force && schemasMap.value[key]) {
@@ -242,8 +280,9 @@ export const useSchemaStore = defineStore('schema', () => {
             loaded: false,
             loading: false,
           }
+          // The one notice for a real failure of this shared tree, whoever started the load.
           const e = parseAppError(err)
-          uiStore.notify('error', '加载对象列表失败', e.message)
+          uiStore.notify('error', '加载对象列表失败', `${describeScope(connId, effectiveDb, schema)}：${e.message}`)
           throw e
         }
       },
@@ -255,6 +294,20 @@ export const useSchemaStore = defineStore('schema', () => {
     db: string,
     schema: string,
     force = false,
+  ): Promise<CompletionCatalog | null> {
+    return fetchCompletionCatalog(connId, db, schema, force)
+  }
+
+  /**
+   * loadCompletionCatalog, which every caller sees return null both when the load failed and when a later load
+   * superseded it. onOutcome tells the two apart for refreshSchemaAfterDDL; it is not called when no load ran.
+   */
+  async function fetchCompletionCatalog(
+    connId: string,
+    db: string,
+    schema: string,
+    force: boolean,
+    onOutcome?: (outcome: LoadOutcome) => void,
   ): Promise<CompletionCatalog | null> {
     if (!connId) return null
     const connStore = useConnectionsStore()
@@ -277,10 +330,19 @@ export const useSchemaStore = defineStore('schema', () => {
       run: async (checkCurrent) => {
         try {
           const cat = await api.fetchCompletionCatalog(connId, effectiveDb, schema)
-          if (!cat || !checkCurrent()) return null
+          if (!checkCurrent()) {
+            onOutcome?.('superseded')
+            return null
+          }
+          if (!cat) {
+            onOutcome?.('failed')
+            return null
+          }
           catalogMap.value[key] = markRaw(cat)
+          onOutcome?.('stored')
           return catalogMap.value[key]
         } catch {
+          onOutcome?.(checkCurrent() ? 'failed' : 'superseded')
           return null
         }
       },
@@ -375,6 +437,10 @@ export const useSchemaStore = defineStore('schema', () => {
    * instead of reusing the stale entry. A failed object list reload already leaves its entry unloaded. Scopes
    * that are neither cached nor loading are left alone so unopened databases are never connected in the
    * background; `reloadObjects` reloads the object list regardless.
+   *
+   * A reload superseded by a later load of the same cache is reported as such, not as a failure: the later
+   * load's caller owns that outcome. Dispatching takes the request sequence synchronously, so it is captured
+   * here and lets `current()` tell, when the outcome is reported, whether a newer load has started since.
    */
   function refreshSchemaAfterDDL(
     connId: string,
@@ -384,19 +450,46 @@ export const useSchemaStore = defineStore('schema', () => {
   ): Promise<SchemaRefreshResult> {
     const effectiveDb = resolveEffectiveDatabase(connId, db)
     const key = objKey(connId, effectiveDb, schema)
-    let objects: Promise<boolean | null> = Promise.resolve(null)
-    let catalog: Promise<boolean | null> = Promise.resolve(null)
+    const epoch = getEpoch(connId)
+    let objects: Promise<CacheRefreshOutcome> = Promise.resolve('skipped')
+    let catalog: Promise<CacheRefreshOutcome> = Promise.resolve('skipped')
+    let objectsSeq: number | undefined
+    let catalogSeq: number | undefined
     if (opts?.reloadObjects || objectsMap.value[key]?.loaded || inflightObjects.has(key)) {
       objects = loadObjects(connId, effectiveDb, schema, true).then(
-        (res) => res !== null,
-        () => false,
+        (res): CacheRefreshOutcome => (res !== null ? 'refreshed' : 'superseded'),
+        (): CacheRefreshOutcome => 'failed',
       )
+      objectsSeq = reqSeqs.get(`obj::${key}`)
     }
     if (catalogMap.value[key] || inflightCatalog.has(key)) {
       delete catalogMap.value[key]
-      catalog = loadCompletionCatalog(connId, effectiveDb, schema, true).then((res) => res !== null)
+      let outcome: CacheRefreshOutcome = 'skipped'
+      catalog = fetchCompletionCatalog(connId, effectiveDb, schema, true, (o) => {
+        outcome = o === 'stored' ? 'refreshed' : o
+      }).then(() => outcome)
+      catalogSeq = reqSeqs.get(`cat::${key}`)
     }
-    return Promise.all([objects, catalog]).then(([objectsOk, catalogOk]) => ({ objects: objectsOk, catalog: catalogOk }))
+    // A settled reload still speaks for its cache only while no newer load of that cache has started, the
+    // connection was not reset, and (for a refreshed one) the fresh data is still in place.
+    const judge = (
+      outcome: CacheRefreshOutcome,
+      seqKey: string,
+      seq: number | undefined,
+      inPlace: () => boolean,
+    ): CacheRefreshOutcome => {
+      if (outcome !== 'refreshed' && outcome !== 'failed') return outcome
+      if (seq === undefined || !isCurrent(connId, epoch, seqKey, seq)) return 'superseded'
+      return outcome === 'refreshed' && !inPlace() ? 'superseded' : outcome
+    }
+    return Promise.all([objects, catalog]).then(([objectsOutcome, catalogOutcome]) => ({
+      objects: objectsOutcome,
+      catalog: catalogOutcome,
+      current: () => ({
+        objects: judge(objectsOutcome, `obj::${key}`, objectsSeq, () => objectsMap.value[key]?.loaded === true),
+        catalog: judge(catalogOutcome, `cat::${key}`, catalogSeq, () => catalogMap.value[key] !== undefined),
+      }),
+    }))
   }
 
   /**
@@ -488,8 +581,10 @@ export const useSchemaStore = defineStore('schema', () => {
     parseObjKey,
     resolveEffectiveDatabase,
     resolveDefaultSchema,
+    describeScope,
     setDatabases,
     loadDatabases,
+    pendingSchemas,
     loadSchemas,
     loadObjects,
     loadCompletionCatalog,

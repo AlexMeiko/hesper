@@ -344,23 +344,24 @@ async function handleExecute() {
 }
 
 // The database result of a successful cleanup is already reported; this only tells which caches were
-// refreshed after it, naming whatever actually failed. No reload at all (the connection changed meanwhile)
-// counts as an object list that was not refreshed.
+// refreshed after it, naming whatever actually failed. Each cache is judged when the notice is shown: once a
+// newer load of it has taken over (another cleanup, a SQL DDL, a manual reload), that load's owner reports it,
+// so this one neither claims the cache was refreshed nor warns about it. A failed object list reload was
+// already announced once by the loader, naming its scope, and is not repeated here. No reload at all (the
+// connection changed meanwhile) counts as an object list that was not refreshed.
 async function notifyCatalogRefresh(refresh: Promise<SchemaRefreshResult> | null, target: string) {
-  const res = refresh ? await refresh : null
-  const objectsFailed = !res || res.objects === false
-  const catalogFailed = res?.catalog === false
-  if (objectsFailed && catalogFailed) {
-    uiStore.notify(
-      'warning',
-      '对象列表与 SQL 补全目录未能自动刷新',
-      `数据库操作已完成，请手动刷新 ${target} 的对象列表；补全目录会在下次使用时重新加载`,
-    )
-  } else if (objectsFailed) {
+  if (!refresh) {
     uiStore.notify('warning', '对象列表未能自动刷新', `数据库操作已完成，请手动刷新 ${target} 的对象列表`)
-  } else if (catalogFailed) {
-    uiStore.notify('warning', 'SQL 补全目录未能自动刷新', `对象列表已刷新；${target} 的补全目录会在下次使用时重新加载`)
-  } else {
+    return
+  }
+  const { objects, catalog } = (await refresh).current()
+  if (catalog === 'failed') {
+    const detail =
+      objects === 'refreshed'
+        ? `对象列表已刷新；${target} 的补全目录会在下次使用时重新加载`
+        : `${target} 的补全目录会在下次使用时重新加载`
+    uiStore.notify('warning', 'SQL 补全目录未能自动刷新', detail)
+  } else if (objects === 'refreshed') {
     uiStore.notify('info', '已刷新对象列表', target)
   }
 }
