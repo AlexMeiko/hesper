@@ -248,7 +248,25 @@ func TestPreviewCleanup_DialectsSemanticsAndQuoting(t *testing.T) {
 		t.Fatalf("expected batch confirmTarget=analytics, got %q", pgTrunc.ConfirmTarget)
 	}
 
-	// PG DROP with !ContinueOnError groups same kind; RESTRICT has MayAffectOtherTables=false, CASCADE has true.
+	// PG DROP with !ContinueOnError groups same kind. A RESTRICT DROP that includes a table sets
+	// MayAffectOtherTables=true, because the partitions and column-owned sequences of a table go along with it;
+	// one with only views and sequences does not. CASCADE always sets it.
+	pgDropViewsOnly, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action:       dto.CleanupActionDrop,
+		ConnectionID: pgConn.ID,
+		Database:     "analytics",
+		Schema:       "public",
+		Objects:      []dto.ObjectRef{{Kind: dto.ObjectView, Name: "v_summary"}, {Kind: dto.ObjectSequence, Name: "seq_order"}},
+	})
+	if err != nil {
+		t.Fatalf("PG drop views-only preview failed: %v", err)
+	}
+	if pgDropViewsOnly.MayAffectOtherTables {
+		t.Fatalf("PG DROP RESTRICT without tables should have MayAffectOtherTables=false")
+	}
+	if slices.ContainsFunc(pgDropViewsOnly.Warnings, func(w string) bool { return strings.Contains(w, "未选中的分区") }) {
+		t.Fatalf("a DROP without tables must not warn about partitions: %q", pgDropViewsOnly.Warnings)
+	}
 	pgDropRestrict, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
 		Action:       dto.CleanupActionDrop,
 		ConnectionID: pgConn.ID,
@@ -265,8 +283,11 @@ func TestPreviewCleanup_DialectsSemanticsAndQuoting(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PG drop restrict preview failed: %v", err)
 	}
-	if pgDropRestrict.MayAffectOtherTables {
-		t.Fatalf("PG DROP RESTRICT should have MayAffectOtherTables=false")
+	if !pgDropRestrict.MayAffectOtherTables {
+		t.Fatalf("PG DROP RESTRICT including tables must set MayAffectOtherTables=true (partitions, owned sequences)")
+	}
+	if !slices.Contains(pgDropRestrict.Warnings, "删除分区父表可能同时删除未选中的分区；列拥有的序列也可能随所属对象删除") {
+		t.Fatalf("a DROP including tables must warn about partitions and owned sequences, got %q", pgDropRestrict.Warnings)
 	}
 	if len(pgDropRestrict.Steps) != 4 {
 		t.Fatalf("expected 4 grouped PG drop steps (view, matview, 2 tables, sequence), got %d", len(pgDropRestrict.Steps))

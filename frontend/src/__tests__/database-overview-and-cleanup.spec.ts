@@ -2048,4 +2048,118 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
     expect(gridEdit.hasChanges(opened.id)).toBe(true)
     expect(browseTab().loading).toBe(false)
   })
+
+  it('treats a PG DROP of only a partitioned parent as reaching a child partition in another schema: submitting and commit-unknown block, a draft is kept and marked stale', async () => {
+    const connStore = useConnectionsStore()
+    const wsStore = useWorkspaceStore()
+    const gridEdit = useGridEditStore()
+    const schemaStore = useSchemaStore()
+    const uiStore = useUiStore()
+
+    connStore.connections = [
+      makeConn({ id: 'pg-part', name: 'pg-part', driver: EngineType.EnginePostgres, envColor: 'green' }),
+    ]
+    connStore.activeMap['pg-part'] = makeConnectResult({ connectionId: 'pg-part', currentDb: 'app_db' })
+    vi.spyOn(api, 'listTables').mockResolvedValue([])
+    vi.spyOn(api, 'listViews').mockResolvedValue([])
+    vi.spyOn(api, 'listSequences').mockResolvedValue([])
+    vi.spyOn(api, 'getTableDetail').mockResolvedValue(null)
+    vi.spyOn(api, 'browseTable').mockImplementation(async (req) => makeBrowseResponse(req.table))
+    const partitionWarning = '删除分区父表可能同时删除未选中的分区；列拥有的序列也可能随所属对象删除'
+    const dropSql = 'DROP TABLE "public"."events" RESTRICT'
+    // The preview the backend now returns for a RESTRICT DROP that includes a table.
+    vi.spyOn(api, 'previewCleanup').mockImplementation(async (req) => ({
+      action: req.action,
+      engine: EngineType.EnginePostgres,
+      targetSnapshot: makeSnapshot({ connectionId: 'pg-part' }),
+      planAtomicity: DDLAtomicity.AtomicityNonAtomic,
+      steps: [{ index: 0, targets: ['events'], title: '删除表 events', sql: dropSql }],
+      warnings: [partitionWarning],
+      mayAffectOtherTables: true,
+      confirmTarget: 'app_db',
+    }))
+    const dropSpy = vi.spyOn(api, 'dropObjects').mockResolvedValue({
+      action: CleanupAction.CleanupActionDrop,
+      planAtomicity: DDLAtomicity.AtomicityNonAtomic,
+      overallStatus: 'succeeded',
+      stepResults: [{ index: 0, targets: ['events'], title: '删除表 events', sql: dropSql, outcome: StepOutcome.StepApplied }],
+      mayAffectOtherTables: true,
+      requireInspectDdl: false,
+      succeededCount: 1,
+      failedCount: 0,
+      unknownCount: 0,
+    })
+
+    // A child partition of public.events in schema archive, and an unrelated archive table with the parent's name.
+    const childTab = await wsStore.openTableBrowse('pg-part', 'app_db', 'archive', 'events_2025')
+    const sameNameTab = await wsStore.openTableBrowse('pg-part', 'app_db', 'archive', 'events')
+    const archiveKey = schemaStore.objKey('pg-part', 'app_db', 'archive')
+    schemaStore.objectsMap[archiveKey] = { tables: [], views: [], sequences: [], loaded: true, loading: false }
+
+    uiStore.openCleanupModal({
+      action: CleanupAction.CleanupActionDrop,
+      connectionId: 'pg-part',
+      database: 'app_db',
+      schema: 'public',
+      objects: [{ name: 'events', kind: ObjectKind.ObjectTable }],
+    })
+    const modal = mount(CleanupConfirmModal, { global: { stubs: { teleport: true } } })
+    await flushPromises()
+    const confirmBtn = () => modal.find('[data-testid="cleanup-confirm-btn"]').element as HTMLButtonElement
+    const banner = () => modal.find('[data-testid="cleanup-blocking-tabs-banner"]')
+    expect(modal.find('[data-testid="cleanup-warnings"]').text()).toContain(partitionWarning)
+    expect(modal.find('[data-testid="cleanup-preview-binding-note"]').text()).toContain('预览不访问目标库')
+    expect(banner().exists()).toBe(false)
+    expect(confirmBtn().disabled).toBe(false)
+
+    // 1. The child partition tab is submitting a grid write: the DROP is blocked.
+    gridEdit.beginSubmitting(childTab.id, 'plan-child')
+    await nextTick()
+    expect(banner().text()).toContain(childTab.title)
+    expect(confirmBtn().disabled).toBe(true)
+    gridEdit.finishSubmittingIdle(childTab.id)
+    await nextTick()
+    expect(banner().exists()).toBe(false)
+
+    // 2. The child partition tab holds a batch whose commit is unknown: blocked as well.
+    gridEdit.setCommitUnknown(childTab.id, {
+      error: { code: ErrorCode.ErrSessionLost, message: 'EOF', retrySafe: false },
+      planId: 'plan-child',
+      connEpoch: connStore.getConnectionEpoch('pg-part'),
+      connectionId: 'pg-part',
+      connectionName: 'pg-part',
+      targetSummary: 'pg-part · app_db / archive',
+      database: 'app_db',
+      schema: 'archive',
+      table: 'events_2025',
+      deleteCount: 0,
+      updateCount: 1,
+      insertCount: 0,
+      stepsPreview: [],
+      refreshedOnSameTarget: false,
+    })
+    await nextTick()
+    expect(banner().text()).toContain(childTab.title)
+    expect(confirmBtn().disabled).toBe(true)
+    gridEdit.resolveCommitUnknown(childTab.id)
+    await nextTick()
+    expect(banner().exists()).toBe(false)
+
+    // 3. An ordinary draft does not block. After the DROP the tab keeps it and is marked stale, never dropped.
+    gridEdit.addInsertRow(childTab.id)
+    await nextTick()
+    expect(banner().exists()).toBe(false)
+    expect(confirmBtn().disabled).toBe(false)
+    await modal.find('[data-testid="cleanup-confirm-btn"]').trigger('click')
+    await flushPromises()
+    expect(dropSpy).toHaveBeenCalledTimes(1)
+    expect(childTab.staleConnectionNotice).toBeTruthy()
+    expect(childTab.droppedNotice).toBeFalsy()
+    expect(gridEdit.hasChanges(childTab.id)).toBe(true)
+    // The same name in another schema is not taken for the dropped table, and is only marked stale.
+    expect(sameNameTab.droppedNotice).toBeFalsy()
+    expect(sameNameTab.staleConnectionNotice).toBeTruthy()
+    // The other schema's cached object list is dropped, so a dropped partition does not linger in its tree.
+    expect(schemaStore.objectsMap[archiveKey]).toBeUndefined()
+  })
 })

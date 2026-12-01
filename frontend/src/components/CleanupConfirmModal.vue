@@ -534,6 +534,9 @@ async function notifyCatalogRefresh(refresh: Promise<SchemaRefreshResult> | null
               更新预览中...
             </span>
           </div>
+          <p data-testid="cleanup-preview-binding-note" class="m-0 text-[11px] text-ink-muted">
+            按名称选择对象。预览不访问目标库，执行时核对连接并解析对象。
+          </p>
 
           <div
             v-for="step in preview.steps ?? []"

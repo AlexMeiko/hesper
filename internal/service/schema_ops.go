@@ -1487,7 +1487,13 @@ func buildDropSteps(dialect dto.EngineType, in cleanupBuildInput) (cleanupPlan, 
 		} else {
 			plan.planAtomicity = dto.AtomicityNonAtomic
 		}
-		plan.mayAffectOtherTables = in.cascade
+		// Even under RESTRICT, dropping a table drops what it owns: the partitions of a partitioned table, which
+		// may live in other schemas, and the sequences owned by its columns. So a DROP that includes a table may
+		// remove objects that were not selected, as CASCADE may.
+		plan.mayAffectOtherTables = in.cascade || hasTable
+		if hasTable {
+			plan.warnings = append(plan.warnings, "删除分区父表可能同时删除未选中的分区；列拥有的序列也可能随所属对象删除")
+		}
 		if in.cascade {
 			plan.warnings = append(plan.warnings, "已勾选 CASCADE：PostgreSQL 将级联删除依赖上述对象的视图、外键约束或其他对象 (可能包含未选中的对象)")
 		}
