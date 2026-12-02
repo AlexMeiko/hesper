@@ -3,6 +3,7 @@ package mysql
 import (
 	"context"
 	"database/sql"
+	sqldriver "database/sql/driver"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -361,6 +362,154 @@ func (c *Conn) ExecWithContext(ctx context.Context, stmt driver.BoundStatement) 
 	aff, _ := res.RowsAffected()
 	lastID, _ := res.LastInsertId()
 	return driver.ExecFact{AffectedRows: aff, LastInsertID: lastID}, nil
+}
+
+// CheckTableRows implements optional driver.TableRowChecker in a READ ONLY transaction at READ COMMITTED, so each
+// statement sees what other sessions committed. It reads the name's kind from information_schema and stops at a
+// view or any other object that is not a table. Otherwise it binds the name with SELECT 1 FROM db.t LIMIT 0, which
+// opens the object and returns no row, and whose metadata lock lasts until the transaction ends, so nobody can
+// drop, rename or replace what the name refers to meanwhile. Under that lock it reads the kind again, and only when
+// the catalog lists the name as a table does it read SELECT 1 FROM db.t LIMIT 1 from that same object.
+// information_schema lists only what the account may access: a name it does not list, which the server then
+// refuses to open for lack of privilege, cannot be confirmed to be a table, and nothing under it is read. Every
+// statement is bound to ctx.
+func (c *Conn) CheckTableRows(ctx context.Context, db, _, table string) (driver.TableRowCheck, error) {
+	if err := ctx.Err(); err != nil {
+		return driver.TableRowCheck{}, err
+	}
+	if db == "" {
+		c.mu.Lock()
+		db = c.currentDB
+		c.mu.Unlock()
+	}
+	if db == "" {
+		return driver.TableRowCheck{}, errors.New("no database to check the table in")
+	}
+	exec := func(sql string) error {
+		c.ResetWireTracker()
+		_, err := c.conn.ExecContext(ctx, sql)
+		return err
+	}
+	var check driver.TableRowCheck
+	err := exec("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+	if err == nil {
+		err = exec("START TRANSACTION READ ONLY")
+	}
+	if err == nil {
+		check, err = c.checkTableRowsInTx(ctx, db, table)
+	}
+	if rbErr := c.rollbackCheck(); rbErr != nil {
+		return driver.TableRowCheck{}, &driver.TableRowCheckError{Err: err, RollbackErr: rbErr}
+	}
+	return check, err
+}
+
+func (c *Conn) checkTableRowsInTx(ctx context.Context, db, table string) (driver.TableRowCheck, error) {
+	target := QuoteIdent(db) + "." + QuoteIdent(table)
+	kind, listed, err := c.readTableType(ctx, db, table)
+	if err != nil {
+		return driver.TableRowCheck{}, err
+	}
+	if listed && !isMySQLTableType(kind) {
+		return driver.TableRowCheck{Finding: driver.TableOtherKind, Kind: mysqlTableTypeKind(kind)}, nil
+	}
+	// Bind the name. A name the catalog does not list is bound too: the server then tells a missing table (1146)
+	// from one the account may not access (1142), and a name created meanwhile is checked like any other.
+	if _, err := c.readFirstRow(ctx, "SELECT 1 FROM "+target+" LIMIT 0"); err != nil {
+		var me *mysqldriver.MySQLError
+		if errors.As(err, &me) {
+			switch {
+			case me.Number == 1146:
+				return driver.TableRowCheck{Finding: driver.TableMissing, Err: err}, nil
+			case (me.Number == 1142 || me.Number == 1143) && !listed:
+				return driver.TableRowCheck{Finding: driver.TableKindUnconfirmed}, nil
+			case me.Number == 1142 || me.Number == 1143:
+				return driver.TableRowCheck{Finding: driver.TableNoPrivilege, Err: err}, nil
+			}
+		}
+		return driver.TableRowCheck{}, err
+	}
+	// Under the metadata lock the name keeps referring to the object just opened.
+	kind, listed, err = c.readTableType(ctx, db, table)
+	switch {
+	case err != nil:
+		return driver.TableRowCheck{}, err
+	case !listed:
+		return driver.TableRowCheck{Finding: driver.TableKindUnconfirmed}, nil
+	case !isMySQLTableType(kind):
+		return driver.TableRowCheck{Finding: driver.TableOtherKind, Kind: mysqlTableTypeKind(kind)}, nil
+	}
+	hasRow, err := c.readFirstRow(ctx, "SELECT 1 FROM "+target+" LIMIT 1")
+	if err != nil {
+		var me *mysqldriver.MySQLError
+		if errors.As(err, &me) && (me.Number == 1142 || me.Number == 1143) {
+			return driver.TableRowCheck{Finding: driver.TableNoPrivilege, Err: err}, nil
+		}
+		return driver.TableRowCheck{}, err
+	}
+	if hasRow {
+		return driver.TableRowCheck{Finding: driver.TableHasRows}, nil
+	}
+	return driver.TableRowCheck{Finding: driver.TableNoRows}, nil
+}
+
+// isMySQLTableType reports whether information_schema.TABLES.TABLE_TYPE is a table: a base table, or a MariaDB
+// system-versioned table, which reads like one.
+func isMySQLTableType(tableType string) bool {
+	return tableType == "BASE TABLE" || tableType == "SYSTEM VERSIONED"
+}
+
+// readTableType reads information_schema.TABLES.TABLE_TYPE of db.table.
+func (c *Conn) readTableType(ctx context.Context, db, table string) (string, bool, error) {
+	c.ResetWireTracker()
+	var kind string
+	err := c.conn.QueryRowContext(ctx,
+		"SELECT TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?", db, table).Scan(&kind)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	return kind, err == nil, err
+}
+
+// readFirstRow runs a statement that returns at most one constant row and reports whether it returned one.
+func (c *Conn) readFirstRow(ctx context.Context, query string) (bool, error) {
+	c.ResetWireTracker()
+	rows, err := c.conn.QueryContext(ctx, query)
+	if err != nil {
+		return false, err
+	}
+	hasRow := rows.Next()
+	if err := rows.Close(); err != nil {
+		return false, err
+	}
+	return hasRow, rows.Err()
+}
+
+// mysqlTableTypeKind maps information_schema.TABLES.TABLE_TYPE to the object kinds cleanup handles.
+func mysqlTableTypeKind(tableType string) dto.ObjectKind {
+	switch tableType {
+	case "BASE TABLE", "SYSTEM VERSIONED":
+		return dto.ObjectTable
+	case "VIEW":
+		return dto.ObjectView
+	case "SEQUENCE":
+		return dto.ObjectSequence
+	default:
+		return ""
+	}
+}
+
+// rollbackCheck ends the transaction of a table check. A connection that is already gone needs no ROLLBACK: the
+// server ends the transaction together with the session.
+func (c *Conn) rollbackCheck() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c.ResetWireTracker()
+	_, err := c.conn.ExecContext(ctx, "ROLLBACK")
+	if err == nil || errors.Is(err, sqldriver.ErrBadConn) || errors.Is(err, mysqldriver.ErrInvalidConn) || errors.Is(err, sql.ErrConnDone) {
+		return nil
+	}
+	return err
 }
 
 // CancelInFlight sends KILL QUERY <serverConnID> on the separate bypass control connection.

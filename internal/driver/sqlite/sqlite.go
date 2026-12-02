@@ -306,6 +306,70 @@ func (c *Conn) ExecWithContext(ctx context.Context, stmt driver.BoundStatement) 
 	return c.Exec(ctx, stmt)
 }
 
+// CheckTableRows implements optional driver.TableRowChecker in one read transaction: SQLite serves every
+// statement of a transaction from the same snapshot of the file, its schema included, so the object the lookup in
+// sqlite_master finds is the one the read reads, whatever other connections commit meanwhile. Only a table is read,
+// with SELECT 1 ... LIMIT 1; names match without regard to case, as SQLite resolves them. Every statement is bound
+// to ctx, which modernc.org/sqlite turns into sqlite3_interrupt.
+func (c *Conn) CheckTableRows(ctx context.Context, _, _, table string) (driver.TableRowCheck, error) {
+	if err := ctx.Err(); err != nil {
+		return driver.TableRowCheck{}, err
+	}
+	var check driver.TableRowCheck
+	_, err := c.conn.ExecContext(ctx, "BEGIN")
+	if err == nil {
+		check, err = c.checkTableRowsInTx(ctx, table)
+	}
+	rbCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, rbErr := c.conn.ExecContext(rbCtx, "ROLLBACK"); rbErr != nil && !isSQLiteNoTransaction(rbErr) {
+		return driver.TableRowCheck{}, &driver.TableRowCheckError{Err: err, RollbackErr: rbErr}
+	}
+	return check, err
+}
+
+func (c *Conn) checkTableRowsInTx(ctx context.Context, table string) (driver.TableRowCheck, error) {
+	var kind string
+	err := c.conn.QueryRowContext(ctx,
+		"SELECT type FROM sqlite_master WHERE name = ? COLLATE NOCASE AND type IN ('table', 'view')", table).Scan(&kind)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return driver.TableRowCheck{Finding: driver.TableMissing}, nil
+	case err != nil:
+		return driver.TableRowCheck{}, err
+	case kind != "table":
+		return driver.TableRowCheck{Finding: driver.TableOtherKind, Kind: dto.ObjectView}, nil
+	}
+	if afterTableLookup != nil {
+		afterTableLookup()
+	}
+	rows, err := c.conn.QueryContext(ctx, "SELECT 1 FROM "+QuoteIdent(table)+" LIMIT 1")
+	if err != nil {
+		return driver.TableRowCheck{}, err
+	}
+	hasRow := rows.Next()
+	if err := rows.Close(); err != nil {
+		return driver.TableRowCheck{}, err
+	}
+	if err := rows.Err(); err != nil {
+		return driver.TableRowCheck{}, err
+	}
+	if hasRow {
+		return driver.TableRowCheck{Finding: driver.TableHasRows}, nil
+	}
+	return driver.TableRowCheck{Finding: driver.TableNoRows}, nil
+}
+
+// afterTableLookup, when a test of this package sets it, runs in CheckTableRows between the lookup that found a
+// table and the read of it, so another connection can try to replace the table right there.
+var afterTableLookup func()
+
+// isSQLiteNoTransaction reports the error of a ROLLBACK with no transaction open: an interrupted statement can end
+// the transaction itself, so there is nothing left to roll back.
+func isSQLiteNoTransaction(err error) bool {
+	return strings.Contains(strings.ToLower(err.Error()), "no transaction is active")
+}
+
 // --- ExecutionCanceler ---
 
 // CancelInFlight interrupts the currently executing in-process SQLite statement via context cancel

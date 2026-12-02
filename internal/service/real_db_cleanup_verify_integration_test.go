@@ -2,17 +2,21 @@ package service_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"net"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	mysqldrv "github.com/go-sql-driver/mysql"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"hesper/internal/driver/fake"
 	"hesper/internal/dto"
 	"hesper/internal/service"
 )
@@ -88,6 +92,18 @@ func assertVerifyStatuses(
 			t.Errorf("%s: actual kind %q, want %q (%+v)", name, got[name].ActualKind, kind, got[name])
 		}
 	}
+}
+
+// rowReadsIn returns the tables of stmts that were read for rows (SELECT 1 FROM <target> LIMIT 1), keyed by the
+// quoted target as written in the statement.
+func rowReadsIn(stmts []string) map[string]bool {
+	out := make(map[string]bool)
+	for _, s := range stmts {
+		if strings.HasPrefix(s, "SELECT 1 FROM ") && strings.HasSuffix(s, " LIMIT 1") {
+			out[strings.TrimSuffix(strings.TrimPrefix(s, "SELECT 1 FROM "), " LIMIT 1")] = true
+		}
+	}
+	return out
 }
 
 // pgCursorFetches walks the statements of PostgreSQL checks and returns the targets whose cursor was fetched
@@ -497,4 +513,318 @@ func TestRealDBCleanupVerify_PostgresDisconnectEndsALockWait(t *testing.T) {
 			t.Fatalf("no statement may name a table after the disconnect, got %q", s)
 		}
 	}
+}
+
+// realMySQLVerifySetup opens a root session to target and returns it together with a unique suffix for names.
+func realMySQLVerifySetup(t *testing.T, target realDBTarget) (*sql.DB, string) {
+	t.Helper()
+	rootDB, err := sql.Open("mysql", fmt.Sprintf("root:sqlm_root_pw@tcp(%s:%d)/sqlm_write_test?parseTime=false", target.host, target.port))
+	if err != nil {
+		t.Fatalf("open root mysql: %v", err)
+	}
+	t.Cleanup(func() { _ = rootDB.Close() })
+	return rootDB, strconv.FormatInt(time.Now().UnixNano(), 36)
+}
+
+// realMySQLVerifyConn saves a connection to target as user through a hook proxy, pinned by a first no-op hook to
+// the connection that opens the first check transaction. Only COM_QUERY statements show in the proxy's log: the
+// catalog lookups, which take arguments, go as prepared statements.
+func realMySQLVerifyConn(t *testing.T, st *realCleanupStack, target realDBTarget, name, user, pass string) (dto.ConnectionDTO, *sqlHookProxy) {
+	t.Helper()
+	px := startSQLHookProxy(t, net.JoinHostPort(target.host, strconv.Itoa(target.port)), target.engine)
+	px.AddHook("START TRANSACTION READ ONLY", func() {})
+	conn := saveTestConn(t, st.connSvc, dto.SaveConnectionRequest{
+		Name:   name,
+		Driver: target.engine,
+		Params: dto.ConnectionParams{
+			Host:            px.host,
+			Port:            px.port,
+			Username:        user,
+			DefaultDatabase: "sqlm_write_test",
+			TLS:             dto.TLSConfig{Mode: "disable"},
+		},
+		Password:       pass,
+		UpdatePassword: true,
+	})
+	return conn, px
+}
+
+// On real MySQL 8.4 and MariaDB 11.4, as the read-write account sees it: rows, no rows, a missing name, and a name
+// that now is a view (on MariaDB also a sequence), which is not read. For an account granted SELECT on one table
+// and INSERT on another, information_schema hides every other table: such a name cannot be confirmed to be a
+// table and nothing under it is read, while the listed table it may not read is reported as unreadable.
+func TestRealDBCleanupVerify_MySQL84AndMariaDB114(t *testing.T) {
+	_ = requireRealDBsAndCerts(t)
+	for _, target := range realDBTargets() {
+		if target.engine != dto.EngineMySQL && target.engine != dto.EngineMariaDB {
+			continue
+		}
+		target := target
+		t.Run(target.name, func(t *testing.T) {
+			rootDB, suffix := realMySQLVerifySetup(t, target)
+			tRows, tEmpty, tGone := "vfy_rows_"+suffix, "vfy_empty_"+suffix, "vfy_gone_"+suffix
+			tHidden, tInsert, vNow, seqNow := "vfy_hidden_"+suffix, "vfy_ins_"+suffix, "vfy_view_"+suffix, "vfy_seq_"+suffix
+			limitedUser, limitedPass := "vfy_"+suffix, "vfy_pw_"+suffix
+			t.Cleanup(func() {
+				_, _ = rootDB.Exec(fmt.Sprintf("DROP VIEW IF EXISTS `%s`", vNow))
+				for _, name := range []string{tRows, tEmpty, tHidden, tInsert} {
+					_, _ = rootDB.Exec(fmt.Sprintf("DROP TABLE IF EXISTS `%s`", name))
+				}
+				if target.engine == dto.EngineMariaDB {
+					_, _ = rootDB.Exec(fmt.Sprintf("DROP SEQUENCE IF EXISTS `%s`", seqNow))
+				}
+				_, _ = rootDB.Exec(fmt.Sprintf("DROP USER IF EXISTS '%s'@'%%'", limitedUser))
+			})
+			setup := []string{
+				fmt.Sprintf("CREATE TABLE `%s` (id INT PRIMARY KEY) ENGINE=InnoDB", tRows),
+				fmt.Sprintf("INSERT INTO `%s` VALUES (1)", tRows),
+				fmt.Sprintf("CREATE TABLE `%s` (id INT PRIMARY KEY) ENGINE=InnoDB", tEmpty),
+				fmt.Sprintf("CREATE TABLE `%s` (id INT PRIMARY KEY) ENGINE=InnoDB", tHidden),
+				fmt.Sprintf("INSERT INTO `%s` VALUES (1)", tHidden),
+				fmt.Sprintf("CREATE TABLE `%s` (id INT PRIMARY KEY) ENGINE=InnoDB", tInsert),
+				fmt.Sprintf("INSERT INTO `%s` VALUES (1)", tInsert),
+				fmt.Sprintf("CREATE VIEW `%s` AS SELECT id FROM `%s`", vNow, tRows),
+				fmt.Sprintf("CREATE USER '%s'@'%%' IDENTIFIED BY '%s'", limitedUser, limitedPass),
+				fmt.Sprintf("GRANT SELECT ON `sqlm_write_test`.`%s` TO '%s'@'%%'", tRows, limitedUser),
+				fmt.Sprintf("GRANT INSERT ON `sqlm_write_test`.`%s` TO '%s'@'%%'", tInsert, limitedUser),
+			}
+			if target.engine == dto.EngineMariaDB {
+				setup = append(setup, fmt.Sprintf("CREATE SEQUENCE `%s`", seqNow))
+			}
+			for _, stmt := range setup {
+				if _, err := rootDB.Exec(stmt); err != nil {
+					t.Fatalf("setup %q: %v", stmt, err)
+				}
+			}
+
+			st := newRealCleanupStack(t)
+			rw, rwProxy := realMySQLVerifyConn(t, st, target, "real-"+target.name+"-verify-rw", target.rwUser, target.rwPass)
+			tables := []string{tRows, tEmpty, tGone, vNow}
+			want := map[string]dto.CleanupVerifyStatus{
+				tRows:  dto.VerifyHasVisibleRows,
+				tEmpty: dto.VerifyNoVisibleRows,
+				tGone:  dto.VerifyTargetMissing,
+				vNow:   dto.VerifyKindChanged,
+			}
+			kinds := map[string]dto.ObjectKind{vNow: dto.ObjectView}
+			if target.engine == dto.EngineMariaDB {
+				tables = append(tables, seqNow)
+				want[seqNow] = dto.VerifyKindChanged
+				kinds[seqNow] = dto.ObjectSequence
+			}
+			got := realVerifyTargets(t, st.schemaSvc, rw.ID, "sqlm_write_test", "", tables)
+			t.Logf("rw results=%+v", got)
+			assertVerifyStatuses(t, got, want, kinds)
+			quoted := func(name string) string { return "`sqlm_write_test`.`" + name + "`" }
+			rwStmts := rwProxy.HookStatements()
+			reads := rowReadsIn(rwStmts)
+			if !reads[quoted(tRows)] || !reads[quoted(tEmpty)] || len(reads) != 2 {
+				t.Errorf("only the two tables may be read, read %v (statements %q)", reads, rwStmts)
+			}
+			for _, name := range []string{vNow, seqNow} {
+				if countPrefixed(rwStmts, "SELECT 1 FROM "+quoted(name)) != 0 {
+					t.Errorf("%s is no table and must not even be opened, statements %q", name, rwStmts)
+				}
+			}
+			if n := countPrefixed(rwStmts, "START TRANSACTION READ ONLY"); n != len(tables) {
+				t.Errorf("want one read-only transaction per table, got %d in %q", n, rwStmts)
+			}
+			if n := countPrefixed(rwStmts, "ROLLBACK"); n != len(tables) {
+				t.Errorf("every check must end its transaction, got %d ROLLBACK in %q", n, rwStmts)
+			}
+
+			limited, limitedProxy := realMySQLVerifyConn(t, st, target, "real-"+target.name+"-verify-limited", limitedUser, limitedPass)
+			gotLimited := realVerifyTargets(t, st.schemaSvc, limited.ID, "sqlm_write_test", "", []string{tRows, tHidden, tInsert})
+			t.Logf("limited results=%+v", gotLimited)
+			assertVerifyStatuses(t, gotLimited, map[string]dto.CleanupVerifyStatus{
+				tRows:   dto.VerifyHasVisibleRows,
+				tHidden: dto.VerifyKindUnconfirmed,
+				tInsert: dto.VerifyNoPrivilege,
+			}, nil)
+			if raw := gotLimited[tInsert].RawDBError; !strings.Contains(raw, "denied") || strings.Contains(raw, "写入") {
+				t.Errorf("an unreadable table keeps the server's own error text, got %+v", gotLimited[tInsert])
+			}
+			if reads := rowReadsIn(limitedProxy.HookStatements()); reads[quoted(tHidden)] || reads[quoted(tInsert)] {
+				t.Errorf("an unconfirmed or unreadable name must not be read, read %v", reads)
+			}
+
+			var n int
+			if err := rootDB.QueryRow(fmt.Sprintf("SELECT (SELECT COUNT(*) FROM `%s`) + (SELECT COUNT(*) FROM `%s`) + (SELECT COUNT(*) FROM `%s`)",
+				tRows, tHidden, tInsert)).Scan(&n); err != nil || n != 3 {
+				t.Fatalf("the check must not change any table, rows=%d err=%v", n, err)
+			}
+		})
+	}
+}
+
+// On real MySQL 8.4 and MariaDB 11.4, the name stays bound to one object for the whole check of a table: a view
+// that takes the name before the metadata lock is found under the lock and not read, a rename waits behind the
+// lock until its lock_wait_timeout, and a disconnect ends a check that waits for a business lock at once, without
+// any later table reaching the server.
+func TestRealDBCleanupVerify_MySQLAndMariaDBChangesWhileTheCheckRuns(t *testing.T) {
+	_ = requireRealDBsAndCerts(t)
+	for _, target := range realDBTargets() {
+		if target.engine != dto.EngineMySQL && target.engine != dto.EngineMariaDB {
+			continue
+		}
+		target := target
+		t.Run(target.name, func(t *testing.T) {
+			ctx := context.Background()
+			rootDB, suffix := realMySQLVerifySetup(t, target)
+			kA, kB, kHeld, kAfter := "vfk_a_"+suffix, "vfk_b_"+suffix, "vfk_held_"+suffix, "vfk_after_"+suffix
+			t.Cleanup(func() {
+				_, _ = rootDB.Exec(fmt.Sprintf("DROP VIEW IF EXISTS `%s`", kA))
+				for _, name := range []string{kA + "_old", kB, kB + "_old", kHeld, kAfter} {
+					_, _ = rootDB.Exec(fmt.Sprintf("DROP TABLE IF EXISTS `%s`", name))
+				}
+			})
+			for _, stmt := range []string{
+				fmt.Sprintf("CREATE TABLE `%s` (id INT PRIMARY KEY) ENGINE=InnoDB", kA),
+				fmt.Sprintf("CREATE TABLE `%s` (id INT PRIMARY KEY) ENGINE=InnoDB", kB),
+				fmt.Sprintf("INSERT INTO `%s` VALUES (1)", kB),
+				fmt.Sprintf("CREATE TABLE `%s` (id INT PRIMARY KEY) ENGINE=InnoDB", kHeld),
+				fmt.Sprintf("CREATE TABLE `%s` (id INT PRIMARY KEY) ENGINE=InnoDB", kAfter),
+			} {
+				if _, err := rootDB.Exec(stmt); err != nil {
+					t.Fatalf("setup %q: %v", stmt, err)
+				}
+			}
+			// side is a dedicated root session for hooks, so session settings stay on it.
+			side, err := rootDB.Conn(ctx)
+			if err != nil {
+				t.Fatalf("side session: %v", err)
+			}
+			t.Cleanup(func() { _ = side.Close() })
+			run := func(s string) error {
+				_, err := side.ExecContext(context.Background(), s)
+				return err
+			}
+			quoted := func(name string) string { return "`sqlm_write_test`.`" + name + "`" }
+			st := newRealCleanupStack(t)
+
+			// 1. Between the kind read and the lock, a view takes the name: the lock opens the view, the kind read
+			// under the lock finds it, and no row is read.
+			connA, pxA := realMySQLVerifyConn(t, st, target, "real-"+target.name+"-verify-view-takes-name", target.rwUser, target.rwPass)
+			pxA.AddHook("SELECT 1 FROM "+quoted(kA)+" LIMIT 0", func() {
+				for _, s := range []string{
+					fmt.Sprintf("RENAME TABLE `%s` TO `%s_old`", kA, kA),
+					fmt.Sprintf("CREATE VIEW `%s` AS SELECT 1 AS id", kA),
+				} {
+					if err := run(s); err != nil {
+						t.Errorf("hook %q: %v", s, err)
+					}
+				}
+			})
+			gotA := realVerifyTargets(t, st.schemaSvc, connA.ID, "sqlm_write_test", "", []string{kA})
+			if fired := pxA.HooksFired(); !fired[1] {
+				t.Fatalf("the replacement hook never ran: %v", fired)
+			}
+			assertVerifyStatuses(t, gotA, map[string]dto.CleanupVerifyStatus{kA: dto.VerifyKindChanged}, map[string]dto.ObjectKind{kA: dto.ObjectView})
+			if reads := rowReadsIn(pxA.HookStatements()); len(reads) != 0 {
+				t.Fatalf("the view that took the name must not be read, read %v", reads)
+			}
+
+			// 2. Under the metadata lock a rename waits until its lock_wait_timeout, and the table is read.
+			if err := run("SET SESSION lock_wait_timeout = 1"); err != nil {
+				t.Fatalf("set lock_wait_timeout: %v", err)
+			}
+			var renameErr error
+			connB, pxB := realMySQLVerifyConn(t, st, target, "real-"+target.name+"-verify-rename-waits", target.rwUser, target.rwPass)
+			pxB.AddHook("SELECT 1 FROM "+quoted(kB)+" LIMIT 1", func() {
+				renameErr = run(fmt.Sprintf("RENAME TABLE `%s` TO `%s_old`", kB, kB))
+			})
+			gotB := realVerifyTargets(t, st.schemaSvc, connB.ID, "sqlm_write_test", "", []string{kB})
+			var me *mysqldrv.MySQLError
+			if !errors.As(renameErr, &me) || me.Number != 1205 {
+				t.Fatalf("the rename must wait behind the check's metadata lock until lock_wait_timeout, got %v", renameErr)
+			}
+			assertVerifyStatuses(t, gotB, map[string]dto.CleanupVerifyStatus{kB: dto.VerifyHasVisibleRows}, nil)
+			if err := run(fmt.Sprintf("RENAME TABLE `%s` TO `%s_old`", kB, kB)); err != nil {
+				t.Fatalf("the rename must go through once the check ended: %v", err)
+			}
+
+			// 3. A business session holds kHeld: the check waits for its metadata lock until the disconnect.
+			if err := run(fmt.Sprintf("LOCK TABLES `%s` WRITE", kHeld)); err != nil {
+				t.Fatalf("business lock: %v", err)
+			}
+			t.Cleanup(func() { _ = run("UNLOCK TABLES") })
+			connD, pxD := realMySQLVerifyConn(t, st, target, "real-"+target.name+"-verify-disconnect", target.rwUser, target.rwPass)
+			tables := []string{kHeld, kAfter}
+			prev := realVerifyPreview(t, st.schemaSvc, connD.ID, "sqlm_write_test", "", tables)
+			done := make(chan map[string]dto.CleanupVerifyTargetResult, 1)
+			go func() { done <- realVerifyRun(t, st.schemaSvc, connD.ID, "sqlm_write_test", "", tables, prev) }()
+			waiting := func() bool {
+				var n int
+				err := rootDB.QueryRow(`SELECT COUNT(*) FROM information_schema.PROCESSLIST
+					WHERE STATE LIKE 'Waiting for table metadata lock%' AND INFO LIKE ?`, "%"+kHeld+"%").Scan(&n)
+				return err == nil && n > 0
+			}
+			deadline := time.Now().Add(10 * time.Second)
+			for !waiting() {
+				if time.Now().After(deadline) {
+					t.Fatalf("the check never waited for the held lock")
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			start := time.Now()
+			st.connSvc.Disconnect(connD.ID)
+			var gotD map[string]dto.CleanupVerifyTargetResult
+			select {
+			case gotD = <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatalf("the disconnect did not end the check's lock wait")
+			}
+			took := time.Since(start)
+			t.Logf("the check returned %v after the disconnect: %+v", took, gotD)
+			if took > 3*time.Second {
+				t.Fatalf("the check must return promptly after the disconnect, took %v", took)
+			}
+			assertVerifyStatuses(t, gotD, map[string]dto.CleanupVerifyStatus{
+				kHeld:  dto.VerifyNotChecked,
+				kAfter: dto.VerifyNotChecked,
+			}, nil)
+			if !gotD[kHeld].Disconnected || !gotD[kAfter].Disconnected {
+				t.Fatalf("both unchecked tables must give the disconnect as the reason, got %+v", gotD)
+			}
+			for _, s := range pxD.HookStatements() {
+				if strings.Contains(s, kAfter) {
+					t.Fatalf("no statement may name a table after the disconnect, got %q", s)
+				}
+			}
+		})
+	}
+}
+
+// On a real SQLite file: rows, no rows (the name matched without regard to case, as SQLite does), a missing name,
+// and a name that now is a view, which is not read.
+func TestRealSQLite_CleanupVerifyTargets(t *testing.T) {
+	st := newCleanupTestStack(t, fake.FaultBehavior{})
+	dbPath := filepath.Join(t.TempDir(), "verify.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	for _, stmt := range []string{
+		`CREATE TABLE t_rows (id INTEGER PRIMARY KEY)`,
+		`INSERT INTO t_rows VALUES (1)`,
+		`CREATE TABLE t_empty (id INTEGER PRIMARY KEY)`,
+		`CREATE VIEW v_now AS SELECT id FROM t_rows`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("setup %q: %v", stmt, err)
+		}
+	}
+	_ = db.Close()
+	conn := saveTestConn(t, st.connSvc, dto.SaveConnectionRequest{
+		Name:   "sqlite-verify",
+		Driver: dto.EngineSQLite,
+		Params: dto.ConnectionParams{FilePath: dbPath},
+	})
+	got := realVerifyTargets(t, st.schemaSvc, conn.ID, "main", "", []string{"t_rows", "T_EMPTY", "t_gone", "v_now"})
+	assertVerifyStatuses(t, got, map[string]dto.CleanupVerifyStatus{
+		"t_rows":  dto.VerifyHasVisibleRows,
+		"T_EMPTY": dto.VerifyNoVisibleRows,
+		"t_gone":  dto.VerifyTargetMissing,
+		"v_now":   dto.VerifyKindChanged,
+	}, map[string]dto.ObjectKind{"v_now": dto.ObjectView})
 }
