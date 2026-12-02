@@ -1,6 +1,6 @@
 # 02. 数据库引擎与核心行为契约
 
-本文档是 `Hesper` 中**驱动小接口拆分、取消与断线语义、只读与翻页契约、网格并发写入规则、以及跨库改表迁移结果**的**唯一权威定义**。前端交互与测试验收均以此处规则为准。
+本文档是 `Hesper` 中**驱动小接口拆分、取消与断线语义、只读与翻页契约、网格并发写入规则、以及对象清理的执行与结果报告**的**唯一权威定义**。前端交互与测试验收均以此处规则为准。
 
 ---
 
@@ -69,10 +69,6 @@ type SequenceInspector interface {
     ListSequences(ctx context.Context, db, schema string) ([]ObjectFact, error)
 }
 
-type RoutineInspector interface {
-    ListRoutines(ctx context.Context, db, schema string) ([]ObjectFact, error)
-}
-
 // 仅支持会话内原地切库的驱动（MySQL/MariaDB 的 USE）实现；PostgreSQL 不实现此接口而采用重建连接切库
 type DatabaseSwitcher interface {
     SwitchDatabase(ctx context.Context, db string) error
@@ -81,21 +77,6 @@ type DatabaseSwitcher interface {
 // PostgreSQL 第二驱动验证暴露的最小增量接口：仅具备 Database -> Schema -> Table 层级的驱动实现（如 SET search_path）
 type SchemaSwitcher interface {
     SwitchSchema(ctx context.Context, schema string) error
-}
-
-// 4. 供改表迁移模块消费的独立接口（测试查询/取消时完全无需实现它）
-type MigrationPlanner interface {
-    BuildMigrationPlan(ctx context.Context, inspector MetaInspector, diff TableDiff) (*MigrationPlan, error)
-}
-
-type MigrationExecutor interface {
-    ExecuteMigrationPlan(ctx context.Context, plan *MigrationPlan) (*MigrationReport, error)
-}
-
-// 5. 供预览格式化器消费的无状态方言工具
-type DialectFormatter interface {
-    QuoteIdent(ident string) string
-    FormatPreviewSQL(stmt BoundStatement) string
 }
 ```
 
@@ -249,17 +230,13 @@ type TableEditability struct {
 
 ---
 
-## 5. 权威规则四：跨库改表计划与五态迁移报告
+## 5. 权威规则四：对象清理的执行与结果报告
 
-### 5.1 原子性由“版本 + 存储引擎 + 具体 DDL”共同决定
-引擎绝不按数据库大类一刀切声明原子性，而是由 `MigrationPlanner` 结合**目标版本号、表存储引擎、以及本次实际包含的 DDL 语句集合**精确判定：
-- **PostgreSQL**：普通多步 `ALTER TABLE` 在事务内可整体回滚（`AtomicityTransactional`）；但若计划包含 `CREATE INDEX CONCURRENTLY`、`ALTER TYPE ... ADD VALUE` 等不可事务化语句，须明确标示非事务边界。
-- **MySQL / MariaDB**：DDL 会触发隐式提交。同表列/索引改动在 **MySQL 8.0+ 且 InnoDB** 下合并为单条多子句 `ALTER TABLE` 时标为 `AtomicitySingleStmt`；而在 **MySQL 5.7**、**MyISAM**、或跨多条语句（如同时重建外键/触发器）时，必须标为 `AtomicityNonAtomic` 并在执行前明示风险。
-- **SQLite**：在事务内执行表重建时标为 `AtomicityTransactional`，但须显式声明将受影响的依赖视图与视图触发器。
+库管理的清空表 (`TruncateTables`，单表与批量) 与删除对象 (`DropObjects`，覆盖表 / 视图 / 物化视图 / 序列) 按真实数据库的执行单位拆成若干步，执行结果统一写入下面的五态报告，不另造临时返回模型。
 
-### 5.2 五态迁移报告（`MigrationReport`）
+### 5.1 五态结果与执行报告 (`MigrationReport`)
 
-每一步 DDL 的执行结果必须诚实落入以下 **5 种状态之一**：
+每一步的执行结果必须诚实落入以下 **5 种状态之一**：
 
 ```go
 type StepOutcome string
@@ -281,6 +258,10 @@ type MigrationStepResult struct {
     ErrorCode     string      `json:"errorCode,omitempty"`
     RawDBError    string      `json:"rawDbError,omitempty"`
     RecoveryFact  string      `json:"recoveryFact,omitempty"` // 供 binding 映射恢复指引
+    Completion     StepCompletion   `json:"completion,omitempty"`     // PG DROP 已生效步骤：explicit 本步语句执行并提交，cascaded 由前序步骤删除
+    Cascaded       []CascadedTarget `json:"cascaded,omitempty"`       // 本步目标中由其他步骤删除的目标及删除它的步骤，不论本步结果
+    AlsoRemoved    []RemovedTarget  `json:"alsoRemoved,omitempty"`    // 本步提交的事务同时删除的其他步骤的已选目标
+    ChangedTargets []string         `json:"changedTargets,omitempty"` // 本步无法确认仍是执行开始时那个对象的名称
 }
 
 type MigrationReport struct {
@@ -288,54 +269,49 @@ type MigrationReport struct {
     OverallStatus     string                `json:"overallStatus"` // 'succeeded' | 'rolled_back' | 'partial_applied' | 'failed' | 'outcome_unknown'
     StepResults       []MigrationStepResult `json:"stepResults"`
     RequireInspectDDL bool                  `json:"requireInspectDdl"` // 出现 StepOutcomeUnknown 时为 true，禁止提示直接重试
+    Removal           *RemovalSummary       `json:"removal,omitempty"` // PG DROP：按删除记录去重的计数
 }
 ```
 
+整批的原子性 (`PlanAtomicity`) 由预览与执行共用的步骤划分决定：只有一步时为 `single_stmt`，即一条语句，例如 PostgreSQL 把所选的多张表合并成的一条 `TRUNCATE`；SQLite 只清空一张表时为 `transactional`，该表的清空在单表事务中执行，任一语句报错即整体回滚；超过一步时为 `non_atomic`，各步逐个执行，已生效的步骤不会因后续步骤失败而回滚。
+
 > **核心安全原则**：只要任意步骤出现 `StepOutcomeUnknown` (可能产生持久副作用的 SQL 已发出，随后发生传输错误或连接中断，且未收到明确最终结果，含仅收到部分响应后断线)，`RequireInspectDDL` 必须为 `true`——**严禁在界面提示“直接重试”**，必须要求用户先按对应操作核对现状！
->
-> **库管理对象清理 (`TRUNCATE` / `DROP`) 复用契约**：单表与批量清空表 (`TruncateTables`)、删除对象 (`DropObjects`，覆盖表 / 视图 / 物化视图 / 序列) 直接复用上述五态 `StepOutcome` 与 `MigrationStepResult` / `MigrationReport` 语义结构，不另造临时返回模型：
-> - **预览与执行单源 + 后端目标快照校验**：后端提供轻量 `PreviewCleanup` 入口，与 `TruncateTables` / `DropObjects` 严格共用同一份 `buildCleanupSteps` 生成每步的显式目标列表 (`Targets`)、精确 SQL 与必要参数，同时返回不含凭据的通用目标快照 `OperationTargetSnapshot` (`ConnectionID`/`ConfigVersion`/`LifecycleEpoch`/`Engine`/`Host`/`Port`/`FilePath`/`Database`/`Schema`/`ReadOnly`，不触发读密码或 SSH 拨号，不引入 `PlanStore`/TTL/新锁)；执行时前端原样带回目标快照，后端直接复用 `session.Manager.AcquireOperation(..., expected)` 与 `expectedConfigVersion` 校验实际物理目标，一旦连接配置已改指另一库/文件 (如 SQLite `a.db` 改指 `b.db`) 即拒绝执行并要求重新预览。
-> - **按真实数据库执行单位划分步骤并标注可能波及其他表 (`MayAffectOtherTables`)**：
->   - **PostgreSQL**：批量清空多表时合并为单条 `TRUNCATE TABLE "schema"."t1", "schema"."t2" [RESTART IDENTITY] RESTRICT` (仅在用户显式勾选时才附加 `CASCADE`，默认关闭)，回报为“1 步、多目标” (`AtomicitySingleStmt`)，确保同时选中含外键父子表在默认 `RESTRICT` 下即可清空而不必开启 `CASCADE`；由于不带 `ONLY` 的 `TRUNCATE` 默认包含分区与继承子表，所有 PG `TRUNCATE` 以及开启 `CASCADE` 的 PG `DROP` 均标为 `MayAffectOtherTables=true`。删除多个同类型对象且未启用遇错继续时同样可合并为 `DROP <KIND> "schema"."o1", "schema"."o2" RESTRICT`，绝不静默级联删未选依赖对象。同时选中视图与物化视图且保持 `RESTRICT` 时，两种对象无法写进同一条 `DROP`，二者之间又可能存在任一方向的依赖，因此改为逐对象各一步：预览列出的每条 SQL 与执行时完全一致，执行前在专用连接上读取所选对象之间的 `pg_depend` 依赖 (含经行类型及其数组类型、索引表达式、列默认值等随对象一并删除的附属对象形成的依赖)，按“依赖方先删”重排这些步骤 (遇错继续模式下的逐对象视图步骤同样处理)。默认遇错停止时，若所选对象之间存在循环依赖，逐条 `RESTRICT` 无论怎样排序都无法完成，此时在发出任何 `DROP` 前报错并列出这些对象 (同类对象提示先删除已选中的、依赖这组对象的其他对象，再只选这组对象重新发起，以便合并为一条 `DROP`；视图与物化视图互相依赖时提示只能勾选 `CASCADE`)；依赖读取失败同样在发出任何 `DROP` 前报错。可能被前序语句连带删除的后续分组改为逐对象各一步：勾选 `CASCADE` 时视图之后的物化视图，以及无论是否勾选 `CASCADE` 时表或视图之后的序列 (表或视图会连带删除其列拥有的序列，`RESTRICT` 下也是如此)。PG `DROP` 在发出第一条语句前，于同一专用连接上用一条查询 (即同一份目录快照) 读取删除依据：各目标的 OID 与类型，以及按 `pg_depend` 推算出的每一步会连带删除的后续目标 (自动、内部与分区依赖，如列拥有的序列、分区；勾选 `CASCADE` 时还包括普通依赖；按 OID 对应到目标)；读取失败，或某个目标名已属于与所选类型不同的对象，即在发出任何 `DROP` 前报错。每一步在自己的事务中执行 (显式 `BEGIN ISOLATION LEVEL READ COMMITTED`，使 `DROP` 后的复查能看到其他会话期间提交的 Schema 改名，不被 `REPEATABLE READ` 的旧快照挡住)：先在加锁前读取一次目标 Schema 的 `pg_namespace` 行 (OID 与 `xmin`) 作为加锁前的对照；该 Schema 已不存在时立即回滚并报“目标 Schema 已不存在、未发出 `DROP`”，不再加锁 (以免把原因报成锁或关系错误)，读取本身失败时保留原始错误；随后对该步每个目标只解析不执行一条读取它的查询 (协议层 Parse 未命名语句 `SELECT 1 FROM "schema"."name"`)，解析时取得的 `ACCESS SHARE` 锁持有到事务结束，期间这些关系不会被改名、移走或删除，所在 Schema 中也不会有其他关系占用这些名称。这种加锁不修改任何元数据，不触发 DDL 事件触发器，且只在执行时才检查权限，所以与 `DROP` 一样只需 Schema 的 `USAGE`，Schema 所有者仍可删除其他角色拥有的关系；表、视图、物化视图、序列都适用 (`LOCK TABLE` 不支持后两者，`COMMENT` 需要对象属主权限)。随后用同一条查询、同一份快照读取每个目标的 OID、类型及其所属 Schema 的 OID 与 `xmin`，核对每个名称仍指向执行开始时的 OID 与类型；只有关系身份全部一致、且这一行的 Schema 与加锁前读到的那一行 (OID 与 `xmin`) 相同时才继续 (把它当作提交前复查的基准；Schema 名在加锁期间被改走再改回也会改变 `xmin`，据此判定锁可能落到了另一个 Schema 的同名对象上，在发出 `DROP` 前停止并报“加锁期间 Schema 变化、未发出 `DROP`”，与下文 `DROP` 后复查不一致而“整步回滚”相区分)，通过后才发出预览中的 `DROP`。关系锁无法固定 Schema 名的指向，因为改名 Schema 不加任何锁，所以 `DROP` 之后、`COMMIT` 之前还要在同一事务中复查：每个目标的原 OID 都已不存在，且该 Schema 名仍对应 `DROP` 前核对的同一行 `pg_namespace` (OID 与 `xmin` 都不变，改名后再改回也会改变 `xmin`)，否则回滚整步。名称已指向其他对象、复查不通过或无法加锁时停止该步，不删除任何对象，并在报告中说明原因 (无法加锁时明确写出没有发出 `DROP`)，提示刷新对象列表后重新预览。目标不存在 (`42P01`) 或已被替换时，只有原对象执行前存在、某个已生效的前序步骤按依据会连带删除它、且按原 OID 复查确已消失，才记为已生效；执行前本就不存在、没有前序步骤能连带删除它、原对象仍在 (例如被其他会话改名) 或复查失败的目标，一律按失败处理。由于每一步都在事务中，`COMMIT` 发出前的任何失败都确定未生效 (记为失败、已回滚或未执行)；服务端对 `COMMIT` 明确回复 `ROLLBACK` 时记为已回滚；只有 `COMMIT` 已发出却未收到明确结果才记为结果未知。
->   - **MySQL / MariaDB**：`TRUNCATE TABLE \`db\`.\`tbl\`` 与 `DROP TABLE|VIEW|SEQUENCE \`db\`.\`name\`` 均会隐式提交，仍按逐表/逐对象执行 (`AtomicitySingleStmt` / `AtomicityNonAtomic`) 并诚实回报已生效 / 失败 / 未执行 / 结果未知。
->   - **SQLite**：SQLite 不支持 `TRUNCATE TABLE`，每张表的清空**统一包裹在单表显式事务 (`BEGIN IMMEDIATE ... COMMIT`，任一报错立即 `ROLLBACK`)** 中执行 `DELETE FROM "tbl"` (及勾选重置自增且 `sqlite_sequence` 存在时追加参数化 `DELETE FROM sqlite_sequence WHERE name = ?`)，防止删除触发器使用 `RAISE(FAIL, ...)` 导致单步失败后留下部分删除；删除对象执行 `DROP TABLE "tbl"` / `DROP VIEW "view"`。由于 `DELETE FROM` 会触发适用的删除触发器，且启用外键时 `DELETE FROM` 与 `DROP TABLE` 隐式删行均可能触发 `ON DELETE` 动作波及其他表，SQLite 清空表与删表均标为 `MayAffectOtherTables=true` 并在确认前明示。
-> - **后端强门禁与未知核对**：客户端只读连接 (`ReadOnly=true`) 在后端直接拒绝 (`ERR_READ_ONLY_DENIED`)；每条清理语句执行出错时先记录其 `WriteSent()` 发送事实——只要语句已发送、发生传输错误且未收到服务端明确最终结果 (无论是否曾读到部分响应字节)，立即停止后续步骤并回报 `StepOutcomeUnknown` (`RequireInspectDDL=true`)，界面须提供与操作匹配的核对入口 (`DROP` 核对对象是否存在、`TRUNCATE` 核对表数据)。PG `DROP` 的每一步在自己的事务中执行，这条规则作用于该事务的 `COMMIT`。
 
-### 5.3 SQLite 含视图与 `INSTEAD OF` 触发器的安全表重建流程
-当 SQLite 需要重建表结构 (修改列类型、约束、顺序等) 时，仅保留底表触发器是不够的：经 SQLite 3.38.2 / 3.45.1 实测，`DROP VIEW` 会级联静默删除挂在该视图上的所有 `INSTEAD OF` 触发器，导致原可写视图失效。
+### 5.2 清理规则
 
-完整事务重建步骤如下：
-1. **收集依赖对象**：
-   - 底表关联的 `index` 与底表 `trigger`；
-   - 所有直接或间接引用底表的 `view` 定义 (按依赖拓扑序)；
-   - **所有挂在上述受影响视图上的 `INSTEAD OF` 触发器** (`SELECT name, sql FROM sqlite_master WHERE type='trigger' AND tbl_name IN (<affected_views>)`)。
-2. 读取 `PRAGMA foreign_keys` 原值；若为开启态，在事务外执行 `PRAGMA foreign_keys = OFF;` (`defer` 保证无论成功或失败均恢复原值)。
-3. `BEGIN IMMEDIATE;`
-4. 按逆依赖序 `DROP VIEW` 暂删所有受影响视图 (避免后续 `DROP TABLE` / `ALTER TABLE RENAME` 在 `legacy_alter_table=OFF` 下触发引用报错)。
-5. 创建新结构临时表 `_tmp_rebuild_<table>_<ts>` 并按精确列映射迁移数据 (`INSERT INTO _tmp (...) SELECT ... FROM <table>`)。
-6. `DROP TABLE <table>;` → `ALTER TABLE _tmp RENAME TO <table>;`
-7. 重建底表所有 `index` 与底表 `trigger`。
-8. 按正依赖序重建所有暂删的 `view`，并对每个视图执行 `EXPLAIN SELECT * FROM <view> LIMIT 0` 校验列引用完整性 (若用户删除了视图依赖列，此处立刻报错并整事务 `ROLLBACK`，返回冲突视图名)。
-9. **按序恢复所有收集到的视图 `INSTEAD OF` 触发器**。
-10. 执行 `PRAGMA foreign_key_check;` (外键违背则整事务 `ROLLBACK`)。
-11. `COMMIT;` (若 `COMMIT` 阶段断线则汇报 `StepOutcomeUnknown`)。
-12. 恢复原 `PRAGMA foreign_keys` 设置。
+- **预览与执行单源 + 后端目标快照校验**：后端提供轻量 `PreviewCleanup` 入口，与 `TruncateTables` / `DropObjects` 严格共用同一份 `buildCleanupSteps` 生成每步的显式目标列表 (`Targets`)、精确 SQL 与必要参数，同时返回不含凭据的通用目标快照 `OperationTargetSnapshot` (`ConnectionID`/`ConfigVersion`/`LifecycleEpoch`/`Engine`/`Host`/`Port`/`FilePath`/`Database`/`Schema`/`ReadOnly`，不触发读密码或 SSH 拨号，不引入 `PlanStore`/TTL/新锁)；执行时前端原样带回目标快照，后端直接复用 `session.Manager.AcquireOperation(..., expected)` 与 `expectedConfigVersion` 校验实际物理目标，一旦连接配置已改指另一库/文件 (如 SQLite `a.db` 改指 `b.db`) 即拒绝执行并要求重新预览。预览界面写明“按名称选择对象。预览不访问目标库，执行时核对连接并解析对象”，预览到执行之间不在目标库上加锁。
+- **按真实数据库执行单位划分步骤并标注可能波及其他表 (`MayAffectOtherTables`)**：
+  - **PostgreSQL**：
+    - **影响范围**：
+      - 批量清空多表时合并为单条 `TRUNCATE TABLE "schema"."t1", "schema"."t2" [RESTART IDENTITY] RESTRICT` (仅在用户显式勾选时才附加 `CASCADE`，默认关闭)，回报为“1 步、多目标” (`AtomicitySingleStmt`)，确保同时选中含外键父子表在默认 `RESTRICT` 下即可清空而不必开启 `CASCADE`。删除多个同类型对象且未启用遇错继续时同样可合并为 `DROP <KIND> "schema"."o1", "schema"."o2" RESTRICT`。`RESTRICT` 的边界：这条语句的目标之外、需要 `CASCADE` 才能移除的依赖对象会使数据库拒绝删除；分区、列拥有的序列等仍可能随所属对象删除 (预览提示见下一条)。
+      - `MayAffectOtherTables`：不带 `ONLY` 的 `TRUNCATE` 默认包含分区与继承子表，所有 PG `TRUNCATE` 均为 `true`；`DROP` 含表或开启 `CASCADE` 时为 `true` (`RESTRICT` 下删除表同样会删除其分区，分区可能位于其他 Schema，也会删除列拥有的序列)，未开启 `CASCADE` 且只删视图、物化视图或序列时为 `false`。“删除分区父表可能同时删除未选中的分区；列拥有的序列也可能随所属对象删除”只作为预览警告展示，执行报告只带该标志。标志为 `true` 时，执行前对同一连接、同一库的全部浏览标签做网格门禁 (正在提交或提交结果未知的标签阻止执行，普通草稿保留)，执行后其余同库标签标为过期而不显示已删除，`DROP` 还会使同库其他 Schema 的对象树与补全缓存失效。
+      - 同时选中视图与物化视图且保持 `RESTRICT` 时，两种对象无法写进同一条 `DROP`，二者之间又可能存在任一方向的依赖，因此改为逐对象各一步：预览列出的每条 SQL 与执行时完全一致，执行前在专用连接上读取所选对象之间的 `pg_depend` 依赖 (含经行类型及其数组类型、索引表达式、列默认值等随对象一并删除的附属对象形成的依赖)，按“依赖方先删”重排这些步骤 (遇错继续模式下的逐对象视图步骤同样处理)。默认遇错停止时，若所选对象之间存在循环依赖，逐条 `RESTRICT` 无论怎样排序都无法完成，此时在发出任何 `DROP` 前报错并列出这些对象 (同类对象提示先删除已选中的、依赖这组对象的其他对象，再只选这组对象重新发起，以便合并为一条 `DROP`；视图与物化视图互相依赖时提示只能勾选 `CASCADE`)；依赖读取失败同样在发出任何 `DROP` 前报错。可能被前序语句连带删除的后续分组改为逐对象各一步：勾选 `CASCADE` 时视图之后的物化视图，以及无论是否勾选 `CASCADE` 时表或视图之后的序列 (表或视图会连带删除其列拥有的序列，`RESTRICT` 下也是如此)。
+    - **执行守护**：
+      - `DROP` 在发出第一条语句前，于同一专用连接上用一条查询 (即同一份目录快照) 读取删除依据：各目标的 OID 与类型，以及按 `pg_depend` 推算出的每一步会连带删除的后续目标 (自动、内部与分区依赖，如列拥有的序列、分区；勾选 `CASCADE` 时还包括普通依赖；按 OID 对应到目标)；读取失败，或某个目标名已属于与所选类型不同的对象，即在发出任何 `DROP` 前报错。
+      - `TRUNCATE` 与 `DROP` 的每一步都在自己的事务中执行，开启事务、设置等锁上限与解读 `COMMIT` 回执由驱动共用：显式 `BEGIN ISOLATION LEVEL READ COMMITTED` (使 `DROP` 后的复查能看到其他会话期间提交的 Schema 改名，不被 `REPEATABLE READ` 的旧快照挡住)，随后用 `set_config('lock_timeout', ..., true)` 为本事务设置等锁上限 (5 秒；会话已有更短的非零 `lock_timeout` 时取更短值，原值为 0 表示不限；它约束每一次锁等待，包括 `COMMIT` 时延迟检查的等锁，不是整批时限，事务结束即恢复)。`TRUNCATE` 在事务中只执行预览里的那一条语句，下面的 OID 与 Schema 守护只属于 `DROP`。
+      - `DROP` 在加锁前读取一次目标 Schema 的 `pg_namespace` 行 (OID 与 `xmin`) 作为对照；该 Schema 已不存在时立即回滚并报“目标 Schema 已不存在、未发出 `DROP`”，不再加锁 (以免把原因报成锁或关系错误)，读取本身失败时保留原始错误。随后对该步每个目标只解析不执行一条读取它的查询 (协议层 Parse 未命名语句 `SELECT 1 FROM "schema"."name"`)，解析时取得的 `ACCESS SHARE` 锁持有到事务结束，期间这些关系不会被改名、移走或删除，所在 Schema 中也不会有其他关系占用这些名称。依据预测本步会连带删除、尚无删除记录的后续已选目标 (候选) 在这些目标之后按同样方式加锁，顺序固定为先本步目标、后候选。这种加锁不修改任何元数据，不触发 DDL 事件触发器，且只在执行时才检查权限，所以与 `DROP` 一样只需 Schema 的 `USAGE`，Schema 所有者仍可删除其他角色拥有的关系；表、视图、物化视图、序列都适用 (`LOCK TABLE` 不支持后两者，`COMMENT` 需要对象属主权限)。
+      - 随后用同一条查询、同一份快照读取每个目标与候选的 OID、类型及其所属 Schema 的 OID 与 `xmin`，核对每个名称仍指向执行开始时的 OID 与类型。候选的名称已不指向原对象 (原名下找不到或换成另一 OID / 类型) 时，在发出 `DROP` 前回滚本步并报“本步预计会连带删除已选的…，但原名下未找到预期对象，本步未发送 DROP”，因为这条 `DROP` 可能连带删除无人核对过的同名对象。只有关系身份全部一致、且这一行的 Schema 与加锁前读到的那一行 (OID 与 `xmin`) 相同时才继续，并把它当作提交前复查的基准；Schema 名在加锁期间被改走再改回也会改变 `xmin`，据此判定锁可能落到了另一个 Schema 的同名对象上，在发出 `DROP` 前停止并报“加锁期间 Schema 变化、未发出 `DROP`”。通过后才发出预览中的 `DROP`。
+      - 关系锁无法固定 Schema 名的指向，因为改名 Schema 不加任何锁，所以 `DROP` 之后、`COMMIT` 之前还要在同一事务中复查：每个目标的原 OID 都已不存在，且该 Schema 名仍对应 `DROP` 前核对的同一行 `pg_namespace` (OID 与 `xmin` 都不变)，否则回滚整步。名称已指向其他对象、复查不通过或无法加锁时停止该步，不删除任何对象，并在报告中说明原因 (无法加锁时明确写出没有发出 `DROP`)，提示刷新对象列表后重新预览。
+    - **提交结果**：
+      - `COMMIT` 发出前的任何失败都确定未生效 (记为失败、已回滚或未执行)。服务端对 `COMMIT` 明确回复 `ROLLBACK` 时记为已回滚；服务端以错误拒绝 `COMMIT` 时事务已结束且未生效，记为失败并保留原始 SQLSTATE；只有 `COMMIT` 已发出却未收到明确回执才记为结果未知。
+      - 一次锁等待被上述上限结束 (`55P03` 且由锁超时本身触发，按错误的 `Routine` 字段识别，与服务端语言无关) 时记为 `ERR_LOCK_TIMEOUT`，报告写“等待数据库锁超时 (上限 N 秒)”，N 为本事务实际生效的上限。这也包括 `COMMIT`：触发器排入的延迟约束检查在 `COMMIT` 时执行，等锁超时后服务端拒绝提交，报告写“服务端拒绝了 COMMIT，整步已回滚”。其他 `55P03` (如 `NOWAIT` 拒绝) 只写“未能取得锁”。两者都保留原始 SQLSTATE，不自动重试。
+      - 默认遇错停止；勾选遇错继续时，只有本步事务已确认结束才继续，后续步骤各自完整守护。
+    - **报告归属**：
+      - `DROP` 之后，候选中原 OID 已在本事务内消失的，就是本步已证明删除的已选目标；原 OID 仍在的 (例如其所属关系已变) 留给它自己的步骤。只有服务端明确回复提交成功后，服务才按原 OID 为本步的目标与这些候选各记一条删除记录 (一个原对象只有一条)；回滚、拒绝提交或 `COMMIT` 结果未知都不产生记录，执行前的依赖预测本身也从不计入。
+      - 后续步骤的目标全部有记录时不发送任何语句，记为已生效 (`Completion=cascaded`)，之后占用旧名的新对象不受影响。只有部分目标有记录的合并步骤停止，不改写预览 SQL，并逐个名称说明已随第几步删除，其余目标写“本步未执行，现状未核实”。没有记录而原名下找不到或换了对象的目标按目标变化 (`ERR_SCHEMA_CHANGED`) 失败，查过原 OID 确已消失才写“原对象已不存在，无法确认删除来源”；执行前本就不存在的目标按普通失败处理。
+      - 整批结束后，服务把删除记录一次性分配到报告：目标所在步骤不论已生效、失败还是未执行，都在 `Cascaded` 中列出由其他步骤删除的目标，删除它们的步骤在 `AlsoRemoved` 中列出，`Removal` 按记录去重计数，界面汇总为“N 个目标已确认删除。X 个显式删除步骤成功，另 Y 个目标随步骤 K 删除”。各步仍保持五态，未执行的步骤即使目标已被删除也仍是未执行。目标变化失败的步骤只在 `ChangedTargets` 中列出无法确认仍是原对象的名称：名称已指向其他对象或找不到对象，或所在 Schema 期间被改名、替换或删除 (Schema 被改走再改回也算，尽管其中的关系可能仍是原对象)；例如本步预计连带删除的候选被替换时只列该候选。报告记录的是原对象的去向；已打开的标签页只按名称匹配，无法知道名称现在指向哪个对象，界面的处理见 03 第 4.1 节。
+  - **MySQL / MariaDB**：`TRUNCATE TABLE \`db\`.\`tbl\`` 与 `DROP TABLE|VIEW|SEQUENCE \`db\`.\`name\`` 均会隐式提交，仍按逐表/逐对象执行 (`AtomicitySingleStmt` / `AtomicityNonAtomic`) 并诚实回报已生效 / 失败 / 未执行 / 结果未知。
+  - **SQLite**：SQLite 不支持 `TRUNCATE TABLE`，每张表的清空**统一包裹在单表显式事务 (`BEGIN IMMEDIATE ... COMMIT`，任一报错立即 `ROLLBACK`)** 中执行 `DELETE FROM "tbl"` (及勾选重置自增且 `sqlite_sequence` 存在时追加参数化 `DELETE FROM sqlite_sequence WHERE name = ?`)，防止删除触发器使用 `RAISE(FAIL, ...)` 导致单步失败后留下部分删除；删除对象执行 `DROP TABLE "tbl"` / `DROP VIEW "view"`。由于 `DELETE FROM` 会触发适用的删除触发器，且启用外键时 `DELETE FROM` 与 `DROP TABLE` 隐式删行均可能触发 `ON DELETE` 动作波及其他表，SQLite 清空表与删表均标为 `MayAffectOtherTables=true` 并在确认前明示。
+- **后端强门禁与未知核对**：
+  - 客户端只读连接 (`ReadOnly=true`) 在后端直接拒绝 (`ERR_READ_ONLY_DENIED`)；每条清理语句执行出错时先记录其 `WriteSent()` 发送事实——只要语句已发送、发生传输错误且未收到服务端明确最终结果 (无论是否曾读到部分响应字节)，立即停止后续步骤并回报 `StepOutcomeUnknown` (`RequireInspectDDL=true`)。PG `DROP` 与 `TRUNCATE` 的每一步都在自己的事务中执行，这条规则作用于该事务的 `COMMIT`。界面须提供与操作匹配的核对入口：`DROP` 刷新对象列表核对对象是否存在；`TRUNCATE` 由用户点击后调用 `VerifyCleanupTargets`。
+  - `VerifyCleanupTargets` 只接受报告中的目标表名与原目标快照，不接受 SQL、筛选、偏移或排序。服务核对目标快照后，在固定到原目标的专用连接上逐表调用驱动的单表核对 (`driver.TableRowChecker`)：每张表一个只读事务，先把名称绑定到一个对象，使它在事务结束前不能被删除、改名或替换，确认它是表，然后只从这个对象读 `SELECT 1 FROM <逐段引用的名称> LIMIT 1`，不读业务列，也绝不经由视图或其他占用该名称的对象读取。PostgreSQL 先读 Schema 行 (OID 与 `xmin`)，再为这条读取声明游标 (`DECLARE ... NO SCROLL CURSOR FOR SELECT 1 FROM <名称> LIMIT 1`)：声明时数据库解析并规划查询，把名称绑定到一个关系，并取得持有到事务结束的 `ACCESS SHARE` 锁，但不取行。随后用一条目录查询读出该名称所指关系的类型与所在 Schema 行，与声明前读到的 Schema 行对照 (关系锁挡不住 Schema 改名)：不一致或查不到时无法确认游标绑定的是哪个对象，不取行；不是表也不取行；确认是表后，才从同一游标最多取一行常量。游标只从声明时绑定的关系取行，不再按名称解析，所以只从已核实的表取行；MySQL / MariaDB 在 `READ COMMITTED` 只读事务内先查目录类型，不是表即停止，否则用 `SELECT 1 FROM <名称> LIMIT 0` (不返回行) 取得持有到事务结束的元数据锁，在锁下再查一次类型，目录列为表才读取；SQLite 在同一读事务内查 `sqlite_master` 并读取，两条语句看到同一份文件快照。
+  - 每条语句都绑定操作上下文，断开连接会立即结束正在等锁的核对，其后的表不再发送任何语句，记为未核对。某张表的核对因语句被取消、连接出错或无法确认其事务已结束而失败时，该表记为读取失败，其后的表同样不再核对；只有确认连接已断开 (操作被断开或会话已丢失) 时，未核对的表才注明断线，其他中止原因注明前项核对已停止。核对不另设等锁上限，沿用数据库会话自身的设置 (如 PostgreSQL 的 `lock_timeout`、MySQL / MariaDB 的 `lock_wait_timeout`)，与普通只读查询一致。结果为：有可见行、无可见行、原名下未找到、类型已变化 (未读取)、目录中查不到而无法确认是表 (MySQL / MariaDB 只列出账号可访问的对象；未读取)、核对期间所属 Schema 被改名或替换 (PostgreSQL，未读取)、无权核对 (任一步骤因权限被拒绝都归入此项，例如 PostgreSQL 缺少 Schema 的 `USAGE` 时解析名称即被拒绝、缺少表的 `SELECT` 权限时声明游标即被拒绝，MySQL / MariaDB 对目录列出的表没有读取权限；保留服务端原文，PostgreSQL 另附 SQLSTATE)、读取失败或未核对。
+  - 核对只说明读取当时当前账号可见的现状：其他会话写入或删除的行与清空是否生效看起来一样，所以核对不改写报告，结果未知的步骤仍为结果未知；核对也不改动已打开的标签、分页、筛选与草稿，报告保持打开。
 
 ---
 
-## 6. 配套基础能力 (SSH / TLS、SQL 拆分、流式导入导出)
+## 6. 配套基础能力 (SSH / TLS、SQL 拆分)
 
 - **SSH 隧道池 (`internal/tunnel`)**：支持密码、私钥 (含 Passphrase) 与系统 SSH Agent；通过 `sshClient.DialContext` 直接注入 `pgx` / `mysql` Dialer (不占本地监听端口)；每 30 秒心跳保活；Known Hosts 首次指纹确认持久化；隧道断线时同步将依赖它的活跃 `TabSession` 切入 `SessionLost`。
 - **SSL/TLS**：统一 `disable` / `prefer` / `require` / `verify-ca` / `verify-full` 与自定义 CA/Client 证书。
-- **唯一多方言 SQL 拆分器 (`internal/sqlsplit`)**：编辑器使用的 `Split(string, Dialect)` 与导入使用的增量流式扫描器 `Scan(io.Reader, Dialect, ...)` 统一落在 `internal/sqlsplit` 内共用同一套方言词法与复合语句状态机，跳过引号、注释、PG `` `$$tag$$` `` 美元引号、MySQL `DELIMITER` 与复合触发器块，输出每条语句的起止偏移、行号及粗分类 (`BEGIN`/`COMMIT`/`ROLLBACK`/写语句/DDL/`StartsNextTx`)；遇到未支持的 `COPY ... FROM stdin` 数据段或 `psql` / MySQL 客户端元命令 (如 `\connect`、`\.`、`SOURCE`) 时立即在该行报错停止，严禁当作普通 SQL 跳过后继续。
-- **流式导入导出 (`internal/transfer`)**：纯后端流式引擎，零 Wails 依赖，导入端只消费 `internal/sqlsplit.Scan` 产出的完整语句，通过节流进度回调向 `TransferBinding` 推送 `transfer:progress`；导入/导出预览与执行共用通用目标快照 `OperationTargetSnapshot` (由 `AcquireOperation(..., expected)` 复核实际物理目标，不存计划无 TTL)。`CancelTransfer` 先禁止派发下一语句/表，再通过已有 `ExecutionCanceler` 中断在途数据库调用；若旁路取消失败或超时，则调用专用连接上可安全唤醒阻塞 I/O 的中断入口 (`AbortInFlight`，触发底层 `connCancel` 与 socket 立即超时，避免 `OperationLease.Context()` 无法单独打断 PG/MySQL 的 `connCtx`)，并始终由任务协程独占完成收尾与 `lease.Release()`：
-  - **多选表流式导出 `.sql` (声明范围内的同方言往返保真)**：
-    - **往返保真定义、Schema 作用域与分阶段写出**：明确承诺「同方言、在声明支持的表结构范围内，可恢复原始数据与约束」；**不做 Schema 重映射或 SQL 字符串改写**，自产文件头注明源库与源 Schema，显式限定名按原名执行 (适用于清空重建当前目标或恢复至另一个空数据库的同名 Schema)。通过轻量 `PreviewExportSQL` 与正式导出共用驱动专用 `TableExportInspector` 分离建表 DDL、所属序列定义与状态、外键依赖、独立索引 (`StandaloneIndexes`)、表触发器与列元信息 (不直接照搬展示用 `GetTableDDL`)；仅在包含结构 (`IncludeDDL=true`) 时允许勾选 `DROP TABLE IF EXISTS`。导出严格按四阶段顺序写出：① 逆依赖序 `DROP TABLE IF EXISTS` (子表先于父表)；② 按父表先于子表拓扑序建每张表——普通 `SERIAL`/`BIGSERIAL` 先建所属序列再 `CREATE TABLE` 并绑定 `OWNED BY`，**每建完一张表立即建好尚未由建表语句创建的独立索引 (`StandaloneIndexes`)** (不重复输出已由 `PRIMARY KEY` / 内联 `UNIQUE` / `SHOW CREATE TABLE` 自动生成的索引，同时保留供子表外键引用的独立唯一索引)；③ 按父表先于子表拓扑序写批量 `INSERT` (跳过 `VIRTUAL`/`STORED` 生成列；PostgreSQL `GENERATED ALWAYS AS IDENTITY` 必须保留原值并输出 `OVERRIDING SYSTEM VALUE`)；④ 装载后统一写表触发器 (防止数据回放再次触发审计写入)，并在完整含结构恢复 (`IncludeDDL=true`) 时按导出期间采得的**源序列 `(last_value, is_called)`** (及 SQLite `sqlite_sequence` 真实 `seq`) 恢复后续发号状态；「仅数据」导入已有表时默认不改目标序列。对循环外键依赖或当前范围无法可靠处理的结构特性 (如分区表、表继承、自定义域/枚举类型、排他约束、PG 依赖外部函数的触发器、无序列读权限)，导出前明确指出具体对象并拒绝；若存在指向未选中表的外部外键 (`ExternalFKParents`)，`PreviewExportSQL` 在开始前返回缺失父表列表供补选或在允许继续时明确标为「目标库须已存在外部父表」的恢复前提。
-    - **一致性快照保证**：多表导出在同一专用只读连接上开启单一读快照事务——**MySQL / MariaDB 必须先在专用连接上执行 `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ` 再执行 `START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY`** (防止继承服务端 `READ COMMITTED` 导致忽略 `WITH CONSISTENT SNAPSHOT`)；PostgreSQL 执行 `BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY` (**表数据来自同一读快照，序列恢复的是读取序列时观察到的 `(last_value, is_called)`，因 PG 序列变更不受表数据 MVCC 快照约束，不为此额外加锁**)；SQLite 执行 `PRAGMA query_only = ON` + `BEGIN DEFERRED`。若所选表包含 `MyISAM` 等非事务表无法保证跨表同一时点一致性，在预览、导出前与结果中明确提示 (同时声明此功能面向所选表迁移，不替代整库逻辑备份工具)。
-    - **可兑现的流式上限、模式无关字面量与安全落盘**：批量 `INSERT` 同时受 **行数 (`BatchRows`) 与编码后字节数 (`MaxBatchBytes`)** 双重限制，与导入单句字节上限 (`ImportMaxStmtBytes`) 保持一致；若单行本身超限则立即指出表名与原因并失败，绝不导出自身读不回来的文件。长文本与 `BLOB` 必须抓取完整原始字节后序列化，严禁输出 `CellValue.Text` 的截断预览；MySQL / MariaDB 字符串采用与目标 `NO_BACKSLASH_ESCAPES` 设置无关的写法 (不含反斜杠与控制字符的普通文本用单引号双写 `''`，含反斜杠或控制字符的 UTF-8 文本输出 `CONVERT(X'<hex>' USING utf8mb4)`)；SQLite 导出复用 `BrowseTable` 的宽表投影策略 (`<= 1000` 列投影值与 `typeof`，`> 1000` 列仅投影防 `DATETIME` 改写的文本保真表达式并由驱动原始值推断存储类，避免超过默认 2000 列上限)。写入先使用目标目录唯一临时文件 (`os.CreateTemp`)，全部 `Flush` + `Sync` + `Close` 成功后才替换目标文件，取消或失败时清理临时文件并完整保留原文件。
-  - **库管理流式导入 `.sql`**：支持 Hesper 自产 `.sql` 文件与已声明的普通方言 SQL 脚本，预览 (`PreviewImportSQL`) 与执行 (`ImportSQLFile`) 共用 `OperationTargetSnapshot` 经 `AcquireOperation(..., expected)` 绑定实际物理目标，在起始库 / 起始 Schema 的独立隔离连接上按 `sqlsplit.Scan` 增量执行 (显式限定名按原名执行，不受 `SET search_path` 改写)；客户端只读连接严格拦截。
-    - **权威事务状态判定、首句事务模式拦截与遇错继续边界**：
-      - 专用导入连接启动时先确认 MySQL / MariaDB 处于 `autocommit = 1`；**无论当前是否在显式事务内，从脚本第一句起就在发送前拒绝不支持的事务模式** (`SET ... autocommit = 0/OFF` 等修改 `autocommit` 的语句、`XA ...`、PG 两阶段提交 `PREPARE/COMMIT/ROLLBACK TRANSACTION`)，避免脚本绕过 `BEGIN` 隐式开启事务导致收尾误报成功。
-      - 「跳过错误继续 (`ContinueOnError`)」**仅可用于在报错前与报错后均确认处于显式事务外、连接仍健康且服务端明确返回拒绝错误的语句**。事务状态**以可确认的连接/服务端状态为准，SQL 粗分类仅作辅助**：PostgreSQL 读取协议层 `PgConn().TxStatus()` (`'I'`/`'T'`/`'E'`)；MySQL / MariaDB 显式事务内**在发送前即拒绝已知会隐式提交的语句 (如普通 `CREATE TABLE`/`ALTER`/`DROP`/`TRUNCATE`) 或不能可靠判定边界的语句**，仅放行明确不提交的 `CREATE TEMPORARY TABLE`/`DROP TEMPORARY TABLE`，且 MariaDB 严禁仅凭报错后的 `@@in_transaction=0` 跳过继续 (错误本身可能已终止事务)；SQLite 将最外层 `SAVEPOINT` 纳入活跃事务态。显式事务内任一语句出错立即停止并执行 `ROLLBACK`，文件结束仍有活跃事务绝不替用户提交；**绝不把一次成功的 `ROLLBACK` 当成隐式提交后先前写入已撤销的证明，仅在确认未发生隐式提交且活跃事务确已回滚成功时才汇报「事务性改动已回滚」(不向写过 MyISAM 等非事务表的用户承诺所有改动都已撤销)**。
-    - **取消、最终结果未知判定与计数语义**：严格区分「用户请求取消」与「数据库已确认未生效」；在执行任何状态探测或 `ROLLBACK` 前，必须先保存出错语句的 `WriteSent()` 发送事实——**只要可能产生持久副作用的语句已发送 (含写/DDL/`COMMIT` 以及无法排除持久副作用的语句如 `SELECT pg_catalog.setval(...)`，不维护穷尽函数黑名单)、随后发生传输错误、且未收到服务端明确最终结果 (无论是否曾收到过部分响应字节)，即判定 `outcome_unknown` 且优先级高于 `canceled`**，必须保留精确语句序号与行号并置 `RequireInspectDDL = true`。进度与结果统一使用「执行成功语句数」，严禁标为「已提交数」。
-  - **CSV / JSON 流式读写**：复用同一套 `internal/transfer` 任务状态机、进度事件与 `useTransferStore` (PostgreSQL 导入优先走 `pgx.CopyFrom`)。
+- **多方言 SQL 拆分器 (`internal/sqlsplit`)**：状态机跳过引号、注释、PG `` `$$tag$$` `` 美元引号与 MySQL `DELIMITER`；输出每条语句的起止偏移、行号及粗分类 (识别 `COMMIT`、写语句、DDL 供会话保护与只读护栏使用)。

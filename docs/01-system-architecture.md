@@ -1,6 +1,6 @@
 # 01. 系统总体架构与模块边界
 
-本文档定义 `Hesper` (`hesper`) 的**技术栈清单、依赖方向、消费侧接口归属、状态所有权、通信通道与本地持久化安全**。关于取消、翻页、并发写入与跨库改表的行为语义，权威定义见 [02-database-engine-design.md](./02-database-engine-design.md)。
+本文档定义 `Hesper` (`hesper`) 的**技术栈清单、依赖方向、消费侧接口归属、状态所有权、通信通道与本地持久化安全**。关于取消、翻页、并发写入与对象清理的行为语义，权威定义见 [02-database-engine-design.md](./02-database-engine-design.md)。
 
 ---
 
@@ -18,7 +18,7 @@
 | 边界 | 职责划分 | 直接收益 |
 | :--- | :--- | :--- |
 | **桌面与存储** | Wails v3 仅留在 `bootstrap` 与 `binding`；`repository` 只管理本地配置库 `app.db`，`driver` 与 `session` 访问用户目标数据库。 | 改查询历史存储格式只动本地持久化；业务与驱动测试无需启动桌面壳。 |
-| **查询、写入与改表** | 遵循**消费侧小接口**：`QueryService` 消费执行与取消接口；`ChangeService` 消费 `TableWriteInspector` / `TableWriteStarter` / `TableWriteTx`；迁移模块消费自己的规划/执行接口。同一个驱动对象可同时实现多个小接口；`session` 统一持有连接、调度执行、维护会话与短操作生命周期。 | 驱动方言锁、表结构读取与提交三态判定全部收口在驱动内部，上层服务不耦合方言细节。 |
+| **查询、写入与清理** | 遵循**消费侧小接口**：`QueryService` 消费执行与取消接口；`ChangeService` 消费 `TableWriteInspector` / `TableWriteStarter` / `TableWriteTx`；`SchemaService` 的对象清理按需消费 `DropEvidenceInspector` / `GuardedDropExecutor` / `LockCappedExecutor` / `TableRowChecker` 等可选接口。同一个驱动对象可同时实现多个小接口；`session` 统一持有连接、调度执行、维护会话与短操作生命周期。 | 驱动方言锁、表结构读取与提交三态判定全部收口在驱动内部，上层服务不耦合方言细节。 |
 | **引擎与界面** | `driver` 只报告数据库客观事实，`binding` 负责映射面向展示的 DTO 与用户提示文案 (稳定值类型可共享)。前端只展示后端确认的会话/事务状态，自己只管选区、输入、未提交草稿等纯 UI 状态。 | 改报错或报告文案不动驱动；前后端不会各自猜测事务是否已结束。 |
 | **四库差异** | 四个内置驱动采用静态显式注册；MySQL 与 MariaDB 复用底层连接实现，差异留在方言与能力判断中。支持序列的驱动才提供序列浏览；某张表或列能否编辑，由后端结合连接设置、权限、键、类型、排序规则和存储引擎综合判定。 | 新增方言能力不动其他驱动；前端仅消费 `Insertable` / `Updatable` / `ReadOnlyReason`，不做方言推断。 |
 
@@ -36,8 +36,8 @@
 
 | 类别 | 选型 | 协议 | 说明 |
 | :--- | :--- | :--- | :--- |
-| **桌面框架** | `github.com/wailsapp/wails/v3` (v3.1+) | MIT | 原生多窗口、菜单、文件对话框、自动生成 TS Bindings、内置更新器 |
-| **Go 工具链** | **Go 1.26+** | BSD-3 | Wails v3.0+ 最低构建基线 |
+| **桌面框架** | `github.com/wailsapp/wails/v3` (v3.1+) | MIT | 原生多窗口、菜单、文件对话框、自动生成 TS Bindings |
+| **Go 工具链** | **Go 1.27.4+** (以 `go.mod` 为准) | BSD-3 | Wails v3.0+ 最低构建基线 |
 | **PostgreSQL 驱动** | `github.com/jackc/pgx/v5` | MIT | 原生协议、OID 类型系统、`CancelRequest`、`CopyFrom`、`QueryExecModeExec` |
 | **MySQL / MariaDB 驱动** | `github.com/go-sql-driver/mysql` | MPL-2.0 | 复用连接层，支持 `caching_sha2_password`、`clientFoundRows`、自定义 Dialer |
 | **SQLite 驱动** | `modernc.org/sqlite` | BSD-3 | 纯 Go 免 CGO，降低 Win/Linux 交叉编译复杂度 |
@@ -55,7 +55,6 @@
 | **图标与工作台布局** | `lucide-vue-next` + 自建轻量标签栏与分屏 | ISC / MIT | 多 Tab 切页保留编辑器与网格状态 (`v-show`)，配合 `useDragResize` 调节侧栏与上下分屏 |
 | **SQL 编辑器** | **CodeMirror 6** (`@codemirror/lang-sql`) | MIT | 轻量、多 Tab 内存低、原生四库方言与中文 IME 友好 |
 | **数据网格与虚拟树** | `@tanstack/vue-virtual` (行/列双虚拟化网格 + 展平虚拟对象树) | MIT | 手写轻量网格与展平对象树，大宽表与数千张表均按视口渲染 |
-| **ER 图 (后期)** | `@vue-flow/core` | MIT | 原生 Vue 3 关系图画布 |
 
 ---
 
@@ -66,7 +65,7 @@
 ```mermaid
 flowchart TD
     subgraph UI["前端层 (Vue 3 + Pinia) — 仅持有纯 UI 状态"]
-        Views["工作台 / 对象树 / 编辑器 / 网格 / 表设计器"]
+        Views["工作台 / 对象树 / 编辑器 / 网格 / 库管理"]
         UIState["选区 / 输入 / 面板布局 / 未提交草稿"]
         TSBindings["Wails v3 自动生成 TS Bindings"]
     end
@@ -79,9 +78,8 @@ flowchart TD
     subgraph AppSvc["纯 Go 应用服务层 (internal/service) — 消费小接口"]
         QuerySvc["QueryService (消费 QueryExecutor / ExecutionCanceler)"]
         ChangeSvc["ChangeService (消费 TableWriteInspector / TableWriteStarter)"]
-        SchemaSvc["SchemaService (消费 MetaInspector / MigrationPlanner / MigrationExecutor)"]
+        SchemaSvc["SchemaService (消费 MetaInspector 与清理用的 GuardedDropExecutor / TableRowChecker 等)"]
         ConnSvc["ConnectionService (连接配置、ConfigVersion、只读与凭据管理)"]
-        TransferSvc["TransferService (流式导入导出编排)"]
         SettingsSvc["SettingsService (偏好与布局持久化)"]
     end
 
@@ -91,7 +89,6 @@ flowchart TD
         Driver["driver — 静态注册表 + pg/mysql/sqlite/fake (报告数据库事实与 CommitResult)"]
         Tunnel["tunnel — SSH 隧道池与 TLS"]
         SQLTools["sqlsplit (拆分) + changeset (不可变 ChangePlan / PlanStore)"]
-        Transfer["transfer — 流式 CSV / JSON / SQL 读写"]
         Repo["repository (本地 app.db + entity) + secret (密钥环)"]
     end
 
@@ -105,7 +102,6 @@ flowchart TD
     Binding --> ChangeSvc
     Binding --> SchemaSvc
     Binding --> ConnSvc
-    Binding --> TransferSvc
     Binding --> SettingsSvc
 
     QuerySvc --> Session
@@ -118,8 +114,6 @@ flowchart TD
     SchemaSvc --> Session
     ConnSvc --> Repo
     ConnSvc --> Session
-    TransferSvc --> Session
-    TransferSvc --> Transfer
     SettingsSvc --> Repo
 
     Session --> Driver
@@ -150,7 +144,7 @@ hesper/
 ├── Taskfile.yml                  # Wails v3 构建与打包任务
 ├── sql/                          # 本地 SQLite app.db 迁移脚本 (go:embed)
 │   └── 001_init.sql
-├── build/                        # Windows / Linux (deb, PKGBUILD, AppImage) / Darwin 打包资源
+├── build/                        # Linux 桌面入口、图标与 AppStream 元数据 (AppImage 打包使用)
 ├── docs/                         # 设计文档目录
 ├── internal/
 │   ├── bootstrap/                # 静态显式依赖组装 (无黑盒 DI)、驱动注册、窗口与菜单初始化
@@ -172,8 +166,7 @@ hesper/
 │   │   └── sqlite/               # SQLite 实现 (modernc + 严格主键与 table_xinfo 识别)
 │   ├── tunnel/                   # 零本地端口 SSH 跳板机隧道池与 5 模式 TLS Config 构建
 │   ├── sqlsplit/                 # 多方言状态机 SQL 拆分与语句粗分类
-│   ├── changeset/                # 不可变 ChangePlan、SchemaFingerprint、分离新/原值绑定与单持有者 PlanStore
-│   └── transfer/                 # 流式 CSV / JSON / SQL 读写器
+│   └── changeset/                # 不可变 ChangePlan、SchemaFingerprint、分离新/原值绑定与单持有者 PlanStore
 └── frontend/                     # Vue 3 + TypeScript + Vite
     ├── bindings/                 # `wails3 generate bindings -ts -i` 自动生成 (禁止手改)
     └── src/                      # api / stores / components / composables / styles
@@ -187,8 +180,8 @@ hesper/
 
 | 通道 | Wails v3 机制 | 适用场景 | 边界约束 |
 | :--- | :--- | :--- | :--- |
-| **结构化 RPC** | `internal/binding` + 生成的 TS Bindings | 连接测试、对象浏览、单页结果读取、变更计划与改表计划 | 单次返回为受控单页数据，统一经 `dto` 传输 |
-| **异步事件** | Wails Typed Events | 导入导出进度（100ms 节流）、长查询耗时、会话丢失通知 | 仅传轻量状态消息，不传结果行 |
+| **结构化 RPC** | `internal/binding` + 生成的 TS Bindings | 连接测试、对象浏览、单页结果读取、变更计划与对象清理 | 单次返回为受控单页数据，统一经 `dto` 传输 |
+| **异步事件** | Wails Typed Events | 长查询耗时、会话丢失通知 | 仅传轻量状态消息，不传结果行 |
 | **本地二进制流** | `binding/stream_http.go`（`http.Handler`，挂载 `/stream/*`） | 大 `BLOB`/`BYTEA` 预览下载、超长文本（> 64KB）按需加载 | 绕开 JSON 编解码，前端直接拉取原始字节 |
 
 ### 5.2 单元格值保真结构（共享稳定值类型）
@@ -227,7 +220,8 @@ type CellValue struct {
 - 连接与认证：`ERR_AUTH_FAILED` (含 `SSHAuthPrompt`)、`ERR_TUNNEL_FAILED` (含 `HostKeyChallenge`)、`ERR_CONNECTION_FAILED`
 - 执行与会话：`ERR_SQL_SYNTAX`、`ERR_STATEMENT_CANCELED`、`ERR_SESSION_LOST`、`ERR_COMMIT_OUTCOME_UNKNOWN`、`ERR_TX_ABORTED`
 - 只读与快照：`ERR_READ_ONLY_DENIED`、`ERR_RESULT_EXPIRED`
-- 写入与改表：`ERR_CONCURRENCY_CONFLICT` (含 `ConflictRowKey`)、`ERR_ROW_NOT_IDENTIFIABLE`、`ERR_BATCH_NON_TRANSACTIONAL`、`ERR_SCHEMA_CHANGED`、`ERR_PLAN_INVALIDATED`、`ERR_PRECISION_UNSUPPORTED`、`ERR_DDL_EXECUTION_INCOMPLETE`
+- 写入与清理：`ERR_CONCURRENCY_CONFLICT` (含 `ConflictRowKey`)、`ERR_ROW_NOT_IDENTIFIABLE`、`ERR_BATCH_NON_TRANSACTIONAL`、`ERR_SCHEMA_CHANGED`、`ERR_PLAN_INVALIDATED`、`ERR_PRECISION_UNSUPPORTED`
+- 库管理清理：`ERR_LOCK_TIMEOUT` (PG 清理事务的一次等锁被本事务的等锁上限结束，含 `COMMIT` 时延迟检查的等锁；保留原始 `55P03`，其他 `55P03` 不归入此码)
 
 ---
 
@@ -235,7 +229,7 @@ type CellValue struct {
 
 ### 6.1 数据目录规范
 - **Linux**：遵循 XDG Base Directory (配置/数据库 `$XDG_CONFIG_HOME/hesper/app.db`、结果快照临时目录 `$XDG_CACHE_HOME/hesper/results/`、日志 `$XDG_STATE_HOME/hesper/logs/`)。
-- **Windows**：安装版写入 `%APPDATA%\hesper\` 与 `%LOCALAPPDATA%\hesper\`；绿色便携版检测到同级 `portable.flag` 时全部写入 `./data/`。
+- **Windows**：默认写入 `%APPDATA%\hesper\` 与 `%LOCALAPPDATA%\hesper\`；可执行文件同级存在 `portable.flag` 时全部写入同目录的 `data/`。
 
 ### 6.2 本地配置库核心表（`sql/001_init.sql`）
 
