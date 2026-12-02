@@ -12,6 +12,7 @@ export {
     ObjectKind,
     RowIdentityKind,
     SessionState,
+    StepCompletion,
     StepOutcome,
     ValueKind
 } from "./models.js";
@@ -24,6 +25,8 @@ export type {
     BrowseTableResponse,
     CancelExecutionResponse,
     Capabilities,
+    CascadeCount,
+    CascadedTarget,
     CellValue,
     ChangeStepPreview,
     CleanupPreview,
@@ -59,6 +62,8 @@ export type {
     PreviewGridChangesRequest,
     PreviewGridChangesResponse,
     QueryHistoryItem,
+    RemovalSummary,
+    RemovedTarget,
     SSHAuthPrompt,
     SSHConfig,
     SSHHostKeyChallenge,

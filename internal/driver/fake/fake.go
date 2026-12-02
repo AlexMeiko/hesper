@@ -62,6 +62,11 @@ type FaultBehavior struct {
 	// server answer COMMIT with ROLLBACK, and GuardRollbackErr is reported as the failed ROLLBACK of every
 	// guarded DROP that does not commit.
 	//
+	// Candidates are resolved the same way after the guards: one whose name resolves to nothing or to another
+	// identity stops the step before the DROP. GuardCandidateLockErr fails the lock of the first candidate
+	// instead. After the DROP every candidate counts as removed by it, except those GuardCandidateSurvivors names
+	// (an owned sequence whose owner changed meanwhile, say).
+	//
 	// CheckTableRows answers each table with TableRowChecks[table], TableHasRows when it has no entry, or fails it
 	// with TableRowCheckErrs[table]. OnTableRowCheck runs first with the check's context and may block on it (a
 	// lock wait, say); an error it returns fails the check. Every table checked is logged, in order.
@@ -72,6 +77,8 @@ type FaultBehavior struct {
 	GuardCheckErr              error
 	GuardSchemaMissing         bool
 	GuardLockErr               error
+	GuardCandidateLockErr      error
+	GuardCandidateSurvivors    map[string]bool
 	GuardSurvivor              string
 	GuardSchemaMovedBeforeDrop bool
 	GuardSchemaMoved           bool
@@ -88,6 +95,7 @@ type Opener struct {
 	Closed      atomic.Int32
 	ExecLog     []driver.BoundStatement
 	QueryLog    []driver.BoundStatement
+	GuardLog    []GuardedDropCall
 	RowCheckLog []string
 }
 
@@ -96,6 +104,22 @@ func (o *Opener) CheckedTables() []string {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	return append([]string(nil), o.RowCheckLog...)
+}
+
+// GuardedDropCall records one ExecGuardedDrop that got past the empty-guards check.
+type GuardedDropCall struct {
+	Guards     []driver.RelationGuard
+	Candidates []driver.RelationGuard
+	SQL        string
+}
+
+// GuardedDropCalls returns every recorded ExecGuardedDrop call, in order.
+func (o *Opener) GuardedDropCalls() []GuardedDropCall {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	out := make([]GuardedDropCall, len(o.GuardLog))
+	copy(out, o.GuardLog)
+	return out
 }
 
 func NewOpener(b FaultBehavior) *Opener {
@@ -446,48 +470,86 @@ func (c *Conn) ExistingRelations(_ context.Context, oids []int64) (map[int64]boo
 	return out, nil
 }
 
-// ExecGuardedDrop implements optional driver.GuardedDropExecutor. The guards are checked as described on
-// FaultBehavior.GuardIdentity; the DROP itself goes through ExecWithContext, so ExecErrAtStep and the drop
-// faults apply to it and only the DROP shows up in the exec log.
-func (c *Conn) ExecGuardedDrop(ctx context.Context, _ string, guards []driver.RelationGuard, stmt driver.BoundStatement) error {
+// ExecGuardedDrop implements optional driver.GuardedDropExecutor. Like the PostgreSQL driver it rejects an empty
+// guards list first, before anything is counted or logged. The guards and then the candidates are checked as
+// described on FaultBehavior.GuardIdentity; the DROP itself goes through ExecWithContext, so ExecErrAtStep and
+// the drop faults apply to it and only the DROP shows up in the exec log. After the DROP every candidate counts as
+// removed unless GuardCandidateSurvivors names it, and the removed ones are returned once COMMIT succeeds.
+func (c *Conn) ExecGuardedDrop(
+	ctx context.Context,
+	_ string,
+	guards, candidates []driver.RelationGuard,
+	stmt driver.BoundStatement,
+) (driver.GuardedDropResult, error) {
+	none := driver.GuardedDropResult{}
+	if len(guards) == 0 {
+		return none, &driver.GuardedDropError{Phase: driver.GuardedDropBeforeDrop, Err: errors.New("guarded drop: no targets to guard")}
+	}
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
-			return &driver.GuardedDropError{Phase: driver.GuardedDropBeforeDrop, Err: err}
+			return none, &driver.GuardedDropError{Phase: driver.GuardedDropBeforeDrop, Err: err}
 		}
 	}
+	c.opener.mu.Lock()
+	c.opener.GuardLog = append(c.opener.GuardLog, GuardedDropCall{
+		Guards:     append([]driver.RelationGuard(nil), guards...),
+		Candidates: append([]driver.RelationGuard(nil), candidates...),
+		SQL:        stmt.SQL,
+	})
+	c.opener.mu.Unlock()
 	c.mu.Lock()
 	b := c.behavior
 	c.mu.Unlock()
 	if b.GuardCheckErr != nil {
-		return &driver.GuardedDropError{Phase: driver.GuardedDropBeforeDrop, Err: b.GuardCheckErr, RollbackErr: b.GuardRollbackErr}
+		return none, &driver.GuardedDropError{Phase: driver.GuardedDropBeforeDrop, Err: b.GuardCheckErr, RollbackErr: b.GuardRollbackErr}
 	}
 	if b.GuardSchemaMissing {
-		return &driver.GuardedDropError{Phase: driver.GuardedDropBeforeDrop, SchemaMissing: true, RollbackErr: b.GuardRollbackErr}
+		return none, &driver.GuardedDropError{Phase: driver.GuardedDropBeforeDrop, SchemaMissing: true, RollbackErr: b.GuardRollbackErr}
 	}
-	if b.GuardLockErr != nil && len(guards) > 0 {
-		return &driver.GuardedDropError{Phase: driver.GuardedDropBeforeDrop, Err: b.GuardLockErr, LockFailed: guards[0].Name, RollbackErr: b.GuardRollbackErr}
+	if b.GuardLockErr != nil {
+		return none, &driver.GuardedDropError{Phase: driver.GuardedDropBeforeDrop, Err: b.GuardLockErr, LockFailed: guards[0].Name, RollbackErr: b.GuardRollbackErr}
+	}
+	if b.GuardCandidateLockErr != nil && len(candidates) > 0 {
+		return none, &driver.GuardedDropError{
+			Phase: driver.GuardedDropBeforeDrop, Err: b.GuardCandidateLockErr, LockFailed: candidates[0].Name, Candidate: true, RollbackErr: b.GuardRollbackErr,
+		}
 	}
 	if b.GuardIdentity != nil || b.DropTargets != nil {
-		for _, g := range guards {
-			current, ok := b.DropTargets[g.Name]
+		resolve := func(name string) (driver.RelationIdentity, bool) {
 			if b.GuardIdentity != nil {
-				current, ok = b.GuardIdentity(g.Name)
+				return b.GuardIdentity(name)
 			}
+			current, ok := b.DropTargets[name]
+			return current, ok
+		}
+		for _, g := range guards {
+			current, ok := resolve(g.Name)
 			switch {
 			case !ok:
-				return &driver.GuardedDropError{
+				return none, &driver.GuardedDropError{
 					Phase:       driver.GuardedDropBeforeDrop,
 					Err:         &dto.AppError{Code: dto.ErrInternal, Message: fmt.Sprintf(`relation "%s" does not exist`, g.Name), SQLState: "42P01"},
 					LockFailed:  g.Name,
 					RollbackErr: b.GuardRollbackErr,
 				}
 			case current.OID != g.OID || current.Kind != g.Kind:
-				return &driver.GuardedDropError{Phase: driver.GuardedDropBeforeDrop, Changed: g.Name, Current: current, RollbackErr: b.GuardRollbackErr}
+				return none, &driver.GuardedDropError{Phase: driver.GuardedDropBeforeDrop, Changed: g.Name, Current: current, RollbackErr: b.GuardRollbackErr}
+			}
+		}
+		for _, cand := range candidates {
+			current, ok := resolve(cand.Name)
+			if !ok {
+				current = driver.RelationIdentity{}
+			}
+			if current.OID != cand.OID || current.Kind != cand.Kind {
+				return none, &driver.GuardedDropError{
+					Phase: driver.GuardedDropBeforeDrop, Changed: cand.Name, Current: current, Candidate: true, RollbackErr: b.GuardRollbackErr,
+				}
 			}
 		}
 	}
 	if b.GuardSchemaMovedBeforeDrop {
-		return &driver.GuardedDropError{Phase: driver.GuardedDropBeforeDrop, SchemaChanged: true, RollbackErr: b.GuardRollbackErr}
+		return none, &driver.GuardedDropError{Phase: driver.GuardedDropBeforeDrop, SchemaChanged: true, RollbackErr: b.GuardRollbackErr}
 	}
 	c.ResetWireTracker()
 	if _, err := c.ExecWithContext(ctx, stmt); err != nil {
@@ -495,27 +557,33 @@ func (c *Conn) ExecGuardedDrop(ctx context.Context, _ string, guards []driver.Re
 		if !c.WriteSent() {
 			phase = driver.GuardedDropBeforeDrop
 		}
-		return &driver.GuardedDropError{Phase: phase, Err: err, RollbackErr: b.GuardRollbackErr}
+		return none, &driver.GuardedDropError{Phase: phase, Err: err, RollbackErr: b.GuardRollbackErr}
 	}
 	for _, g := range guards {
 		if g.Name == b.GuardSurvivor {
-			return &driver.GuardedDropError{Phase: driver.GuardedDropAfterDrop, Changed: g.Name, Current: driver.RelationIdentity{OID: g.OID, Kind: g.Kind}, RollbackErr: b.GuardRollbackErr}
+			return none, &driver.GuardedDropError{Phase: driver.GuardedDropAfterDrop, Changed: g.Name, Current: driver.RelationIdentity{OID: g.OID, Kind: g.Kind}, RollbackErr: b.GuardRollbackErr}
 		}
 	}
 	if b.GuardSchemaMoved {
-		return &driver.GuardedDropError{Phase: driver.GuardedDropAfterDrop, SchemaChanged: true, RollbackErr: b.GuardRollbackErr}
+		return none, &driver.GuardedDropError{Phase: driver.GuardedDropAfterDrop, SchemaChanged: true, RollbackErr: b.GuardRollbackErr}
+	}
+	var proven driver.GuardedDropResult
+	for _, cand := range candidates {
+		if !b.GuardCandidateSurvivors[cand.Name] {
+			proven.Cascaded = append(proven.Cascaded, cand)
+		}
 	}
 	if b.GuardCommitRolledBack {
-		return &driver.GuardedDropError{Phase: driver.GuardedDropInCommit, Err: errors.New("COMMIT returned ROLLBACK"), CommitSent: true, RolledBack: true}
+		return none, &driver.GuardedDropError{Phase: driver.GuardedDropInCommit, Err: errors.New("COMMIT returned ROLLBACK"), CommitSent: true, RolledBack: true}
 	}
 	if b.GuardCommitErr != nil {
 		gdErr := &driver.GuardedDropError{Phase: driver.GuardedDropInCommit, Err: b.GuardCommitErr, CommitSent: b.GuardCommitSent}
 		if !b.GuardCommitSent {
 			gdErr.RollbackErr = b.GuardRollbackErr
 		}
-		return gdErr
+		return none, gdErr
 	}
-	return nil
+	return proven, nil
 }
 
 // CheckTableRows implements optional driver.TableRowChecker from FaultBehavior.TableRowChecks, TableRowCheckErrs

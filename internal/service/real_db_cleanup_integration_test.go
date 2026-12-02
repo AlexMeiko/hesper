@@ -1098,6 +1098,11 @@ func TestRealDBCleanup_PostgresViewMatViewDependencyOrder(t *testing.T) {
 		fmt.Sprintf(`CREATE OR REPLACE VIEW %s.c11_v AS SELECT id FROM %s.c11_mv`, qs, qs),
 		fmt.Sprintf(`CREATE VIEW %s.c11_w AS SELECT id FROM %s.dep_src`, qs, qs),
 		fmt.Sprintf(`CREATE MATERIALIZED VIEW %s.c11_m2 AS SELECT id FROM %s.dep_src`, qs, qs),
+		// 11a. the same kind of cycle, plus an unrelated matview, dropped continuing on error
+		fmt.Sprintf(`CREATE VIEW %s.c11a_v AS SELECT id FROM %s.dep_src`, qs, qs),
+		fmt.Sprintf(`CREATE MATERIALIZED VIEW %s.c11a_mv AS SELECT id FROM %s.c11a_v`, qs, qs),
+		fmt.Sprintf(`CREATE OR REPLACE VIEW %s.c11a_v AS SELECT id FROM %s.c11a_mv`, qs, qs),
+		fmt.Sprintf(`CREATE MATERIALIZED VIEW %s.c11a_free AS SELECT id FROM %s.dep_src`, qs, qs),
 		// 12. CASCADE batch next to a target that never existed
 		fmt.Sprintf(`CREATE VIEW %s.x12_v AS SELECT id FROM %s.dep_src`, qs, qs),
 		fmt.Sprintf(`CREATE MATERIALIZED VIEW %s.x12_m AS SELECT id FROM %s.dep_src`, qs, qs),
@@ -1424,6 +1429,34 @@ func TestRealDBCleanup_PostgresViewMatViewDependencyOrder(t *testing.T) {
 		t.Fatalf("expected the whole group dropped, still present: %q", left)
 	}
 
+	// 11a. Continuing on error, such a cycle is not rejected up front: the unrelated matview goes first, then
+	// PostgreSQL refuses each DROP of the cycle with 2BP01 under RESTRICT, in the order tried. The fake cleanup
+	// test injects these refusals at the same positions.
+	_, rep11a, err := dropWith([]dto.ObjectRef{
+		{Kind: dto.ObjectView, Name: "c11a_v"},
+		{Kind: dto.ObjectMatView, Name: "c11a_mv"},
+		{Kind: dto.ObjectMatView, Name: "c11a_free"},
+	}, false, true)
+	if err != nil {
+		t.Fatalf("continue-on-error drop of a cycle: %v", err)
+	}
+	if rep11a.OverallStatus != "partial_applied" {
+		t.Fatalf("expected the cycle batch partially applied, got %+v", rep11a)
+	}
+	assertOrder("cycle continuing on error", stepTargets(rep11a), "c11a_free", "c11a_v", "c11a_mv")
+	for i, want := range []dto.StepOutcome{dto.StepApplied, dto.StepFailed, dto.StepFailed} {
+		res := rep11a.StepResults[i]
+		if res.Outcome != want {
+			t.Fatalf("cycle step %d outcome %s, want %s (report %+v)", i, res.Outcome, want, rep11a.StepResults)
+		}
+		if want == dto.StepFailed && (res.ErrorCode != dto.ErrInternal || !strings.Contains(res.RawDBError, "2BP01")) {
+			t.Fatalf("cycle step %d must keep the RESTRICT refusal 2BP01, got code=%q raw=%q", i, res.ErrorCode, res.RawDBError)
+		}
+	}
+	if left := remaining("c11a_v", "c11a_mv", "c11a_free"); strings.Join(left, ",") != "c11a_mv,c11a_v" {
+		t.Fatalf("only the unrelated matview may be dropped, remaining %q", left)
+	}
+
 	// 11. A view and a matview that depend on each other cannot be dropped under RESTRICT at all.
 	cycle11 := []dto.ObjectRef{
 		{Kind: dto.ObjectView, Name: "c11_v"},
@@ -1662,9 +1695,10 @@ func TestRealDBCleanup_PostgresDropEvidenceRead(t *testing.T) {
 	}
 }
 
-// Another session renames a target while step 0 of the batch waits for its lock, after the evidence was
-// read. A later step then reports the old name missing; that only counts as applied when an earlier step
-// removed the original object.
+// Another session renames or replaces a target while step 0 of the batch waits for its lock, after the evidence
+// was read. A later step then reports the old name missing or taken; that only counts as applied when a
+// committed earlier step proved it removed the original object. A target step 0 expects to remove is locked by
+// step 0 itself, so it cannot be renamed meanwhile.
 func TestRealDBCleanup_PostgresRenameDuringDropBatch(t *testing.T) {
 	_ = requireRealDBsAndCerts(t)
 	ctx := context.Background()
@@ -1678,9 +1712,6 @@ func TestRealDBCleanup_PostgresRenameDuringDropBatch(t *testing.T) {
 		fmt.Sprintf(`CREATE MATERIALIZED VIEW %s.rm_m AS SELECT id FROM %s.rm_v`, schemaName, schemaName),
 		fmt.Sprintf(`CREATE TABLE %s.rp_t (id INT PRIMARY KEY)`, schemaName),
 		fmt.Sprintf(`CREATE SEQUENCE %s.rp_seq`, schemaName),
-		fmt.Sprintf(`CREATE TABLE %s.rq_t (id INT PRIMARY KEY)`, schemaName),
-		fmt.Sprintf(`CREATE VIEW %s.rq_v AS SELECT id FROM %s.rq_t`, schemaName, schemaName),
-		fmt.Sprintf(`CREATE MATERIALIZED VIEW %s.rq_m AS SELECT id FROM %s.rq_v`, schemaName, schemaName),
 		fmt.Sprintf(`CREATE TABLE %s.rs_src (id INT)`, schemaName),
 		fmt.Sprintf(`CREATE VIEW %s.rs_v AS SELECT id FROM %s.rs_src`, schemaName, schemaName),
 		fmt.Sprintf(`CREATE TABLE %s.rs_t (id INT)`, schemaName),
@@ -1837,34 +1868,95 @@ func TestRealDBCleanup_PostgresRenameDuringDropBatch(t *testing.T) {
 		t.Fatalf("expected only rn_seq_moved to remain, got %q", got)
 	}
 
-	// 2. RESTRICT: the owned sequence is detached from its column and renamed while DROP TABLE ro_t waits.
-	// The evidence read before step 0 still says the table takes it along, but the original object survives,
-	// so its step fails.
+	completions := func(rep dto.MigrationReport) string {
+		out := make([]string, 0, len(rep.StepResults))
+		for _, res := range rep.StepResults {
+			out = append(out, string(res.Completion))
+		}
+		return strings.Join(out, ",")
+	}
+
+	// 2. RESTRICT: the owned sequence is detached from its column while DROP TABLE ro_t waits, after step 0 has
+	// locked and checked it as the object it expects to remove. Detaching needs no lock that conflicts with that
+	// one. The DROP then leaves the sequence in place, so step 0 does not claim it and its own step drops it.
 	rep2 := dropWhileStep0Waits([]dto.ObjectRef{
 		{Kind: dto.ObjectTable, Name: "ro_t"},
 		{Kind: dto.ObjectSequence, Name: "ro_t_id_seq"},
-	}, false, "ro_t",
-		fmt.Sprintf(`ALTER SEQUENCE %s.ro_t_id_seq OWNED BY NONE`, schemaName),
-		fmt.Sprintf(`ALTER SEQUENCE %s.ro_t_id_seq RENAME TO ro_seq_moved`, schemaName),
-	)
-	if got, want := outcomes(rep2), "partial_applied:"+applied+","+failed; got != want {
-		t.Fatalf("detached and renamed owned sequence: got %s, want %s (report %+v)", got, want, rep2)
+	}, false, "ro_t", fmt.Sprintf(`ALTER SEQUENCE %s.ro_t_id_seq OWNED BY NONE`, schemaName))
+	if got, want := outcomes(rep2), "succeeded:"+applied+","+applied; got != want {
+		t.Fatalf("detached owned sequence: got %s, want %s (report %+v)", got, want, rep2)
 	}
-	if raw := rep2.StepResults[1].RawDBError; !strings.Contains(raw, `ro_t_id_seq" does not exist`) {
-		t.Fatalf("expected the sequence step to fail on its old name, got %q", raw)
+	if got := completions(rep2); got != "explicit,explicit" {
+		t.Fatalf("a detached sequence must be dropped by its own step, completions %s (report %+v)", got, rep2)
 	}
-	if got := present("ro_t", "ro_t_id_seq", "ro_seq_moved"); got != "ro_seq_moved" {
-		t.Fatalf("expected only ro_seq_moved to remain, got %q", got)
+	if got := present("ro_t", "ro_t_id_seq"); got != "" {
+		t.Fatalf("expected both objects dropped, remaining %q", got)
 	}
 
-	// 3. CASCADE: the dependent matview is renamed but still reads rm_v, so DROP VIEW rm_v CASCADE removes the
-	// original object and the step of its old name counts as applied.
-	rep3 := dropWhileStep0Waits([]dto.ObjectRef{
-		{Kind: dto.ObjectView, Name: "rm_v"},
-		{Kind: dto.ObjectMatView, Name: "rm_m"},
-	}, true, "rm_v", fmt.Sprintf(`ALTER MATERIALIZED VIEW %s.rm_m RENAME TO rm_m_moved`, schemaName))
-	if got, want := outcomes(rep3), "succeeded:"+applied+","+applied; got != want {
-		t.Fatalf("renamed dependent matview: got %s, want %s (report %+v)", got, want, rep3)
+	// 3. CASCADE: step 0 expects DROP VIEW rm_v CASCADE to remove the selected matview and holds its lock while
+	// the DROP waits, so another session cannot rename the matview meanwhile: PostgreSQL refuses the rename as a
+	// deadlock or a lock timeout. The DROP then removes the matview, step 0 sees its OID gone and commits, and
+	// the step of the matview sends nothing.
+	prev3, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action: dto.CleanupActionDrop, ConnectionID: pgConn.ID, Database: "sqlm_demo", Schema: schemaName, Cascade: true,
+		Objects: []dto.ObjectRef{{Kind: dto.ObjectView, Name: "rm_v"}, {Kind: dto.ObjectMatView, Name: "rm_m"}},
+	})
+	if err != nil {
+		t.Fatalf("preview rm_v drop: %v", err)
+	}
+	tx3, err := lockConn.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin locking transaction: %v", err)
+	}
+	defer func() { _ = tx3.Rollback(context.Background()) }()
+	if _, err := tx3.Exec(ctx, fmt.Sprintf(`LOCK TABLE %s.rm_v IN ACCESS SHARE MODE`, schemaName)); err != nil {
+		t.Fatalf("lock rm_v: %v", err)
+	}
+	done3 := make(chan dto.MigrationReport, 1)
+	go func() {
+		rep, _ := st.schemaSvc.DropObjects(ctx, dto.DropObjectsRequest{
+			ConnectionID: pgConn.ID, Database: "sqlm_demo", Schema: schemaName, Cascade: true,
+			Objects:        []dto.ObjectRef{{Kind: dto.ObjectView, Name: "rm_v"}, {Kind: dto.ObjectMatView, Name: "rm_m"}},
+			TargetSnapshot: prev3.TargetSnapshot,
+		})
+		done3 <- rep
+	}()
+	for deadline := time.Now().Add(15 * time.Second); ; {
+		var waiting int
+		if err := tx3.QueryRow(ctx, `SELECT COUNT(*) FROM pg_locks WHERE relation = $1::regclass AND NOT granted`,
+			schemaName+".rm_v").Scan(&waiting); err != nil {
+			t.Fatalf("poll lock waiters: %v", err)
+		}
+		if waiting > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the DROP of rm_v never waited for its lock")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if _, err := tx3.Exec(ctx, `SET LOCAL lock_timeout = '300ms'`); err != nil {
+		t.Fatalf("set lock_timeout: %v", err)
+	}
+	_, renameErr3 := tx3.Exec(ctx, fmt.Sprintf(`ALTER MATERIALIZED VIEW %s.rm_m RENAME TO rm_m_moved`, schemaName))
+	var pgErr3 *pgconn.PgError
+	if !errors.As(renameErr3, &pgErr3) || (pgErr3.Code != "40P01" && pgErr3.Code != "55P03") {
+		t.Fatalf("renaming a matview the running step expects to remove must be refused, got %v", renameErr3)
+	}
+	if err := tx3.Rollback(ctx); err != nil {
+		t.Fatalf("rollback locking transaction: %v", err)
+	}
+	select {
+	case rep3 := <-done3:
+		if got, want := outcomes(rep3), "succeeded:"+applied+","+applied; got != want {
+			t.Fatalf("pinned dependent matview: got %s, want %s (report %+v)", got, want, rep3)
+		}
+		if got := completions(rep3); got != "explicit,cascaded" ||
+			!slices.Equal(rep3.StepResults[1].Cascaded, []dto.CascadedTarget{{Target: "rm_m", ByStep: 0}}) {
+			t.Fatalf("the matview must be attributed to step 0, completions %s (report %+v)", got, rep3)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatalf("the rm_v batch did not finish after the lock was released")
 	}
 	if got := present("rm_v", "rm_m", "rm_m_moved", "rm_t"); got != "rm_t" {
 		t.Fatalf("expected only rm_t to remain, got %q", got)
@@ -1896,23 +1988,8 @@ func TestRealDBCleanup_PostgresRenameDuringDropBatch(t *testing.T) {
 		t.Fatalf("expected the new rp_seq and the renamed original to remain, got %q", got)
 	}
 
-	// 5. CASCADE: while DROP VIEW rq_v CASCADE waits, rq_m is renamed (it still reads rq_v) and a new
-	// matview takes its name. Step 0 removes the original as a dependent, so the step of rq_m counts as
-	// applied, and the new matview is left alone.
-	rep5 := dropWhileStep0Waits([]dto.ObjectRef{
-		{Kind: dto.ObjectView, Name: "rq_v"},
-		{Kind: dto.ObjectMatView, Name: "rq_m"},
-	}, true, "rq_v",
-		fmt.Sprintf(`ALTER MATERIALIZED VIEW %s.rq_m RENAME TO rq_m_old`, schemaName),
-		fmt.Sprintf(`CREATE MATERIALIZED VIEW %s.rq_m AS SELECT 1 AS id`, schemaName),
-		fmt.Sprintf(`ALTER MATERIALIZED VIEW %s.rq_m OWNER TO %s`, schemaName, pgTarget.rwUser),
-	)
-	if got, want := outcomes(rep5), "succeeded:"+applied+","+applied; got != want {
-		t.Fatalf("replaced dependent matview: got %s, want %s (report %+v)", got, want, rep5)
-	}
-	if got := present("rq_v", "rq_m", "rq_m_old"); got != "rq_m" {
-		t.Fatalf("expected only the new rq_m to remain, got %q", got)
-	}
+	// 5. A matview replaced before the CASCADE step that expects to remove it is covered by
+	// TestRealDBCleanup_PostgresCascadeAttribution: while that step waits, its lock pins the name (case 3).
 
 	// 6. RESTRICT: while DROP VIEW rs_v waits, rs_t is renamed and a new partitioned table takes its name with
 	// the original attached as its partition. DROP TABLE rs_t would now drop both; the step stops instead.
@@ -2137,35 +2214,99 @@ func TestRealDBCleanup_PostgresGuardedDropSchemaSwapAndPrivileges(t *testing.T) 
 	}
 
 	// 1. The schema owner drops a table and a sequence owned by another role, on which it has no privilege.
-	// A DDL event trigger logs every command tag meanwhile: only the two previewed DROP statements may show up.
+	// DDL event triggers fire for every session of the database, and other test packages run DDL meanwhile, so
+	// the log keeps the backend PID of each command tag. A sql_drop trigger names the session that dropped the
+	// objects of schOwned, i.e. the cleanup connection, and only that session's tags inside the operation window
+	// count: they must be exactly the two previewed DROP statements. Another session runs unrelated DDL inside
+	// the window, so the filter is what keeps it out.
 	exec(`CREATE SCHEMA %s`, schLog)
-	exec(`CREATE TABLE %s.ddl_log (seq SERIAL, tag TEXT)`, schLog)
-	exec(`CREATE FUNCTION %s.log_ddl() RETURNS event_trigger LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN INSERT INTO %s.ddl_log (tag) VALUES (tg_tag); END $$`, schLog, schLog)
+	exec(`CREATE TABLE %s.ddl_log (seq SERIAL, pid INT, tag TEXT)`, schLog)
+	exec(`CREATE TABLE %s.drop_log (seq SERIAL, pid INT, schema_name TEXT, object_name TEXT)`, schLog)
+	exec(`CREATE FUNCTION %s.log_ddl() RETURNS event_trigger LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN INSERT INTO %s.ddl_log (pid, tag) VALUES (pg_backend_pid(), tg_tag); END $$`, schLog, schLog)
+	exec(`CREATE FUNCTION %s.log_drop() RETURNS event_trigger LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN INSERT INTO %s.drop_log (pid, schema_name, object_name) SELECT pg_backend_pid(), d.schema_name, d.object_name FROM pg_event_trigger_dropped_objects() d; END $$`, schLog, schLog)
 	exec(`CREATE EVENT TRIGGER %s ON ddl_command_start EXECUTE FUNCTION %s.log_ddl()`, trigger, schLog)
+	exec(`CREATE EVENT TRIGGER %s_drop ON sql_drop EXECUTE FUNCTION %s.log_drop()`, trigger, schLog)
 	t.Cleanup(func() {
-		_, _ = adminConn.Exec(context.Background(), fmt.Sprintf(`DROP EVENT TRIGGER IF EXISTS %s`, trigger))
+		for _, tr := range []string{trigger, trigger + "_drop"} {
+			_, _ = adminConn.Exec(context.Background(), fmt.Sprintf(`DROP EVENT TRIGGER IF EXISTS %s`, tr))
+		}
+	})
+	noiseConn, err := pgx.Connect(ctx, fmt.Sprintf("postgres://postgres:sqlm_pg_pw@%s:%d/sqlm_demo?sslmode=disable", pgTarget.host, pgTarget.port))
+	if err != nil {
+		t.Fatalf("connect pg noise session: %v", err)
+	}
+	t.Cleanup(func() { _ = noiseConn.Close(context.Background()) })
+	logProxy := startSQLHookProxy(t, net.JoinHostPort(pgTarget.host, strconv.Itoa(pgTarget.port)), dto.EnginePostgres)
+	logProxy.AddHook("DROP TABLE", func() {
+		for _, s := range []string{
+			fmt.Sprintf(`CREATE TABLE %s.noise_t (id INT)`, schLog),
+			fmt.Sprintf(`CREATE VIEW %s.noise_v AS SELECT 1 AS id`, schLog),
+			fmt.Sprintf(`DROP TABLE %s.noise_t`, schLog),
+		} {
+			if _, err := noiseConn.Exec(context.Background(), s); err != nil {
+				t.Errorf("noise %q: %v", s, err)
+			}
+		}
+	})
+	logConn := saveTestConn(t, st.connSvc, dto.SaveConnectionRequest{
+		Name:   "real-pg16-guarded-drop-ddl-log",
+		Driver: dto.EnginePostgres,
+		Params: dto.ConnectionParams{
+			Host:            logProxy.host,
+			Port:            logProxy.port,
+			Username:        rw,
+			DefaultDatabase: "sqlm_demo",
+			TLS:             dto.TLSConfig{Mode: "disable"},
+		},
+		Password:       pgTarget.rwPass,
+		UpdatePassword: true,
 	})
 	ownedObjs := []dto.ObjectRef{{Kind: dto.ObjectTable, Name: "t_other"}, {Kind: dto.ObjectSequence, Name: "s_other"}}
-	repOwned := drop(schOwned, ownedObjs, preview(schOwned, ownedObjs))
-	exec(`DROP EVENT TRIGGER %s`, trigger)
+	windowStart := count(fmt.Sprintf(`SELECT COALESCE(MAX(seq), 0) FROM %s.ddl_log`, schLog))
+	prevOwned, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action: dto.CleanupActionDrop, ConnectionID: logConn.ID, Database: "sqlm_demo", Schema: schOwned, Objects: ownedObjs,
+	})
+	if err != nil {
+		t.Fatalf("preview owned drop: %v", err)
+	}
+	repOwned, err := st.schemaSvc.DropObjects(ctx, dto.DropObjectsRequest{
+		ConnectionID: logConn.ID, Database: "sqlm_demo", Schema: schOwned, Objects: ownedObjs, TargetSnapshot: prevOwned.TargetSnapshot,
+	})
+	if err != nil {
+		t.Fatalf("DropObjects owned: %v", err)
+	}
+	windowEnd := count(fmt.Sprintf(`SELECT COALESCE(MAX(seq), 0) FROM %s.ddl_log`, schLog))
+	for _, tr := range []string{trigger, trigger + "_drop"} {
+		exec(`DROP EVENT TRIGGER %s`, tr)
+	}
 	if repOwned.OverallStatus != "succeeded" {
 		t.Fatalf("the schema owner must be able to drop objects of other roles, got %+v", repOwned)
 	}
-	rows, err := adminConn.Query(ctx, fmt.Sprintf(`SELECT tag FROM %s.ddl_log ORDER BY seq`, schLog))
+	if fired := logProxy.HooksFired(); len(fired) != 1 || !fired[0] {
+		t.Fatalf("the concurrent DDL never ran inside the window: %v", fired)
+	}
+	pidRows, err := adminConn.Query(ctx, fmt.Sprintf(`SELECT DISTINCT pid FROM %s.drop_log WHERE schema_name = $1`, schLog), schOwned)
 	if err != nil {
-		t.Fatalf("read DDL log: %v", err)
+		t.Fatalf("read drop log: %v", err)
 	}
-	var tags []string
-	for rows.Next() {
-		var tag string
-		if err := rows.Scan(&tag); err != nil {
-			t.Fatalf("scan DDL log: %v", err)
+	var cleanupPIDs []int32
+	for pidRows.Next() {
+		var pid int32
+		if err := pidRows.Scan(&pid); err != nil {
+			t.Fatalf("scan drop log: %v", err)
 		}
-		tags = append(tags, tag)
+		cleanupPIDs = append(cleanupPIDs, pid)
 	}
-	rows.Close()
-	if strings.Join(tags, ",") != "DROP TABLE,DROP SEQUENCE" {
-		t.Fatalf("event triggers must only see the previewed DROP statements, logged %q", tags)
+	pidRows.Close()
+	if len(cleanupPIDs) != 1 {
+		t.Fatalf("the objects of %s must have been dropped by one cleanup session, got PIDs %v", schOwned, cleanupPIDs)
+	}
+	tags, otherTags := ddlLogTags(t, adminConn, schLog, windowStart, windowEnd, cleanupPIDs[0])
+	if problem := ddlLogProblem(tags, []string{"DROP TABLE", "DROP SEQUENCE"}); problem != "" {
+		t.Fatalf("event triggers must only see the previewed DROP statements from the cleanup session: %s", problem)
+	}
+	if !slices.Contains(otherTags, "CREATE TABLE") || !slices.Contains(otherTags, "CREATE VIEW") || !slices.Contains(otherTags, "DROP TABLE") {
+		t.Fatalf("the window must also hold the other session's DDL, which the filter keeps out, got %q", otherTags)
 	}
 
 	// Views that reach each other cannot be parsed (infinite recursion), so they are locked with LOCK TABLE,
@@ -2760,6 +2901,7 @@ func guardedDropStatementShapeProblems(stmts []string, wantLock string) []string
 	ident := find(begin+1, func(s string) bool {
 		return strings.Contains(s, "FROM PG_CATALOG.PG_CLASS") && strings.Contains(s, "RELKIND")
 	})
+	drop := find(begin+1, func(s string) bool { return strings.HasPrefix(s, "DROP") })
 	var problems []string
 	if nsp < 0 {
 		problems = append(problems, "no pre-lock pg_namespace read after BEGIN")
@@ -2782,6 +2924,11 @@ func guardedDropStatementShapeProblems(stmts []string, wantLock string) []string
 			"want BEGIN < pre-lock pg_namespace read < first relation lock < identity read, got statement indexes %d, %d, %d, %d",
 			begin, nsp, lock, ident))
 	}
+	// A step stopped before its DROP sends none, which is a valid shape. One that sends it must do so only after
+	// the identity read has confirmed every locked name.
+	if drop >= 0 && drop < ident {
+		problems = append(problems, fmt.Sprintf("the first DROP (statement %d) comes before the identity read (statement %d)", drop, ident))
+	}
 	// Only the select list counts: a JOIN ... ON n.oid = c.relnamespace mentions n.oid without returning it.
 	selectList, _, _ := strings.Cut(strings.TrimPrefix(up[ident], "SELECT "), " FROM ")
 	if !strings.Contains(selectList, "N.OID") || !strings.Contains(selectList, "N.XMIN") {
@@ -2796,6 +2943,81 @@ func guardedDropStatementShapeProblems(stmts []string, wantLock string) []string
 		}
 	}
 	return problems
+}
+
+// ddlLogRow is one row of a DDL event trigger log: the backend PID that ran a command, and its tag.
+type ddlLogRow struct {
+	pid int32
+	tag string
+}
+
+// splitDDLLog splits the command tags of a DDL log window into those of the cleanup session pid and those of
+// every other session, each in log order.
+func splitDDLLog(rows []ddlLogRow, pid int32) (mine, others []string) {
+	for _, r := range rows {
+		if r.pid == pid {
+			mine = append(mine, r.tag)
+		} else {
+			others = append(others, r.tag)
+		}
+	}
+	return mine, others
+}
+
+// ddlLogProblem compares the command tags of the cleanup session with the statements it was expected to send;
+// any extra DDL of that session is a problem.
+func ddlLogProblem(got, want []string) string {
+	if slices.Equal(got, want) {
+		return ""
+	}
+	return fmt.Sprintf("logged %q, want %q", got, want)
+}
+
+// ddlLogTags reads the window (startSeq, endSeq] of schema.ddl_log and splits it by session (see splitDDLLog).
+func ddlLogTags(t *testing.T, conn *pgx.Conn, schema string, startSeq, endSeq int, pid int32) (mine, others []string) {
+	t.Helper()
+	rows, err := conn.Query(context.Background(),
+		fmt.Sprintf(`SELECT pid, tag FROM %s.ddl_log WHERE seq > $1 AND seq <= $2 ORDER BY seq`, schema), startSeq, endSeq)
+	if err != nil {
+		t.Fatalf("read DDL log: %v", err)
+	}
+	defer rows.Close()
+	var log []ddlLogRow
+	for rows.Next() {
+		var r ddlLogRow
+		if err := rows.Scan(&r.pid, &r.tag); err != nil {
+			t.Fatalf("scan DDL log: %v", err)
+		}
+		log = append(log, r)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate DDL log: %v", err)
+	}
+	return splitDDLLog(log, pid)
+}
+
+// The DDL log filter keeps other sessions' DDL out, as other test packages may run DDL at the same time, and
+// still flags any DDL the cleanup session sent besides the previewed statements.
+func TestDDLLogFilterKeepsOtherSessionsOutAndFlagsExtraDDL(t *testing.T) {
+	const cleanup, other int32 = 101, 202
+	want := []string{"DROP TABLE", "DROP SEQUENCE"}
+	concurrent := []ddlLogRow{
+		{cleanup, "DROP TABLE"}, {other, "CREATE TABLE"}, {other, "CREATE VIEW"}, {other, "DROP TABLE"}, {cleanup, "DROP SEQUENCE"},
+	}
+	mine, others := splitDDLLog(concurrent, cleanup)
+	if problem := ddlLogProblem(mine, want); problem != "" {
+		t.Fatalf("other sessions' DDL must not count: %s", problem)
+	}
+	if len(others) != 3 {
+		t.Fatalf("want the 3 tags of the other session kept apart, got %q", others)
+	}
+	extra := append(slices.Clone(concurrent), ddlLogRow{cleanup, "CREATE TABLE"})
+	if mine, _ := splitDDLLog(extra, cleanup); ddlLogProblem(mine, want) == "" {
+		t.Fatalf("extra DDL of the cleanup session must be flagged, got %q", mine)
+	}
+	if mine, _ := splitDDLLog(concurrent[:1], cleanup); ddlLogProblem(mine, want) == "" {
+		t.Fatalf("a missing previewed statement must be flagged, got %q", mine)
+	}
 }
 
 // The statement-shape check must reject a step that skips or reorders any of its parts, not only accept the
@@ -2828,6 +3050,10 @@ func TestGuardedDropStatementShapeProblems(t *testing.T) {
 		{"no identity read", []string{begin, nspRead, sp, lock, rel, drop, "ROLLBACK"}, "no relation identity read"},
 		{"inherited isolation level", []string{"BEGIN", nspRead, sp, lock, rel, ident, drop, "ROLLBACK"}, "did not start with BEGIN ISOLATION LEVEL READ COMMITTED"},
 		{"separate baseline read after the identity read", []string{begin, nspRead, sp, lock, rel, ident, nspRead, drop, "ROLLBACK"}, "a separate pg_namespace read follows"},
+		// A step stopped before its DROP is valid without any DROP.
+		{"stopped before the DROP", []string{begin, nspRead, sp, lock, rel, ident, "ROLLBACK"}, ""},
+		{"DROP before the identity read", []string{begin, nspRead, sp, lock, rel, drop, ident, "ROLLBACK"}, "comes before the identity read"},
+		{"DROP before the lock", []string{begin, nspRead, drop, sp, lock, rel, ident, "ROLLBACK"}, "comes before the identity read"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := guardedDropStatementShapeProblems(tc.stmts, lock)

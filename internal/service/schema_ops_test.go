@@ -5,8 +5,10 @@ import (
 	"database/sql"
 	"errors"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -2022,8 +2024,13 @@ func TestCleanup_PGViewMatViewDropsFollowDependencyOrder(t *testing.T) {
 		objects         []dto.ObjectRef
 		continueOnError bool
 		deps            []driver.ViewDependency
-		wantPreviewSQL  []string
-		wantExecSQL     []string
+		// execErrs fails the DROPs at these 1-based attempt positions, as the server would.
+		execErrs       map[int]error
+		wantPreviewSQL []string
+		wantExecSQL    []string
+		// wantOutcomes defaults to every step applied, wantStatus to succeeded.
+		wantOutcomes []dto.StepOutcome
+		wantStatus   string
 	}{
 		{
 			name:    "materialized view reads view",
@@ -2100,6 +2107,9 @@ func TestCleanup_PGViewMatViewDropsFollowDependencyOrder(t *testing.T) {
 			},
 		},
 		{
+			// Under RESTRICT neither object of the cycle can go while the other depends on it, so PostgreSQL
+			// refuses both DROPs with 2BP01 in the order they are tried: the independent matview is dropped
+			// and the batch ends partially applied.
 			name:            "dependency cycle under continue on error runs unrelated objects first, then the cycle in preview order",
 			continueOnError: true,
 			objects: []dto.ObjectRef{
@@ -2111,6 +2121,10 @@ func TestCleanup_PGViewMatViewDropsFollowDependencyOrder(t *testing.T) {
 				{Dependent: "v_a", Referenced: "mv_a"},
 				{Dependent: "mv_a", Referenced: "v_a"},
 			},
+			execErrs: map[int]error{
+				2: &dto.AppError{Code: dto.ErrInternal, Message: "cannot drop view v_a because other objects depend on it", SQLState: "2BP01"},
+				3: &dto.AppError{Code: dto.ErrInternal, Message: "cannot drop materialized view mv_a because other objects depend on it", SQLState: "2BP01"},
+			},
 			wantPreviewSQL: []string{
 				`DROP VIEW "public"."v_a" RESTRICT`,
 				`DROP MATERIALIZED VIEW "public"."mv_a" RESTRICT`,
@@ -2121,6 +2135,8 @@ func TestCleanup_PGViewMatViewDropsFollowDependencyOrder(t *testing.T) {
 				`DROP VIEW "public"."v_a" RESTRICT`,
 				`DROP MATERIALIZED VIEW "public"."mv_a" RESTRICT`,
 			},
+			wantOutcomes: []dto.StepOutcome{dto.StepApplied, dto.StepFailed, dto.StepFailed},
+			wantStatus:   "partial_applied",
 		},
 	}
 
@@ -2129,6 +2145,7 @@ func TestCleanup_PGViewMatViewDropsFollowDependencyOrder(t *testing.T) {
 			st := newCleanupTestStack(t, fake.FaultBehavior{
 				DetectedType:     dto.EnginePostgres,
 				ViewDependencies: tc.deps,
+				ExecErrAtStep:    tc.execErrs,
 			}, withPGTypedFake)
 			pgConn := savePGFakeConn(t, st, "pg-dep-order")
 
@@ -2169,8 +2186,16 @@ func TestCleanup_PGViewMatViewDropsFollowDependencyOrder(t *testing.T) {
 			if err != nil {
 				t.Fatalf("DropObjects failed: %v", err)
 			}
-			if rep.OverallStatus != "succeeded" || rep.SucceededCount != len(tc.wantExecSQL) {
-				t.Fatalf("unexpected report: %+v", rep)
+			wantOutcomes, wantStatus := tc.wantOutcomes, tc.wantStatus
+			if wantOutcomes == nil {
+				wantOutcomes = make([]dto.StepOutcome, len(tc.wantExecSQL))
+				for i := range wantOutcomes {
+					wantOutcomes[i] = dto.StepApplied
+				}
+				wantStatus = "succeeded"
+			}
+			if rep.OverallStatus != wantStatus || !slices.Equal(reportOutcomes(rep), wantOutcomes) {
+				t.Fatalf("got %s %v, want %s %v (report %+v)", rep.OverallStatus, reportOutcomes(rep), wantStatus, wantOutcomes, rep)
 			}
 			execLog := st.fakeOpener.ExecutedStatements()
 			if len(execLog) != len(tc.wantExecSQL) || len(rep.StepResults) != len(tc.wantExecSQL) {
@@ -2181,8 +2206,14 @@ func TestCleanup_PGViewMatViewDropsFollowDependencyOrder(t *testing.T) {
 					t.Fatalf("executed step %d SQL = %q, want %q", i, execLog[i].SQL, want)
 				}
 				res := rep.StepResults[i]
-				if res.Index != i || res.SQL != want || res.Outcome != dto.StepApplied || len(res.Targets) != 1 {
-					t.Fatalf("report step %d mismatch: %+v (want SQL %q)", i, res, want)
+				if res.Index != i || res.SQL != want || res.Outcome != wantOutcomes[i] || len(res.Targets) != 1 {
+					t.Fatalf("report step %d mismatch: %+v (want SQL %q, outcome %s)", i, res, want, wantOutcomes[i])
+				}
+				// A refused DROP keeps the server's dependency error, so it reads as the RESTRICT refusal it is.
+				if injected, ok := tc.execErrs[i+1].(*dto.AppError); ok {
+					if res.ErrorCode != dto.ErrInternal || !strings.Contains(res.RawDBError, injected.Message) {
+						t.Fatalf("step %d must keep the server's error %q, got code=%q raw=%q", i, injected.Message, res.ErrorCode, res.RawDBError)
+					}
 				}
 			}
 		})
@@ -2329,80 +2360,223 @@ func TestCleanup_PGImplicitlyRemovedTargetsNeedEvidence(t *testing.T) {
 		`DROP SEQUENCE "public"."orders_id_seq" RESTRICT`,
 		`DROP SEQUENCE "public"."free_seq" RESTRICT`,
 	}
-	// The table drop has already taken the owned sequence along, so its own DROP SEQUENCE reports 42P01.
-	seqGone := &dto.AppError{Code: dto.ErrInternal, Message: `sequence "orders_id_seq" does not exist`, SQLState: "42P01"}
-
 	allTargets := map[string]driver.RelationIdentity{
 		"orders":        {OID: 11, Kind: dto.ObjectTable},
 		"orders_id_seq": {OID: 12, Kind: dto.ObjectSequence},
 		"free_seq":      {OID: 13, Kind: dto.ObjectSequence},
 	}
+	// ownedBy says that dropping the table of step 0 removes the sequence of step 1, as the evidence read before
+	// step 0 found.
+	ownedBy := map[string][]string{"orders": {"orders_id_seq"}}
+	// seqResolvesTo makes orders_id_seq resolve to id when a step checks it (ok false: to nothing).
+	seqResolvesTo := func(id driver.RelationIdentity, ok bool) func(string) (driver.RelationIdentity, bool) {
+		return func(name string) (driver.RelationIdentity, bool) {
+			if name == "orders_id_seq" {
+				return id, ok
+			}
+			id, found := allTargets[name]
+			return id, found
+		}
+	}
+	dropTable, dropOwned, dropFree := wantSQL[0], wantSQL[1], wantSQL[2]
+	const candidateGone = "本步预计会连带删除已选的序列 orders_id_seq，但原名下未找到预期对象，本步未发送 DROP"
+	applied, failed, notRun, rolledBack, unknown := dto.StepApplied, dto.StepFailed, dto.StepNotRun, dto.StepRolledBack, dto.StepOutcomeUnknown
+	explicit, cascaded := dto.CompletionExplicit, dto.CompletionCascaded
 	cases := []struct {
-		name         string
-		targets      map[string]driver.RelationIdentity
-		removes      map[string][]string
-		stillThere   map[int64]bool
-		recheckErr   error
-		wantStatus   string
-		wantOutcomes []dto.StepOutcome
+		name            string
+		behavior        fake.FaultBehavior
+		continueOnError bool
+		wantStatus      string
+		wantOutcomes    []dto.StepOutcome
+		wantCompletions []dto.StepCompletion
+		wantExec        []string
+		// wantCandidates lists, per guarded step that ran, the candidates it checked.
+		wantCandidates [][]string
+		// wantRaw maps a step to a substring its error must contain.
+		wantRaw map[int]string
+		// wantChanged maps a step to the targets it must report as changed; every other step reports none.
+		wantChanged map[int][]string
+		// wantRemoval, when set, is the report's removal summary.
+		wantRemoval *dto.RemovalSummary
 	}{
 		{
-			name:         "owned sequence removed together with the table of step 0",
-			targets:      allTargets,
-			removes:      map[string][]string{"orders": {"orders_id_seq"}},
-			wantStatus:   "succeeded",
-			wantOutcomes: []dto.StepOutcome{dto.StepApplied, dto.StepApplied, dto.StepApplied},
+			// Step 0 checked the sequence under lock, saw its OID gone after the DROP and committed, so step 1
+			// is done without sending anything.
+			name:            "owned sequence proven removed by the committed step 0",
+			behavior:        fake.FaultBehavior{DropTargets: allTargets, DropRemoves: ownedBy},
+			wantStatus:      "succeeded",
+			wantOutcomes:    []dto.StepOutcome{applied, applied, applied},
+			wantCompletions: []dto.StepCompletion{explicit, cascaded, explicit},
+			wantExec:        []string{dropTable, dropFree},
+			wantCandidates:  [][]string{{"orders_id_seq"}, nil},
+			wantRemoval:     &dto.RemovalSummary{Targets: 3, ExplicitSteps: 2, Cascaded: []dto.CascadeCount{{ByStep: 0, Count: 1}}},
 		},
 		{
 			name: "missing before step 0",
-			targets: map[string]driver.RelationIdentity{
-				"orders":   {OID: 11, Kind: dto.ObjectTable},
-				"free_seq": {OID: 13, Kind: dto.ObjectSequence},
+			behavior: fake.FaultBehavior{
+				DropTargets: map[string]driver.RelationIdentity{"orders": allTargets["orders"], "free_seq": allTargets["free_seq"]},
+				DropRemoves: ownedBy,
 			},
-			removes:      map[string][]string{"orders": {"orders_id_seq"}},
-			wantStatus:   "partial_applied",
-			wantOutcomes: []dto.StepOutcome{dto.StepApplied, dto.StepFailed, dto.StepNotRun},
+			wantStatus:      "partial_applied",
+			wantOutcomes:    []dto.StepOutcome{applied, failed, notRun},
+			wantCompletions: []dto.StepCompletion{explicit, "", ""},
+			wantExec:        []string{dropTable},
+			wantCandidates:  [][]string{nil, nil},
+			wantRaw:         map[int]string{1: `"orders_id_seq" does not exist`},
+			wantRemoval:     &dto.RemovalSummary{Targets: 1, ExplicitSteps: 1},
 		},
 		{
-			name:         "gone without any earlier step removing it",
-			targets:      allTargets,
-			wantStatus:   "partial_applied",
-			wantOutcomes: []dto.StepOutcome{dto.StepApplied, dto.StepFailed, dto.StepNotRun},
+			// Nothing predicted that step 0 removes it, and its OID is gone: the source cannot be told.
+			name:            "gone without any step predicted to remove it",
+			behavior:        fake.FaultBehavior{DropTargets: allTargets, GuardIdentity: seqResolvesTo(driver.RelationIdentity{}, false)},
+			wantStatus:      "partial_applied",
+			wantOutcomes:    []dto.StepOutcome{applied, failed, notRun},
+			wantCompletions: []dto.StepCompletion{explicit, "", ""},
+			wantExec:        []string{dropTable},
+			wantCandidates:  [][]string{nil, nil},
+			wantRaw:         map[int]string{1: "原对象 orders_id_seq 已不存在，无法确认删除来源。本步未发送 DROP"},
+			wantChanged:     map[int][]string{1: {"orders_id_seq"}},
 		},
 		{
-			name:         "original object still exists under another name",
-			targets:      allTargets,
-			removes:      map[string][]string{"orders": {"orders_id_seq"}},
-			stillThere:   map[int64]bool{12: true},
-			wantStatus:   "partial_applied",
-			wantOutcomes: []dto.StepOutcome{dto.StepApplied, dto.StepFailed, dto.StepNotRun},
+			name: "gone, and its OID cannot be looked up",
+			behavior: fake.FaultBehavior{
+				DropTargets: allTargets, GuardIdentity: seqResolvesTo(driver.RelationIdentity{}, false),
+				ExistingRelationsErr: dto.NewAppError(dto.ErrSessionLost, "fake session lost", "EOF"),
+			},
+			wantStatus:      "partial_applied",
+			wantOutcomes:    []dto.StepOutcome{applied, failed, notRun},
+			wantCompletions: []dto.StepCompletion{explicit, "", ""},
+			wantExec:        []string{dropTable},
+			wantCandidates:  [][]string{nil, nil},
+			wantRaw:         map[int]string{1: "原名下已找不到 orders_id_seq。本步未发送 DROP"},
+			wantChanged:     map[int][]string{1: {"orders_id_seq"}},
 		},
 		{
-			name:         "OID re-check failure",
-			targets:      allTargets,
-			removes:      map[string][]string{"orders": {"orders_id_seq"}},
-			recheckErr:   dto.NewAppError(dto.ErrSessionLost, "fake session lost", "EOF"),
-			wantStatus:   "partial_applied",
-			wantOutcomes: []dto.StepOutcome{dto.StepApplied, dto.StepFailed, dto.StepNotRun},
+			// The sequence's owner changed before step 0: still there after the table drop, so its own step
+			// drops it.
+			name:            "predicted, but the sequence survives the table drop",
+			behavior:        fake.FaultBehavior{DropTargets: allTargets, DropRemoves: ownedBy, GuardCandidateSurvivors: map[string]bool{"orders_id_seq": true}},
+			wantStatus:      "succeeded",
+			wantOutcomes:    []dto.StepOutcome{applied, applied, applied},
+			wantCompletions: []dto.StepCompletion{explicit, explicit, explicit},
+			wantExec:        []string{dropTable, dropOwned, dropFree},
+			wantCandidates:  [][]string{{"orders_id_seq"}, nil, nil},
+		},
+		{
+			// Another session dropped the sequence before step 0: step 0 stops before its DROP.
+			name:           "predicted, but gone before step 0",
+			behavior:       fake.FaultBehavior{DropTargets: allTargets, DropRemoves: ownedBy, GuardIdentity: seqResolvesTo(driver.RelationIdentity{}, false)},
+			wantStatus:     "failed",
+			wantOutcomes:   []dto.StepOutcome{failed, notRun, notRun},
+			wantExec:       nil,
+			wantCandidates: [][]string{{"orders_id_seq"}},
+			wantRaw:        map[int]string{0: candidateGone},
+			// The table of step 0 is as it was: only the sequence it expected to remove changed.
+			wantChanged: map[int][]string{0: {"orders_id_seq"}},
+			wantRemoval: &dto.RemovalSummary{},
+		},
+		{
+			name:            "predicted, but gone before step 0, continuing on error",
+			behavior:        fake.FaultBehavior{DropTargets: allTargets, DropRemoves: ownedBy, GuardIdentity: seqResolvesTo(driver.RelationIdentity{}, false)},
+			continueOnError: true,
+			wantStatus:      "partial_applied",
+			wantOutcomes:    []dto.StepOutcome{failed, failed, applied},
+			wantCompletions: []dto.StepCompletion{"", "", explicit},
+			wantExec:        []string{dropFree},
+			wantCandidates:  [][]string{{"orders_id_seq"}, nil, nil},
+			wantRaw:         map[int]string{0: candidateGone, 1: "原对象 orders_id_seq 已不存在，无法确认删除来源"},
+			wantChanged:     map[int][]string{0: {"orders_id_seq"}, 1: {"orders_id_seq"}},
+		},
+		{
+			// A new sequence took the name before step 0. Neither step touches it.
+			name: "predicted, but a new object took the name before step 0",
+			behavior: fake.FaultBehavior{
+				DropTargets: allTargets, DropRemoves: ownedBy, ExistingOIDs: map[int64]bool{12: true},
+				GuardIdentity: seqResolvesTo(driver.RelationIdentity{OID: 99, Kind: dto.ObjectSequence}, true),
+			},
+			continueOnError: true,
+			wantStatus:      "partial_applied",
+			wantOutcomes:    []dto.StepOutcome{failed, failed, applied},
+			wantCompletions: []dto.StepCompletion{"", "", explicit},
+			wantExec:        []string{dropFree},
+			wantCandidates:  [][]string{{"orders_id_seq"}, nil, nil},
+			wantRaw:         map[int]string{0: candidateGone, 1: "orders_id_seq 已不是本次执行开始时的那个序列，可能被其他会话改名后重建"},
+			wantChanged:     map[int][]string{0: {"orders_id_seq"}, 1: {"orders_id_seq"}},
+		},
+		{
+			name: "the lock of the predicted sequence cannot be taken",
+			behavior: fake.FaultBehavior{
+				DropTargets: allTargets, DropRemoves: ownedBy,
+				GuardCandidateLockErr: &dto.AppError{Code: dto.ErrInternal, Message: "canceling statement due to lock timeout", SQLState: "55P03"},
+			},
+			wantStatus:     "failed",
+			wantOutcomes:   []dto.StepOutcome{failed, notRun, notRun},
+			wantExec:       nil,
+			wantCandidates: [][]string{{"orders_id_seq"}},
+			wantRaw:        map[int]string{0: "删除前未能锁定本步预计会连带删除的序列 orders_id_seq，为避免删错对象没有发出 DROP 语句"},
+		},
+		{
+			// The DROP of step 0 failed and rolled back: nothing is recorded, so step 1 drops the sequence.
+			name: "step 0 rolled back",
+			behavior: fake.FaultBehavior{
+				DropTargets: allTargets, DropRemoves: ownedBy,
+				ExecErrAtStep: map[int]error{1: &dto.AppError{Code: dto.ErrInternal, Message: "cannot drop table orders because other objects depend on it", SQLState: "2BP01"}},
+			},
+			continueOnError: true,
+			wantStatus:      "partial_applied",
+			wantOutcomes:    []dto.StepOutcome{failed, applied, applied},
+			wantCompletions: []dto.StepCompletion{"", explicit, explicit},
+			wantExec:        []string{dropTable, dropOwned, dropFree},
+			wantCandidates:  [][]string{{"orders_id_seq"}, nil, nil},
+		},
+		{
+			name: "COMMIT of step 0 rejected by the server",
+			behavior: fake.FaultBehavior{
+				DropTargets: allTargets, DropRemoves: ownedBy,
+				GuardCommitErr: &dto.AppError{Code: dto.ErrInternal, Message: "could not serialize access", SQLState: "40001"}, GuardCommitSent: true,
+			},
+			continueOnError: true,
+			wantStatus:      "failed",
+			// Every step's COMMIT is rejected, so the sequence step fails the same way: but it did run.
+			wantOutcomes:   []dto.StepOutcome{failed, failed, failed},
+			wantExec:       []string{dropTable, dropOwned, dropFree},
+			wantCandidates: [][]string{{"orders_id_seq"}, nil, nil},
+		},
+		{
+			name: "COMMIT of step 0 sent without an answer",
+			behavior: fake.FaultBehavior{
+				DropTargets: allTargets, DropRemoves: ownedBy,
+				GuardCommitErr: errors.New("unexpected EOF"), GuardCommitSent: true,
+			},
+			continueOnError: true,
+			wantStatus:      "outcome_unknown",
+			wantOutcomes:    []dto.StepOutcome{unknown, notRun, notRun},
+			wantExec:        []string{dropTable},
+			wantCandidates:  [][]string{{"orders_id_seq"}},
+		},
+		{
+			name:            "the server answers COMMIT of step 0 with ROLLBACK",
+			behavior:        fake.FaultBehavior{DropTargets: allTargets, DropRemoves: ownedBy, GuardCommitRolledBack: true},
+			continueOnError: true,
+			wantStatus:      "rolled_back",
+			wantOutcomes:    []dto.StepOutcome{rolledBack, notRun, notRun},
+			wantExec:        []string{dropTable},
+			wantCandidates:  [][]string{{"orders_id_seq"}},
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			st := newCleanupTestStack(t, fake.FaultBehavior{
-				DetectedType:         dto.EnginePostgres,
-				DropTargets:          tc.targets,
-				DropRemoves:          tc.removes,
-				ExistingOIDs:         tc.stillThere,
-				ExistingRelationsErr: tc.recheckErr,
-				ExecErrAtStep:        map[int]error{2: seqGone},
-			}, withPGTypedFake)
+			b := tc.behavior
+			b.DetectedType = dto.EnginePostgres
+			st := newCleanupTestStack(t, b, withPGTypedFake)
 			pgConn := savePGFakeConn(t, st, "pg-owned-seq")
 			prev, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
-				Action:       dto.CleanupActionDrop,
-				ConnectionID: pgConn.ID,
-				Database:     "app_db",
-				Schema:       "public",
-				Objects:      objs,
+				Action:          dto.CleanupActionDrop,
+				ConnectionID:    pgConn.ID,
+				Database:        "app_db",
+				Schema:          "public",
+				Objects:         objs,
+				ContinueOnError: tc.continueOnError,
 			})
 			if err != nil {
 				t.Fatalf("preview failed: %v", err)
@@ -2413,25 +2587,159 @@ func TestCleanup_PGImplicitlyRemovedTargetsNeedEvidence(t *testing.T) {
 				}
 			}
 			rep, err := st.schemaSvc.DropObjects(ctx, dto.DropObjectsRequest{
-				ConnectionID:   pgConn.ID,
-				Database:       "app_db",
-				Schema:         "public",
-				Objects:        objs,
-				TargetSnapshot: prev.TargetSnapshot,
+				ConnectionID:    pgConn.ID,
+				Database:        "app_db",
+				Schema:          "public",
+				Objects:         objs,
+				ContinueOnError: tc.continueOnError,
+				TargetSnapshot:  prev.TargetSnapshot,
 			})
 			if err != nil {
 				t.Fatalf("DropObjects failed: %v", err)
 			}
-			if rep.OverallStatus != tc.wantStatus || len(rep.StepResults) != len(tc.wantOutcomes) {
-				t.Fatalf("unexpected report: %+v", rep)
+			if rep.OverallStatus != tc.wantStatus || !slices.Equal(reportOutcomes(rep), tc.wantOutcomes) {
+				t.Fatalf("got %s %v, want %s %v (report %+v)", rep.OverallStatus, reportOutcomes(rep), tc.wantStatus, tc.wantOutcomes, rep.StepResults)
 			}
-			for i, want := range tc.wantOutcomes {
-				if rep.StepResults[i].Outcome != want {
-					t.Fatalf("step %d outcome = %s, want %s (report %+v)", i, rep.StepResults[i].Outcome, want, rep.StepResults)
+			for i, res := range rep.StepResults {
+				want := dto.StepCompletion("")
+				if i < len(tc.wantCompletions) {
+					want = tc.wantCompletions[i]
+				}
+				if res.Completion != want {
+					t.Fatalf("step %d completion = %q, want %q (report %+v)", i, res.Completion, want, rep.StepResults)
+				}
+				if res.Completion == dto.CompletionCascaded {
+					if !slices.Equal(res.Cascaded, []dto.CascadedTarget{{Target: "orders_id_seq", ByStep: 0}}) {
+						t.Fatalf("step %d must name step 0 as the one that removed its target, got %+v", i, res.Cascaded)
+					}
+					if !slices.Equal(rep.StepResults[0].AlsoRemoved, []dto.RemovedTarget{{Target: "orders_id_seq", Step: i}}) {
+						t.Fatalf("step 0 must list the target of step %d it removed, got %+v", i, rep.StepResults[0].AlsoRemoved)
+					}
+				} else if len(res.Cascaded) != 0 {
+					t.Fatalf("step %d must not attribute anything to an earlier step, got %+v", i, res.Cascaded)
+				}
+				if !slices.Equal(res.ChangedTargets, tc.wantChanged[i]) {
+					t.Fatalf("step %d changed targets = %q, want %q (report %+v)", i, res.ChangedTargets, tc.wantChanged[i], res)
+				}
+				if sub, ok := tc.wantRaw[i]; ok && !strings.Contains(res.RawDBError, sub) {
+					t.Fatalf("step %d raw error %q must contain %q", i, res.RawDBError, sub)
+				}
+				if res.Outcome == failed && res.ErrorCode == dto.ErrSchemaChanged && !strings.Contains(res.RawDBError, "没有删除任何对象") {
+					t.Fatalf("step %d: a changed target must say nothing was dropped: %q", i, res.RawDBError)
+				}
+			}
+			if got := fakeExecutedSQL(st); !slices.Equal(got, tc.wantExec) {
+				t.Fatalf("executed %q, want %q", got, tc.wantExec)
+			}
+			if rep.Removal == nil {
+				t.Fatalf("a PostgreSQL DROP report must carry its removal summary")
+			}
+			if tc.wantRemoval != nil && !reflect.DeepEqual(*rep.Removal, *tc.wantRemoval) {
+				t.Fatalf("removal summary = %+v, want %+v", *rep.Removal, *tc.wantRemoval)
+			}
+			calls := st.fakeOpener.GuardedDropCalls()
+			if len(calls) != len(tc.wantCandidates) {
+				t.Fatalf("guarded steps run = %d, want %d (%+v)", len(calls), len(tc.wantCandidates), calls)
+			}
+			for i, call := range calls {
+				var names []string
+				for _, cand := range call.Candidates {
+					names = append(names, cand.Name)
+					if want := allTargets[cand.Name]; cand.OID != want.OID || cand.Kind != want.Kind {
+						t.Fatalf("candidate %s must carry its original identity %+v, got %+v", cand.Name, want, cand)
+					}
+				}
+				if !slices.Equal(names, tc.wantCandidates[i]) {
+					t.Fatalf("guarded step %d checked candidates %v, want %v", i, names, tc.wantCandidates[i])
 				}
 			}
 		})
 	}
+
+	// A merged step whose targets an earlier step removed only in part stops: dropping the rest needs SQL the user
+	// never saw. The fake predicts that the view removes one of the merged tables to reach that state.
+	t.Run("merged step left with part of its targets", func(t *testing.T) {
+		st := newCleanupTestStack(t, fake.FaultBehavior{
+			DetectedType: dto.EnginePostgres,
+			DropTargets: map[string]driver.RelationIdentity{
+				"mv_v": {OID: 51, Kind: dto.ObjectView},
+				"mt_a": {OID: 52, Kind: dto.ObjectTable},
+				"mt_b": {OID: 53, Kind: dto.ObjectTable},
+			},
+			DropRemoves: map[string][]string{"mv_v": {"mt_a"}},
+		}, withPGTypedFake)
+		pgConn := savePGFakeConn(t, st, "pg-merged-partial")
+		// Stop on error, so the tables stay merged into one statement.
+		rep, err := pgFakeDrop(t, st, pgConn.ID, []dto.ObjectRef{
+			{Kind: dto.ObjectView, Name: "mv_v"},
+			{Kind: dto.ObjectTable, Name: "mt_a"},
+			{Kind: dto.ObjectTable, Name: "mt_b"},
+		}, false, false)
+		if err != nil {
+			t.Fatalf("DropObjects failed: %v", err)
+		}
+		if got := reportOutcomes(rep); !slices.Equal(got, []dto.StepOutcome{applied, failed}) {
+			t.Fatalf("outcomes = %v, want [applied failed] (report %+v)", got, rep.StepResults)
+		}
+		last := rep.StepResults[1]
+		if last.ErrorCode != dto.ErrSchemaChanged || !slices.Equal(last.Cascaded, []dto.CascadedTarget{{Target: "mt_a", ByStep: 0}}) ||
+			!strings.Contains(last.RawDBError, "mt_a 随步骤 1 删除") || !strings.Contains(last.RawDBError, "本步未发送 DROP") {
+			t.Fatalf("the merged step must stop and attribute only mt_a, got %+v", last)
+		}
+		// Nothing was read about mt_b, so nothing is claimed about it, and no target changed.
+		if !strings.Contains(last.RawDBError, "其余目标 mt_b 本步未执行，现状未核实") || strings.Contains(last.RawDBError, "仍在") ||
+			len(last.ChangedTargets) != 0 {
+			t.Fatalf("the rest of the merged step must be reported as not run and not checked, got %+v", last)
+		}
+		if !slices.Equal(rep.StepResults[0].AlsoRemoved, []dto.RemovedTarget{{Target: "mt_a", Step: 1}}) {
+			t.Fatalf("the view step must list the table it removed, got %+v", rep.StepResults[0].AlsoRemoved)
+		}
+		// One explicit step and one target it removed along: two removed targets, mt_a counted once.
+		if want := (dto.RemovalSummary{Targets: 2, ExplicitSteps: 1, Cascaded: []dto.CascadeCount{{ByStep: 0, Count: 1}}}); rep.Removal == nil ||
+			!reflect.DeepEqual(*rep.Removal, want) {
+			t.Fatalf("removal summary = %+v, want %+v", rep.Removal, want)
+		}
+		if got := fakeExecutedSQL(st); !slices.Equal(got, []string{`DROP VIEW "public"."mv_v" RESTRICT`}) {
+			t.Fatalf("only the view may be dropped, executed %q", got)
+		}
+	})
+
+	// A batch that stops early still names, on its steps that did not run, the targets a committed earlier step
+	// removed: the record belongs to the target, whatever the outcome of its own step.
+	t.Run("a stopped batch keeps the removal records of the steps that did not run", func(t *testing.T) {
+		st := newCleanupTestStack(t, fake.FaultBehavior{
+			DetectedType:  dto.EnginePostgres,
+			DropTargets:   allTargets,
+			DropRemoves:   ownedBy,
+			ExecErrAtStep: map[int]error{2: &dto.AppError{Code: dto.ErrInternal, Message: "must be owner of sequence free_seq", SQLState: "42501"}},
+		}, withPGTypedFake)
+		pgConn := savePGFakeConn(t, st, "pg-stopped-records")
+		rep, err := pgFakeDrop(t, st, pgConn.ID, []dto.ObjectRef{
+			{Kind: dto.ObjectTable, Name: "orders"},
+			{Kind: dto.ObjectSequence, Name: "free_seq"},
+			{Kind: dto.ObjectSequence, Name: "orders_id_seq"},
+		}, false, false)
+		if err != nil {
+			t.Fatalf("DropObjects failed: %v", err)
+		}
+		if got := reportOutcomes(rep); !slices.Equal(got, []dto.StepOutcome{applied, failed, notRun}) {
+			t.Fatalf("outcomes = %v, want [applied failed not_run] (report %+v)", got, rep.StepResults)
+		}
+		if notRunStep := rep.StepResults[2]; notRunStep.Completion != "" ||
+			!slices.Equal(notRunStep.Cascaded, []dto.CascadedTarget{{Target: "orders_id_seq", ByStep: 0}}) {
+			t.Fatalf("the step that did not run must still name step 0 as the one that removed its target, got %+v", notRunStep)
+		}
+		if !slices.Equal(rep.StepResults[0].AlsoRemoved, []dto.RemovedTarget{{Target: "orders_id_seq", Step: 2}}) {
+			t.Fatalf("step 0 must list the target of step 2 it removed, got %+v", rep.StepResults[0].AlsoRemoved)
+		}
+		if want := (dto.RemovalSummary{Targets: 2, ExplicitSteps: 1, Cascaded: []dto.CascadeCount{{ByStep: 0, Count: 1}}}); rep.Removal == nil ||
+			!reflect.DeepEqual(*rep.Removal, want) {
+			t.Fatalf("removal summary = %+v, want %+v", rep.Removal, want)
+		}
+		if got := fakeExecutedSQL(st); !slices.Equal(got, []string{dropTable, dropFree}) {
+			t.Fatalf("executed %q, want the table and the failed free_seq only", got)
+		}
+	})
 
 	t.Run("independent target renamed during a CASCADE batch", func(t *testing.T) {
 		st := newCleanupTestStack(t, fake.FaultBehavior{
@@ -2635,43 +2943,83 @@ func TestCleanup_PGGuardedDropChecksIdentityBeforeEachStep(t *testing.T) {
 	tableOnly := []string{`DROP TABLE "public"."rp_t" RESTRICT`}
 
 	for _, tc := range []struct {
-		name         string
-		current      driver.RelationIdentity
-		removes      map[string][]string
-		wantOutcomes []dto.StepOutcome
-		wantCode     dto.ErrorCode
-		wantRaw      string
+		name    string
+		current driver.RelationIdentity
+		removes map[string][]string
+		// afterStep0, when set, makes rp_seq resolve to current only once the DROP of step 0 was sent.
+		afterStep0      bool
+		wantOutcomes    []dto.StepOutcome
+		wantCompletions []dto.StepCompletion
+		wantExec        []string
+		// wantStep is the step whose error must have wantCode and contain wantRaw.
+		wantStep int
+		wantCode dto.ErrorCode
+		wantRaw  string
 	}{
 		{
-			name:         "a new sequence took the name",
-			current:      driver.RelationIdentity{OID: 99, Kind: dto.ObjectSequence},
-			wantOutcomes: []dto.StepOutcome{dto.StepApplied, dto.StepFailed},
-			wantCode:     dto.ErrSchemaChanged,
-			wantRaw:      "目标对象已变化：rp_seq",
+			name:            "a new sequence took the name",
+			current:         driver.RelationIdentity{OID: 99, Kind: dto.ObjectSequence},
+			wantOutcomes:    []dto.StepOutcome{dto.StepApplied, dto.StepFailed},
+			wantCompletions: []dto.StepCompletion{dto.CompletionExplicit, ""},
+			wantExec:        tableOnly,
+			wantStep:        1,
+			wantCode:        dto.ErrSchemaChanged,
+			wantRaw:         "目标对象已变化：rp_seq",
 		},
 		{
-			name:         "an object of another kind took the name",
-			current:      driver.RelationIdentity{OID: 99, Kind: dto.ObjectTable},
-			wantOutcomes: []dto.StepOutcome{dto.StepApplied, dto.StepFailed},
-			wantCode:     dto.ErrSchemaChanged,
-			wantRaw:      "目标对象已变化：rp_seq",
+			name:            "an object of another kind took the name",
+			current:         driver.RelationIdentity{OID: 99, Kind: dto.ObjectTable},
+			wantOutcomes:    []dto.StepOutcome{dto.StepApplied, dto.StepFailed},
+			wantCompletions: []dto.StepCompletion{dto.CompletionExplicit, ""},
+			wantExec:        tableOnly,
+			wantStep:        1,
+			wantCode:        dto.ErrSchemaChanged,
+			wantRaw:         "目标对象已变化：rp_seq",
 		},
 		{
-			// The original sequence was removed by the table of step 0, so the step is done and the new
-			// object that took the name is left alone.
-			name:         "the original was removed by an earlier step before the name was reused",
+			// Step 0 is expected to remove the sequence along with its table, but a new sequence holds the name
+			// already: the table DROP could take the new one along, so step 0 stops before its DROP.
+			name:         "a new sequence took the name of one step 0 is expected to remove",
 			current:      driver.RelationIdentity{OID: 99, Kind: dto.ObjectSequence},
 			removes:      map[string][]string{"rp_t": {"rp_seq"}},
-			wantOutcomes: []dto.StepOutcome{dto.StepApplied, dto.StepApplied},
+			wantOutcomes: []dto.StepOutcome{dto.StepFailed, dto.StepNotRun},
+			wantStep:     0,
+			wantCode:     dto.ErrSchemaChanged,
+			wantRaw:      "本步预计会连带删除已选的序列 rp_seq，但原名下未找到预期对象，本步未发送 DROP",
+		},
+		{
+			// Step 0 removed the original and committed; a new sequence took the name afterwards. The record of
+			// step 0 covers only the original, so step 1 sends nothing and the new sequence is left alone.
+			name:            "the name was reused after step 0 removed the original",
+			current:         driver.RelationIdentity{OID: 99, Kind: dto.ObjectSequence},
+			removes:         map[string][]string{"rp_t": {"rp_seq"}},
+			afterStep0:      true,
+			wantOutcomes:    []dto.StepOutcome{dto.StepApplied, dto.StepApplied},
+			wantCompletions: []dto.StepCompletion{dto.CompletionExplicit, dto.CompletionCascaded},
+			wantExec:        tableOnly,
+			wantStep:        -1,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			st := newCleanupTestStack(t, fake.FaultBehavior{
+			var step0Sent atomic.Bool
+			resolve := nameNowIs(tc.current)
+			b := fake.FaultBehavior{
 				DetectedType:  dto.EnginePostgres,
 				DropTargets:   baseline,
 				DropRemoves:   tc.removes,
-				GuardIdentity: nameNowIs(tc.current),
-			}, withPGTypedFake)
+				GuardIdentity: resolve,
+			}
+			if tc.afterStep0 {
+				b.OnExecStart = func(int, driver.BoundStatement) { step0Sent.Store(true) }
+				b.GuardIdentity = func(name string) (driver.RelationIdentity, bool) {
+					if step0Sent.Load() {
+						return resolve(name)
+					}
+					id, ok := baseline[name]
+					return id, ok
+				}
+			}
+			st := newCleanupTestStack(t, b, withPGTypedFake)
 			pgConn := savePGFakeConn(t, st, "pg-guard")
 			rep, err := pgFakeDrop(t, st, pgConn.ID, objs, false, false)
 			if err != nil {
@@ -2680,15 +3028,27 @@ func TestCleanup_PGGuardedDropChecksIdentityBeforeEachStep(t *testing.T) {
 			if got := reportOutcomes(rep); !slices.Equal(got, tc.wantOutcomes) {
 				t.Fatalf("outcomes = %v, want %v (report %+v)", got, tc.wantOutcomes, rep)
 			}
-			if got := fakeExecutedSQL(st); !slices.Equal(got, tableOnly) {
-				t.Fatalf("the sequence step must never send its DROP, executed %q", got)
+			for i, res := range rep.StepResults {
+				want := dto.StepCompletion("")
+				if i < len(tc.wantCompletions) {
+					want = tc.wantCompletions[i]
+				}
+				if res.Completion != want {
+					t.Fatalf("step %d completion = %q, want %q", i, res.Completion, want)
+				}
 			}
-			last := rep.StepResults[1]
-			if last.ErrorCode != tc.wantCode || !strings.Contains(last.RawDBError, tc.wantRaw) {
-				t.Fatalf("step 1: code=%q raw=%q, want code %q containing %q", last.ErrorCode, last.RawDBError, tc.wantCode, tc.wantRaw)
+			if got := fakeExecutedSQL(st); !slices.Equal(got, tc.wantExec) {
+				t.Fatalf("the sequence step must never send its DROP, executed %q, want %q", got, tc.wantExec)
 			}
-			if tc.wantCode != "" && !strings.Contains(last.RawDBError, "没有删除任何对象") {
-				t.Fatalf("the message must say nothing was dropped: %q", last.RawDBError)
+			if tc.wantStep < 0 {
+				return
+			}
+			res := rep.StepResults[tc.wantStep]
+			if res.ErrorCode != tc.wantCode || !strings.Contains(res.RawDBError, tc.wantRaw) {
+				t.Fatalf("step %d: code=%q raw=%q, want code %q containing %q", tc.wantStep, res.ErrorCode, res.RawDBError, tc.wantCode, tc.wantRaw)
+			}
+			if !strings.Contains(res.RawDBError, "没有删除任何对象") {
+				t.Fatalf("the message must say nothing was dropped: %q", res.RawDBError)
 			}
 		})
 	}
@@ -2800,6 +3160,8 @@ func TestCleanup_PGGuardedDropOutcomes(t *testing.T) {
 		wantRaw     string
 		// wantDropSent tells whether the DROP statement itself reached the (fake) server.
 		wantDropSent bool
+		// wantChanged is the step's list of targets that may now show another object.
+		wantChanged []string
 	}{
 		{
 			// The DROP ran inside the step's transaction; losing the session before COMMIT rolls it back.
@@ -2853,6 +3215,7 @@ func TestCleanup_PGGuardedDropOutcomes(t *testing.T) {
 			wantCode:     dto.ErrSchemaChanged,
 			wantRaw:      "DROP 执行后 gs 仍然存在",
 			wantDropSent: true,
+			wantChanged:  []string{"gs"},
 		},
 		{
 			name:         "the schema name moved to another schema during the DROP",
@@ -2862,6 +3225,7 @@ func TestCleanup_PGGuardedDropOutcomes(t *testing.T) {
 			wantCode:     dto.ErrSchemaChanged,
 			wantRaw:      "执行期间 Schema public 被改名或替换",
 			wantDropSent: true,
+			wantChanged:  []string{"gs"},
 		},
 		{
 			// The schema name moved during locking, caught before the DROP: nothing is sent.
@@ -2871,6 +3235,7 @@ func TestCleanup_PGGuardedDropOutcomes(t *testing.T) {
 			wantStatus:  "failed",
 			wantCode:    dto.ErrSchemaChanged,
 			wantRaw:     "加锁期间 Schema public 被改名或替换，未发出 DROP 语句",
+			wantChanged: []string{"gs"},
 		},
 		{
 			// The schema was already gone at the pre-lock read: attributed as missing, not a lock error.
@@ -2880,6 +3245,7 @@ func TestCleanup_PGGuardedDropOutcomes(t *testing.T) {
 			wantStatus:  "failed",
 			wantCode:    dto.ErrSchemaChanged,
 			wantRaw:     "目标 Schema public 已不存在，未发出 DROP 语句",
+			wantChanged: []string{"gs"},
 		},
 		{
 			// The pre-lock schema read itself failed: no schema verdict, the original error is kept.
@@ -2924,6 +3290,9 @@ func TestCleanup_PGGuardedDropOutcomes(t *testing.T) {
 			}
 			if sent := len(fakeExecutedSQL(st)) > 0; sent != tc.wantDropSent {
 				t.Fatalf("DROP sent = %v, want %v", sent, tc.wantDropSent)
+			}
+			if !slices.Equal(res.ChangedTargets, tc.wantChanged) {
+				t.Fatalf("changed targets = %q, want %q", res.ChangedTargets, tc.wantChanged)
 			}
 		})
 	}

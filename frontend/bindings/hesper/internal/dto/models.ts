@@ -129,6 +129,28 @@ export interface Capabilities {
 }
 
 /**
+ * CascadeCount is the number of targets of other steps that one step removed.
+ */
+export interface CascadeCount {
+    "byStep": number;
+    "count": number;
+}
+
+/**
+ * CascadedTarget is a target that an earlier step of the batch removed: that step's own transaction locked and
+ * checked the target's original object before its DROP, found the original OID gone after it, and the server
+ * confirmed its COMMIT.
+ */
+export interface CascadedTarget {
+    "target": string;
+
+    /**
+     * ByStep is the index of the step that removed it.
+     */
+    "byStep": number;
+}
+
+/**
  * CellInputMode represents mutually exclusive user input modes for a written cell,
  * eliminating ambiguous combinations such as IsNull && IsDefault.
  */
@@ -679,7 +701,7 @@ export interface IndexDetail {
 }
 
 /**
- * MigrationReport is the shared five-state report for cleanup operations and table migrations.
+ * MigrationReport is the shared five-state report of the cleanup operations (TRUNCATE and DROP).
  */
 export interface MigrationReport {
     "action"?: CleanupAction;
@@ -695,6 +717,12 @@ export interface MigrationReport {
     "succeededCount": number;
     "failedCount": number;
     "unknownCount": number;
+
+    /**
+     * Removal counts what a PostgreSQL DROP batch removed, from the same removal records as the steps' Cascaded
+     * and AlsoRemoved lists. Reports of other operations leave it nil.
+     */
+    "removal"?: RemovalSummary | null;
     "credentialSaved"?: boolean;
     "saveWarning"?: string;
 }
@@ -715,6 +743,34 @@ export interface MigrationStepResult {
      * "verify_object_exists" | "verify_table_data"
      */
     "recoveryFact"?: string;
+
+    /**
+     * Completion tells, on an applied step of a PostgreSQL DROP, what removed its targets. Reports of other
+     * operations and reports written before it existed leave it empty; only the outcome is known then.
+     */
+    "completion"?: StepCompletion;
+
+    /**
+     * Cascaded lists the targets of this step whose original object an earlier step of the batch removed, as
+     * the batch's removal records prove, whatever this step's own outcome: every target when Completion is
+     * cascaded, and some or all of them on a step that failed or did not run.
+     */
+    "cascaded"?: CascadedTarget[] | null;
+
+    /**
+     * AlsoRemoved lists the selected targets of later steps that this step's own committed transaction removed
+     * together with its own targets. Each of them is also in the Cascaded list of its own step.
+     */
+    "alsoRemoved"?: RemovedTarget[] | null;
+
+    /**
+     * ChangedTargets names the selected targets whose object this step could not confirm to be the one read before
+     * step 0: the name led to another object or to none, or its schema was renamed, replaced or gone meanwhile (a
+     * schema renamed away and back counts, although its relations may be the original ones). A tab showing one of
+     * these names cannot tell which object it shows now. A target the step stopped for any other reason is not
+     * listed, even when the step fails with ErrSchemaChanged.
+     */
+    "changedTargets"?: string[] | null;
 }
 
 /**
@@ -840,6 +896,40 @@ export interface QueryHistoryItem {
     "affectedRows": number;
     "errorCode"?: string;
     "executedAt": number;
+}
+
+/**
+ * RemovalSummary counts the removal records of a PostgreSQL DROP batch. There is one record per selected target
+ * whose original object a step of the batch removed in a transaction whose COMMIT the server confirmed, whatever
+ * the outcome of the target's own step, so every count is of distinct targets.
+ */
+export interface RemovalSummary {
+    /**
+     * Targets is the number of targets with a removal record.
+     */
+    "targets": number;
+
+    /**
+     * ExplicitSteps is the number of applied steps whose own statement ran and committed.
+     */
+    "explicitSteps": number;
+
+    /**
+     * Cascaded counts, per removing step in step order, the targets of other steps it removed.
+     */
+    "cascaded"?: CascadeCount[] | null;
+}
+
+/**
+ * RemovedTarget is a selected target of another step that a step removed.
+ */
+export interface RemovedTarget {
+    "target": string;
+
+    /**
+     * Step is the index of the step the target belongs to.
+     */
+    "step": number;
 }
 
 /**
@@ -990,6 +1080,26 @@ export interface StatementResult {
     "warningMessage"?: string;
     "error"?: AppError | null;
 }
+
+/**
+ * StepCompletion tells what removed the targets of an applied step.
+ */
+export enum StepCompletion {
+    /**
+     * The Go zero value for the underlying type of the enum.
+     */
+    $zero = "",
+
+    /**
+     * CompletionExplicit: the step's own statement ran and its transaction committed.
+     */
+    CompletionExplicit = "explicit",
+
+    /**
+     * CompletionCascaded: earlier steps removed every target, as Cascaded tells; this step sent nothing.
+     */
+    CompletionCascaded = "cascaded",
+};
 
 /**
  * StepOutcome represents the authoritative five-state outcome of one DDL or cleanup execution unit.

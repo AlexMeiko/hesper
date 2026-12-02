@@ -191,12 +191,25 @@ type RelationGuard struct {
 // GuardedDropExecutor is an optional interface implemented by drivers with transactional DDL (PostgreSQL).
 // ExecGuardedDrop runs stmt in a transaction of its own: it rejects an empty guards list before opening the
 // transaction, reads the schema before taking any lock (stopping if it no longer exists), locks every guarded
-// relation so its name stays bound to it until the transaction ends, checks in one read that each name still is
-// the guarded relation and that the schema is the one read before the locks, sends stmt, and before committing
-// checks that the guarded relations are gone and that the schema name still belongs to the schema checked
-// before stmt. A failure is reported as *GuardedDropError.
+// relation and then every candidate so each name stays bound to its relation until the transaction ends, checks
+// in one read that each name still is the guarded or candidate relation and that the schema is the one read
+// before the locks, sends stmt, and before committing checks that the guarded relations are gone and that the
+// schema name still belongs to the schema checked before stmt.
+//
+// Candidates are selected targets of later steps that stmt is expected to remove along with the guarded ones
+// (owned sequences, partitions, dependents under CASCADE). A candidate whose name no longer resolves to it stops
+// the step before stmt, because stmt could then remove an object nobody checked. After stmt, a candidate whose
+// OID is gone in the same transaction is reported in GuardedDropResult.Cascaded; one still there is left for its
+// own step. The result counts only when the error is nil, i.e. the server confirmed COMMIT. A failure is
+// reported as *GuardedDropError.
 type GuardedDropExecutor interface {
-	ExecGuardedDrop(ctx context.Context, schema string, guards []RelationGuard, stmt BoundStatement) error
+	ExecGuardedDrop(ctx context.Context, schema string, guards, candidates []RelationGuard, stmt BoundStatement) (GuardedDropResult, error)
+}
+
+// GuardedDropResult is what a committed guarded DROP proved besides removing its guarded relations.
+type GuardedDropResult struct {
+	// Cascaded lists the candidates the transaction locked and checked before the DROP and found gone after it.
+	Cascaded []RelationGuard
 }
 
 // GuardedDropPhase tells how far a failed guarded DROP got.
@@ -222,9 +235,13 @@ type GuardedDropError struct {
 	// Err is the error of the failing statement. It is nil when Changed, SchemaChanged or SchemaMissing is set.
 	Err error
 	// Changed names a guarded target whose name now resolves to Current instead of the guarded relation
-	// (before the DROP), or that still exists after the DROP (Current then is the guarded identity).
+	// (before the DROP), or that still exists after the DROP (Current then is the guarded identity). A zero
+	// Current before the DROP means the name resolves to nothing.
 	Changed string
 	Current RelationIdentity
+	// Candidate reports that Changed or LockFailed names a candidate, a selected target of a later step the DROP
+	// was expected to remove, rather than a target of this step. Only set in GuardedDropBeforeDrop.
+	Candidate bool
 	// SchemaChanged reports that the schema name no longer belongs to the schema the step checked, keyed by
 	// Phase. In GuardedDropBeforeDrop the pg_namespace row read before the first lock differs from the one the
 	// identity read returned, so the schema name moved during locking and a lock may have landed on another
@@ -259,6 +276,10 @@ func (e *GuardedDropError) Error() string {
 		return "guarded drop: the schema name was moved to another schema during the DROP"
 	case e.Changed != "" && e.Phase == GuardedDropAfterDrop:
 		return fmt.Sprintf("guarded drop: %q (relation %d) still exists after the DROP", e.Changed, e.Current.OID)
+	case e.Changed != "" && e.Candidate && e.Current.OID == 0:
+		return fmt.Sprintf("guarded drop: %q, which the DROP was expected to remove, no longer exists under its name", e.Changed)
+	case e.Changed != "" && e.Candidate:
+		return fmt.Sprintf("guarded drop: %q, which the DROP was expected to remove, now resolves to relation %d of kind %q", e.Changed, e.Current.OID, e.Current.Kind)
 	case e.Changed != "":
 		return fmt.Sprintf("guarded drop: %q now resolves to relation %d of kind %q", e.Changed, e.Current.OID, e.Current.Kind)
 	case e.Err != nil:

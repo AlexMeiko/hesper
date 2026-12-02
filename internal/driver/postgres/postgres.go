@@ -714,18 +714,60 @@ func commitTagRolledBack(tag pgconn.CommandTag) bool {
 // still belongs to the same, never renamed pg_namespace row; otherwise the whole step rolls back. The
 // transaction runs at an explicit READ COMMITTED level so the post-DROP check sees a schema another session
 // committed meanwhile; under REPEATABLE READ it would keep the transaction's old snapshot and miss the swap.
-func (c *Conn) ExecGuardedDrop(ctx context.Context, schema string, guards []driver.RelationGuard, stmt driver.BoundStatement) error {
+//
+// Candidates get the same treatment as guards up to the DROP: locked after them (ACCESS SHARE only, so the
+// order just has to be fixed: guards first, then candidates in the order given), and checked against their
+// original identity in the same identity read. A candidate name that resolves to nothing or to another
+// relation stops the step before the DROP: the DROP could otherwise remove a same-named object nobody checked.
+// Once the DROP ran, the candidates whose OIDs are gone in this transaction are the ones it removed, and they
+// are reported only after the server confirmed COMMIT.
+func (c *Conn) ExecGuardedDrop(
+	ctx context.Context,
+	schema string,
+	guards, candidates []driver.RelationGuard,
+	stmt driver.BoundStatement,
+) (driver.GuardedDropResult, error) {
 	if schema == "" {
 		schema = "public"
 	}
 	if len(guards) == 0 {
 		// Nothing to guard: the identity check is what makes the DROP safe, so a step without any target must
 		// not reach the DROP. Reject before opening a transaction.
-		return &driver.GuardedDropError{Phase: driver.GuardedDropBeforeDrop, Err: errors.New("guarded drop: no targets to guard")}
+		return driver.GuardedDropResult{}, &driver.GuardedDropError{Phase: driver.GuardedDropBeforeDrop, Err: errors.New("guarded drop: no targets to guard")}
 	}
 	if err := ctx.Err(); err != nil {
-		return &driver.GuardedDropError{Phase: driver.GuardedDropBeforeDrop, Err: err}
+		return driver.GuardedDropResult{}, &driver.GuardedDropError{Phase: driver.GuardedDropBeforeDrop, Err: err}
 	}
+	result, err := c.execGuardedDrop(ctx, schema, guards, uniqueCandidates(guards, candidates), stmt)
+	if err != nil {
+		return driver.GuardedDropResult{}, err
+	}
+	return result, nil
+}
+
+// uniqueCandidates drops candidates that repeat a guard or an earlier candidate.
+func uniqueCandidates(guards, candidates []driver.RelationGuard) []driver.RelationGuard {
+	seen := make(map[string]bool, len(guards)+len(candidates))
+	for _, g := range guards {
+		seen[g.Name] = true
+	}
+	out := make([]driver.RelationGuard, 0, len(candidates))
+	for _, cand := range candidates {
+		if !seen[cand.Name] {
+			seen[cand.Name] = true
+			out = append(out, cand)
+		}
+	}
+	return out
+}
+
+func (c *Conn) execGuardedDrop(
+	ctx context.Context,
+	schema string,
+	guards, candidates []driver.RelationGuard,
+	stmt driver.BoundStatement,
+) (driver.GuardedDropResult, *driver.GuardedDropError) {
+	none := driver.GuardedDropResult{}
 	exec := func(sql string, args ...any) error {
 		c.ResetWireTracker()
 		_, err := c.conn.Exec(ctx, sql, args...)
@@ -738,7 +780,7 @@ func (c *Conn) ExecGuardedDrop(ctx context.Context, schema string, guards []driv
 	// Every later statement must see what other sessions committed meanwhile, whatever isolation level the role or
 	// database sets as default: under REPEATABLE READ the check after the DROP would read the old schema row.
 	if err := exec("BEGIN ISOLATION LEVEL READ COMMITTED"); err != nil {
-		return abort(driver.GuardedDropBeforeDrop, err)
+		return none, abort(driver.GuardedDropBeforeDrop, err)
 	}
 	// Read the schema row before the first lock. A relation lock pins a relation's name, not the schema name,
 	// so between this read and the identity read the schema name could be moved to another schema and back: a
@@ -747,36 +789,62 @@ func (c *Conn) ExecGuardedDrop(ctx context.Context, schema string, guards []driv
 	// comparing this row with the one the identity read returns rejects that window.
 	nspBeforeLock, nspFound, err := c.namespaceIdentity(ctx, schema)
 	if err != nil {
-		return abort(driver.GuardedDropBeforeDrop, err)
+		return none, abort(driver.GuardedDropBeforeDrop, err)
 	}
 	if !nspFound {
 		// The schema is already gone, so there is nothing to lock or drop. Report it as a missing schema
 		// now, instead of letting the lock of a relation in it fail with a lock or relation error.
 		gdErr := abort(driver.GuardedDropBeforeDrop, nil)
 		gdErr.SchemaMissing = true
-		return gdErr
+		return none, gdErr
 	}
-	names := make([]string, len(guards))
-	oids := make([]int64, len(guards))
-	for i, g := range guards {
-		names[i], oids[i] = g.Name, g.OID
+	names := make([]string, 0, len(guards)+len(candidates))
+	oids := make([]int64, 0, len(guards)+len(candidates))
+	for _, g := range guards {
+		names, oids = append(names, g.Name), append(oids, g.OID)
 		if err := c.lockGuardedRelation(ctx, schema, g); err != nil {
 			gdErr := abort(driver.GuardedDropBeforeDrop, err)
 			gdErr.LockFailed = g.Name
 			gdErr.LockNeedsPrivilege = errors.Is(err, errLockTableFallback)
-			return gdErr
+			return none, gdErr
+		}
+	}
+	for _, cand := range candidates {
+		names, oids = append(names, cand.Name), append(oids, cand.OID)
+		if err := c.lockGuardedRelation(ctx, schema, cand); err != nil {
+			gdErr := abort(driver.GuardedDropBeforeDrop, err)
+			gdErr.Candidate = true
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.Code == "42P01" {
+				// Nothing is left under the candidate's name. Its lock error only says so.
+				gdErr.Err = nil
+				gdErr.Changed = cand.Name
+				return none, gdErr
+			}
+			gdErr.LockFailed = cand.Name
+			gdErr.LockNeedsPrivilege = errors.Is(err, errLockTableFallback)
+			return none, gdErr
 		}
 	}
 	current, err := c.guardedIdentities(ctx, schema, names)
 	if err != nil {
-		return abort(driver.GuardedDropBeforeDrop, err)
+		return none, abort(driver.GuardedDropBeforeDrop, err)
 	}
 	for _, g := range guards {
 		if cur := current[g.Name].relation; cur.OID != g.OID || cur.Kind != g.Kind {
 			gdErr := abort(driver.GuardedDropBeforeDrop, nil)
 			gdErr.Changed = g.Name
 			gdErr.Current = cur
-			return gdErr
+			return none, gdErr
+		}
+	}
+	for _, cand := range candidates {
+		if cur := current[cand.Name].relation; cur.OID != cand.OID || cur.Kind != cand.Kind {
+			gdErr := abort(driver.GuardedDropBeforeDrop, nil)
+			gdErr.Changed = cand.Name
+			gdErr.Current = cur
+			gdErr.Candidate = true
+			return none, gdErr
 		}
 	}
 	// Every guarded relation is the expected one. guardedIdentities resolved them all in one snapshot through
@@ -791,7 +859,7 @@ func (c *Conn) ExecGuardedDrop(ctx context.Context, schema string, guards []driv
 	if nspBefore != nspBeforeLock {
 		gdErr := abort(driver.GuardedDropBeforeDrop, nil)
 		gdErr.SchemaChanged = true
-		return gdErr
+		return none, gdErr
 	}
 
 	if err := exec(stmt.SQL, stmt.Args...); err != nil {
@@ -799,31 +867,39 @@ func (c *Conn) ExecGuardedDrop(ctx context.Context, schema string, guards []driv
 		if !c.WriteSent() {
 			phase = driver.GuardedDropBeforeDrop
 		}
-		return abort(phase, err)
+		return none, abort(phase, err)
 	}
 
 	// The DROP resolved its names again. Inside this transaction a relation it removed is gone, so a guarded
 	// relation still there, or a schema row that changed meanwhile, means it may have removed something else.
 	remaining, err := c.ExistingRelations(ctx, oids)
 	if err != nil {
-		return abort(driver.GuardedDropAfterDrop, err)
+		return none, abort(driver.GuardedDropAfterDrop, err)
 	}
 	for _, g := range guards {
 		if remaining[g.OID] {
 			gdErr := abort(driver.GuardedDropAfterDrop, nil)
 			gdErr.Changed = g.Name
 			gdErr.Current = driver.RelationIdentity{OID: g.OID, Kind: g.Kind}
-			return gdErr
+			return none, gdErr
 		}
 	}
 	nspAfter, found, err := c.namespaceIdentity(ctx, schema)
 	if err != nil {
-		return abort(driver.GuardedDropAfterDrop, err)
+		return none, abort(driver.GuardedDropAfterDrop, err)
 	}
 	if !found || nspAfter != nspBefore {
 		gdErr := abort(driver.GuardedDropAfterDrop, nil)
 		gdErr.SchemaChanged = true
-		return gdErr
+		return none, gdErr
+	}
+	// Each candidate was locked and checked under its original identity before the DROP, so one whose OID is
+	// gone now was removed by this DROP. One still there (its owner changed, say) stays for its own step.
+	var proven driver.GuardedDropResult
+	for _, cand := range candidates {
+		if !remaining[cand.OID] {
+			proven.Cascaded = append(proven.Cascaded, cand)
+		}
 	}
 
 	c.ResetWireTracker()
@@ -833,16 +909,16 @@ func (c *Conn) ExecGuardedDrop(ctx context.Context, schema string, guards []driv
 		if !gdErr.CommitSent {
 			gdErr.RollbackErr = c.rollbackTx()
 		}
-		return gdErr
+		return none, gdErr
 	}
 	switch {
 	case strings.EqualFold(tag.String(), "COMMIT"):
-		return nil
+		return proven, nil
 	case commitTagRolledBack(tag):
-		return &driver.GuardedDropError{Phase: driver.GuardedDropInCommit, Err: errors.New("COMMIT returned ROLLBACK"), CommitSent: true, RolledBack: true}
+		return none, &driver.GuardedDropError{Phase: driver.GuardedDropInCommit, Err: errors.New("COMMIT returned ROLLBACK"), CommitSent: true, RolledBack: true}
 	default:
 		// No other answer is defined for COMMIT; without a definitive one the outcome stays unknown.
-		return &driver.GuardedDropError{Phase: driver.GuardedDropInCommit, Err: fmt.Errorf("COMMIT returned %q", tag.String()), CommitSent: true}
+		return none, &driver.GuardedDropError{Phase: driver.GuardedDropInCommit, Err: fmt.Errorf("COMMIT returned %q", tag.String()), CommitSent: true}
 	}
 }
 

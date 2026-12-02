@@ -105,9 +105,69 @@ type MigrationStepResult struct {
 	ErrorCode    ErrorCode   `json:"errorCode,omitempty"`
 	RawDBError   string      `json:"rawDbError,omitempty"`
 	RecoveryFact string      `json:"recoveryFact,omitempty"` // "verify_object_exists" | "verify_table_data"
+	// Completion tells, on an applied step of a PostgreSQL DROP, what removed its targets. Reports of other
+	// operations and reports written before it existed leave it empty; only the outcome is known then.
+	Completion StepCompletion `json:"completion,omitempty"`
+	// Cascaded lists the targets of this step whose original object an earlier step of the batch removed, as
+	// the batch's removal records prove, whatever this step's own outcome: every target when Completion is
+	// cascaded, and some or all of them on a step that failed or did not run.
+	Cascaded []CascadedTarget `json:"cascaded,omitempty"`
+	// AlsoRemoved lists the selected targets of later steps that this step's own committed transaction removed
+	// together with its own targets. Each of them is also in the Cascaded list of its own step.
+	AlsoRemoved []RemovedTarget `json:"alsoRemoved,omitempty"`
+	// ChangedTargets names the selected targets whose object this step could not confirm to be the one read before
+	// step 0: the name led to another object or to none, or its schema was renamed, replaced or gone meanwhile (a
+	// schema renamed away and back counts, although its relations may be the original ones). A tab showing one of
+	// these names cannot tell which object it shows now. A target the step stopped for any other reason is not
+	// listed, even when the step fails with ErrSchemaChanged.
+	ChangedTargets []string `json:"changedTargets,omitempty"`
 }
 
-// MigrationReport is the shared five-state report for cleanup operations and table migrations.
+// RemovedTarget is a selected target of another step that a step removed.
+type RemovedTarget struct {
+	Target string `json:"target"`
+	// Step is the index of the step the target belongs to.
+	Step int `json:"step"`
+}
+
+// RemovalSummary counts the removal records of a PostgreSQL DROP batch. There is one record per selected target
+// whose original object a step of the batch removed in a transaction whose COMMIT the server confirmed, whatever
+// the outcome of the target's own step, so every count is of distinct targets.
+type RemovalSummary struct {
+	// Targets is the number of targets with a removal record.
+	Targets int `json:"targets"`
+	// ExplicitSteps is the number of applied steps whose own statement ran and committed.
+	ExplicitSteps int `json:"explicitSteps"`
+	// Cascaded counts, per removing step in step order, the targets of other steps it removed.
+	Cascaded []CascadeCount `json:"cascaded,omitempty"`
+}
+
+// CascadeCount is the number of targets of other steps that one step removed.
+type CascadeCount struct {
+	ByStep int `json:"byStep"`
+	Count  int `json:"count"`
+}
+
+// StepCompletion tells what removed the targets of an applied step.
+type StepCompletion string
+
+const (
+	// CompletionExplicit: the step's own statement ran and its transaction committed.
+	CompletionExplicit StepCompletion = "explicit"
+	// CompletionCascaded: earlier steps removed every target, as Cascaded tells; this step sent nothing.
+	CompletionCascaded StepCompletion = "cascaded"
+)
+
+// CascadedTarget is a target that an earlier step of the batch removed: that step's own transaction locked and
+// checked the target's original object before its DROP, found the original OID gone after it, and the server
+// confirmed its COMMIT.
+type CascadedTarget struct {
+	Target string `json:"target"`
+	// ByStep is the index of the step that removed it.
+	ByStep int `json:"byStep"`
+}
+
+// MigrationReport is the shared five-state report of the cleanup operations (TRUNCATE and DROP).
 type MigrationReport struct {
 	Action               CleanupAction         `json:"action,omitempty"`
 	PlanAtomicity        DDLAtomicity          `json:"planAtomicity"`
@@ -118,8 +178,11 @@ type MigrationReport struct {
 	SucceededCount       int                   `json:"succeededCount"`
 	FailedCount          int                   `json:"failedCount"`
 	UnknownCount         int                   `json:"unknownCount"`
-	CredentialSaved      bool                  `json:"credentialSaved,omitempty"`
-	SaveWarning          string                `json:"saveWarning,omitempty"`
+	// Removal counts what a PostgreSQL DROP batch removed, from the same removal records as the steps' Cascaded
+	// and AlsoRemoved lists. Reports of other operations leave it nil.
+	Removal         *RemovalSummary `json:"removal,omitempty"`
+	CredentialSaved bool            `json:"credentialSaved,omitempty"`
+	SaveWarning     string          `json:"saveWarning,omitempty"`
 }
 
 // TruncateTablesRequest executes table truncation for one or more tables pinned to TargetSnapshot.

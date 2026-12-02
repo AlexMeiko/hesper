@@ -326,7 +326,13 @@ func (s *SchemaService) executeCleanupInternal(
 		}
 		pgEvidence = evidence
 	}
-	appliedSteps := make(map[int]bool)
+	// removedBy holds the batch's removal records, one per original object: it maps the original OID of a selected
+	// target to the index of the step whose own transaction locked and checked it before its DROP, saw that OID
+	// gone after it, and got COMMIT confirmed, be it a target of that step or one of a later step. The prediction
+	// in the evidence alone never counts: a rolled-back step, a rejected COMMIT or a COMMIT without an answer adds
+	// nothing, and another session may have dropped the object. The report's attribution is built from these
+	// records once every step is done (see allocatePGRemovals).
+	removedBy := make(map[int64]int)
 
 	report := dto.MigrationReport{
 		Action:               plan.action,
@@ -417,15 +423,19 @@ func (s *SchemaService) executeCleanupInternal(
 		}
 
 		if pgEvidence != nil {
-			pgRes := executePGGuardedDropStep(lease.Context(), lease.Conn(), buildIn.schema, i, step, pgEvidence, appliedSteps, report.SucceededCount > 0)
+			pgRes := executePGGuardedDropStep(lease.Context(), lease.Conn(), buildIn.schema, i, step, pgEvidence, removedBy)
 			res.Outcome = pgRes.outcome
 			res.ErrorCode = pgRes.code
 			res.RawDBError = pgRes.rawError
+			res.Completion = pgRes.completion
+			res.ChangedTargets = pgRes.changed
 			switch pgRes.outcome {
 			case dto.StepApplied:
 				res.ErrorCode, res.RawDBError = "", ""
 				report.SucceededCount++
-				appliedSteps[i] = true
+				for _, removed := range pgRes.removed {
+					removedBy[removed.OID] = step.preview.Index
+				}
 			case dto.StepFailed:
 				report.FailedCount++
 			case dto.StepOutcomeUnknown:
@@ -450,7 +460,6 @@ func (s *SchemaService) executeCleanupInternal(
 			res.Outcome = dto.StepApplied
 			report.SucceededCount++
 			report.StepResults[i] = res
-			appliedSteps[i] = true
 			continue
 		}
 
@@ -494,8 +503,61 @@ func (s *SchemaService) executeCleanupInternal(
 		}
 	}
 
+	if pgEvidence != nil {
+		report.Removal = allocatePGRemovals(report.StepResults, plan.steps, pgEvidence, removedBy)
+	}
 	report.OverallStatus = computeCleanupOverallStatus(report, len(plan.steps))
 	return report, nil
+}
+
+// allocatePGRemovals writes the removal records of a PostgreSQL DROP batch into its report, once, whatever each
+// step's outcome: a target whose original object another step removed goes into the Cascaded list of its own
+// step and into the AlsoRemoved list of the step that removed it, and the summary counts every record once. The
+// outcomes stay as they are: a step that did not run is still not_run even when its targets are gone.
+func allocatePGRemovals(
+	results []dto.MigrationStepResult,
+	steps []cleanupExecStep,
+	evidence *driver.DropEvidence,
+	removedBy map[int64]int,
+) *dto.RemovalSummary {
+	summary := &dto.RemovalSummary{}
+	position := make(map[int]int, len(results))
+	for i := range results {
+		position[results[i].Index] = i
+		results[i].Cascaded, results[i].AlsoRemoved = nil, nil
+	}
+	perStep := make(map[int]int)
+	for i := range results {
+		res := &results[i]
+		if res.Outcome == dto.StepApplied && res.Completion == dto.CompletionExplicit {
+			summary.ExplicitSteps++
+		}
+		for _, name := range steps[i].preview.Targets {
+			identity, existed := evidence.Targets[name]
+			if !existed {
+				continue
+			}
+			by, removed := removedBy[identity.OID]
+			if !removed {
+				continue
+			}
+			summary.Targets++
+			if by == res.Index {
+				continue
+			}
+			res.Cascaded = append(res.Cascaded, dto.CascadedTarget{Target: name, ByStep: by})
+			if at, ok := position[by]; ok {
+				results[at].AlsoRemoved = append(results[at].AlsoRemoved, dto.RemovedTarget{Target: name, Step: res.Index})
+			}
+			perStep[by]++
+		}
+	}
+	for i := range results {
+		if n := perStep[results[i].Index]; n > 0 {
+			summary.Cascaded = append(summary.Cascaded, dto.CascadeCount{ByStep: results[i].Index, Count: n})
+		}
+	}
+	return summary
 }
 
 type sqliteTxStepResult struct {
@@ -724,6 +786,12 @@ type pgDropStepResult struct {
 	outcome  dto.StepOutcome
 	code     dto.ErrorCode
 	rawError string
+	// completion and changed go into the step result (see dto.MigrationStepResult).
+	completion dto.StepCompletion
+	changed    []string
+	// removed lists the selected targets, of this step and of later steps, that this step's committed
+	// transaction proved it removed: they become the batch's removal records. Only set on an applied step.
+	removed []driver.RelationGuard
 	// stop ends the batch whatever continueOnError says: the session is gone, the step was canceled, or the
 	// end of its transaction is not confirmed.
 	stop bool
@@ -733,8 +801,14 @@ type pgDropStepResult struct {
 // its own, every target name is locked and checked against the identity read before step 0, and only then is
 // the previewed DROP sent and committed. A name that now is another object stops the step without dropping
 // anything. Nothing takes effect before COMMIT, so only a COMMIT sent without a definitive answer leaves the
-// outcome unknown. A target found missing or replaced counts as applied only when an applied earlier step of
-// this batch removes the original object according to the evidence and its OID is gone.
+// outcome unknown.
+//
+// The selected targets of later steps that the evidence predicts this DROP removes are checked in the same
+// transaction as candidates: one whose name no longer resolves to its original object stops the step before the
+// DROP, so the DROP cannot take along an object that took the name. The candidates the committed transaction saw
+// gone are returned in removed. A target is done without sending anything only when removedBy holds its
+// original OID, i.e. a committed earlier step proved it removed it. A target found missing or replaced without
+// such a record fails as a changed target.
 func executePGGuardedDropStep(
 	ctx context.Context,
 	conn driver.Conn,
@@ -742,16 +816,60 @@ func executePGGuardedDropStep(
 	idx int,
 	step cleanupExecStep,
 	evidence *driver.DropEvidence,
-	applied map[int]bool,
-	anyApplied bool,
+	removedBy map[int64]int,
 ) pgDropStepResult {
+	// Targets a committed earlier step proved it removed are done. Nothing is sent for them, so an object that
+	// took one of their names since is never touched.
+	var cascaded []dto.CascadedTarget
+	for _, name := range step.preview.Targets {
+		if identity, existed := evidence.Targets[name]; existed {
+			if by, done := removedBy[identity.OID]; done {
+				cascaded = append(cascaded, dto.CascadedTarget{Target: name, ByStep: by})
+			}
+		}
+	}
+	if len(cascaded) == len(step.preview.Targets) && len(cascaded) > 0 {
+		return pgDropStepResult{outcome: dto.StepApplied, completion: dto.CompletionCascaded}
+	}
+	if len(cascaded) > 0 {
+		// The previewed statement names every target, and one already gone fails the whole statement. Dropping
+		// the rest would need SQL the user never saw. Nothing was read about the rest, so nothing is claimed.
+		removed := make(map[string]bool, len(cascaded))
+		for _, c := range cascaded {
+			removed[c.Target] = true
+		}
+		var rest []string
+		for _, name := range step.preview.Targets {
+			if !removed[name] {
+				rest = append(rest, name)
+			}
+		}
+		msg := fmt.Sprintf("本步的部分目标已随前序步骤删除 (%s)，其余目标 %s 本步未执行，现状未核实。继续执行需要改写预览中的 SQL，本步未发送 DROP，请刷新对象列表后重新预览",
+			describeCascadedTargets(cascaded), strings.Join(rest, "、"))
+		return pgDropStepResult{outcome: dto.StepFailed, code: dto.ErrSchemaChanged, rawError: msg}
+	}
+
 	guards := make([]driver.RelationGuard, len(step.preview.Targets))
 	for i, name := range step.preview.Targets {
 		guards[i] = driver.RelationGuard{Name: name, Kind: step.dropKind, OID: evidence.Targets[name].OID}
 	}
-	err := conn.(driver.GuardedDropExecutor).ExecGuardedDrop(ctx, schema, guards, step.stmt)
+	var candidates []driver.RelationGuard
+	if idx < len(evidence.Removes) {
+		for _, name := range evidence.Removes[idx] {
+			identity, existed := evidence.Targets[name]
+			if !existed {
+				continue
+			}
+			if _, done := removedBy[identity.OID]; done {
+				continue
+			}
+			candidates = append(candidates, driver.RelationGuard{Name: name, Kind: identity.Kind, OID: identity.OID})
+		}
+	}
+	result, err := conn.(driver.GuardedDropExecutor).ExecGuardedDrop(ctx, schema, guards, candidates, step.stmt)
 	if err == nil {
-		return pgDropStepResult{outcome: dto.StepApplied}
+		// The guarded targets were locked and checked under their original identity, and the DROP removed them.
+		return pgDropStepResult{outcome: dto.StepApplied, completion: dto.CompletionExplicit, removed: append(guards, result.Cascaded...)}
 	}
 	var gdErr *driver.GuardedDropError
 	if !errors.As(err, &gdErr) {
@@ -777,11 +895,6 @@ func executePGGuardedDropStep(
 		}
 		return fallback
 	}
-	// Nothing else may be sent on the connection while the end of the transaction is not confirmed.
-	removedEarlier := func() bool {
-		return anyApplied && !txUnconfirmed && pgStepTargetsRemovedEarlier(ctx, conn, idx, step, evidence, applied)
-	}
-
 	withRaw := func(msg string) string {
 		if rawMsg != "" {
 			return msg + " (" + rawMsg + ")"
@@ -791,33 +904,47 @@ func executePGGuardedDropStep(
 
 	switch gdErr.Phase {
 	case driver.GuardedDropBeforeDrop:
-		changed := gdErr.Changed != "" || sqlState == "42809"
-		if (changed || sqlState == "42P01") && removedEarlier() {
-			return pgDropStepResult{outcome: dto.StepApplied}
-		}
 		if ctx.Err() != nil {
 			return pgDropStepResult{outcome: dto.StepNotRun, stop: true}
 		}
-		if changed {
+		if gdErr.Candidate {
+			return pgCandidateFailure(gdErr, evidence, withRaw, codeOr, txUnconfirmed || transportLost)
+		}
+		// Every name of the step may resolve elsewhere once its schema is gone or was renamed.
+		allTargets := append([]string(nil), step.preview.Targets...)
+		changed := gdErr.Changed != "" || sqlState == "42809"
+		missing := !changed && sqlState == "42P01" && gdErr.LockFailed != ""
+		if changed || missing {
 			name := gdErr.Changed
+			if missing {
+				name = gdErr.LockFailed
+			}
+			// Nothing else may be sent on the connection while the end of the transaction is not confirmed,
+			// so the original OID is only looked up once it is.
+			if msg, ok := pgChangedTargetMessage(ctx, conn, step, evidence, name, missing, !txUnconfirmed); ok {
+				return pgDropStepResult{outcome: dto.StepFailed, code: dto.ErrSchemaChanged, rawError: withRaw(msg), changed: []string{name}, stop: txUnconfirmed}
+			}
+		}
+		if changed {
+			name, names := gdErr.Changed, []string{gdErr.Changed}
 			if name == "" {
-				name = strings.Join(step.preview.Targets, "、")
+				name, names = strings.Join(step.preview.Targets, "、"), allTargets
 			}
 			msg := fmt.Sprintf("目标对象已变化：%s 已不是本次执行开始时的那个%s，可能被其他会话改名后重建。这一步已停止，没有删除任何对象，请刷新对象列表后重新预览",
 				name, objectKindLabel(step.dropKind))
-			return pgDropStepResult{outcome: dto.StepFailed, code: dto.ErrSchemaChanged, rawError: withRaw(msg), stop: txUnconfirmed}
+			return pgDropStepResult{outcome: dto.StepFailed, code: dto.ErrSchemaChanged, rawError: withRaw(msg), changed: names, stop: txUnconfirmed}
 		}
 		if gdErr.SchemaMissing {
 			// The first read, before any lock, found no such schema. Attribute it as a missing schema instead
 			// of the lock error the missing relation would otherwise raise. No DROP was sent.
 			msg := fmt.Sprintf("目标对象已变化：目标 Schema %s 已不存在，未发出 DROP 语句，请刷新对象列表后重新预览", schema)
-			return pgDropStepResult{outcome: dto.StepFailed, code: dto.ErrSchemaChanged, rawError: withRaw(msg), stop: txUnconfirmed}
+			return pgDropStepResult{outcome: dto.StepFailed, code: dto.ErrSchemaChanged, rawError: withRaw(msg), changed: allTargets, stop: txUnconfirmed}
 		}
 		if gdErr.SchemaChanged {
 			// The schema row moved between the pre-lock read and the identity read, so a lock may have landed
 			// on another schema's same-named relation. No DROP was sent.
 			msg := fmt.Sprintf("目标对象已变化：加锁期间 Schema %s 被改名或替换，未发出 DROP 语句，请刷新对象列表后重新预览", schema)
-			return pgDropStepResult{outcome: dto.StepFailed, code: dto.ErrSchemaChanged, rawError: withRaw(msg), stop: txUnconfirmed}
+			return pgDropStepResult{outcome: dto.StepFailed, code: dto.ErrSchemaChanged, rawError: withRaw(msg), changed: allTargets, stop: txUnconfirmed}
 		}
 		stop := txUnconfirmed || transportLost
 		if sqlState == "42P01" {
@@ -833,23 +960,22 @@ func executePGGuardedDropStep(
 		}
 		return pgDropStepResult{outcome: dto.StepFailed, code: codeOr(dto.ErrInternal), rawError: withRaw("删除前的核对没有完成，没有发出 DROP 语句"), stop: stop}
 	case driver.GuardedDropInDrop:
-		if sqlState == "42P01" && removedEarlier() {
-			return pgDropStepResult{outcome: dto.StepApplied}
-		}
 		if ctx.Err() != nil || transportLost {
 			// The DROP may have run, but its transaction never committed.
 			return pgDropStepResult{outcome: dto.StepRolledBack, code: codeOr(dto.ErrSessionLost), rawError: rawMsg, stop: true}
 		}
 		return pgDropStepResult{outcome: dto.StepFailed, code: codeOr(dto.ErrInternal), rawError: rawMsg, stop: txUnconfirmed}
 	case driver.GuardedDropAfterDrop:
+		// Either way the DROP may have resolved its names in another schema, so every name of the step may now
+		// lead to another object.
 		switch {
 		case gdErr.Changed != "":
 			msg := fmt.Sprintf("目标对象已变化：DROP 执行后 %s 仍然存在，说明这条语句删除的不是核对过的对象 (Schema %s 可能在执行期间被改名或替换)。整步已回滚，没有删除任何对象，请刷新对象列表后重新预览",
 				gdErr.Changed, schema)
-			return pgDropStepResult{outcome: dto.StepFailed, code: dto.ErrSchemaChanged, rawError: withRaw(msg), stop: txUnconfirmed}
+			return pgDropStepResult{outcome: dto.StepFailed, code: dto.ErrSchemaChanged, rawError: withRaw(msg), changed: append([]string(nil), step.preview.Targets...), stop: txUnconfirmed}
 		case gdErr.SchemaChanged:
 			msg := fmt.Sprintf("目标对象已变化：执行期间 Schema %s 被改名或替换，DROP 可能解析到了其他 Schema 中的同名对象。整步已回滚，没有删除任何对象，请刷新对象列表后重新预览", schema)
-			return pgDropStepResult{outcome: dto.StepFailed, code: dto.ErrSchemaChanged, rawError: withRaw(msg), stop: txUnconfirmed}
+			return pgDropStepResult{outcome: dto.StepFailed, code: dto.ErrSchemaChanged, rawError: withRaw(msg), changed: append([]string(nil), step.preview.Targets...), stop: txUnconfirmed}
 		case ctx.Err() != nil || transportLost:
 			return pgDropStepResult{outcome: dto.StepRolledBack, code: codeOr(dto.ErrSessionLost), rawError: rawMsg, stop: true}
 		default:
@@ -871,50 +997,85 @@ func executePGGuardedDropStep(
 	}
 }
 
-// pgStepTargetsRemovedEarlier reports whether every target of the step at position idx existed before step 0,
-// is removed by an applied earlier step according to the evidence, and no longer exists under its original OID.
-func pgStepTargetsRemovedEarlier(
-	ctx context.Context,
-	conn driver.Conn,
-	idx int,
-	step cleanupExecStep,
+// pgCandidateFailure reports a step stopped before its DROP by a candidate: a selected target of a later step that
+// the DROP was expected to remove. No DROP was sent and nothing is attributed to the step.
+func pgCandidateFailure(
+	gdErr *driver.GuardedDropError,
 	evidence *driver.DropEvidence,
-	applied map[int]bool,
-) bool {
-	inspector, ok := conn.(driver.DropEvidenceInspector)
-	if !ok || len(step.preview.Targets) == 0 {
-		return false
+	withRaw func(string) string,
+	codeOr func(dto.ErrorCode) dto.ErrorCode,
+	stop bool,
+) pgDropStepResult {
+	name := gdErr.Changed
+	if name == "" {
+		name = gdErr.LockFailed
 	}
-	oids := make([]int64, 0, len(step.preview.Targets))
-	for _, name := range step.preview.Targets {
-		identity, existed := evidence.Targets[name]
-		if !existed || !removedByAppliedEarlierStep(name, idx, evidence, applied) {
-			return false
-		}
-		oids = append(oids, identity.OID)
+	what := objectKindLabel(evidence.Targets[name].Kind) + " " + name
+	if gdErr.Changed != "" {
+		// The candidate changed, not this step's own targets: only its name may now show another object.
+		msg := fmt.Sprintf("目标对象已变化：本步预计会连带删除已选的%s，但原名下未找到预期对象，本步未发送 DROP，没有删除任何对象，请刷新对象列表后重新预览", what)
+		return pgDropStepResult{outcome: dto.StepFailed, code: dto.ErrSchemaChanged, rawError: withRaw(msg), changed: []string{name}, stop: stop}
 	}
-	stillThere, err := inspector.ExistingRelations(ctx, oids)
-	if err != nil {
-		return false
+	msg := fmt.Sprintf("删除前未能锁定本步预计会连带删除的%s，为避免删错对象没有发出 DROP 语句", what)
+	if gdErr.LockNeedsPrivilege {
+		msg = fmt.Sprintf("删除前未能锁定本步预计会连带删除的%s：它的定义或行安全策略会再次引用自身，无法解析，只能用 LOCK TABLE 加锁，而这需要对它的 SELECT 权限。为避免删错对象没有发出 DROP 语句", what)
 	}
-	for _, oid := range oids {
-		if stillThere[oid] {
-			return false
-		}
-	}
-	return true
+	return pgDropStepResult{outcome: dto.StepFailed, code: codeOr(dto.ErrInternal), rawError: withRaw(msg), stop: stop}
 }
 
-func removedByAppliedEarlierStep(name string, idx int, evidence *driver.DropEvidence, applied map[int]bool) bool {
-	for k := 0; k < idx && k < len(evidence.Removes); k++ {
-		if !applied[k] {
-			continue
-		}
-		if slices.Contains(evidence.Removes[k], name) {
-			return true
+// pgChangedTargetMessage describes a target of this step whose name no longer resolves to the object read before
+// step 0: missing tells that the name resolves to nothing at all. No committed earlier step proved it removed the
+// original, or the step would not have run, so the source is never claimed. The original is called gone only
+// after its OID was looked up, which needs mayQuery. ok is false for a target that did not exist before step 0.
+func pgChangedTargetMessage(
+	ctx context.Context,
+	conn driver.Conn,
+	step cleanupExecStep,
+	evidence *driver.DropEvidence,
+	name string,
+	missing, mayQuery bool,
+) (string, bool) {
+	identity, existed := evidence.Targets[name]
+	if name == "" || !existed {
+		return "", false
+	}
+	gone, known := false, false
+	if inspector, ok := conn.(driver.DropEvidenceInspector); ok && mayQuery {
+		if stillThere, err := inspector.ExistingRelations(ctx, []int64{identity.OID}); err == nil {
+			gone, known = !stillThere[identity.OID], true
 		}
 	}
-	return false
+	const tail = "。本步未发送 DROP，没有删除任何对象，请刷新对象列表后重新预览"
+	kind := objectKindLabel(step.dropKind)
+	switch {
+	case missing && known && gone:
+		return fmt.Sprintf("目标对象已变化：原对象 %s 已不存在，无法确认删除来源%s", name, tail), true
+	case missing && known:
+		return fmt.Sprintf("目标对象已变化：原名下已找不到 %s，原对象仍在，可能已被改名或移到其他 Schema%s", name, tail), true
+	case missing:
+		return fmt.Sprintf("目标对象已变化：原名下已找不到 %s%s", name, tail), true
+	case known && gone:
+		return fmt.Sprintf("目标对象已变化：%s 已不是本次执行开始时的那个%s，原对象已不存在，无法确认删除来源%s", name, kind, tail), true
+	default:
+		return fmt.Sprintf("目标对象已变化：%s 已不是本次执行开始时的那个%s，可能被其他会话改名后重建%s", name, kind, tail), true
+	}
+}
+
+// describeCascadedTargets lists cascaded targets by the step that removed them, numbering steps from 1.
+func describeCascadedTargets(cascaded []dto.CascadedTarget) string {
+	var order []int
+	byStep := make(map[int][]string)
+	for _, c := range cascaded {
+		if _, seen := byStep[c.ByStep]; !seen {
+			order = append(order, c.ByStep)
+		}
+		byStep[c.ByStep] = append(byStep[c.ByStep], c.Target)
+	}
+	parts := make([]string, len(order))
+	for i, step := range order {
+		parts[i] = fmt.Sprintf("%s 随步骤 %d 删除", strings.Join(byStep[step], "、"), step+1)
+	}
+	return strings.Join(parts, "；")
 }
 
 // orderPGDependencyOrderedSteps reads the dependencies among the views / materialized views of the

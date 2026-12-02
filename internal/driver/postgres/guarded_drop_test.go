@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -14,8 +15,47 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"hesper/internal/driver"
 	"hesper/internal/dto"
 )
+
+// An empty guards list is refused before anything reaches the server: no BEGIN, no read, no DROP, and the
+// connection is left outside any transaction. Candidates alone do not make a step guarded. The fake driver
+// refuses it the same way (see the fake package tests).
+func TestExecGuardedDropRejectsEmptyGuardsBeforeAnySQL(t *testing.T) {
+	host, port := dialRealPGOrSkip(t)
+	ctx := context.Background()
+	cfg, err := pgx.ParseConfig(fmt.Sprintf("postgres://postgres:sqlm_pg_pw@%s:%d/sqlm_demo?sslmode=disable", host, port))
+	if err != nil {
+		t.Fatalf("parse pg config: %v", err)
+	}
+	tracer := &sqlRecorder{}
+	cfg.Tracer = tracer
+	raw, err := pgx.ConnectConfig(ctx, cfg)
+	if err != nil {
+		t.Fatalf("connect pg for Conn: %v", err)
+	}
+	defer func() { _ = raw.Close(context.Background()) }()
+	c := &Conn{conn: raw}
+	tracer.reset()
+	stmt := driver.BoundStatement{SQL: `DROP SEQUENCE "public"."hesper_never_dropped"`}
+	for _, candidates := range [][]driver.RelationGuard{nil, {{Name: "hesper_never_dropped", Kind: dto.ObjectSequence, OID: 1}}} {
+		res, err := c.ExecGuardedDrop(ctx, "public", nil, candidates, stmt)
+		var gdErr *driver.GuardedDropError
+		if !errors.As(err, &gdErr) || gdErr.Phase != driver.GuardedDropBeforeDrop {
+			t.Fatalf("candidates %+v: want a GuardedDropBeforeDrop error, got %v", candidates, err)
+		}
+		if len(res.Cascaded) != 0 {
+			t.Fatalf("a refused step proves nothing, got %+v", res)
+		}
+	}
+	if calls := tracer.calls(); len(calls) != 0 {
+		t.Fatalf("nothing may be sent for an empty guards list, sent %q", calls)
+	}
+	if status := raw.PgConn().TxStatus(); status != 'I' {
+		t.Fatalf("the connection must stay outside a transaction, status %q", status)
+	}
+}
 
 func TestCommitTagRolledBack(t *testing.T) {
 	for tag, want := range map[string]bool{"COMMIT": false, "ROLLBACK": true, "rollback": true, "": false} {
