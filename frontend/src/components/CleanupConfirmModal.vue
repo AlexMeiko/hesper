@@ -15,6 +15,7 @@ import { useConnectionsStore } from '@/stores/connections'
 import type { SchemaRefreshResult } from '@/stores/schema'
 import { useUiStore } from '@/stores/ui'
 import { useWorkspaceStore } from '@/stores/workspace'
+import { describeRemoval, hasCascadedRemoval } from '@/utils/cleanupReport'
 import { envColorHex } from '@/utils/format'
 import { runWithSSHChallenges } from '@/utils/sshChallenge'
 import BaseModal from './BaseModal.vue'
@@ -323,7 +324,10 @@ async function handleExecute() {
 
     if (report.overallStatus === 'succeeded') {
       const verb = currentReq.action === CleanupAction.CleanupActionTruncate ? '清空' : '删除'
-      uiStore.notify('success', `${verb}完成`, `共执行 ${report.succeededCount} 步`)
+      // A step whose targets an earlier step removed sent nothing, so it is not counted as executed.
+      const removal = describeRemoval(report)
+      const detail = removal && hasCascadedRemoval(report) ? removal : `共执行 ${report.succeededCount} 步`
+      uiStore.notify('success', `${verb}完成`, detail)
       void notifyCatalogRefresh(catalogRefresh, capturedTargetSummary)
     } else {
       uiStore.openDdlReportModal({

@@ -26,6 +26,7 @@ import {
 import { useConnectionsStore } from '@/stores/connections'
 import { useSchemaStore } from '@/stores/schema'
 import { useUiStore, type DDLReportModalState } from '@/stores/ui'
+import { describeRemoval, describeStepCompletion } from '@/utils/cleanupReport'
 import { runWithSSHChallenges } from '@/utils/sshChallenge'
 import BaseModal from './BaseModal.vue'
 
@@ -102,6 +103,10 @@ const atomicityLabel = computed(() => {
       return ''
   }
 })
+
+// What the batch removed, each target counted once, when the report says where each removal came from (PostgreSQL
+// DROP).
+const completionSummary = computed(() => describeRemoval(report.value) ?? '')
 
 const unknownSteps = computed<MigrationStepResult[]>(() =>
   (report.value?.stepResults ?? []).filter((s) => s.outcome === StepOutcome.StepOutcomeUnknown),
@@ -409,6 +414,9 @@ async function handleVerifyTableData() {
         <span>结果未知：<strong class="text-danger">{{ report.unknownCount }}</strong></span>
         <span>总步数：<strong class="text-ink">{{ (report.stepResults ?? []).length }}</strong></span>
       </div>
+      <p v-if="completionSummary" data-testid="ddl-report-completion-summary" class="m-0 text-ink-secondary">
+        {{ completionSummary }}
+      </p>
 
       <!-- Step-by-Step Five-State Breakdown -->
       <div class="space-y-2.5">
@@ -448,6 +456,15 @@ async function handleVerifyTableData() {
               </span>
             </div>
           </div>
+
+          <p
+            v-if="describeStepCompletion(step)"
+            data-testid="ddl-report-step-completion"
+            :data-completion="step.completion || ''"
+            class="m-0 text-[11px] text-ink-secondary"
+          >
+            {{ describeStepCompletion(step) }}
+          </p>
 
           <pre
             class="m-0 p-2 rounded border border-border bg-surface text-ink font-mono-tabular text-[12px] whitespace-pre-wrap break-all max-h-36 overflow-auto select-text"

@@ -12,6 +12,7 @@ import {
   ObjectKind,
   RowIdentityKind,
   SessionState,
+  StepCompletion,
   StepOutcome,
   ValueKind,
   type BrowseTableResponse,
@@ -31,6 +32,7 @@ import { useGridEditStore } from '@/stores/gridEdit'
 import { useSchemaStore } from '@/stores/schema'
 import { useUiStore } from '@/stores/ui'
 import { useWorkspaceStore } from '@/stores/workspace'
+import { describeRemoval } from '@/utils/cleanupReport'
 import {
   makeConn,
   makeConnectResult,
@@ -465,7 +467,7 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
     expect(gridEdit.hasChanges(auditTab.id)).toBe(true)
   })
 
-  it('applies two-step post-cleanup UI sync: immediate droppedNotice on partial drop, and stale broadcast to failed/not_run/unselected tabs on MayAffectOtherTables', async () => {
+  it('applies two-step post-cleanup UI sync: a dropped target asks for a fresh read keeping its draft, and stale broadcast to failed/not_run/unselected tabs on MayAffectOtherTables', async () => {
     const connStore = useConnectionsStore()
     const wsStore = useWorkspaceStore()
     const gridEdit = useGridEditStore()
@@ -500,6 +502,7 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
 
     const tabA = await wsStore.openTableBrowse('my-1', 'shop', '', 'table_a')
     const tabB = await wsStore.openTableBrowse('my-1', 'shop', '', 'table_b')
+    gridEdit.addInsertRow(tabA.id)
 
     await wsStore.applyCleanupReport('my-1', 'shop', '', {
       action: CleanupAction.CleanupActionDrop,
@@ -516,8 +519,12 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
       unknownCount: 0,
     })
 
-    // A immediately gets droppedNotice; B remains untouched!
-    expect(tabA.droppedNotice).toContain('table_a')
+    // Step 1 removed the object table_a led to then, but the tab is only matched by the name, which another
+    // session may have given to a new table since: the tab keeps its draft and asks for a fresh read, with no
+    // definite verdict. B remains untouched.
+    expect(tabA.droppedNotice).toBeFalsy()
+    expect(tabA.staleConnectionNotice).toContain('「table_a」的原对象已在步骤 1 删除，当前对象需重新读取')
+    expect(gridEdit.hasChanges(tabA.id)).toBe(true)
     expect(tabB.droppedNotice).toBeFalsy()
     expect(tabB.staleConnectionNotice).toBe('')
 
@@ -2292,5 +2299,427 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
     expect(sameNameTab.staleConnectionNotice).toBeTruthy()
     // The other schema's cached object list is dropped, so a dropped partition does not linger in its tree.
     expect(schemaStore.objectsMap[archiveKey]).toBeUndefined()
+  })
+
+  it('reports which step removed each target, and claims nothing for a report without that attribution', async () => {
+    const connStore = useConnectionsStore()
+    const uiStore = useUiStore()
+    connStore.connections = [makeConn({ id: 'pg-attr', name: 'pg-attr', driver: EngineType.EnginePostgres })]
+    connStore.activeMap['pg-attr'] = makeConnectResult({ connectionId: 'pg-attr', currentDb: 'app_db' })
+
+    // As the backend allocates the batch's removal records: step 0 removed orders itself and, along with it, the
+    // selected orders_id_seq of step 1 and mt_a of the merged step 2, which stopped before sending anything.
+    const attributed: MigrationReport = {
+      action: CleanupAction.CleanupActionDrop,
+      planAtomicity: DDLAtomicity.AtomicityNonAtomic,
+      overallStatus: 'partial_applied',
+      stepResults: [
+        {
+          ...dropTableStep(0, 'orders', StepOutcome.StepApplied),
+          completion: StepCompletion.CompletionExplicit,
+          alsoRemoved: [
+            { target: 'orders_id_seq', step: 1 },
+            { target: 'mt_a', step: 2 },
+          ],
+        },
+        {
+          index: 1,
+          targets: ['orders_id_seq'],
+          title: '删除序列 orders_id_seq',
+          sql: 'DROP SEQUENCE "public"."orders_id_seq" RESTRICT',
+          outcome: StepOutcome.StepApplied,
+          completion: StepCompletion.CompletionCascaded,
+          cascaded: [{ target: 'orders_id_seq', byStep: 0 }],
+        },
+        {
+          index: 2,
+          targets: ['mt_a', 'mt_b'],
+          title: '合并删除 2 个表 (mt_a, mt_b)',
+          sql: 'DROP TABLE "public"."mt_a", "public"."mt_b" RESTRICT',
+          outcome: StepOutcome.StepFailed,
+          errorCode: ErrorCode.ErrSchemaChanged,
+          rawDbError:
+            '本步的部分目标已随前序步骤删除 (mt_a 随步骤 1 删除)，其余目标 mt_b 本步未执行，现状未核实。继续执行需要改写预览中的 SQL，本步未发送 DROP，请刷新对象列表后重新预览',
+          cascaded: [{ target: 'mt_a', byStep: 0 }],
+        },
+      ],
+      mayAffectOtherTables: true,
+      requireInspectDdl: false,
+      succeededCount: 2,
+      failedCount: 1,
+      unknownCount: 0,
+      removal: { targets: 3, explicitSteps: 1, cascaded: [{ byStep: 0, count: 2 }] },
+    }
+    // One explicit step, two targets removed along with it, three targets in all: mt_a counts although its own
+    // step failed.
+    expect(describeRemoval(attributed)).toBe('3 个目标已确认删除。1 个显式删除步骤成功，另 2 个目标随步骤 1 删除')
+
+    const open = (report: MigrationReport) =>
+      uiStore.openDdlReportModal({
+        connectionId: 'pg-attr',
+        database: 'app_db',
+        schema: 'public',
+        report,
+        targetSnapshot: makeSnapshot({ connectionId: 'pg-attr' }),
+        connEpoch: connStore.getConnectionEpoch('pg-attr'),
+        targetSummary: 'pg-attr · app_db / public',
+      })
+    open(attributed)
+    const modal = mount(DDLReportModal, { global: { stubs: { teleport: true } } })
+    await flushPromises()
+
+    expect(modal.find('[data-testid="ddl-report-completion-summary"]').text()).toBe(
+      '3 个目标已确认删除。1 个显式删除步骤成功，另 2 个目标随步骤 1 删除',
+    )
+    const notes = modal.findAll('[data-testid="ddl-report-step-completion"]')
+    expect(notes.map((n) => [n.attributes('data-completion'), n.text()])).toEqual([
+      ['explicit', '本步显式执行成功，同时删除了已选的 orders_id_seq (步骤 2)、mt_a (步骤 3)'],
+      ['cascaded', '原对象已由前序步骤连带删除：orders_id_seq 已随步骤 1 删除。本步未发送语句'],
+      // Each name of the merged step is accounted for, and nothing is claimed about the one never read.
+      ['', 'mt_a 已随步骤 1 删除；mt_b 本步未执行，现状未核实'],
+    ])
+    expect(modal.text()).not.toContain('仍在')
+    // The five outcomes stay as they were.
+    expect(modal.findAll('[data-testid="ddl-report-step"]').map((s) => s.attributes('data-outcome'))).toEqual([
+      StepOutcome.StepApplied,
+      StepOutcome.StepApplied,
+      StepOutcome.StepFailed,
+    ])
+
+    // A report without attribution, as other operations are, only shows its outcomes.
+    const plain: MigrationReport = {
+      ...attributed,
+      removal: undefined,
+      stepResults: (attributed.stepResults ?? []).map(
+        ({ completion: _c, cascaded: _k, alsoRemoved: _a, ...rest }) => rest,
+      ),
+    }
+    expect(describeRemoval(plain)).toBeNull()
+    open(plain)
+    await nextTick()
+    expect(modal.find('[data-testid="ddl-report-completion-summary"]').exists()).toBe(false)
+    expect(modal.findAll('[data-testid="ddl-report-step-completion"]')).toHaveLength(0)
+  })
+
+  it('counts a target removed along on a step the stopped batch never ran, and keeps that step not run', async () => {
+    const connStore = useConnectionsStore()
+    const uiStore = useUiStore()
+    connStore.connections = [makeConn({ id: 'pg-stop', name: 'pg-stop', driver: EngineType.EnginePostgres })]
+    connStore.activeMap['pg-stop'] = makeConnectResult({ connectionId: 'pg-stop', currentDb: 'app_db' })
+    const stopped: MigrationReport = {
+      action: CleanupAction.CleanupActionDrop,
+      planAtomicity: DDLAtomicity.AtomicityNonAtomic,
+      overallStatus: 'partial_applied',
+      stepResults: [
+        {
+          ...dropTableStep(0, 'orders', StepOutcome.StepApplied),
+          completion: StepCompletion.CompletionExplicit,
+          alsoRemoved: [{ target: 'orders_id_seq', step: 2 }],
+        },
+        {
+          index: 1,
+          targets: ['free_seq'],
+          title: '删除序列 free_seq',
+          sql: 'DROP SEQUENCE "public"."free_seq" RESTRICT',
+          outcome: StepOutcome.StepFailed,
+          errorCode: ErrorCode.ErrReadOnlyDenied,
+          rawDbError: 'must be owner of sequence free_seq',
+        },
+        {
+          index: 2,
+          targets: ['orders_id_seq'],
+          title: '删除序列 orders_id_seq',
+          sql: 'DROP SEQUENCE "public"."orders_id_seq" RESTRICT',
+          outcome: StepOutcome.StepNotRun,
+          cascaded: [{ target: 'orders_id_seq', byStep: 0 }],
+        },
+      ],
+      mayAffectOtherTables: true,
+      requireInspectDdl: false,
+      succeededCount: 1,
+      failedCount: 1,
+      unknownCount: 0,
+      removal: { targets: 2, explicitSteps: 1, cascaded: [{ byStep: 0, count: 1 }] },
+    }
+    uiStore.openDdlReportModal({
+      connectionId: 'pg-stop',
+      database: 'app_db',
+      schema: 'public',
+      report: stopped,
+      targetSnapshot: makeSnapshot({ connectionId: 'pg-stop' }),
+      connEpoch: connStore.getConnectionEpoch('pg-stop'),
+      targetSummary: 'pg-stop · app_db / public',
+    })
+    const modal = mount(DDLReportModal, { global: { stubs: { teleport: true } } })
+    await flushPromises()
+    expect(modal.find('[data-testid="ddl-report-completion-summary"]').text()).toBe(
+      '2 个目标已确认删除。1 个显式删除步骤成功，另 1 个目标随步骤 1 删除',
+    )
+    const notes = modal.findAll('[data-testid="ddl-report-step-completion"]')
+    expect(notes.map((n) => n.text())).toEqual([
+      '本步显式执行成功，同时删除了已选的 orders_id_seq (步骤 3)',
+      'orders_id_seq 已随步骤 1 删除',
+    ])
+    expect(modal.findAll('[data-testid="ddl-report-step"]').map((s) => s.attributes('data-outcome'))).toEqual([
+      StepOutcome.StepApplied,
+      StepOutcome.StepFailed,
+      StepOutcome.StepNotRun,
+    ])
+  })
+
+  it('names a target removed by an earlier step as done, not as an executed step, when the drop succeeds', async () => {
+    const connStore = useConnectionsStore()
+    const uiStore = useUiStore()
+    connStore.connections = [
+      makeConn({ id: 'pg-attr-ok', name: 'pg-attr-ok', driver: EngineType.EnginePostgres, envColor: 'green' }),
+    ]
+    connStore.activeMap['pg-attr-ok'] = makeConnectResult({ connectionId: 'pg-attr-ok', currentDb: 'app_db' })
+    vi.spyOn(api, 'listTables').mockResolvedValue([])
+    vi.spyOn(api, 'listViews').mockResolvedValue([])
+    vi.spyOn(api, 'listSequences').mockResolvedValue([])
+    vi.spyOn(api, 'previewCleanup').mockImplementation(async (req) => ({
+      action: req.action,
+      engine: EngineType.EnginePostgres,
+      targetSnapshot: makeSnapshot({ connectionId: 'pg-attr-ok' }),
+      planAtomicity: DDLAtomicity.AtomicityNonAtomic,
+      steps: [
+        { index: 0, targets: ['orders'], title: '删除表 orders', sql: 'DROP TABLE "public"."orders" RESTRICT' },
+        { index: 1, targets: ['orders_id_seq'], title: '删除序列 orders_id_seq', sql: 'DROP SEQUENCE "public"."orders_id_seq" RESTRICT' },
+      ],
+      mayAffectOtherTables: true,
+      confirmTarget: 'app_db',
+    }))
+    // The report as the backend writes it for these completions: with attribution it carries the removal records
+    // and their summary, without it neither.
+    const succeeded = (completions: Array<StepCompletion | undefined>): MigrationReport => {
+      const cascadedSeq = completions[1] === StepCompletion.CompletionCascaded
+      return {
+        action: CleanupAction.CleanupActionDrop,
+        planAtomicity: DDLAtomicity.AtomicityNonAtomic,
+        overallStatus: 'succeeded',
+        stepResults: [
+          {
+            ...dropTableStep(0, 'orders', StepOutcome.StepApplied),
+            completion: completions[0],
+            ...(cascadedSeq ? { alsoRemoved: [{ target: 'orders_id_seq', step: 1 }] } : {}),
+          },
+          {
+            index: 1,
+            targets: ['orders_id_seq'],
+            title: '删除序列 orders_id_seq',
+            sql: 'DROP SEQUENCE "public"."orders_id_seq" RESTRICT',
+            outcome: StepOutcome.StepApplied,
+            completion: completions[1],
+            ...(cascadedSeq ? { cascaded: [{ target: 'orders_id_seq', byStep: 0 }] } : {}),
+          },
+        ],
+        mayAffectOtherTables: true,
+        requireInspectDdl: false,
+        succeededCount: 2,
+        failedCount: 0,
+        unknownCount: 0,
+        ...(completions[0]
+          ? {
+              removal: cascadedSeq
+                ? { targets: 2, explicitSteps: 1, cascaded: [{ byStep: 0, count: 1 }] }
+                : { targets: 2, explicitSteps: 2 },
+            }
+          : {}),
+      }
+    }
+    const dropSpy = vi.spyOn(api, 'dropObjects')
+    const notifySpy = vi.spyOn(uiStore, 'notify')
+    const successNotices = () =>
+      notifySpy.mock.calls.filter(([kind]) => kind === 'success').map(([, title, detail]) => `${title}|${detail}`)
+    const modal = mount(CleanupConfirmModal, { global: { stubs: { teleport: true } } })
+    const runDrop = async () => {
+      uiStore.openCleanupModal({
+        action: CleanupAction.CleanupActionDrop,
+        connectionId: 'pg-attr-ok',
+        database: 'app_db',
+        schema: 'public',
+        objects: [
+          { kind: ObjectKind.ObjectTable, name: 'orders' },
+          { kind: ObjectKind.ObjectSequence, name: 'orders_id_seq' },
+        ],
+      })
+      await flushPromises()
+      await modal.find('[data-testid="cleanup-confirm-btn"]').trigger('click')
+      await flushPromises()
+    }
+
+    dropSpy.mockResolvedValueOnce(succeeded([StepCompletion.CompletionExplicit, StepCompletion.CompletionCascaded]))
+    await runDrop()
+    expect(successNotices()).toEqual(['删除完成|2 个目标已确认删除。1 个显式删除步骤成功，另 1 个目标随步骤 1 删除'])
+
+    // Every step ran its own statement, or the report has no attribution: the step count stays the message.
+    dropSpy.mockResolvedValueOnce(succeeded([StepCompletion.CompletionExplicit, StepCompletion.CompletionExplicit]))
+    await runDrop()
+    dropSpy.mockResolvedValueOnce(succeeded([undefined, undefined]))
+    await runDrop()
+    expect(successNotices().slice(1)).toEqual(['删除完成|共执行 2 步', '删除完成|共执行 2 步'])
+  })
+
+  it('reloads the scope and marks the tab stale, never dropped, when a step found its target replaced', async () => {
+    const connStore = useConnectionsStore()
+    const wsStore = useWorkspaceStore()
+    const gridEdit = useGridEditStore()
+    connStore.connections = [makeConn({ id: 'pg-chg', name: 'pg-chg', driver: EngineType.EnginePostgres })]
+    connStore.activeMap['pg-chg'] = makeConnectResult({ connectionId: 'pg-chg', currentDb: 'app_db' })
+    const listTablesSpy = vi.spyOn(api, 'listTables').mockResolvedValue([])
+    vi.spyOn(api, 'listViews').mockResolvedValue([])
+    vi.spyOn(api, 'listSequences').mockResolvedValue([])
+    vi.spyOn(api, 'getTableDetail').mockResolvedValue(null)
+    vi.spyOn(api, 'browseTable').mockImplementation(async (req) => makeBrowseResponse(req.table))
+    const tab = await wsStore.openTableBrowse('pg-chg', 'app_db', 'public', 'v_orders')
+    gridEdit.addInsertRow(tab.id)
+
+    const failedView = (errorCode: ErrorCode): MigrationReport => ({
+      action: CleanupAction.CleanupActionDrop,
+      planAtomicity: DDLAtomicity.AtomicitySingleStmt,
+      overallStatus: 'failed',
+      stepResults: [
+        {
+          index: 0,
+          targets: ['v_orders'],
+          title: '删除视图 v_orders',
+          sql: 'DROP VIEW "public"."v_orders" RESTRICT',
+          outcome: StepOutcome.StepFailed,
+          errorCode,
+          rawDbError: 'x',
+          ...(errorCode === ErrorCode.ErrSchemaChanged ? { changedTargets: ['v_orders'] } : {}),
+        },
+      ],
+      mayAffectOtherTables: false,
+      requireInspectDdl: false,
+      succeededCount: 0,
+      failedCount: 1,
+      unknownCount: 0,
+    })
+
+    // Control: an ordinary failure changes nothing and reloads nothing.
+    const untouched = await wsStore.applyCleanupReport('pg-chg', 'app_db', 'public', failedView(ErrorCode.ErrInternal))
+    expect(untouched.objects).toBe('skipped')
+    expect(tab.staleConnectionNotice).toBe('')
+    expect(listTablesSpy).not.toHaveBeenCalled()
+
+    // The name now holds another object: the tab keeps its draft and is marked stale, and the scope reloads.
+    const refreshed = await wsStore.applyCleanupReport('pg-chg', 'app_db', 'public', failedView(ErrorCode.ErrSchemaChanged))
+    expect(refreshed.objects).toBe('refreshed')
+    expect(listTablesSpy).toHaveBeenCalledWith('pg-chg', 'app_db', 'public')
+    expect(tab.staleConnectionNotice).toContain('清理时未能确认「v_orders」仍是本次清理开始时的对象，当前对象需重新读取')
+    expect(tab.droppedNotice).toBeFalsy()
+    expect(gridEdit.hasChanges(tab.id)).toBe(true)
+  })
+
+  it('marks only the replaced matview, not the view whose step stopped because of it', async () => {
+    const connStore = useConnectionsStore()
+    const wsStore = useWorkspaceStore()
+    const gridEdit = useGridEditStore()
+    connStore.connections = [makeConn({ id: 'pg-cand', name: 'pg-cand', driver: EngineType.EnginePostgres })]
+    connStore.activeMap['pg-cand'] = makeConnectResult({ connectionId: 'pg-cand', currentDb: 'app_db' })
+    const listViewsSpy = vi.spyOn(api, 'listViews').mockResolvedValue([])
+    vi.spyOn(api, 'listTables').mockResolvedValue([])
+    vi.spyOn(api, 'listSequences').mockResolvedValue([])
+    vi.spyOn(api, 'getTableDetail').mockResolvedValue(null)
+    vi.spyOn(api, 'browseTable').mockImplementation(async (req) => makeBrowseResponse(req.table))
+    const viewTab = await wsStore.openTableBrowse('pg-cand', 'app_db', 'public', 'v_a')
+    const matviewTab = await wsStore.openTableBrowse('pg-cand', 'app_db', 'public', 'mv_b')
+    gridEdit.addInsertRow(viewTab.id)
+    gridEdit.addInsertRow(matviewTab.id)
+
+    // DROP VIEW v_a CASCADE was expected to remove the selected mv_b, but another object took mv_b's name: the
+    // view's step stopped before sending anything, and the matview's step never ran.
+    const report: MigrationReport = {
+      action: CleanupAction.CleanupActionDrop,
+      planAtomicity: DDLAtomicity.AtomicityNonAtomic,
+      overallStatus: 'failed',
+      stepResults: [
+        {
+          index: 0,
+          targets: ['v_a'],
+          title: '删除视图 v_a',
+          sql: 'DROP VIEW "public"."v_a" CASCADE',
+          outcome: StepOutcome.StepFailed,
+          errorCode: ErrorCode.ErrSchemaChanged,
+          rawDbError: '目标对象已变化：本步预计会连带删除已选的物化视图 mv_b，但原名下未找到预期对象，本步未发送 DROP，没有删除任何对象，请刷新对象列表后重新预览',
+          changedTargets: ['mv_b'],
+        },
+        {
+          index: 1,
+          targets: ['mv_b'],
+          title: '删除物化视图 mv_b',
+          sql: 'DROP MATERIALIZED VIEW "public"."mv_b" CASCADE',
+          outcome: StepOutcome.StepNotRun,
+        },
+      ],
+      mayAffectOtherTables: true,
+      requireInspectDdl: false,
+      succeededCount: 0,
+      failedCount: 1,
+      unknownCount: 0,
+      removal: { targets: 0, explicitSteps: 0 },
+    }
+    const refreshed = await wsStore.applyCleanupReport('pg-cand', 'app_db', 'public', report)
+    expect(refreshed.objects).toBe('refreshed')
+    expect(listViewsSpy).toHaveBeenCalledWith('pg-cand', 'app_db', 'public')
+    // The view is as it was: nothing is said about it.
+    expect(viewTab.staleConnectionNotice).toBe('')
+    expect(viewTab.droppedNotice).toBeFalsy()
+    // The matview's name led elsewhere during the cleanup: its tab keeps its draft and asks for a fresh read.
+    expect(matviewTab.staleConnectionNotice).toContain('清理时未能确认「mv_b」仍是本次清理开始时的对象，当前对象需重新读取')
+    expect(matviewTab.droppedNotice).toBeFalsy()
+    expect(gridEdit.hasChanges(viewTab.id)).toBe(true)
+    expect(gridEdit.hasChanges(matviewTab.id)).toBe(true)
+  })
+
+  it('keeps the draft of a tab whose object another step removed along, as its name may hold a new object', async () => {
+    const connStore = useConnectionsStore()
+    const wsStore = useWorkspaceStore()
+    const gridEdit = useGridEditStore()
+    connStore.connections = [makeConn({ id: 'pg-reuse', name: 'pg-reuse', driver: EngineType.EnginePostgres })]
+    connStore.activeMap['pg-reuse'] = makeConnectResult({ connectionId: 'pg-reuse', currentDb: 'app_db' })
+    vi.spyOn(api, 'listTables').mockResolvedValue([])
+    vi.spyOn(api, 'listViews').mockResolvedValue([])
+    vi.spyOn(api, 'listSequences').mockResolvedValue([])
+    vi.spyOn(api, 'getTableDetail').mockResolvedValue(null)
+    vi.spyOn(api, 'browseTable').mockImplementation(async (req) => makeBrowseResponse(req.table))
+    const parentTab = await wsStore.openTableBrowse('pg-reuse', 'app_db', 'public', 'events')
+    const partitionTab = await wsStore.openTableBrowse('pg-reuse', 'app_db', 'public', 'events_2025')
+    gridEdit.addInsertRow(partitionTab.id)
+
+    // Step 0 dropped the partitioned parent and, along with it, the selected partition of step 1, which sent
+    // nothing. Another session may have created a new events_2025 since.
+    const report: MigrationReport = {
+      action: CleanupAction.CleanupActionDrop,
+      planAtomicity: DDLAtomicity.AtomicityNonAtomic,
+      overallStatus: 'succeeded',
+      stepResults: [
+        {
+          ...dropTableStep(0, 'events', StepOutcome.StepApplied),
+          completion: StepCompletion.CompletionExplicit,
+          alsoRemoved: [{ target: 'events_2025', step: 1 }],
+        },
+        {
+          ...dropTableStep(1, 'events_2025', StepOutcome.StepApplied),
+          completion: StepCompletion.CompletionCascaded,
+          cascaded: [{ target: 'events_2025', byStep: 0 }],
+        },
+      ],
+      mayAffectOtherTables: true,
+      requireInspectDdl: false,
+      succeededCount: 2,
+      failedCount: 0,
+      unknownCount: 0,
+      removal: { targets: 2, explicitSteps: 1, cascaded: [{ byStep: 0, count: 1 }] },
+    }
+    await wsStore.applyCleanupReport('pg-reuse', 'app_db', 'public', report)
+    // Both tabs are only matched by their names: each learns what happened to its original object, keeps its draft
+    // and asks for a fresh read of the current one, with no definite verdict.
+    expect(parentTab.droppedNotice).toBeFalsy()
+    expect(parentTab.staleConnectionNotice).toContain('「events」的原对象已在步骤 1 删除，当前对象需重新读取')
+    expect(partitionTab.droppedNotice).toBeFalsy()
+    expect(partitionTab.staleConnectionNotice).toContain('「events_2025」的原对象已随步骤 1 删除，当前对象需重新读取')
+    expect(gridEdit.hasChanges(partitionTab.id)).toBe(true)
   })
 })

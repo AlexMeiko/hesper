@@ -1610,15 +1610,21 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   /**
    * Post-cleanup UI synchronization. Steps 1 and 2 update the tabs synchronously before this returns, so the
-   * caller can publish its report right afterwards, while it still holds the cleanup lock:
-   * Step 1: Process explicit step.targets per five-state outcome (Applied / OutcomeUnknown).
-   *         Failed / RolledBack / NotRun targets are NOT added to handledTabIds.
+   * caller can publish its report right afterwards, while it still holds the cleanup lock. Tabs are matched by
+   * name only, and another session may give a name to a new object at any time, so no tab is told what its name
+   * leads to now. A tab only learns what the report knows happened to the original object, keeps its drafts, and
+   * asks for a fresh read of the current object:
+   * Step 1: Process explicit step.targets per five-state outcome (Applied / OutcomeUnknown). The original object of
+   *         an applied DROP's own target, and of a target another step removed (step.cascaded, on a step of any
+   *         outcome), is gone; a failed step that could not confirm targets (ERR_SCHEMA_CHANGED) names them in
+   *         step.changedTargets and has the scope reloaded even when nothing was applied. droppedNotice is never
+   *         set here. Other Failed / RolledBack / NotRun targets are NOT added to handledTabIds.
    * Step 2: If report.mayAffectOtherTables and any step reached Applied or OutcomeUnknown,
    *         mark ALL remaining open same-DB BrowseTabs (unselected tables AND explicit failed/not_run/rolled_back
    *         targets) as stale while preserving ordinary drafts and NEVER setting droppedNotice.
-   * Step 3: When any step may have mutated metadata, reload cached schema objects & completion catalog in the
-   *         background. The reload only updates caches; the returned promise resolves to the outcome per
-   *         cache, with both null when nothing needed reloading.
+   * Step 3: When any step may have mutated metadata or found its target changed, reload cached schema objects &
+   *         completion catalog in the background. The reload only updates caches; the returned promise resolves
+   *         to the outcome per cache, with both skipped when nothing needed reloading.
    */
   function applyCleanupReport(
     connectionId: string,
@@ -1630,6 +1636,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const schemaStore = useSchemaStore()
     const handledTabIds = new Set<string>()
     let anyAppliedOrUnknown = false
+    let anyTargetChanged = false
 
     const findMatchingTabs = (targetName: string): BrowseTab[] =>
       tabs.value.filter(
@@ -1641,16 +1648,19 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       )
 
     for (const step of report.stepResults ?? []) {
+      // The backend allocated to this step the targets whose original object another step removed.
+      const removedElsewhere = new Map((step.cascaded ?? []).map((c) => [c.target, c.byStep]))
       if (step.outcome === StepOutcome.StepApplied) {
         anyAppliedOrUnknown = true
         for (const targetName of step.targets ?? []) {
+          if (removedElsewhere.has(targetName)) continue
           for (const tab of findMatchingTabs(targetName)) {
             handledTabIds.add(tab.id)
             if (report.action === CleanupAction.CleanupActionDrop) {
-              browseLoadSeq[tab.id] = (browseLoadSeq[tab.id] ?? 0) + 1
-              tab.loading = false
-              tab.droppedNotice = `对象「${targetName}」已被删除，当前保留的是历史缓存数据。`
-              gridEdit.closeCellEditor(tab.id)
+              markBrowseTabStale(
+                tab.id,
+                `「${targetName}」的原对象已在步骤 ${step.index + 1} 删除，当前对象需重新读取，已保留本地草稿。`,
+              )
             } else {
               // Mark stale BEFORE auto-refreshing so if reload fails, stale rows remain locked from editing
               // until a fresh readback succeeds (which clears staleConnectionNotice atomically).
@@ -1675,6 +1685,29 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             )
           }
         }
+      } else if (step.outcome === StepOutcome.StepFailed && step.errorCode === ErrorCode.ErrSchemaChanged) {
+        // Reload the scope. For the names the step could not confirm, say only that, since a schema renamed away
+        // and back leaves the original objects in place: their tabs keep their drafts and ask for a fresh read.
+        // The step's other targets are as they were, a selected object another step expected to remove say.
+        anyTargetChanged = true
+        for (const targetName of step.changedTargets ?? []) {
+          for (const tab of findMatchingTabs(targetName)) {
+            handledTabIds.add(tab.id)
+            markBrowseTabStale(
+              tab.id,
+              `清理时未能确认「${targetName}」仍是本次清理开始时的对象，当前对象需重新读取，已保留本地草稿。`,
+            )
+          }
+        }
+      }
+      for (const [targetName, byStep] of removedElsewhere) {
+        for (const tab of findMatchingTabs(targetName)) {
+          handledTabIds.add(tab.id)
+          markBrowseTabStale(
+            tab.id,
+            `「${targetName}」的原对象已随步骤 ${byStep + 1} 删除，当前对象需重新读取，已保留本地草稿。`,
+          )
+        }
       }
     }
 
@@ -1690,12 +1723,12 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       }
     }
 
-    if (!anyAppliedOrUnknown) {
+    if (!anyAppliedOrUnknown && !anyTargetChanged) {
       const skipped = { objects: 'skipped', catalog: 'skipped' } as const
       return Promise.resolve({ ...skipped, current: () => skipped })
     }
     const effectiveDb = schemaStore.resolveEffectiveDatabase(connectionId, database)
-    if (report.action === CleanupAction.CleanupActionDrop && report.mayAffectOtherTables) {
+    if (anyAppliedOrUnknown && report.action === CleanupAction.CleanupActionDrop && report.mayAffectOtherTables) {
       schemaStore.invalidateDatabaseOtherSchemas(connectionId, effectiveDb, schema)
     }
     return schemaStore.refreshSchemaAfterDDL(connectionId, effectiveDb, schema, { reloadObjects: true })
