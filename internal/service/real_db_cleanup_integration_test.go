@@ -370,6 +370,8 @@ func TestRealDBCleanup_Postgres16(t *testing.T) {
 		fmt.Sprintf(`CREATE TABLE %s.rs_ident (id INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY)`, schemaName),
 		fmt.Sprintf(`CREATE TABLE %s.drop_net_target (id INT PRIMARY KEY)`, schemaName),
 		fmt.Sprintf(`INSERT INTO %s.drop_net_target VALUES (1), (2)`, schemaName),
+		fmt.Sprintf(`CREATE TABLE %s.drop_net_commit (id INT PRIMARY KEY)`, schemaName),
+		fmt.Sprintf(`INSERT INTO %s.drop_net_commit VALUES (1), (2)`, schemaName),
 		fmt.Sprintf(`GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA %s TO %s`, schemaName, pgTarget.rwUser),
 		fmt.Sprintf(`GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA %s TO %s`, schemaName, pgTarget.rwUser),
 		fmt.Sprintf(`ALTER TABLE %s.parent OWNER TO %s`, schemaName, pgTarget.rwUser),
@@ -387,6 +389,7 @@ func TestRealDBCleanup_Postgres16(t *testing.T) {
 		fmt.Sprintf(`ALTER SEQUENCE %s.rs_free_seq OWNER TO %s`, schemaName, pgTarget.rwUser),
 		fmt.Sprintf(`ALTER TABLE %s.rs_ident OWNER TO %s`, schemaName, pgTarget.rwUser),
 		fmt.Sprintf(`ALTER TABLE %s.drop_net_target OWNER TO %s`, schemaName, pgTarget.rwUser),
+		fmt.Sprintf(`ALTER TABLE %s.drop_net_commit OWNER TO %s`, schemaName, pgTarget.rwUser),
 	}
 	for _, q := range setupSQLs {
 		if _, err := adminConn.Exec(ctx, q); err != nil {
@@ -949,8 +952,9 @@ func TestRealDBCleanup_Postgres16(t *testing.T) {
 		t.Fatalf("lock_t1 and lock_t2 MUST remain untouched after disconnect aborted the batch, got lock_t1=%d lock_t2=%d", lockT1Cnt, lockT2Cnt)
 	}
 
-	// 6. Real TCP partial-response drop proxy on TRUNCATE TABLE -> MUST return StepOutcomeUnknown + verify_table_data
-	// and observe 1-byte relay + WriteSent()==true && WriteSentWithoutResponse()==false on the PG driver!
+	// 6. Real TCP partial-response drop proxy on TRUNCATE TABLE. The TRUNCATE runs inside its own transaction,
+	// so losing the connection after it was sent but before COMMIT rolls it back: the report says so, the rows
+	// stay, and nothing needs to be verified. The PG wire tracker still sees the partial response.
 	px := startSQLPrefixDropProxy(t, net.JoinHostPort(pgTarget.host, strconv.Itoa(pgTarget.port)), dto.EnginePostgres)
 	pxConn := saveTestConn(t, st.connSvc, dto.SaveConnectionRequest{
 		Name:   "real-pg16-proxy",
@@ -996,10 +1000,50 @@ func TestRealDBCleanup_Postgres16(t *testing.T) {
 		t.Fatalf("expected PG wire tracker WriteSent()==true && WriteSentWithoutResponse()==false after partial response, got conn=%v writeSent=%v writeSentWithoutResp=%v",
 			lastPG != nil, lastPG != nil && lastPG.WriteSent(), lastPG != nil && lastPG.WriteSentWithoutResponse())
 	}
-	if repNet.OverallStatus != "outcome_unknown" || !repNet.RequireInspectDDL ||
-		repNet.StepResults[0].Outcome != dto.StepOutcomeUnknown ||
-		repNet.StepResults[0].RecoveryFact != "verify_table_data" {
-		t.Fatalf("expected PG partial-response drop to yield outcome_unknown + verify_table_data, got %+v", repNet)
+	if repNet.OverallStatus != "rolled_back" || repNet.RequireInspectDDL ||
+		repNet.StepResults[0].Outcome != dto.StepRolledBack || repNet.StepResults[0].RecoveryFact != "" {
+		t.Fatalf("expected a TRUNCATE cut before COMMIT to be reported rolled back, got %+v", repNet)
+	}
+	var netRows int
+	if err := adminConn.QueryRow(ctx, fmt.Sprintf(`SELECT COUNT(*) FROM %s.drop_net_target`, schemaName)).Scan(&netRows); err != nil || netRows != 2 {
+		t.Fatalf("a TRUNCATE whose transaction never committed must leave the rows, got %d (err %v)", netRows, err)
+	}
+
+	// 6b. The connection is cut after COMMIT reached the server: only now is the outcome unknown, and the report
+	// asks to check the table data. The server did commit, so the rows are gone.
+	prevCommit, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action:       dto.CleanupActionTruncate,
+		ConnectionID: pxConn.ID,
+		Database:     "sqlm_demo",
+		Schema:       schemaName,
+		Tables:       []string{"drop_net_commit"},
+	})
+	if err != nil {
+		t.Fatalf("preview proxy truncate before COMMIT cut: %v", err)
+	}
+	px.relayedOneByte.Store(false)
+	px.ArmPrefix("COMMIT")
+	repCommit, err := st.schemaSvc.TruncateTables(ctx, dto.TruncateTablesRequest{
+		ConnectionID:   pxConn.ID,
+		Database:       "sqlm_demo",
+		Schema:         schemaName,
+		Tables:         []string{"drop_net_commit"},
+		TargetSnapshot: prevCommit.TargetSnapshot,
+	})
+	if err != nil {
+		t.Fatalf("proxy TruncateTables with COMMIT cut: %v", err)
+	}
+	if !px.relayedOneByte.Load() {
+		t.Fatalf("PG proxy never cut the connection on COMMIT")
+	}
+	if repCommit.OverallStatus != "outcome_unknown" || !repCommit.RequireInspectDDL ||
+		repCommit.StepResults[0].Outcome != dto.StepOutcomeUnknown ||
+		repCommit.StepResults[0].RecoveryFact != "verify_table_data" {
+		t.Fatalf("expected a COMMIT without an answer to yield outcome_unknown + verify_table_data, got %+v", repCommit)
+	}
+	var commitRows int
+	if err := adminConn.QueryRow(ctx, fmt.Sprintf(`SELECT COUNT(*) FROM %s.drop_net_commit`, schemaName)).Scan(&commitRows); err != nil || commitRows != 0 {
+		t.Fatalf("COMMIT reached the server, so drop_net_commit must be empty, got %d (err %v)", commitRows, err)
 	}
 }
 

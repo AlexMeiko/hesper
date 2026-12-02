@@ -6,6 +6,7 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"hesper/internal/dto"
 )
@@ -200,7 +201,8 @@ type RelationGuard struct {
 // (owned sequences, partitions, dependents under CASCADE). A candidate whose name no longer resolves to it stops
 // the step before stmt, because stmt could then remove an object nobody checked. After stmt, a candidate whose
 // OID is gone in the same transaction is reported in GuardedDropResult.Cascaded; one still there is left for its
-// own step. The result counts only when the error is nil, i.e. the server confirmed COMMIT. A failure is
+// own step. The result counts only when the error is nil, i.e. the server confirmed COMMIT. Every lock wait in
+// the transaction is capped before the first lock is taken (see GuardedDropError.LockTimedOut). A failure is
 // reported as *GuardedDropError.
 type GuardedDropExecutor interface {
 	ExecGuardedDrop(ctx context.Context, schema string, guards, candidates []RelationGuard, stmt BoundStatement) (GuardedDropResult, error)
@@ -264,7 +266,54 @@ type GuardedDropError struct {
 	// RollbackErr is set when ROLLBACK failed while the connection stayed open, so the end of the
 	// transaction is not confirmed and nothing else may be sent on this connection.
 	RollbackErr error
+	// LockTimedOut reports that Err is the server ending a lock wait at the transaction's lock wait cap,
+	// LockWaitCap, in any phase: COMMIT too waits for locks when it runs deferred work such as a deferred
+	// constraint check, and the server then rejects it. Any other "lock not available" error, a NOWAIT refusal
+	// say, leaves it false. LockWaitCap is the cap in force once it was set, whatever the error.
+	LockTimedOut bool
+	LockWaitCap  time.Duration
 }
+
+// LockCappedExecutor is an optional interface implemented by drivers with transactional DDL (PostgreSQL).
+// ExecLockCapped runs stmt alone in a transaction of its own, with every lock wait capped the way the guarded
+// DROP caps it, and commits it: a failure before COMMIT leaves nothing applied, and only a COMMIT sent without a
+// definitive answer leaves the outcome unknown. A failure is reported as *CappedTxError.
+type LockCappedExecutor interface {
+	ExecLockCapped(ctx context.Context, stmt BoundStatement) error
+}
+
+// CappedTxPhase tells how far a failed ExecLockCapped got.
+type CappedTxPhase int
+
+const (
+	// CappedTxBeforeStmt means BEGIN or the lock wait cap failed, or stmt failed before reaching the wire:
+	// stmt was not sent.
+	CappedTxBeforeStmt CappedTxPhase = iota
+	// CappedTxInStmt means stmt failed after it was sent. COMMIT was not sent, so nothing took effect.
+	CappedTxInStmt
+	// CappedTxInCommit means COMMIT failed; CommitSent tells whether it reached the wire.
+	CappedTxInCommit
+)
+
+// CappedTxError reports a failed ExecLockCapped. The fields mean what they mean on GuardedDropError.
+type CappedTxError struct {
+	Phase        CappedTxPhase
+	Err          error
+	CommitSent   bool
+	RolledBack   bool
+	RollbackErr  error
+	LockTimedOut bool
+	LockWaitCap  time.Duration
+}
+
+func (e *CappedTxError) Error() string {
+	if e.Err != nil {
+		return e.Err.Error()
+	}
+	return "lock-capped statement failed"
+}
+
+func (e *CappedTxError) Unwrap() error { return e.Err }
 
 func (e *GuardedDropError) Error() string {
 	switch {

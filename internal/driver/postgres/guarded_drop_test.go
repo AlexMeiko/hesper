@@ -19,6 +19,124 @@ import (
 	"hesper/internal/dto"
 )
 
+// On a real PostgreSQL 16 both "lock not available" errors carry SQLSTATE 55P03. Only the one the lock timeout
+// raised is a lock wait that timed out; a NOWAIT refusal is not, whatever language the server writes in.
+func TestIsLockTimeoutTellsALockTimeoutFromANowaitRefusal(t *testing.T) {
+	host, port := dialRealPGOrSkip(t)
+	ctx := context.Background()
+	dsn := fmt.Sprintf("postgres://postgres:sqlm_pg_pw@%s:%d/sqlm_demo?sslmode=disable", host, port)
+	connect := func() *pgx.Conn {
+		t.Helper()
+		c, err := pgx.Connect(ctx, dsn)
+		if err != nil {
+			t.Fatalf("connect pg: %v", err)
+		}
+		t.Cleanup(func() { _ = c.Close(context.Background()) })
+		return c
+	}
+	// Cleanups run last-in first-out: the table is dropped after both sessions are closed.
+	admin, holder, waiter := connect(), connect(), connect()
+	table := "public.hesper_lk_" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	if _, err := admin.Exec(ctx, "CREATE TABLE "+table+" (id INT)"); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	t.Cleanup(func() { _, _ = admin.Exec(context.Background(), "DROP TABLE IF EXISTS "+table) })
+	holding, err := holder.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin holder: %v", err)
+	}
+	defer func() { _ = holding.Rollback(context.Background()) }()
+	if _, err := holding.Exec(ctx, "LOCK TABLE "+table+" IN ACCESS EXCLUSIVE MODE"); err != nil {
+		t.Fatalf("hold the lock: %v", err)
+	}
+	tryLock := func(setup, lock string) error {
+		t.Helper()
+		tx, err := waiter.Begin(ctx)
+		if err != nil {
+			t.Fatalf("begin waiter: %v", err)
+		}
+		defer func() { _ = tx.Rollback(context.Background()) }()
+		if setup != "" {
+			if _, err := tx.Exec(ctx, setup); err != nil {
+				t.Fatalf("%q: %v", setup, err)
+			}
+		}
+		_, err = tx.Exec(ctx, lock)
+		return err
+	}
+	nowait := tryLock("", "LOCK TABLE "+table+" IN ACCESS SHARE MODE NOWAIT")
+	timedOut := tryLock("SET LOCAL lock_timeout = '100ms'", "LOCK TABLE "+table+" IN ACCESS SHARE MODE")
+	for label, err := range map[string]error{"NOWAIT": nowait, "lock_timeout": timedOut} {
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "55P03" {
+			t.Fatalf("%s: want SQLSTATE 55P03, got %v", label, err)
+		}
+	}
+	if isLockTimeout(nowait) {
+		t.Fatalf("a NOWAIT refusal must not count as a lock timeout: %v", nowait)
+	}
+	if !isLockTimeout(timedOut) {
+		t.Fatalf("a wait ended by lock_timeout must count as a lock timeout: %v", timedOut)
+	}
+}
+
+// The cap applies to the transaction only: inside it lock_timeout is 5 seconds, or the session's own value when
+// that is shorter and not zero, and once the transaction ends the session's value is back.
+func TestCapLockWaitKeepsAShorterSessionValueForTheTransactionOnly(t *testing.T) {
+	host, port := dialRealPGOrSkip(t)
+	ctx := context.Background()
+	raw, err := pgx.Connect(ctx, fmt.Sprintf("postgres://postgres:sqlm_pg_pw@%s:%d/sqlm_demo?sslmode=disable", host, port))
+	if err != nil {
+		t.Fatalf("connect pg: %v", err)
+	}
+	defer func() { _ = raw.Close(context.Background()) }()
+	c := &Conn{conn: raw}
+	show := func() string {
+		t.Helper()
+		var v string
+		if err := raw.QueryRow(ctx, "SHOW lock_timeout").Scan(&v); err != nil {
+			t.Fatalf("SHOW lock_timeout: %v", err)
+		}
+		return v
+	}
+	for i, tc := range []struct {
+		session    string
+		want       time.Duration
+		wantInside string
+	}{
+		{"0", 5 * time.Second, "5s"},
+		{"1s", time.Second, "1s"},
+		{"10s", 5 * time.Second, "5s"},
+		{"250ms", 250 * time.Millisecond, "250ms"},
+	} {
+		if _, err := raw.Exec(ctx, "SET lock_timeout = '"+tc.session+"'"); err != nil {
+			t.Fatalf("set session lock_timeout: %v", err)
+		}
+		before := show()
+		if _, err := raw.Exec(ctx, "BEGIN"); err != nil {
+			t.Fatalf("begin: %v", err)
+		}
+		got, err := c.capLockWait(ctx)
+		if err != nil {
+			t.Fatalf("session %s: capLockWait: %v", tc.session, err)
+		}
+		inside := show()
+		end := "COMMIT"
+		if i%2 == 1 {
+			end = "ROLLBACK"
+		}
+		if _, err := raw.Exec(ctx, end); err != nil {
+			t.Fatalf("%s: %v", end, err)
+		}
+		if got != tc.want || inside != tc.wantInside {
+			t.Fatalf("session %s: cap %v (lock_timeout %q), want %v (%q)", tc.session, got, inside, tc.want, tc.wantInside)
+		}
+		if after := show(); after != before {
+			t.Fatalf("session %s: after %s lock_timeout is %q, want the session's %q back", tc.session, end, after, before)
+		}
+	}
+}
+
 // An empty guards list is refused before anything reaches the server: no BEGIN, no read, no DROP, and the
 // connection is left outside any transaction. Candidates alone do not make a step guarded. The fake driver
 // refuses it the same way (see the fake package tests).

@@ -8,6 +8,7 @@ import (
 	"net"
 	"slices"
 	"strings"
+	"time"
 
 	mysqldrv "github.com/go-sql-driver/mysql"
 
@@ -334,6 +335,15 @@ func (s *SchemaService) executeCleanupInternal(
 	// records once every step is done (see allocatePGRemovals).
 	removedBy := make(map[int64]int)
 
+	// A PostgreSQL TRUNCATE runs in a transaction of its own with its lock waits capped, like every DROP step, so
+	// a lock another session holds ends it instead of blocking it indefinitely. Nothing has been dispatched yet.
+	pgTruncate := dialect == dto.EnginePostgres && plan.action == dto.CleanupActionTruncate
+	if _, ok := lease.Conn().(driver.LockCappedExecutor); pgTruncate && !ok {
+		capErr := dto.NewAppError(dto.ErrUnsupported, "当前数据库驱动无法限制清空时的等锁时长，尚未执行任何清空语句", string(lease.Conn().Dialect()))
+		attachSaveOutcomeToError(capErr, carrier)
+		return dto.MigrationReport{}, capErr
+	}
+
 	report := dto.MigrationReport{
 		Action:               plan.action,
 		PlanAtomicity:        plan.planAtomicity,
@@ -422,8 +432,13 @@ func (s *SchemaService) executeCleanupInternal(
 			continue
 		}
 
-		if pgEvidence != nil {
-			pgRes := executePGGuardedDropStep(lease.Context(), lease.Conn(), buildIn.schema, i, step, pgEvidence, removedBy)
+		if pgEvidence != nil || pgTruncate {
+			var pgRes pgStepResult
+			if pgTruncate {
+				pgRes = executePGTruncateStep(lease.Context(), lease.Conn(), step)
+			} else {
+				pgRes = executePGGuardedDropStep(lease.Context(), lease.Conn(), buildIn.schema, i, step, pgEvidence, removedBy)
+			}
 			res.Outcome = pgRes.outcome
 			res.ErrorCode = pgRes.code
 			res.RawDBError = pgRes.rawError
@@ -781,8 +796,8 @@ func pgCurrentKindLabel(kind dto.ObjectKind) string {
 	return objectKindLabel(kind)
 }
 
-// pgDropStepResult is the outcome of one guarded PostgreSQL DROP step.
-type pgDropStepResult struct {
+// pgStepResult is the outcome of one PostgreSQL cleanup step: a guarded DROP or a lock-capped TRUNCATE.
+type pgStepResult struct {
 	outcome  dto.StepOutcome
 	code     dto.ErrorCode
 	rawError string
@@ -817,7 +832,7 @@ func executePGGuardedDropStep(
 	step cleanupExecStep,
 	evidence *driver.DropEvidence,
 	removedBy map[int64]int,
-) pgDropStepResult {
+) pgStepResult {
 	// Targets a committed earlier step proved it removed are done. Nothing is sent for them, so an object that
 	// took one of their names since is never touched.
 	var cascaded []dto.CascadedTarget
@@ -829,7 +844,7 @@ func executePGGuardedDropStep(
 		}
 	}
 	if len(cascaded) == len(step.preview.Targets) && len(cascaded) > 0 {
-		return pgDropStepResult{outcome: dto.StepApplied, completion: dto.CompletionCascaded}
+		return pgStepResult{outcome: dto.StepApplied, completion: dto.CompletionCascaded}
 	}
 	if len(cascaded) > 0 {
 		// The previewed statement names every target, and one already gone fails the whole statement. Dropping
@@ -846,7 +861,7 @@ func executePGGuardedDropStep(
 		}
 		msg := fmt.Sprintf("本步的部分目标已随前序步骤删除 (%s)，其余目标 %s 本步未执行，现状未核实。继续执行需要改写预览中的 SQL，本步未发送 DROP，请刷新对象列表后重新预览",
 			describeCascadedTargets(cascaded), strings.Join(rest, "、"))
-		return pgDropStepResult{outcome: dto.StepFailed, code: dto.ErrSchemaChanged, rawError: msg}
+		return pgStepResult{outcome: dto.StepFailed, code: dto.ErrSchemaChanged, rawError: msg}
 	}
 
 	guards := make([]driver.RelationGuard, len(step.preview.Targets))
@@ -869,13 +884,13 @@ func executePGGuardedDropStep(
 	result, err := conn.(driver.GuardedDropExecutor).ExecGuardedDrop(ctx, schema, guards, candidates, step.stmt)
 	if err == nil {
 		// The guarded targets were locked and checked under their original identity, and the DROP removed them.
-		return pgDropStepResult{outcome: dto.StepApplied, completion: dto.CompletionExplicit, removed: append(guards, result.Cascaded...)}
+		return pgStepResult{outcome: dto.StepApplied, completion: dto.CompletionExplicit, removed: append(guards, result.Cascaded...)}
 	}
 	var gdErr *driver.GuardedDropError
 	if !errors.As(err, &gdErr) {
 		// Without a phase nothing tells whether COMMIT was sent.
 		classified := conn.ClassifyError(err, false)
-		return pgDropStepResult{outcome: dto.StepOutcomeUnknown, code: dto.ErrCommitOutcomeUnknown, rawError: formatCleanupRawError(err, classified), stop: true}
+		return pgStepResult{outcome: dto.StepOutcomeUnknown, code: dto.ErrCommitOutcomeUnknown, rawError: formatCleanupRawError(err, classified), stop: true}
 	}
 
 	var classified *dto.AppError
@@ -905,10 +920,10 @@ func executePGGuardedDropStep(
 	switch gdErr.Phase {
 	case driver.GuardedDropBeforeDrop:
 		if ctx.Err() != nil {
-			return pgDropStepResult{outcome: dto.StepNotRun, stop: true}
+			return pgStepResult{outcome: dto.StepNotRun, stop: true}
 		}
 		if gdErr.Candidate {
-			return pgCandidateFailure(gdErr, evidence, withRaw, codeOr, txUnconfirmed || transportLost)
+			return pgCandidateFailure(gdErr, evidence, sqlState, withRaw, codeOr, txUnconfirmed || transportLost)
 		}
 		// Every name of the step may resolve elsewhere once its schema is gone or was renamed.
 		allTargets := append([]string(nil), step.preview.Targets...)
@@ -922,7 +937,7 @@ func executePGGuardedDropStep(
 			// Nothing else may be sent on the connection while the end of the transaction is not confirmed,
 			// so the original OID is only looked up once it is.
 			if msg, ok := pgChangedTargetMessage(ctx, conn, step, evidence, name, missing, !txUnconfirmed); ok {
-				return pgDropStepResult{outcome: dto.StepFailed, code: dto.ErrSchemaChanged, rawError: withRaw(msg), changed: []string{name}, stop: txUnconfirmed}
+				return pgStepResult{outcome: dto.StepFailed, code: dto.ErrSchemaChanged, rawError: withRaw(msg), changed: []string{name}, stop: txUnconfirmed}
 			}
 		}
 		if changed {
@@ -932,23 +947,23 @@ func executePGGuardedDropStep(
 			}
 			msg := fmt.Sprintf("目标对象已变化：%s 已不是本次执行开始时的那个%s，可能被其他会话改名后重建。这一步已停止，没有删除任何对象，请刷新对象列表后重新预览",
 				name, objectKindLabel(step.dropKind))
-			return pgDropStepResult{outcome: dto.StepFailed, code: dto.ErrSchemaChanged, rawError: withRaw(msg), changed: names, stop: txUnconfirmed}
+			return pgStepResult{outcome: dto.StepFailed, code: dto.ErrSchemaChanged, rawError: withRaw(msg), changed: names, stop: txUnconfirmed}
 		}
 		if gdErr.SchemaMissing {
 			// The first read, before any lock, found no such schema. Attribute it as a missing schema instead
 			// of the lock error the missing relation would otherwise raise. No DROP was sent.
 			msg := fmt.Sprintf("目标对象已变化：目标 Schema %s 已不存在，未发出 DROP 语句，请刷新对象列表后重新预览", schema)
-			return pgDropStepResult{outcome: dto.StepFailed, code: dto.ErrSchemaChanged, rawError: withRaw(msg), changed: allTargets, stop: txUnconfirmed}
+			return pgStepResult{outcome: dto.StepFailed, code: dto.ErrSchemaChanged, rawError: withRaw(msg), changed: allTargets, stop: txUnconfirmed}
 		}
 		if gdErr.SchemaChanged {
 			// The schema row moved between the pre-lock read and the identity read, so a lock may have landed
 			// on another schema's same-named relation. No DROP was sent.
 			msg := fmt.Sprintf("目标对象已变化：加锁期间 Schema %s 被改名或替换，未发出 DROP 语句，请刷新对象列表后重新预览", schema)
-			return pgDropStepResult{outcome: dto.StepFailed, code: dto.ErrSchemaChanged, rawError: withRaw(msg), changed: allTargets, stop: txUnconfirmed}
+			return pgStepResult{outcome: dto.StepFailed, code: dto.ErrSchemaChanged, rawError: withRaw(msg), changed: allTargets, stop: txUnconfirmed}
 		}
 		stop := txUnconfirmed || transportLost
 		if sqlState == "42P01" {
-			return pgDropStepResult{outcome: dto.StepFailed, code: codeOr(dto.ErrInternal), rawError: rawMsg, stop: stop}
+			return pgStepResult{outcome: dto.StepFailed, code: codeOr(dto.ErrInternal), rawError: rawMsg, stop: stop}
 		}
 		if gdErr.LockFailed != "" {
 			// Not a failed DROP: the lock that keeps the name on the checked relation could not be taken.
@@ -956,15 +971,21 @@ func executePGGuardedDropStep(
 			if gdErr.LockNeedsPrivilege {
 				msg = fmt.Sprintf("删除前未能锁定 %s：它的定义或行安全策略会再次引用自身，无法解析，只能用 LOCK TABLE 加锁，而这需要对它的 SELECT 权限。为避免删错对象没有发出 DROP 语句", gdErr.LockFailed)
 			}
-			return pgDropStepResult{outcome: dto.StepFailed, code: codeOr(dto.ErrInternal), rawError: withRaw(msg), stop: stop}
+			msg, code := pgLockFailureMessage(gdErr.LockTimedOut, gdErr.LockWaitCap, sqlState, msg, codeOr(dto.ErrInternal))
+			return pgStepResult{outcome: dto.StepFailed, code: code, rawError: withRaw(msg), stop: stop}
 		}
-		return pgDropStepResult{outcome: dto.StepFailed, code: codeOr(dto.ErrInternal), rawError: withRaw("删除前的核对没有完成，没有发出 DROP 语句"), stop: stop}
+		return pgStepResult{outcome: dto.StepFailed, code: codeOr(dto.ErrInternal), rawError: withRaw("删除前的核对没有完成，没有发出 DROP 语句"), stop: stop}
 	case driver.GuardedDropInDrop:
 		if ctx.Err() != nil || transportLost {
 			// The DROP may have run, but its transaction never committed.
-			return pgDropStepResult{outcome: dto.StepRolledBack, code: codeOr(dto.ErrSessionLost), rawError: rawMsg, stop: true}
+			return pgStepResult{outcome: dto.StepRolledBack, code: codeOr(dto.ErrSessionLost), rawError: rawMsg, stop: true}
 		}
-		return pgDropStepResult{outcome: dto.StepFailed, code: codeOr(dto.ErrInternal), rawError: rawMsg, stop: txUnconfirmed}
+		if gdErr.LockTimedOut || sqlState == "55P03" {
+			msg, code := pgLockFailureMessage(gdErr.LockTimedOut, gdErr.LockWaitCap, sqlState,
+				"DROP 语句没有执行完，整步已回滚，没有删除任何对象", codeOr(dto.ErrInternal))
+			return pgStepResult{outcome: dto.StepFailed, code: code, rawError: withRaw(msg), stop: txUnconfirmed}
+		}
+		return pgStepResult{outcome: dto.StepFailed, code: codeOr(dto.ErrInternal), rawError: rawMsg, stop: txUnconfirmed}
 	case driver.GuardedDropAfterDrop:
 		// Either way the DROP may have resolved its names in another schema, so every name of the step may now
 		// lead to another object.
@@ -972,29 +993,76 @@ func executePGGuardedDropStep(
 		case gdErr.Changed != "":
 			msg := fmt.Sprintf("目标对象已变化：DROP 执行后 %s 仍然存在，说明这条语句删除的不是核对过的对象 (Schema %s 可能在执行期间被改名或替换)。整步已回滚，没有删除任何对象，请刷新对象列表后重新预览",
 				gdErr.Changed, schema)
-			return pgDropStepResult{outcome: dto.StepFailed, code: dto.ErrSchemaChanged, rawError: withRaw(msg), changed: append([]string(nil), step.preview.Targets...), stop: txUnconfirmed}
+			return pgStepResult{outcome: dto.StepFailed, code: dto.ErrSchemaChanged, rawError: withRaw(msg), changed: append([]string(nil), step.preview.Targets...), stop: txUnconfirmed}
 		case gdErr.SchemaChanged:
 			msg := fmt.Sprintf("目标对象已变化：执行期间 Schema %s 被改名或替换，DROP 可能解析到了其他 Schema 中的同名对象。整步已回滚，没有删除任何对象，请刷新对象列表后重新预览", schema)
-			return pgDropStepResult{outcome: dto.StepFailed, code: dto.ErrSchemaChanged, rawError: withRaw(msg), changed: append([]string(nil), step.preview.Targets...), stop: txUnconfirmed}
+			return pgStepResult{outcome: dto.StepFailed, code: dto.ErrSchemaChanged, rawError: withRaw(msg), changed: append([]string(nil), step.preview.Targets...), stop: txUnconfirmed}
 		case ctx.Err() != nil || transportLost:
-			return pgDropStepResult{outcome: dto.StepRolledBack, code: codeOr(dto.ErrSessionLost), rawError: rawMsg, stop: true}
+			return pgStepResult{outcome: dto.StepRolledBack, code: codeOr(dto.ErrSessionLost), rawError: rawMsg, stop: true}
 		default:
-			return pgDropStepResult{outcome: dto.StepFailed, code: codeOr(dto.ErrInternal), rawError: withRaw("删除后的复查没有完成，整步已回滚"), stop: txUnconfirmed}
+			return pgStepResult{outcome: dto.StepFailed, code: codeOr(dto.ErrInternal), rawError: withRaw("删除后的复查没有完成，整步已回滚"), stop: txUnconfirmed}
 		}
 	default:
-		if gdErr.RolledBack {
-			// A definitive answer: the server ended the transaction without committing it.
-			return pgDropStepResult{outcome: dto.StepRolledBack, code: dto.ErrTxAborted, rawError: "服务端对 COMMIT 回复了 ROLLBACK，这一步没有生效", stop: true}
-		}
-		if isCleanupOutcomeUnknown(dto.EnginePostgres, gdErr.Err, classified, gdErr.CommitSent) {
-			return pgDropStepResult{outcome: dto.StepOutcomeUnknown, code: dto.ErrCommitOutcomeUnknown, rawError: rawMsg, stop: true}
-		}
-		if !gdErr.CommitSent {
-			return pgDropStepResult{outcome: dto.StepRolledBack, code: codeOr(dto.ErrStatementCanceled), rawError: rawMsg, stop: true}
-		}
-		// The server rejected COMMIT, so the transaction is over and nothing took effect.
-		return pgDropStepResult{outcome: dto.StepFailed, code: codeOr(dto.ErrInternal), rawError: rawMsg, stop: txUnconfirmed}
+		return pgCommitFailure(conn, pgTxEnd{
+			err: gdErr.Err, commitSent: gdErr.CommitSent, rolledBack: gdErr.RolledBack, rollbackErr: gdErr.RollbackErr,
+			lockTimedOut: gdErr.LockTimedOut, lockWaitCap: gdErr.LockWaitCap,
+		}, "没有删除任何对象")
 	}
+}
+
+// pgTxEnd is how the commit phase of a failed PostgreSQL cleanup transaction ended: what driver.GuardedDropError
+// and driver.CappedTxError tell about it alike.
+type pgTxEnd struct {
+	err          error
+	commitSent   bool
+	rolledBack   bool
+	rollbackErr  error
+	lockTimedOut bool
+	lockWaitCap  time.Duration
+}
+
+// pgCommitFailure words a PostgreSQL cleanup step, a guarded DROP or a lock-capped TRUNCATE, whose COMMIT failed;
+// undone tells what was not changed. A server that answered COMMIT with ROLLBACK, or rejected it with an error,
+// gave a definite answer and nothing took effect. A rejection keeps the server's SQLSTATE in the raw error: a lock
+// wait that the transaction's cap ended while COMMIT ran deferred work (a deferred constraint check, say) becomes
+// ErrLockTimeout with the cap in force, and any other 55P03 only a lock not obtained. Only a COMMIT that reached
+// the wire without a definite answer leaves the outcome unknown; one that never reached it rolled back.
+func pgCommitFailure(conn driver.Conn, end pgTxEnd, undone string) pgStepResult {
+	if end.rolledBack {
+		return pgStepResult{outcome: dto.StepRolledBack, code: dto.ErrTxAborted, rawError: "服务端对 COMMIT 回复了 ROLLBACK，这一步没有生效", stop: true}
+	}
+	var classified *dto.AppError
+	if end.err != nil {
+		classified = conn.ClassifyError(end.err, false)
+	}
+	_, rawMsg := formatCleanupStepError(conn, end.err, end.rollbackErr)
+	code := dto.ErrInternal
+	if classified != nil && classified.Code != "" {
+		code = classified.Code
+	}
+	if isCleanupOutcomeUnknown(dto.EnginePostgres, end.err, classified, end.commitSent) {
+		return pgStepResult{outcome: dto.StepOutcomeUnknown, code: dto.ErrCommitOutcomeUnknown, rawError: rawMsg, stop: true}
+	}
+	if !end.commitSent {
+		if classified == nil || classified.Code == "" {
+			code = dto.ErrStatementCanceled
+		}
+		return pgStepResult{outcome: dto.StepRolledBack, code: code, rawError: rawMsg, stop: true}
+	}
+	// The server rejected COMMIT, so the transaction is over and nothing took effect.
+	stop := end.rollbackErr != nil
+	sqlState := ""
+	if classified != nil {
+		sqlState = classified.SQLState
+	}
+	if end.lockTimedOut || sqlState == "55P03" {
+		msg, lockCode := pgLockFailureMessage(end.lockTimedOut, end.lockWaitCap, sqlState, "服务端拒绝了 COMMIT，整步已回滚，"+undone, code)
+		if rawMsg != "" {
+			msg += " (" + rawMsg + ")"
+		}
+		return pgStepResult{outcome: dto.StepFailed, code: lockCode, rawError: msg, stop: stop}
+	}
+	return pgStepResult{outcome: dto.StepFailed, code: code, rawError: rawMsg, stop: stop}
 }
 
 // pgCandidateFailure reports a step stopped before its DROP by a candidate: a selected target of a later step that
@@ -1002,10 +1070,11 @@ func executePGGuardedDropStep(
 func pgCandidateFailure(
 	gdErr *driver.GuardedDropError,
 	evidence *driver.DropEvidence,
+	sqlState string,
 	withRaw func(string) string,
 	codeOr func(dto.ErrorCode) dto.ErrorCode,
 	stop bool,
-) pgDropStepResult {
+) pgStepResult {
 	name := gdErr.Changed
 	if name == "" {
 		name = gdErr.LockFailed
@@ -1014,13 +1083,102 @@ func pgCandidateFailure(
 	if gdErr.Changed != "" {
 		// The candidate changed, not this step's own targets: only its name may now show another object.
 		msg := fmt.Sprintf("目标对象已变化：本步预计会连带删除已选的%s，但原名下未找到预期对象，本步未发送 DROP，没有删除任何对象，请刷新对象列表后重新预览", what)
-		return pgDropStepResult{outcome: dto.StepFailed, code: dto.ErrSchemaChanged, rawError: withRaw(msg), changed: []string{name}, stop: stop}
+		return pgStepResult{outcome: dto.StepFailed, code: dto.ErrSchemaChanged, rawError: withRaw(msg), changed: []string{name}, stop: stop}
 	}
 	msg := fmt.Sprintf("删除前未能锁定本步预计会连带删除的%s，为避免删错对象没有发出 DROP 语句", what)
 	if gdErr.LockNeedsPrivilege {
 		msg = fmt.Sprintf("删除前未能锁定本步预计会连带删除的%s：它的定义或行安全策略会再次引用自身，无法解析，只能用 LOCK TABLE 加锁，而这需要对它的 SELECT 权限。为避免删错对象没有发出 DROP 语句", what)
 	}
-	return pgDropStepResult{outcome: dto.StepFailed, code: codeOr(dto.ErrInternal), rawError: withRaw(msg), stop: stop}
+	msg, code := pgLockFailureMessage(gdErr.LockTimedOut, gdErr.LockWaitCap, sqlState, msg, codeOr(dto.ErrInternal))
+	return pgStepResult{outcome: dto.StepFailed, code: code, rawError: withRaw(msg), stop: stop}
+}
+
+// pgLockFailureMessage words a statement of a PostgreSQL cleanup transaction that could not get its lock. A wait
+// the transaction's lock wait cap ended becomes "等待数据库锁超时" with ErrLockTimeout and the cap in force. Any
+// other 55P03, a NOWAIT refusal say, only says the lock was not available and keeps its code. Other errors keep
+// msg and code. The SQLSTATE stays in the raw database error either way.
+func pgLockFailureMessage(timedOut bool, limit time.Duration, sqlState, msg string, code dto.ErrorCode) (string, dto.ErrorCode) {
+	switch {
+	case timedOut:
+		return fmt.Sprintf("等待数据库锁超时 (上限 %s)：%s", formatLockWait(limit), msg), dto.ErrLockTimeout
+	case sqlState == "55P03":
+		return "未能取得锁：" + msg, code
+	default:
+		return msg, code
+	}
+}
+
+// executePGTruncateStep runs the previewed PostgreSQL TRUNCATE through driver.LockCappedExecutor: the same single
+// statement, in a transaction of its own on the lease connection, with each lock wait capped. A statement that
+// fails, or a connection lost before COMMIT, has taken no effect, so only a COMMIT sent without a definitive
+// answer leaves the outcome unknown. A step that ends with its transaction confirmed over lets a
+// continue-on-error batch go on; otherwise the batch stops.
+func executePGTruncateStep(ctx context.Context, conn driver.Conn, step cleanupExecStep) pgStepResult {
+	err := conn.(driver.LockCappedExecutor).ExecLockCapped(ctx, step.stmt)
+	if err == nil {
+		return pgStepResult{outcome: dto.StepApplied}
+	}
+	var txErr *driver.CappedTxError
+	if !errors.As(err, &txErr) {
+		// Without a phase nothing tells whether COMMIT was sent.
+		classified := conn.ClassifyError(err, false)
+		return pgStepResult{outcome: dto.StepOutcomeUnknown, code: dto.ErrCommitOutcomeUnknown, rawError: formatCleanupRawError(err, classified), stop: true}
+	}
+	var classified *dto.AppError
+	if txErr.Err != nil {
+		classified = conn.ClassifyError(txErr.Err, false)
+	}
+	_, rawMsg := formatCleanupStepError(conn, txErr.Err, txErr.RollbackErr)
+	txUnconfirmed := txErr.RollbackErr != nil
+	transportLost := txErr.Err != nil && isCleanupOutcomeUnknown(dto.EnginePostgres, txErr.Err, classified, true)
+	sqlState := ""
+	codeOr := func(fallback dto.ErrorCode) dto.ErrorCode {
+		if classified != nil && classified.Code != "" {
+			return classified.Code
+		}
+		return fallback
+	}
+	if classified != nil {
+		sqlState = classified.SQLState
+	}
+	withRaw := func(msg string) string {
+		if rawMsg != "" {
+			return msg + " (" + rawMsg + ")"
+		}
+		return msg
+	}
+
+	switch txErr.Phase {
+	case driver.CappedTxBeforeStmt:
+		if ctx.Err() != nil {
+			return pgStepResult{outcome: dto.StepNotRun, stop: true}
+		}
+		return pgStepResult{outcome: dto.StepFailed, code: codeOr(dto.ErrInternal), rawError: withRaw("清空前的准备没有完成，没有发出 TRUNCATE 语句"), stop: txUnconfirmed || transportLost}
+	case driver.CappedTxInStmt:
+		if ctx.Err() != nil || transportLost {
+			// The TRUNCATE may have run, but its transaction never committed.
+			return pgStepResult{outcome: dto.StepRolledBack, code: codeOr(dto.ErrSessionLost), rawError: rawMsg, stop: true}
+		}
+		if txErr.LockTimedOut || sqlState == "55P03" {
+			msg, code := pgLockFailureMessage(txErr.LockTimedOut, txErr.LockWaitCap, sqlState,
+				"TRUNCATE 语句没有执行完，整步已回滚，没有清空任何表", codeOr(dto.ErrInternal))
+			return pgStepResult{outcome: dto.StepFailed, code: code, rawError: withRaw(msg), stop: txUnconfirmed}
+		}
+		return pgStepResult{outcome: dto.StepFailed, code: codeOr(dto.ErrInternal), rawError: rawMsg, stop: txUnconfirmed}
+	default:
+		return pgCommitFailure(conn, pgTxEnd{
+			err: txErr.Err, commitSent: txErr.CommitSent, rolledBack: txErr.RolledBack, rollbackErr: txErr.RollbackErr,
+			lockTimedOut: txErr.LockTimedOut, lockWaitCap: txErr.LockWaitCap,
+		}, "没有清空任何表")
+	}
+}
+
+// formatLockWait writes a lock wait cap in whole seconds when it is one, in milliseconds otherwise.
+func formatLockWait(d time.Duration) string {
+	if d > 0 && d%time.Second == 0 {
+		return fmt.Sprintf("%d 秒", d/time.Second)
+	}
+	return fmt.Sprintf("%d 毫秒", d.Milliseconds())
 }
 
 // pgChangedTargetMessage describes a target of this step whose name no longer resolves to the object read before

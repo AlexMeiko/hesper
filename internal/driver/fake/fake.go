@@ -67,6 +67,11 @@ type FaultBehavior struct {
 	// instead. After the DROP every candidate counts as removed by it, except those GuardCandidateSurvivors names
 	// (an owned sequence whose owner changed meanwhile, say).
 	//
+	// GuardLockTimedOut marks the errors of GuardLockErr, GuardCandidateLockErr, of the statement itself and of
+	// GuardCommitErr as the server ending a lock wait at the cap, GuardLockWaitCap (5s when zero), which every
+	// failure after the cap was set reports. ExecLockCapped runs its statement through ExecWithContext as well and
+	// answers COMMIT with the same commit and rollback faults.
+	//
 	// CheckTableRows answers each table with TableRowChecks[table], TableHasRows when it has no entry, or fails it
 	// with TableRowCheckErrs[table]. OnTableRowCheck runs first with the check's context and may block on it (a
 	// lock wait, say); an error it returns fails the check. Every table checked is logged, in order.
@@ -79,6 +84,8 @@ type FaultBehavior struct {
 	GuardLockErr               error
 	GuardCandidateLockErr      error
 	GuardCandidateSurvivors    map[string]bool
+	GuardLockTimedOut          bool
+	GuardLockWaitCap           time.Duration
 	GuardSurvivor              string
 	GuardSchemaMovedBeforeDrop bool
 	GuardSchemaMoved           bool
@@ -507,11 +514,15 @@ func (c *Conn) ExecGuardedDrop(
 		return none, &driver.GuardedDropError{Phase: driver.GuardedDropBeforeDrop, SchemaMissing: true, RollbackErr: b.GuardRollbackErr}
 	}
 	if b.GuardLockErr != nil {
-		return none, &driver.GuardedDropError{Phase: driver.GuardedDropBeforeDrop, Err: b.GuardLockErr, LockFailed: guards[0].Name, RollbackErr: b.GuardRollbackErr}
+		return none, &driver.GuardedDropError{
+			Phase: driver.GuardedDropBeforeDrop, Err: b.GuardLockErr, LockFailed: guards[0].Name, RollbackErr: b.GuardRollbackErr,
+			LockTimedOut: b.GuardLockTimedOut, LockWaitCap: b.lockWaitCap(),
+		}
 	}
 	if b.GuardCandidateLockErr != nil && len(candidates) > 0 {
 		return none, &driver.GuardedDropError{
 			Phase: driver.GuardedDropBeforeDrop, Err: b.GuardCandidateLockErr, LockFailed: candidates[0].Name, Candidate: true, RollbackErr: b.GuardRollbackErr,
+			LockTimedOut: b.GuardLockTimedOut, LockWaitCap: b.lockWaitCap(),
 		}
 	}
 	if b.GuardIdentity != nil || b.DropTargets != nil {
@@ -557,7 +568,9 @@ func (c *Conn) ExecGuardedDrop(
 		if !c.WriteSent() {
 			phase = driver.GuardedDropBeforeDrop
 		}
-		return none, &driver.GuardedDropError{Phase: phase, Err: err, RollbackErr: b.GuardRollbackErr}
+		return none, &driver.GuardedDropError{
+			Phase: phase, Err: err, RollbackErr: b.GuardRollbackErr, LockTimedOut: b.GuardLockTimedOut, LockWaitCap: b.lockWaitCap(),
+		}
 	}
 	for _, g := range guards {
 		if g.Name == b.GuardSurvivor {
@@ -574,16 +587,67 @@ func (c *Conn) ExecGuardedDrop(
 		}
 	}
 	if b.GuardCommitRolledBack {
-		return none, &driver.GuardedDropError{Phase: driver.GuardedDropInCommit, Err: errors.New("COMMIT returned ROLLBACK"), CommitSent: true, RolledBack: true}
+		return none, &driver.GuardedDropError{
+			Phase: driver.GuardedDropInCommit, Err: errors.New("COMMIT returned ROLLBACK"), CommitSent: true, RolledBack: true, LockWaitCap: b.lockWaitCap(),
+		}
 	}
 	if b.GuardCommitErr != nil {
-		gdErr := &driver.GuardedDropError{Phase: driver.GuardedDropInCommit, Err: b.GuardCommitErr, CommitSent: b.GuardCommitSent}
+		gdErr := &driver.GuardedDropError{
+			Phase: driver.GuardedDropInCommit, Err: b.GuardCommitErr, CommitSent: b.GuardCommitSent,
+			LockTimedOut: b.GuardLockTimedOut, LockWaitCap: b.lockWaitCap(),
+		}
 		if !b.GuardCommitSent {
 			gdErr.RollbackErr = b.GuardRollbackErr
 		}
 		return none, gdErr
 	}
 	return proven, nil
+}
+
+func (b FaultBehavior) lockWaitCap() time.Duration {
+	if b.GuardLockWaitCap > 0 {
+		return b.GuardLockWaitCap
+	}
+	return 5 * time.Second
+}
+
+// ExecLockCapped implements optional driver.LockCappedExecutor. The statement goes through ExecWithContext, so
+// ExecErrAtStep and the drop faults apply to it; COMMIT is answered by the guarded DROP's commit faults.
+func (c *Conn) ExecLockCapped(ctx context.Context, stmt driver.BoundStatement) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return &driver.CappedTxError{Phase: driver.CappedTxBeforeStmt, Err: err}
+		}
+	}
+	c.mu.Lock()
+	b := c.behavior
+	c.mu.Unlock()
+	c.ResetWireTracker()
+	if _, err := c.ExecWithContext(ctx, stmt); err != nil {
+		phase := driver.CappedTxInStmt
+		if !c.WriteSent() {
+			phase = driver.CappedTxBeforeStmt
+		}
+		return &driver.CappedTxError{
+			Phase: phase, Err: err, RollbackErr: b.GuardRollbackErr, LockTimedOut: b.GuardLockTimedOut, LockWaitCap: b.lockWaitCap(),
+		}
+	}
+	if b.GuardCommitRolledBack {
+		return &driver.CappedTxError{
+			Phase: driver.CappedTxInCommit, Err: errors.New("COMMIT returned ROLLBACK"), CommitSent: true, RolledBack: true, LockWaitCap: b.lockWaitCap(),
+		}
+	}
+	if b.GuardCommitErr != nil {
+		txErr := &driver.CappedTxError{
+			Phase: driver.CappedTxInCommit, Err: b.GuardCommitErr, CommitSent: b.GuardCommitSent,
+			LockTimedOut: b.GuardLockTimedOut, LockWaitCap: b.lockWaitCap(),
+		}
+		if !b.GuardCommitSent {
+			txErr.RollbackErr = b.GuardRollbackErr
+		}
+		return txErr
+	}
+	return nil
 }
 
 // CheckTableRows implements optional driver.TableRowChecker from FaultBehavior.TableRowChecks, TableRowCheckErrs

@@ -545,6 +545,12 @@ export enum ErrorCode {
     ErrRowNotIdentifiable = "ERR_ROW_NOT_IDENTIFIABLE",
     ErrBatchNonTx = "ERR_BATCH_NON_TRANSACTIONAL",
     ErrSchemaChanged = "ERR_SCHEMA_CHANGED",
+
+    /**
+     * ErrLockTimeout: a cleanup statement waited for a database lock until the lock wait cap of its transaction
+     * ended the wait (PostgreSQL 55P03 raised by lock_timeout itself, not a NOWAIT refusal).
+     */
+    ErrLockTimeout = "ERR_LOCK_TIMEOUT",
     ErrPlanInvalidated = "ERR_PLAN_INVALIDATED",
     ErrPrecisionUnsupported = "ERR_PRECISION_UNSUPPORTED",
     ErrInvalidArgument = "ERR_INVALID_ARGUMENT",

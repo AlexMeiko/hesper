@@ -163,7 +163,7 @@ func configureTLS(pgCfg *pgx.ConnConfig, tlsCfg dto.TLSConfig, host string, port
 // Notably:
 //   - Does NOT implement driver.DatabaseSwitcher (PG switches DB by reconnecting to target database).
 //   - Implements optional driver.SchemaSwitcher (SET search_path), driver.SequenceInspector,
-//     driver.DropEvidenceInspector, driver.GuardedDropExecutor,
+//     driver.DropEvidenceInspector, driver.GuardedDropExecutor, driver.LockCappedExecutor,
 //     driver.ViewDependencyInspector and driver.TableRowChecker.
 type Conn struct {
 	mu            sync.Mutex
@@ -698,6 +698,121 @@ func commitTagRolledBack(tag pgconn.CommandTag) bool {
 	return strings.EqualFold(tag.String(), "ROLLBACK")
 }
 
+// cleanupLockWaitCap bounds each lock wait of a cleanup transaction. A session that already waits less keeps
+// its shorter, non-zero lock_timeout; zero there means no limit, so the cap applies. lock_timeout bounds one
+// lock wait at a time, not the whole statement or batch.
+const cleanupLockWaitCap = 5 * time.Second
+
+// capLockWait sets lock_timeout for the current transaction only (set_config with is_local, i.e. SET LOCAL, so
+// it ends with the transaction) and returns the value now in force.
+func (c *Conn) capLockWait(ctx context.Context) (time.Duration, error) {
+	c.ResetWireTracker()
+	var ms int64
+	var applied string
+	err := c.conn.QueryRow(ctx, `
+		SELECT v.ms, set_config('lock_timeout', v.ms::text, true)
+		FROM (SELECT CASE WHEN s.setting::bigint > 0 AND s.setting::bigint < $1 THEN s.setting::bigint ELSE $1 END AS ms
+		      FROM pg_catalog.pg_settings s WHERE s.name = 'lock_timeout') v`,
+		pgx.QueryExecModeExec, cleanupLockWaitCap.Milliseconds()).Scan(&ms, &applied)
+	if err != nil {
+		return 0, err
+	}
+	return time.Duration(ms) * time.Millisecond, nil
+}
+
+// isLockTimeout reports whether err is PostgreSQL ending a lock wait at lock_timeout: 55P03 raised from
+// ProcessInterrupts, the routine that turns the lock timeout into an error. The same SQLSTATE from anywhere else,
+// a NOWAIT refusal say, only means that the lock was not available. The routine name is not translated, unlike
+// the message.
+func isLockTimeout(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "55P03" && pgErr.Routine == "ProcessInterrupts"
+}
+
+// beginCappedTx opens a cleanup transaction at an explicit READ COMMITTED level, so every later statement sees
+// what other sessions committed meanwhile whatever isolation level the role or database sets as default, and caps
+// every lock wait of the transaction before anything else runs. It returns the cap in force (see capLockWait).
+func (c *Conn) beginCappedTx(ctx context.Context) (time.Duration, error) {
+	c.ResetWireTracker()
+	if _, err := c.conn.Exec(ctx, "BEGIN ISOLATION LEVEL READ COMMITTED"); err != nil {
+		return 0, err
+	}
+	return c.capLockWait(ctx)
+}
+
+// commitReceipt is how the server answered the COMMIT of a cleanup transaction. err is nil only when it
+// confirmed the commit.
+type commitReceipt struct {
+	err error
+	// sent reports whether COMMIT reached the wire. rolledBack reports a server that answered it by rolling back.
+	sent       bool
+	rolledBack bool
+	// rollbackErr is the failed ROLLBACK of a transaction whose COMMIT never reached the wire.
+	rollbackErr error
+	// lockTimedOut reports that the server rejected COMMIT because a lock wait of its deferred work (a deferred
+	// constraint check, say) reached the transaction's lock wait cap.
+	lockTimedOut bool
+}
+
+// commitCappedTx sends COMMIT and reads its receipt. A server error is a definite rejection that ended the
+// transaction; it keeps its SQLSTATE in err. Only an error without any answer, after COMMIT reached the wire,
+// leaves the outcome unknown, which the caller tells from err.
+func (c *Conn) commitCappedTx(ctx context.Context) commitReceipt {
+	c.ResetWireTracker()
+	tag, err := c.conn.Exec(ctx, "COMMIT")
+	if err != nil {
+		r := commitReceipt{err: err, sent: c.WriteSent(), lockTimedOut: isLockTimeout(err)}
+		if !r.sent {
+			r.rollbackErr = c.rollbackTx()
+		}
+		return r
+	}
+	switch {
+	case strings.EqualFold(tag.String(), "COMMIT"):
+		return commitReceipt{}
+	case commitTagRolledBack(tag):
+		return commitReceipt{err: errors.New("COMMIT returned ROLLBACK"), sent: true, rolledBack: true}
+	default:
+		// No other answer is defined for COMMIT; without a definitive one the outcome stays unknown.
+		return commitReceipt{err: fmt.Errorf("COMMIT returned %q", tag.String()), sent: true}
+	}
+}
+
+// ExecLockCapped implements optional driver.LockCappedExecutor. It runs stmt in a transaction of its own opened by
+// beginCappedTx, the same as a guarded DROP, and commits it through commitCappedTx: only a COMMIT sent without a
+// definitive answer leaves the outcome unknown.
+func (c *Conn) ExecLockCapped(ctx context.Context, stmt driver.BoundStatement) error {
+	if err := ctx.Err(); err != nil {
+		return &driver.CappedTxError{Phase: driver.CappedTxBeforeStmt, Err: err}
+	}
+	var lockCap time.Duration
+	abort := func(phase driver.CappedTxPhase, err error) *driver.CappedTxError {
+		return &driver.CappedTxError{
+			Phase: phase, Err: err, RollbackErr: c.rollbackTx(), LockTimedOut: isLockTimeout(err), LockWaitCap: lockCap,
+		}
+	}
+	capped, err := c.beginCappedTx(ctx)
+	if err != nil {
+		return abort(driver.CappedTxBeforeStmt, err)
+	}
+	lockCap = capped
+	c.ResetWireTracker()
+	if _, err := c.conn.Exec(ctx, stmt.SQL, stmt.Args...); err != nil {
+		phase := driver.CappedTxInStmt
+		if !c.WriteSent() {
+			phase = driver.CappedTxBeforeStmt
+		}
+		return abort(phase, err)
+	}
+	if r := c.commitCappedTx(ctx); r.err != nil {
+		return &driver.CappedTxError{
+			Phase: driver.CappedTxInCommit, Err: r.err, CommitSent: r.sent, RolledBack: r.rolledBack, RollbackErr: r.rollbackErr,
+			LockTimedOut: r.lockTimedOut, LockWaitCap: lockCap,
+		}
+	}
+	return nil
+}
+
 // ExecGuardedDrop implements optional driver.GuardedDropExecutor. lockRelationForDrop takes an ACCESS SHARE lock
 // on the relation each guarded name resolves to. Until the transaction ends nobody can rename, move or drop a
 // locked relation and no other relation of its schema can take its name, so the identity check that follows
@@ -773,15 +888,22 @@ func (c *Conn) execGuardedDrop(
 		_, err := c.conn.Exec(ctx, sql, args...)
 		return err
 	}
+	var lockCap time.Duration
 	abort := func(phase driver.GuardedDropPhase, err error) *driver.GuardedDropError {
-		return &driver.GuardedDropError{Phase: phase, Err: err, RollbackErr: c.rollbackTx()}
+		return &driver.GuardedDropError{
+			Phase: phase, Err: err, RollbackErr: c.rollbackTx(), LockTimedOut: isLockTimeout(err), LockWaitCap: lockCap,
+		}
 	}
 
 	// Every later statement must see what other sessions committed meanwhile, whatever isolation level the role or
-	// database sets as default: under REPEATABLE READ the check after the DROP would read the old schema row.
-	if err := exec("BEGIN ISOLATION LEVEL READ COMMITTED"); err != nil {
+	// database sets as default: under REPEATABLE READ the check after the DROP would read the old schema row. Every
+	// lock wait is capped before the first lock is taken, so a lock another session holds ends the step instead of
+	// blocking it indefinitely.
+	capped, err := c.beginCappedTx(ctx)
+	if err != nil {
 		return none, abort(driver.GuardedDropBeforeDrop, err)
 	}
+	lockCap = capped
 	// Read the schema row before the first lock. A relation lock pins a relation's name, not the schema name,
 	// so between this read and the identity read the schema name could be moved to another schema and back: a
 	// lock taken in that window lands on a same-named relation of the other schema, while the identity read,
@@ -902,24 +1024,13 @@ func (c *Conn) execGuardedDrop(
 		}
 	}
 
-	c.ResetWireTracker()
-	tag, err := c.conn.Exec(ctx, "COMMIT")
-	if err != nil {
-		gdErr := &driver.GuardedDropError{Phase: driver.GuardedDropInCommit, Err: err, CommitSent: c.WriteSent()}
-		if !gdErr.CommitSent {
-			gdErr.RollbackErr = c.rollbackTx()
+	if r := c.commitCappedTx(ctx); r.err != nil {
+		return none, &driver.GuardedDropError{
+			Phase: driver.GuardedDropInCommit, Err: r.err, CommitSent: r.sent, RolledBack: r.rolledBack, RollbackErr: r.rollbackErr,
+			LockTimedOut: r.lockTimedOut, LockWaitCap: lockCap,
 		}
-		return none, gdErr
 	}
-	switch {
-	case strings.EqualFold(tag.String(), "COMMIT"):
-		return proven, nil
-	case commitTagRolledBack(tag):
-		return none, &driver.GuardedDropError{Phase: driver.GuardedDropInCommit, Err: errors.New("COMMIT returned ROLLBACK"), CommitSent: true, RolledBack: true}
-	default:
-		// No other answer is defined for COMMIT; without a definitive one the outcome stays unknown.
-		return none, &driver.GuardedDropError{Phase: driver.GuardedDropInCommit, Err: fmt.Errorf("COMMIT returned %q", tag.String()), CommitSent: true}
-	}
+	return proven, nil
 }
 
 // rollbackTx ends a transaction of this driver's own (a cleanup step or a table check) that is not going to

@@ -3197,6 +3197,48 @@ func TestCleanup_PGGuardedDropOutcomes(t *testing.T) {
 			wantDropSent: true,
 		},
 		{
+			// Deferred work at COMMIT (a deferred constraint check, say) waited for a lock until the cap, and the
+			// server rejected COMMIT: a definite answer, reported as a lock wait timeout with the server's text.
+			name: "COMMIT rejected at the lock wait cap",
+			behavior: fake.FaultBehavior{
+				GuardCommitErr: &dto.AppError{
+					Code: dto.ErrInternal, Message: "PostgreSQL 错误 (55P03): canceling statement due to lock timeout", SQLState: "55P03",
+				},
+				GuardCommitSent:   true,
+				GuardLockTimedOut: true,
+				GuardLockWaitCap:  time.Second,
+			},
+			wantOutcome:  dto.StepFailed,
+			wantStatus:   "failed",
+			wantCode:     dto.ErrLockTimeout,
+			wantRaw:      "等待数据库锁超时 (上限 1 秒)：服务端拒绝了 COMMIT，整步已回滚，没有删除任何对象 (PostgreSQL 错误 (55P03): canceling statement due to lock timeout)",
+			wantDropSent: true,
+		},
+		{
+			// The same SQLSTATE without the driver confirming the cap ended a wait only says a lock was not had.
+			name: "COMMIT rejected with 55P03 that is no confirmed timeout",
+			behavior: fake.FaultBehavior{
+				GuardCommitErr:  &dto.AppError{Code: dto.ErrInternal, Message: `could not obtain lock on row in relation "parent"`, SQLState: "55P03"},
+				GuardCommitSent: true,
+			},
+			wantOutcome:  dto.StepFailed,
+			wantStatus:   "failed",
+			wantCode:     dto.ErrInternal,
+			wantRaw:      "未能取得锁：服务端拒绝了 COMMIT，整步已回滚，没有删除任何对象",
+			wantDropSent: true,
+		},
+		{
+			// A lock wait at COMMIT that ends with the connection, not with an answer: the outcome stays unknown.
+			name: "COMMIT lost while it waited",
+			behavior: fake.FaultBehavior{
+				GuardCommitErr: errors.New("unexpected EOF"), GuardCommitSent: true, GuardLockWaitCap: time.Second,
+			},
+			wantOutcome:  dto.StepOutcomeUnknown,
+			wantStatus:   "outcome_unknown",
+			wantInspect:  true,
+			wantDropSent: true,
+		},
+		{
 			// A definitive answer, so there is nothing to verify.
 			name:         "the server answers COMMIT with ROLLBACK",
 			behavior:     fake.FaultBehavior{GuardCommitRolledBack: true},
@@ -3257,12 +3299,40 @@ func TestCleanup_PGGuardedDropOutcomes(t *testing.T) {
 			wantRaw:     "permission denied for table pg_namespace",
 		},
 		{
-			// Told apart from a failed DROP: the DROP was never sent.
+			// Told apart from a failed DROP: the DROP was never sent. 55P03 without the driver confirming a
+			// lock timeout (a NOWAIT refusal, say) only says the lock was not available.
 			name:        "the lock on the target cannot be taken",
-			behavior:    fake.FaultBehavior{GuardLockErr: &dto.AppError{Code: dto.ErrInternal, Message: "canceling statement due to lock timeout", SQLState: "55P03"}},
+			behavior:    fake.FaultBehavior{GuardLockErr: &dto.AppError{Code: dto.ErrInternal, Message: "could not obtain lock on relation \"gs\"", SQLState: "55P03"}},
 			wantOutcome: dto.StepFailed,
 			wantStatus:  "failed",
-			wantRaw:     "删除前未能锁定 gs，为避免删错对象没有发出 DROP 语句",
+			wantCode:    dto.ErrInternal,
+			wantRaw:     "未能取得锁：删除前未能锁定 gs，为避免删错对象没有发出 DROP 语句",
+		},
+		{
+			// The lock wait cap of the step's transaction ended the wait for the target's lock.
+			name: "the lock wait on the target ends at the cap",
+			behavior: fake.FaultBehavior{
+				GuardLockErr:      &dto.AppError{Code: dto.ErrInternal, Message: "canceling statement due to lock timeout", SQLState: "55P03"},
+				GuardLockTimedOut: true,
+			},
+			wantOutcome: dto.StepFailed,
+			wantStatus:  "failed",
+			wantCode:    dto.ErrLockTimeout,
+			wantRaw:     "等待数据库锁超时 (上限 5 秒)：删除前未能锁定 gs，为避免删错对象没有发出 DROP 语句 (canceling statement due to lock timeout)",
+		},
+		{
+			// The DROP itself waited for its lock until the cap: sent, refused, and rolled back.
+			name: "the DROP's lock wait ends at a shorter cap",
+			behavior: fake.FaultBehavior{
+				ExecErrAtStep:     map[int]error{1: &dto.AppError{Code: dto.ErrInternal, Message: "canceling statement due to lock timeout", SQLState: "55P03"}},
+				GuardLockTimedOut: true,
+				GuardLockWaitCap:  1500 * time.Millisecond,
+			},
+			wantOutcome:  dto.StepFailed,
+			wantStatus:   "failed",
+			wantCode:     dto.ErrLockTimeout,
+			wantRaw:      "等待数据库锁超时 (上限 1500 毫秒)：DROP 语句没有执行完，整步已回滚，没有删除任何对象",
+			wantDropSent: true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -3288,11 +3358,161 @@ func TestCleanup_PGGuardedDropOutcomes(t *testing.T) {
 			if !strings.Contains(res.RawDBError, tc.wantRaw) {
 				t.Fatalf("raw error %q must contain %q", res.RawDBError, tc.wantRaw)
 			}
+			// Only a wait the driver confirmed as ended by the cap is called a timeout.
+			if timedOut := strings.Contains(res.RawDBError, "等待数据库锁超时"); timedOut != (tc.wantCode == dto.ErrLockTimeout) {
+				t.Fatalf("timeout wording = %v, want %v: %q", timedOut, tc.wantCode == dto.ErrLockTimeout, res.RawDBError)
+			}
 			if sent := len(fakeExecutedSQL(st)) > 0; sent != tc.wantDropSent {
 				t.Fatalf("DROP sent = %v, want %v", sent, tc.wantDropSent)
 			}
 			if !slices.Equal(res.ChangedTargets, tc.wantChanged) {
 				t.Fatalf("changed targets = %q, want %q", res.ChangedTargets, tc.wantChanged)
+			}
+		})
+	}
+}
+
+// A PostgreSQL TRUNCATE runs as the previewed single statement in a transaction of its own with a lock wait cap, so
+// a failure or a lost connection before COMMIT is a definite rollback, and only a COMMIT without an answer leaves
+// the outcome unknown. A wait the cap ended is reported as such, any other 55P03 only as a lock not obtained.
+func TestCleanup_PGTruncateRunsInLockCappedTransaction(t *testing.T) {
+	const truncateSQL = `TRUNCATE TABLE "public"."t1", "public"."t2" RESTRICT`
+	lockTimeout := &dto.AppError{Code: dto.ErrInternal, Message: "canceling statement due to lock timeout", SQLState: "55P03"}
+	for _, tc := range []struct {
+		name        string
+		behavior    fake.FaultBehavior
+		wantOutcome dto.StepOutcome
+		wantStatus  string
+		wantInspect bool
+		wantCode    dto.ErrorCode
+		wantRaw     string
+		wantSent    bool
+	}{
+		{name: "committed", wantOutcome: dto.StepApplied, wantStatus: "succeeded", wantSent: true},
+		{
+			name: "the statement is refused by the server",
+			behavior: fake.FaultBehavior{ExecErrAtStep: map[int]error{1: &dto.AppError{
+				Code: dto.ErrInternal, Message: "cannot truncate a table referenced in a foreign key constraint", SQLState: "0A000",
+			}}},
+			wantOutcome: dto.StepFailed, wantStatus: "failed", wantCode: dto.ErrInternal,
+			wantRaw: "cannot truncate a table referenced in a foreign key constraint", wantSent: true,
+		},
+		{
+			// COMMIT was never sent, so the server rolls the TRUNCATE back with the session.
+			name:        "the connection is lost after the statement was sent",
+			behavior:    fake.FaultBehavior{DropAfterWrite: true},
+			wantOutcome: dto.StepRolledBack, wantStatus: "rolled_back", wantSent: true,
+		},
+		{
+			name:        "the lock wait ends at the cap",
+			behavior:    fake.FaultBehavior{ExecErrAtStep: map[int]error{1: lockTimeout}, GuardLockTimedOut: true},
+			wantOutcome: dto.StepFailed, wantStatus: "failed", wantCode: dto.ErrLockTimeout,
+			wantRaw:  "等待数据库锁超时 (上限 5 秒)：TRUNCATE 语句没有执行完，整步已回滚，没有清空任何表 (canceling statement due to lock timeout)",
+			wantSent: true,
+		},
+		{
+			name:        "the lock wait ends at a shorter session value",
+			behavior:    fake.FaultBehavior{ExecErrAtStep: map[int]error{1: lockTimeout}, GuardLockTimedOut: true, GuardLockWaitCap: time.Second},
+			wantOutcome: dto.StepFailed, wantStatus: "failed", wantCode: dto.ErrLockTimeout,
+			wantRaw: "等待数据库锁超时 (上限 1 秒)", wantSent: true,
+		},
+		{
+			name: "the lock is not available without a confirmed timeout",
+			behavior: fake.FaultBehavior{ExecErrAtStep: map[int]error{1: &dto.AppError{
+				Code: dto.ErrInternal, Message: `could not obtain lock on relation "t1"`, SQLState: "55P03",
+			}}},
+			wantOutcome: dto.StepFailed, wantStatus: "failed", wantCode: dto.ErrInternal,
+			wantRaw: "未能取得锁：TRUNCATE 语句没有执行完，整步已回滚，没有清空任何表", wantSent: true,
+		},
+		{
+			name:        "COMMIT sent without an answer",
+			behavior:    fake.FaultBehavior{GuardCommitErr: errors.New("unexpected EOF"), GuardCommitSent: true},
+			wantOutcome: dto.StepOutcomeUnknown, wantStatus: "outcome_unknown", wantInspect: true, wantSent: true,
+		},
+		{
+			name:        "the server answers COMMIT with ROLLBACK",
+			behavior:    fake.FaultBehavior{GuardCommitRolledBack: true},
+			wantOutcome: dto.StepRolledBack, wantStatus: "rolled_back", wantCode: dto.ErrTxAborted,
+			wantRaw: "服务端对 COMMIT 回复了 ROLLBACK", wantSent: true,
+		},
+		{
+			name: "COMMIT rejected by the server",
+			behavior: fake.FaultBehavior{
+				GuardCommitErr:  &dto.AppError{Code: dto.ErrInternal, Message: "could not serialize access", SQLState: "40001"},
+				GuardCommitSent: true,
+			},
+			wantOutcome: dto.StepFailed, wantStatus: "failed", wantCode: dto.ErrInternal, wantSent: true,
+		},
+		{
+			// A deferred check at COMMIT waited for a lock until the cap and the server rejected COMMIT.
+			name: "COMMIT rejected at the lock wait cap",
+			behavior: fake.FaultBehavior{
+				GuardCommitErr: &dto.AppError{
+					Code: dto.ErrInternal, Message: "PostgreSQL 错误 (55P03): canceling statement due to lock timeout", SQLState: "55P03",
+				},
+				GuardCommitSent: true, GuardLockTimedOut: true, GuardLockWaitCap: time.Second,
+			},
+			wantOutcome: dto.StepFailed, wantStatus: "failed", wantCode: dto.ErrLockTimeout,
+			wantRaw:  "等待数据库锁超时 (上限 1 秒)：服务端拒绝了 COMMIT，整步已回滚，没有清空任何表 (PostgreSQL 错误 (55P03)",
+			wantSent: true,
+		},
+		{
+			name: "COMMIT rejected with 55P03 that is no confirmed timeout",
+			behavior: fake.FaultBehavior{
+				GuardCommitErr:  &dto.AppError{Code: dto.ErrInternal, Message: `could not obtain lock on row in relation "parent"`, SQLState: "55P03"},
+				GuardCommitSent: true,
+			},
+			wantOutcome: dto.StepFailed, wantStatus: "failed", wantCode: dto.ErrInternal,
+			wantRaw: "未能取得锁：服务端拒绝了 COMMIT，整步已回滚，没有清空任何表", wantSent: true,
+		},
+		{
+			name:        "canceled before COMMIT was sent",
+			behavior:    fake.FaultBehavior{GuardCommitErr: dto.NewAppError(dto.ErrStatementCanceled, "fake canceled", "")},
+			wantOutcome: dto.StepRolledBack, wantStatus: "rolled_back", wantSent: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			b := tc.behavior
+			b.DetectedType = dto.EnginePostgres
+			st := newCleanupTestStack(t, b, withPGTypedFake)
+			pgConn := savePGFakeConn(t, st, "pg-truncate-tx")
+			tables := []string{"t1", "t2"}
+			prev, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+				Action: dto.CleanupActionTruncate, ConnectionID: pgConn.ID, Database: "app_db", Schema: "public", Tables: tables,
+			})
+			if err != nil {
+				t.Fatalf("preview truncate: %v", err)
+			}
+			if len(prev.Steps) != 1 || prev.Steps[0].SQL != truncateSQL {
+				t.Fatalf("want the single merged TRUNCATE in the preview, got %+v", prev.Steps)
+			}
+			rep, err := st.schemaSvc.TruncateTables(ctx, dto.TruncateTablesRequest{
+				ConnectionID: pgConn.ID, Database: "app_db", Schema: "public", Tables: tables, TargetSnapshot: prev.TargetSnapshot,
+			})
+			if err != nil {
+				t.Fatalf("TruncateTables: %v", err)
+			}
+			res := rep.StepResults[0]
+			if res.Outcome != tc.wantOutcome || rep.OverallStatus != tc.wantStatus || rep.RequireInspectDDL != tc.wantInspect {
+				t.Fatalf("got outcome=%s status=%s inspect=%v, want %s %s %v (report %+v)",
+					res.Outcome, rep.OverallStatus, rep.RequireInspectDDL, tc.wantOutcome, tc.wantStatus, tc.wantInspect, rep)
+			}
+			if tc.wantInspect != (res.RecoveryFact == "verify_table_data") {
+				t.Fatalf("only an unknown TRUNCATE asks to verify the table data, got %q", res.RecoveryFact)
+			}
+			if tc.wantCode != "" && res.ErrorCode != tc.wantCode {
+				t.Fatalf("error code = %q, want %q", res.ErrorCode, tc.wantCode)
+			}
+			if !strings.Contains(res.RawDBError, tc.wantRaw) {
+				t.Fatalf("raw error %q must contain %q", res.RawDBError, tc.wantRaw)
+			}
+			if timedOut := strings.Contains(res.RawDBError, "等待数据库锁超时"); timedOut != (tc.wantCode == dto.ErrLockTimeout) {
+				t.Fatalf("timeout wording = %v, want %v: %q", timedOut, tc.wantCode == dto.ErrLockTimeout, res.RawDBError)
+			}
+			// The business SQL is exactly the previewed statement, sent once.
+			if got := fakeExecutedSQL(st); tc.wantSent != slices.Equal(got, []string{truncateSQL}) {
+				t.Fatalf("executed %q, want the previewed TRUNCATE sent = %v", got, tc.wantSent)
 			}
 		})
 	}
