@@ -9,6 +9,8 @@ import {
   type CancelExecutionResponse,
   type CleanupPreview,
   type CleanupPreviewRequest,
+  type CleanupVerifyRequest,
+  type CleanupVerifyResult,
   type CompletionCatalog,
   type ConnectionDTO,
   type ConnectResult,
@@ -234,6 +236,16 @@ export const api = {
     saveSecret: boolean,
   ): Promise<MigrationReport> {
     return call(async () => (await schemaBinding()).DropObjectsWithSSHSecret(req, sshSecret, saveSecret))
+  },
+  verifyCleanupTargets(req: CleanupVerifyRequest): Promise<CleanupVerifyResult> {
+    return call(async () => (await schemaBinding()).VerifyCleanupTargets(req))
+  },
+  verifyCleanupTargetsWithSSHSecret(
+    req: CleanupVerifyRequest,
+    sshSecret: string,
+    saveSecret: boolean,
+  ): Promise<CleanupVerifyResult> {
+    return call(async () => (await schemaBinding()).VerifyCleanupTargetsWithSSHSecret(req, sshSecret, saveSecret))
   },
 
   // --- Query & Live Browse (Track A Browse + Track B Dedicated Query Session) ---

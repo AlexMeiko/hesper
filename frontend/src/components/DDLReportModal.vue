@@ -12,17 +12,26 @@ import {
   RotateCcw,
   XCircle,
 } from 'lucide-vue-next'
-import { CleanupAction, DDLAtomicity, StepOutcome, type MigrationStepResult } from '@/api/types'
+import { api } from '@/api/client'
+import {
+  CleanupAction,
+  CleanupVerifyStatus,
+  DDLAtomicity,
+  ObjectKind,
+  StepOutcome,
+  type CleanupVerifyResult,
+  type CleanupVerifyTargetResult,
+  type MigrationStepResult,
+} from '@/api/types'
 import { useConnectionsStore } from '@/stores/connections'
 import { useSchemaStore } from '@/stores/schema'
-import { useUiStore } from '@/stores/ui'
-import { useWorkspaceStore } from '@/stores/workspace'
+import { useUiStore, type DDLReportModalState } from '@/stores/ui'
+import { runWithSSHChallenges } from '@/utils/sshChallenge'
 import BaseModal from './BaseModal.vue'
 
 const uiStore = useUiStore()
 const connStore = useConnectionsStore()
 const schemaStore = useSchemaStore()
-const wsStore = useWorkspaceStore()
 
 const state = computed(() => uiStore.ddlReportModal)
 const report = computed(() => state.value?.report ?? null)
@@ -144,61 +153,108 @@ async function handleVerifyObjectExists() {
   }
 }
 
+// The independent read-only check of a TRUNCATE whose outcome is unknown, bound to the report that asked for it.
+interface TableCheck {
+  for: DDLReportModalState
+  results: CleanupVerifyTargetResult[]
+  error: string
+  checkedAt: Date
+}
+const tableCheck = shallowRef<TableCheck | null>(null)
+const shownTableCheck = computed(() =>
+  tableCheck.value && tableCheck.value.for === state.value ? tableCheck.value : null,
+)
+
+const kindLabels: Partial<Record<ObjectKind, string>> = {
+  [ObjectKind.ObjectTable]: '表',
+  [ObjectKind.ObjectView]: '视图',
+  [ObjectKind.ObjectMatView]: '物化视图',
+  [ObjectKind.ObjectSequence]: '序列',
+}
+
+// Each label says only what the check saw: rows written or deleted by other sessions look the same as a TRUNCATE
+// that did or did not take effect, so none of them claims the outcome of the step. Only the two "rows" labels
+// come from a read, and only of an object the check confirmed to be a table; "未读取" appears only where no row of
+// the object was read. A table left unchecked names a lost connection only when the check confirmed it.
+function tableCheckLabel(r: CleanupVerifyTargetResult): string {
+  switch (r.status) {
+    case CleanupVerifyStatus.VerifyHasVisibleRows:
+      return '核对时有可见行 (当前账号可见)'
+    case CleanupVerifyStatus.VerifyNoVisibleRows:
+      return '核对时无可见行 (仅限当前账号可见的范围)'
+    case CleanupVerifyStatus.VerifyTargetMissing:
+      return '无法核对：原名称下未找到该表'
+    case CleanupVerifyStatus.VerifyKindChanged:
+      return `无法核对：该名称现在是${(r.actualKind && kindLabels[r.actualKind]) || '其他类型的对象'}，未读取`
+    case CleanupVerifyStatus.VerifyKindUnconfirmed:
+      return '无法核对：目录中查不到该名称 (可能已不存在，或当前账号无权查看)，无法确认它是表，未读取'
+    case CleanupVerifyStatus.VerifySchemaChanged:
+      return '无法核对：核对期间所属 Schema 被改名或替换，无法确认核对的是原表，未读取'
+    case CleanupVerifyStatus.VerifyNoPrivilege:
+      return '无法核对：当前账号无权核对该目标'
+    case CleanupVerifyStatus.VerifyNotChecked:
+      return r.disconnected ? '未核对：连接已断开，本表未核对' : '未核对：前项核对已停止，本表未核对'
+    default:
+      return '无法核对：读取失败'
+  }
+}
+
+function formatCheckTime(d: Date): string {
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+}
+
+// Asks the backend to read, on a connection pinned to this report's original target, whether each target table
+// still has a row the account can see. Open tabs, their pages, filters and drafts are left untouched, and the
+// report stays open with its unknown outcome; the result only describes the tables when they were read.
 async function handleVerifyTableData() {
   const cur = state.value
   if (!cur || verifyingFor.value === cur || isTargetChanged.value) return
+  const targets: string[] = []
+  for (const s of unknownSteps.value) {
+    for (const t of s.targets ?? []) {
+      if (t && !targets.includes(t)) targets.push(t)
+    }
+  }
+  const snapshot = cur.targetSnapshot
+  if (targets.length === 0 || !snapshot) {
+    const error = targets.length === 0 ? '报告中没有结果未知的目标表' : '报告缺少原执行目标信息，无法核对'
+    tableCheck.value = { for: cur, results: [], error, checkedAt: new Date() }
+    return
+  }
   verifyingFor.value = cur
   try {
-    const targets: string[] = []
-    for (const s of unknownSteps.value) {
-      for (const t of s.targets ?? []) {
-        if (t && !targets.includes(t)) targets.push(t)
-      }
+    const req = {
+      connectionId: cur.connectionId,
+      database: cur.database,
+      schema: cur.schema,
+      tables: targets,
+      targetSnapshot: snapshot,
     }
-    if (targets.length === 0) return
-
-    const isMultiDb = connStore.getActive(cur.connectionId)?.capabilities.hasDatabases !== false
-    let allVerified = true
-    for (const table of targets) {
-      // Stop as soon as this report was replaced or closed so old targets are never refreshed or opened.
-      if (isTargetChanged.value || uiStore.ddlReportModal !== cur) {
-        allVerified = false
-        break
+    const outcome = await runWithSSHChallenges<CleanupVerifyResult>({
+      run: (secret) =>
+        secret
+          ? api.verifyCleanupTargetsWithSSHSecret(req, secret.secret, secret.saveSecret)
+          : api.verifyCleanupTargets(req),
+      isStillCurrent: () => uiStore.ddlReportModal === cur && !isTargetChanged.value,
+      onTrustHostKey: (hostPort, algorithm, fingerprint) => api.trustSSHHostKey(hostPort, algorithm, fingerprint),
+      onCredentialSaved: () => {
+        void connStore.loadConnections()
+      },
+    })
+    // Only the report that asked gets the result: a closed or replaced report gets nothing written back.
+    if (uiStore.ddlReportModal !== cur) return
+    if (!outcome.ok) {
+      if (outcome.canceled || outcome.aborted) return
+      tableCheck.value = {
+        for: cur,
+        results: [],
+        error: outcome.error?.message || '核对请求失败',
+        checkedAt: new Date(),
       }
-      const existing = wsStore.tabs.find(
-        (t): t is Extract<typeof t, { kind: 'browse' }> =>
-          t.kind === 'browse' &&
-          t.connectionId === cur.connectionId &&
-          t.schema === cur.schema &&
-          t.table === table &&
-          (!isMultiDb || t.database === cur.database || !cur.database),
-      )
-      if (existing) {
-        wsStore.setActiveTab(existing.id)
-        // The draft-discard confirm can keep this refresh waiting; bind it to this report's target so it
-        // sends nothing once the connection changed or this report was replaced or closed meanwhile.
-        const refreshed = await wsStore.refreshBrowseTab(existing.id, {
-          reloadDetail: false,
-          actionLabel: '核对目标表数据',
-          expectedConnEpoch: cur.connEpoch,
-          guard: () => uiStore.ddlReportModal === cur && !isTargetChanged.value,
-        })
-        if (!refreshed || isTargetChanged.value || existing.loadedConnEpoch !== cur.connEpoch) {
-          allVerified = false
-          break
-        }
-      } else {
-        const tab = await wsStore.openTableBrowse(cur.connectionId, cur.database, cur.schema, table)
-        if (!tab || tab.error || !tab.response || tab.loadedConnEpoch !== cur.connEpoch || isTargetChanged.value) {
-          allVerified = false
-          break
-        }
-      }
+      return
     }
-
-    if (allVerified && !isTargetChanged.value && uiStore.ddlReportModal === cur) {
-      uiStore.closeDdlReportModal()
-    }
+    tableCheck.value = { for: cur, results: outcome.value.targets ?? [], error: '', checkedAt: new Date() }
   } finally {
     if (verifyingFor.value === cur) verifyingFor.value = null
   }
@@ -263,8 +319,12 @@ async function handleVerifyTableData() {
             >
               原连接配置或状态已变化，已停用自动核对以避免误读其他目标。请手动连接上述原目标核实现状。
             </p>
-            <p v-else-if="verifyActionKind === 'verify_table_data'" class="m-0 font-medium">
-              注意：仅刷新左侧对象树不能证明表内数据已被清空，请直接打开目标表查看实际数据行。
+            <p
+              v-else-if="verifyActionKind === 'verify_table_data'"
+              data-testid="ddl-verify-table-note"
+              class="m-0 font-medium"
+            >
+              点击核对后，将在原执行目标上逐表只读检查是否还有当前账号可见的行：先确认该名称仍是一张表，再从这张表最多读取一行常量，不读取业务列，也不改动已打开的标签、筛选和草稿。
             </p>
           </div>
         </div>
@@ -293,8 +353,47 @@ async function handleVerifyTableData() {
           >
             <Loader2 v-if="verifying" class="w-3.5 h-3.5 animate-spin" />
             <Database v-else class="w-3.5 h-3.5" />
-            打开 / 刷新目标表数据核对
+            只读核对目标表现状
           </button>
+        </div>
+
+        <div
+          v-if="shownTableCheck"
+          data-testid="ddl-verify-table-results"
+          class="rounded border border-danger/40 bg-surface text-ink p-2.5 space-y-1.5"
+        >
+          <div class="flex flex-wrap items-baseline justify-between gap-2">
+            <span class="font-semibold">只读核对结果</span>
+            <span data-testid="ddl-verify-table-time" class="text-[11px] text-ink-muted">
+              核对于 {{ formatCheckTime(shownTableCheck.checkedAt) }}，仅说明读取当时的现状，不能证明清空是否生效
+            </span>
+          </div>
+          <p
+            v-if="shownTableCheck.error"
+            data-testid="ddl-verify-table-error"
+            class="m-0 text-danger break-all"
+          >
+            核对未完成：{{ shownTableCheck.error }}
+          </p>
+          <ul v-else class="m-0 p-0 list-none space-y-1">
+            <li
+              v-for="r in shownTableCheck.results"
+              :key="r.table"
+              data-testid="ddl-verify-table-result"
+              :data-table="r.table"
+              :data-status="r.status"
+              class="flex flex-wrap items-baseline gap-x-2 gap-y-0.5"
+            >
+              <span class="font-mono-tabular text-[11px] px-1.5 py-0.5 rounded bg-subtle text-ink-secondary">{{ r.table }}</span>
+              <span>{{ tableCheckLabel(r) }}</span>
+              <span
+                v-if="r.rawDbError"
+                class="w-full font-mono-tabular text-[11px] text-danger break-all select-text"
+              >
+                {{ r.rawDbError }}
+              </span>
+            </li>
+          </ul>
         </div>
       </div>
 

@@ -5,6 +5,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import { api } from '@/api/client'
 import {
   CleanupAction,
+  CleanupVerifyStatus,
   DDLAtomicity,
   EngineType,
   ErrorCode,
@@ -15,6 +16,7 @@ import {
   ValueKind,
   type BrowseTableResponse,
   type CleanupPreview,
+  type CleanupVerifyResult,
   type CompletionCatalog,
   type MigrationReport,
   type MigrationStepResult,
@@ -576,6 +578,7 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
     vi.spyOn(api, 'listSequences').mockResolvedValue([])
     const browseSpy = vi.spyOn(api, 'browseTable').mockResolvedValue(makeBrowseResponse('orders'))
     vi.spyOn(api, 'getTableDetail').mockResolvedValue(null)
+    const verifySpy = vi.spyOn(api, 'verifyCleanupTargets').mockRejectedValue(new Error('unexpected check'))
 
     const connEpoch = connStore.getConnectionEpoch('pg-rep')
     const snap = makeSnapshot({ connectionId: 'pg-rep', database: 'app_db', schema: 'public' })
@@ -617,8 +620,9 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
     await modal.find('[data-testid="ddl-verify-objects-btn"]').trigger('click')
     await flushPromises()
     expect(listTablesSpy).toHaveBeenCalledWith('pg-rep', 'app_db', 'public')
+    expect(verifySpy).not.toHaveBeenCalled()
 
-    // 2. TRUNCATE outcome_unknown -> when browseTable fails, report MUST stay open!
+    // 2. TRUNCATE outcome_unknown -> an independent read-only check inside the report, which stays open either way.
     const truncReport: MigrationReport = {
       action: CleanupAction.CleanupActionTruncate,
       planAtomicity: DDLAtomicity.AtomicitySingleStmt,
@@ -644,30 +648,36 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
 
     expect(modal.find('[data-testid="ddl-verify-table-data-btn"]').exists()).toBe(true)
     expect(modal.find('[data-testid="ddl-verify-objects-btn"]').exists()).toBe(false)
+    expect(modal.find('[data-testid="ddl-verify-table-note"]').text()).toContain('当前账号可见')
 
-    browseSpy.mockRejectedValueOnce(new Error('network error during verify'))
+    // A failed check request is shown in the report, which stays open.
+    verifySpy.mockRejectedValueOnce({ code: ErrorCode.ErrConnectionFailed, message: 'network error during verify', retrySafe: true })
     await modal.find('[data-testid="ddl-verify-table-data-btn"]').trigger('click')
     await flushPromises()
     expect(uiStore.ddlReportModal).not.toBeNull()
+    expect(modal.find('[data-testid="ddl-verify-table-error"]').text()).toContain('network error during verify')
 
-    // Also if existing tab has drafts and user declines discarding drafts ("保留草稿"), report MUST stay open!
+    // An open tab of the target with drafts is neither asked about nor read: the check has its own request, and the
+    // report stays open with its unknown outcome.
     const gridEdit = useGridEditStore()
-    const ordersTab = wsStore.tabs.find((t) => t.kind === 'browse' && t.table === 'orders')!
+    const ordersTab = await wsStore.openTableBrowse('pg-rep', 'app_db', 'public', 'orders')
     gridEdit.addInsertRow(ordersTab.id)
-    const confirmSpy = vi.spyOn(uiStore, 'requestConfirm').mockResolvedValueOnce(false)
+    const browseCallsBefore = browseSpy.mock.calls.length
+    const confirmSpy = vi.spyOn(uiStore, 'requestConfirm')
+    verifySpy.mockResolvedValueOnce({ targets: [{ table: 'orders', status: CleanupVerifyStatus.VerifyHasVisibleRows }] })
     await modal.find('[data-testid="ddl-verify-table-data-btn"]').trigger('click')
     await flushPromises()
-    expect(confirmSpy).toHaveBeenCalledTimes(1)
+    expect(confirmSpy).not.toHaveBeenCalled()
+    expect(browseSpy).toHaveBeenCalledTimes(browseCallsBefore)
+    expect(gridEdit.hasChanges(ordersTab.id)).toBe(true)
     expect(uiStore.ddlReportModal).not.toBeNull()
-
-    // When readback actually succeeds on the original target, report closes cleanly!
-    confirmSpy.mockResolvedValueOnce(true)
-    await modal.find('[data-testid="ddl-verify-table-data-btn"]').trigger('click')
-    await flushPromises()
-    expect(browseSpy).toHaveBeenCalled()
-    expect(wsStore.activeTab?.kind).toBe('browse')
-    expect(wsStore.activeTab?.kind === 'browse' ? wsStore.activeTab.table : '').toBe('orders')
-    expect(uiStore.ddlReportModal).toBeNull()
+    expect(modal.find('[data-testid="ddl-report-overall-badge"]').text()).toBe('存在结果未知步骤')
+    expect(modal.find('[data-testid="ddl-verify-table-error"]').exists()).toBe(false)
+    const rows = modal.findAll('[data-testid="ddl-verify-table-result"]')
+    expect(rows.map((r) => [r.attributes('data-table'), r.attributes('data-status')])).toEqual([
+      ['orders', 'has_visible_rows'],
+    ])
+    expect(rows[0].text()).toContain('核对时有可见行')
 
     // 3. Target changed (e.g. SQLite a.db -> b.db): report displays original target and disables auto-verify!
     const sqConn = makeSqliteConn('sq-swap', {
@@ -908,29 +918,28 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
     scWrapper.unmount()
   })
 
-  it('stops table-data verification once its report is closed or replaced, never reading the old targets', async () => {
+  it('writes a table-data check back only to the report that asked: a closed or replaced report gets nothing', async () => {
     const connStore = useConnectionsStore()
-    const wsStore = useWorkspaceStore()
     const uiStore = useUiStore()
 
     const conn = makeConn({ id: 'pg-verify-id', name: 'pg-verify-id', driver: EngineType.EnginePostgres })
     connStore.connections = [conn]
     connStore.activeMap['pg-verify-id'] = makeConnectResult({ connectionId: 'pg-verify-id', currentDb: 'app_db' })
 
-    vi.spyOn(api, 'listTables').mockResolvedValue([])
-    vi.spyOn(api, 'listViews').mockResolvedValue([])
-    vi.spyOn(api, 'listSequences').mockResolvedValue([])
-    vi.spyOn(api, 'getTableDetail').mockResolvedValue(null)
-    let releaseOrders!: () => void
-    const browseSpy = vi.spyOn(api, 'browseTable').mockImplementation((req) => {
-      if (req.table === 'orders') {
-        return new Promise((resolve) => {
-          releaseOrders = () => resolve(makeBrowseResponse('orders'))
-        })
-      }
-      return Promise.resolve(makeBrowseResponse(req.table))
+    const browseSpy = vi.spyOn(api, 'browseTable').mockRejectedValue(new Error('unexpected browse'))
+    const answers: Array<(res: CleanupVerifyResult) => void> = []
+    const verifySpy = vi.spyOn(api, 'verifyCleanupTargets').mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          answers.push(resolve)
+        }),
+    )
+    const answer = (status: CleanupVerifyStatus): CleanupVerifyResult => ({
+      targets: [
+        { table: 'orders', status },
+        { table: 'items', status },
+      ],
     })
-    const browsedTables = () => browseSpy.mock.calls.map(([req]) => req.table)
 
     const truncReport: MigrationReport = {
       action: CleanupAction.CleanupActionTruncate,
@@ -964,32 +973,49 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
       })
 
     const modal = mount(DDLReportModal, { global: { stubs: { teleport: true } } })
+    const verifyBtn = () => modal.find('[data-testid="ddl-verify-table-data-btn"]')
+    const results = () => modal.find('[data-testid="ddl-verify-table-results"]')
+    const shownStatuses = () =>
+      modal.findAll('[data-testid="ddl-verify-table-result"]').map((r) => r.attributes('data-status'))
 
-    // 1. Report closed while the first target is still loading -> the second target is never opened.
-    openReport('first report')
+    // 1. Report A is closed while its check is in flight: the late answer is not shown to the next report.
+    openReport('report A')
     await nextTick()
-    await modal.find('[data-testid="ddl-verify-table-data-btn"]').trigger('click')
+    await verifyBtn().trigger('click')
     await flushPromises()
-    expect(browsedTables()).toEqual(['orders'])
+    expect(verifySpy).toHaveBeenCalledTimes(1)
+    expect(verifySpy.mock.calls[0][0].tables).toEqual(['orders', 'items'])
     uiStore.closeDdlReportModal()
-    releaseOrders()
+    answers[0](answer(CleanupVerifyStatus.VerifyHasVisibleRows))
     await flushPromises()
-    expect(browsedTables()).toEqual(['orders'])
-    expect(wsStore.tabs.some((t) => t.kind === 'browse' && t.table === 'items')).toBe(false)
-
-    // 2. Report replaced while refreshing the existing first-target tab -> stop, and keep the new report open.
-    openReport('second report')
+    openReport('report B')
     await nextTick()
-    await modal.find('[data-testid="ddl-verify-table-data-btn"]').trigger('click')
+    expect(results().exists()).toBe(false)
+
+    // 2. Report B is replaced by report C while B's check is in flight. C is usable at once, shows its own answer,
+    // and B's late answer neither replaces it nor appears anywhere.
+    await verifyBtn().trigger('click')
     await flushPromises()
-    expect(browsedTables()).toEqual(['orders', 'orders'])
-    openReport('replacement report')
-    const replacement = uiStore.ddlReportModal
-    releaseOrders()
+    expect(verifyBtn().attributes('disabled')).toBeDefined()
+    openReport('report C')
+    const reportC = uiStore.ddlReportModal
+    await nextTick()
+    expect(verifyBtn().attributes('disabled')).toBeUndefined()
+    await verifyBtn().trigger('click')
     await flushPromises()
-    expect(browsedTables()).toEqual(['orders', 'orders'])
-    expect(wsStore.tabs.some((t) => t.kind === 'browse' && t.table === 'items')).toBe(false)
-    expect(uiStore.ddlReportModal).toBe(replacement)
+    answers[2](answer(CleanupVerifyStatus.VerifyNoVisibleRows))
+    await flushPromises()
+    expect(shownStatuses()).toEqual(['no_visible_rows', 'no_visible_rows'])
+    answers[1](answer(CleanupVerifyStatus.VerifyHasVisibleRows))
+    await flushPromises()
+    expect(uiStore.ddlReportModal).toBe(reportC)
+    expect(shownStatuses()).toEqual(['no_visible_rows', 'no_visible_rows'])
+
+    // 3. A report opened later shows no conclusion of an earlier one, and no check ever browsed a table.
+    openReport('report D')
+    await nextTick()
+    expect(results().exists()).toBe(false)
+    expect(browseSpy).not.toHaveBeenCalled()
   })
 
   it('shows the object-existence notice only to the report that asked, never after it was closed or replaced', async () => {
@@ -1386,7 +1412,7 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
     expect(notices().filter((n) => n.startsWith('info|已刷新对象列表|'))).toHaveLength(1)
   })
 
-  it('stops a verification refresh that waited on the draft confirm once its report was replaced or the connection changed', async () => {
+  it('stops a bound browse refresh that waited on the draft confirm once its caller is gone or the connection changed', async () => {
     const connStore = useConnectionsStore()
     const wsStore = useWorkspaceStore()
     const gridEdit = useGridEditStore()
@@ -1402,64 +1428,32 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
     gridEdit.addInsertRow(tab.id)
     expect(browseSpy).toHaveBeenCalledTimes(1)
 
-    const truncReport: MigrationReport = {
-      action: CleanupAction.CleanupActionTruncate,
-      planAtomicity: DDLAtomicity.AtomicitySingleStmt,
-      overallStatus: 'outcome_unknown',
-      stepResults: [
-        {
-          index: 0,
-          targets: ['orders'],
-          title: '清空表 orders',
-          sql: 'TRUNCATE TABLE "public"."orders" RESTRICT',
-          outcome: StepOutcome.StepOutcomeUnknown,
-          recoveryFact: 'verify_table_data',
-          rawDbError: 'EOF',
-        },
-      ],
-      requireInspectDdl: true,
-      succeededCount: 0,
-      failedCount: 0,
-      unknownCount: 1,
-    }
-    const openReport = (summary: string) =>
-      uiStore.openDdlReportModal({
-        connectionId: 'pg-draft',
-        database: 'app_db',
-        schema: 'public',
-        report: truncReport,
-        targetSnapshot: makeSnapshot({ connectionId: 'pg-draft', database: 'app_db', schema: 'public' }),
-        connEpoch: connStore.getConnectionEpoch('pg-draft'),
-        targetSummary: summary,
-      })
+    // A caller bound to this connection epoch, which may stop wanting the load while the confirm is open.
+    let wanted = true
+    const epoch = connStore.getConnectionEpoch('pg-draft')
+    const boundRefresh = () => wsStore.refreshBrowseTab(tab.id, { expectedConnEpoch: epoch, guard: () => wanted })
 
-    const modal = mount(DDLReportModal, { global: { stubs: { teleport: true } } })
-
-    // 1. The report is replaced while the discard-draft confirm is open: confirming sends nothing.
-    openReport('report A')
-    await nextTick()
-    await modal.find('[data-testid="ddl-verify-table-data-btn"]').trigger('click')
+    // 1. The caller is gone while the discard-draft confirm is open: confirming sends nothing.
+    const first = boundRefresh()
     await flushPromises()
     expect(uiStore.confirmDialog).not.toBeNull()
-    openReport('report B')
-    const reportB = uiStore.ddlReportModal
+    wanted = false
     uiStore.resolveConfirm(true)
-    await flushPromises()
+    expect(await first).toBe(false)
     expect(browseSpy).toHaveBeenCalledTimes(1)
     expect(gridEdit.hasChanges(tab.id)).toBe(true)
 
-    // 2. The connection is switched while the confirm of report B is open: nothing reaches the new target.
-    await nextTick()
-    await modal.find('[data-testid="ddl-verify-table-data-btn"]').trigger('click')
+    // 2. The connection is switched while the confirm is open: nothing reaches the new target.
+    wanted = true
+    const second = boundRefresh()
     await flushPromises()
     expect(uiStore.confirmDialog).not.toBeNull()
     await connStore.disconnect('pg-draft')
     connStore.activeMap['pg-draft'] = makeConnectResult({ connectionId: 'pg-draft', currentDb: 'other_db' })
     uiStore.resolveConfirm(true)
-    await flushPromises()
+    expect(await second).toBe(false)
     expect(browseSpy).toHaveBeenCalledTimes(1)
     expect(gridEdit.hasChanges(tab.id)).toBe(true)
-    expect(uiStore.ddlReportModal).toBe(reportB)
   })
 
   it('discards first loads still in flight when a cleanup or a SQL DDL refreshes their schema', async () => {
@@ -1950,7 +1944,7 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
     expect(listSchemasSpy).toHaveBeenCalledTimes(7)
   })
 
-  it('drops a verification read that returns after its report was closed or replaced: rows, error and drafts stay as they were', async () => {
+  it('drops a bound browse read that returns after its caller is gone: rows, error and drafts stay as they were', async () => {
     const connStore = useConnectionsStore()
     const wsStore = useWorkspaceStore()
     const gridEdit = useGridEditStore()
@@ -1984,69 +1978,206 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
     const shownName = () => browseTab().response?.rows?.[0]?.[1]?.text
     expect(shownName()).toBe('alice')
 
-    const truncReport: MigrationReport = {
-      action: CleanupAction.CleanupActionTruncate,
-      planAtomicity: DDLAtomicity.AtomicitySingleStmt,
-      overallStatus: 'outcome_unknown',
-      stepResults: [
-        {
-          index: 0,
-          targets: ['orders'],
-          title: '清空表 orders',
-          sql: 'TRUNCATE TABLE "public"."orders" RESTRICT',
-          outcome: StepOutcome.StepOutcomeUnknown,
-          recoveryFact: 'verify_table_data',
-          rawDbError: 'EOF',
-        },
-      ],
-      requireInspectDdl: true,
-      succeededCount: 0,
-      failedCount: 0,
-      unknownCount: 1,
-    }
-    const openReport = (summary: string) =>
-      uiStore.openDdlReportModal({
-        connectionId: 'pg-own',
-        database: 'app_db',
-        schema: 'public',
-        report: truncReport,
-        targetSnapshot: makeSnapshot({ connectionId: 'pg-own', database: 'app_db', schema: 'public' }),
-        connEpoch: connStore.getConnectionEpoch('pg-own'),
-        targetSummary: summary,
-      })
-    const modal = mount(DDLReportModal, { global: { stubs: { teleport: true } } })
-    // Starts the verification and confirms discarding the drafts, so the read is sent.
-    const verifyAndConfirm = async () => {
-      await nextTick()
-      await modal.find('[data-testid="ddl-verify-table-data-btn"]').trigger('click')
+    // A caller bound to this connection epoch that may stop wanting the load while the read is in flight. It starts
+    // the refresh and confirms discarding the drafts, so the read is sent.
+    let wanted = true
+    const epoch = connStore.getConnectionEpoch('pg-own')
+    const startBoundRead = async () => {
+      wanted = true
+      const pending = wsStore.refreshBrowseTab(opened.id, { expectedConnEpoch: epoch, guard: () => wanted })
       await flushPromises()
       expect(uiStore.confirmDialog).not.toBeNull()
       uiStore.resolveConfirm(true)
       await flushPromises()
+      return { pending }
     }
 
-    // 1. The report is closed before the rows arrive: they are not applied and the drafts are not discarded.
-    openReport('report A')
-    await verifyAndConfirm()
+    // 1. The caller is gone before the rows arrive: they are not applied and the drafts are not discarded.
+    const { pending: first } = await startBoundRead()
     expect(browseSpy).toHaveBeenCalledTimes(2)
-    uiStore.closeDdlReportModal()
+    wanted = false
     reads[0].resolve()
-    await flushPromises()
+    expect(await first).toBe(false)
     expect(shownName()).toBe('alice')
     expect(gridEdit.hasChanges(opened.id)).toBe(true)
     expect(browseTab().loading).toBe(false)
 
-    // 2. The report is replaced before a failing read returns: the tab shows no error and keeps its drafts.
-    openReport('report B')
-    await verifyAndConfirm()
+    // 2. The caller is gone before a failing read returns: the tab shows no error and keeps its drafts.
+    const { pending: second } = await startBoundRead()
     expect(browseSpy).toHaveBeenCalledTimes(3)
-    openReport('report C')
+    wanted = false
     reads[1].reject()
-    await flushPromises()
+    expect(await second).toBe(false)
     expect(browseTab().error).toBeNull()
     expect(shownName()).toBe('alice')
     expect(gridEdit.hasChanges(opened.id)).toBe(true)
     expect(browseTab().loading).toBe(false)
+
+    // 3. Control: while the caller still wants it, the same late read is applied and the drafts are discarded.
+    const { pending: third } = await startBoundRead()
+    expect(browseSpy).toHaveBeenCalledTimes(4)
+    reads[2].resolve()
+    expect(await third).toBe(true)
+    expect(shownName()).toBe('bob')
+    expect(gridEdit.hasChanges(opened.id)).toBe(false)
+  })
+
+  it('checks an unknown TRUNCATE only on click, on the original target, leaving a tab on page 8 with a filter and drafts untouched', async () => {
+    const connStore = useConnectionsStore()
+    const wsStore = useWorkspaceStore()
+    const gridEdit = useGridEditStore()
+    const uiStore = useUiStore()
+
+    connStore.connections = [makeConn({ id: 'pg-chk', name: 'pg-chk', driver: EngineType.EnginePostgres })]
+    connStore.activeMap['pg-chk'] = makeConnectResult({ connectionId: 'pg-chk', currentDb: 'app_db' })
+    vi.spyOn(api, 'getTableDetail').mockResolvedValue(null)
+    const browseSpy = vi.spyOn(api, 'browseTable').mockImplementation(async (req) => makeBrowseResponse(req.table))
+    const tables = ['orders', 'items', 'gone', 'now_view', 'hidden', 'swapped', 'locked', 'broken', 'after', 'stopped']
+    // One row per label the check can produce, so the rows need not come from one run.
+    const verifySpy = vi.spyOn(api, 'verifyCleanupTargets').mockResolvedValue({
+      targets: [
+        { table: 'orders', status: CleanupVerifyStatus.VerifyHasVisibleRows },
+        { table: 'items', status: CleanupVerifyStatus.VerifyNoVisibleRows },
+        { table: 'gone', status: CleanupVerifyStatus.VerifyTargetMissing },
+        { table: 'now_view', status: CleanupVerifyStatus.VerifyKindChanged, actualKind: ObjectKind.ObjectView },
+        { table: 'hidden', status: CleanupVerifyStatus.VerifyKindUnconfirmed },
+        { table: 'swapped', status: CleanupVerifyStatus.VerifySchemaChanged },
+        {
+          table: 'locked',
+          status: CleanupVerifyStatus.VerifyNoPrivilege,
+          errorCode: ErrorCode.ErrReadOnlyDenied,
+          rawDbError: 'permission denied for table locked',
+        },
+        {
+          table: 'broken',
+          status: CleanupVerifyStatus.VerifyFailed,
+          errorCode: ErrorCode.ErrSessionLost,
+          rawDbError: 'connection lost',
+        },
+        { table: 'after', status: CleanupVerifyStatus.VerifyNotChecked, disconnected: true },
+        { table: 'stopped', status: CleanupVerifyStatus.VerifyNotChecked },
+      ],
+    })
+
+    // The user browses orders on page 8 with a filter, and has a draft there.
+    const opened = await wsStore.openTableBrowse('pg-chk', 'app_db', 'public', 'orders')
+    wsStore.setBrowseFilterInput(opened.id, 'id > 100')
+    await wsStore.applyBrowseFilter(opened.id)
+    await wsStore.setBrowsePage(opened.id, 8)
+    gridEdit.addInsertRow(opened.id)
+    wsStore.markBrowseTabStale(opened.id, '对「orders」的清理操作结果未知，本地草稿已保留，请先核对数据库现状，切勿直接重试。')
+    const browseTab = () => {
+      const t = wsStore.tabs.find((x) => x.id === opened.id)
+      if (!t || t.kind !== 'browse') throw new Error('browse tab missing')
+      return t
+    }
+    expect(browseTab().page).toBe(8)
+    expect(browseTab().appliedFilterWhere).toBe('id > 100')
+    const before = {
+      response: browseTab().response,
+      notice: browseTab().staleConnectionNotice,
+      browseCalls: browseSpy.mock.calls.length,
+      activeTabId: wsStore.activeTabId,
+      tabCount: wsStore.tabs.length,
+    }
+
+    const snap = makeSnapshot({ connectionId: 'pg-chk', database: 'app_db', schema: 'public' })
+    uiStore.openDdlReportModal({
+      connectionId: 'pg-chk',
+      database: 'app_db',
+      schema: 'public',
+      report: {
+        action: CleanupAction.CleanupActionTruncate,
+        planAtomicity: DDLAtomicity.AtomicitySingleStmt,
+        overallStatus: 'outcome_unknown',
+        stepResults: [
+          {
+            index: 0,
+            targets: tables,
+            title: `合并清空 ${tables.length} 张表`,
+            sql: `TRUNCATE TABLE ${tables.map((t) => `"public"."${t}"`).join(', ')} RESTRICT`,
+            outcome: StepOutcome.StepOutcomeUnknown,
+            recoveryFact: 'verify_table_data',
+            rawDbError: 'EOF',
+          },
+        ],
+        requireInspectDdl: true,
+        succeededCount: 0,
+        failedCount: 0,
+        unknownCount: 1,
+      },
+      targetSnapshot: snap,
+      connEpoch: connStore.getConnectionEpoch('pg-chk'),
+      targetSummary: 'pg-chk · 127.0.0.1:5432 / app_db / public',
+    })
+    const modal = mount(DDLReportModal, { global: { stubs: { teleport: true } } })
+    await flushPromises()
+
+    // Showing the report reads nothing.
+    expect(verifySpy).not.toHaveBeenCalled()
+    expect(modal.find('[data-testid="ddl-verify-table-results"]').exists()).toBe(false)
+
+    await modal.find('[data-testid="ddl-verify-table-data-btn"]').trigger('click')
+    await flushPromises()
+
+    // One request names the report's target and tables only, with no SQL, filter, page or order.
+    expect(verifySpy).toHaveBeenCalledTimes(1)
+    expect(verifySpy.mock.calls[0][0]).toEqual({
+      connectionId: 'pg-chk',
+      database: 'app_db',
+      schema: 'public',
+      tables,
+      targetSnapshot: snap,
+    })
+    const rows = modal.findAll('[data-testid="ddl-verify-table-result"]')
+    expect(rows.map((r) => [r.attributes('data-table'), r.attributes('data-status')])).toEqual([
+      ['orders', 'has_visible_rows'],
+      ['items', 'no_visible_rows'],
+      ['gone', 'target_missing'],
+      ['now_view', 'kind_changed'],
+      ['hidden', 'kind_unconfirmed'],
+      ['swapped', 'schema_changed'],
+      ['locked', 'no_privilege'],
+      ['broken', 'failed'],
+      ['after', 'not_checked'],
+      ['stopped', 'not_checked'],
+    ])
+    expect(rows[0].text()).toContain('核对时有可见行 (当前账号可见)')
+    expect(rows[1].text()).toContain('核对时无可见行')
+    expect(rows[2].text()).toContain('无法核对：原名称下未找到该表')
+    expect(rows[3].text()).toContain('该名称现在是视图，未读取')
+    // A name the catalog does not show was neither confirmed to be a table nor read.
+    expect(rows[4].text()).toContain('无法确认它是表，未读取')
+    // A schema renamed during the check leaves the bound object unconfirmed, so nothing was read.
+    expect(rows[5].text()).toContain('核对期间所属 Schema 被改名或替换')
+    expect(rows[5].text()).toContain('无法确认核对的是原表，未读取')
+    expect(rows[5].text()).not.toContain('可见行')
+    // A privilege refusal of any step is no write refusal, and keeps the server's own text.
+    expect(rows[6].text()).toContain('当前账号无权核对该目标')
+    expect(rows[6].text()).toContain('permission denied for table locked')
+    expect(rows[6].text()).not.toContain('写入')
+    expect(rows[7].text()).toContain('无法核对：读取失败')
+    expect(rows[7].text()).toContain('connection lost')
+    // Only a confirmed lost connection is given as the reason; otherwise the run just stopped before the table.
+    expect(rows[8].text()).toContain('未核对：连接已断开，本表未核对')
+    expect(rows[9].text()).toContain('未核对：前项核对已停止，本表未核对')
+    expect(rows[9].text()).not.toContain('断开')
+    expect(modal.find('[data-testid="ddl-verify-table-time"]').text()).toContain('仅说明读取当时的现状')
+
+    // The report stays open with its unknown outcome, and the tab keeps page 8, the filter, its rows and draft.
+    expect(uiStore.ddlReportModal).not.toBeNull()
+    expect(modal.find('[data-testid="ddl-report-unknown-banner"]').exists()).toBe(true)
+    expect(modal.find('[data-testid="ddl-report-overall-badge"]').text()).toBe('存在结果未知步骤')
+    expect(uiStore.confirmDialog).toBeNull()
+    expect(browseSpy).toHaveBeenCalledTimes(before.browseCalls)
+    expect(browseTab().page).toBe(8)
+    expect(browseTab().appliedFilterWhere).toBe('id > 100')
+    expect(browseTab().filterInput).toBe('id > 100')
+    expect(browseTab().response).toBe(before.response)
+    expect(browseTab().staleConnectionNotice).toBe(before.notice)
+    expect(gridEdit.hasChanges(opened.id)).toBe(true)
+    expect(wsStore.activeTabId).toBe(before.activeTabId)
+    expect(wsStore.tabs).toHaveLength(before.tabCount)
   })
 
   it('treats a PG DROP of only a partitioned parent as reaching a child partition in another schema: submitting and commit-unknown block, a draft is kept and marked stale', async () => {

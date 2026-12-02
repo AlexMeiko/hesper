@@ -416,10 +416,11 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     postCommit?: boolean
     forUnknownVerify?: boolean
     /**
-     * For a caller bound to one target, e.g. verifying the targets of a report: the connection epoch of that
-     * target, and a check that the caller still wants the load (the report is still shown and unchanged).
-     * Both are checked before the draft-discard confirm and again after it returns, right before the request;
-     * if either fails the load stops without sending anything and keeps the drafts.
+     * For a caller bound to one target, such as a dialog acting for the target it was opened on: the connection
+     * epoch of that target, and a check that the caller still wants the load (the dialog is still shown and
+     * unchanged). Both are checked before the draft-discard confirm, again after it returns right before the
+     * request, and once more before the response is applied. If either fails before the request, the load sends
+     * nothing; if it fails after, the response is dropped. Either way the drafts are kept.
      */
     expectedConnEpoch?: number
     guard?: () => boolean
@@ -490,8 +491,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     if (!tab) return false
     if (gridEdit.isSubmitting(tabId)) return false
     if (gridEdit.isCommitUnknown(tabId) && !opts?.forUnknownVerify) return false
-    // The confirm may have waited on the user while the connection was switched or the caller's report was
-    // replaced; stop before the request instead of loading whatever the connection points to now.
+    // The confirm may have waited on the user while the connection was switched or a bound caller was closed
+    // or replaced; stop before the request instead of loading whatever the connection points to now.
     if (!callerTargetValid(tab.connectionId)) return false
 
     const nextPage = patch.page ?? tab.page
@@ -537,8 +538,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       const [browseRes, detailRes] = await Promise.allSettled([browsePromise, detailPromise])
 
       // Verify seq, tab existence, connection epoch, the caller's target, and unknown-target validity BEFORE
-      // touching any tab data: a caller bound to a report that was closed, replaced or retargeted while the read
-      // was in flight gets neither its rows, page, error nor the draft discard applied.
+      // touching any tab data: a bound caller that was closed, replaced or retargeted while the read was in
+      // flight gets neither its rows, page, error nor the draft discard applied.
       const curTab = findBrowseTab(tabId)
       if (
         browseLoadSeq[tabId] !== seq ||
