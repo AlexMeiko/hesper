@@ -217,6 +217,9 @@ func (c *pgSimConn) InspectTableEditability(_ context.Context, _, _, _ string, _
 func (c *pgSimConn) FetchCompletionCatalog(_ context.Context, _, _ string) (*dto.CompletionCatalog, error) {
 	return nil, nil
 }
+func (c *pgSimConn) CurrentSchemaLive(_ context.Context) (string, error) {
+	return "public", nil
+}
 
 type pgSimStream struct{}
 
@@ -540,7 +543,7 @@ func TestPGTransactionalDDLAndSavepointRollback(t *testing.T) {
 
 	// 2. COMMIT -> transitions to idle AND flushes pending DDL!
 	r2, err := qSvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
-		TabID: "tab-tx", ExecID: "e2", ConnectionID: "pg-dev", Database: "postgres", Schema: "public",
+		TabID: "tab-tx", ExecID: "e2", ConnectionID: "pg-dev", Database: "postgres", Schema: r1.CurrentSchema,
 		SQL: "COMMIT;", RunMode: "all",
 	})
 	if err != nil || r2.Error != nil {
@@ -569,15 +572,17 @@ func TestPGTransactionalDDLAndSavepointRollback(t *testing.T) {
 	}
 	opener.customExecErr = nil
 	r4, err := qSvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
-		TabID: "tab-tx", ExecID: "e4", ConnectionID: "pg-dev", Database: "postgres", Schema: "public",
-		SQL: "ROLLBACK TO sp2;", RunMode: "all",
+		TabID: "tab-tx", ExecID: "e4", ConnectionID: "pg-dev", Database: "postgres", Schema: r3.CurrentSchema,
+		ExpectedContextVersion: r3.ContextVersion,
+		SQL:                    "ROLLBACK TO sp2;", RunMode: "all",
 	})
 	if err != nil || r4.Error != nil || r4.SessionState != dto.SessionAliveInTx {
 		t.Fatalf("expected ROLLBACK TO sp2 to recover SessionAliveInTx, err=%v respErr=%+v state=%s", err, r4.Error, r4.SessionState)
 	}
 	r5, err := qSvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
-		TabID: "tab-tx", ExecID: "e5", ConnectionID: "pg-dev", Database: "postgres", Schema: "public",
-		SQL: "COMMIT;", RunMode: "all",
+		TabID: "tab-tx", ExecID: "e5", ConnectionID: "pg-dev", Database: "postgres", Schema: r4.CurrentSchema,
+		ExpectedContextVersion: r4.ContextVersion,
+		SQL:                    "COMMIT;", RunMode: "all",
 	})
 	if err != nil || r5.Error != nil || r5.SchemaChanges == nil || len(r5.SchemaChanges.ChangedObjects) != 1 {
 		t.Fatalf("expected COMMIT after savepoint recovery to emit SchemaChanges, err=%v resp=%+v", err, r5)
@@ -659,6 +664,9 @@ func TestMySQLCrossDBRenameTableAndDroppedDefaultDBListDatabasesFallback(t *test
 	if _, err := sSvc.ListDatabases(ctx, "mysql-1"); err != nil {
 		t.Fatalf("initial ListDatabases failed: %v", err)
 	}
+	if _, err := qSvc.SwitchTabDatabase(ctx, "tab-m1", "archive"); err != nil {
+		t.Fatalf("SwitchTabDatabase(archive) failed: %v", err)
+	}
 	dropResp, err := qSvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
 		TabID: "tab-m1", ExecID: "e2", ConnectionID: "mysql-1", Database: "archive",
 		SQL: "DROP DATABASE `shop`;", RunMode: "all",
@@ -682,5 +690,60 @@ func TestMySQLCrossDBRenameTableAndDroppedDefaultDBListDatabasesFallback(t *test
 	}
 	if !foundArchive {
 		t.Fatalf("expected archive in remaining DBs, got %+v", dbs)
+	}
+}
+
+func TestExecuteSQL_PGSchemaDDLReportsChangedSchemaTargets(t *testing.T) {
+	ctx := context.Background()
+	qSvc, _, _, _ := newPGSimFixture(t, "16.4", "app_db", "postgres", "app_db")
+
+	if _, err := qSvc.OpenTabSession(ctx, "tab-pg-ddl", "pg-dev", "app_db", "public"); err != nil {
+		t.Fatalf("OpenTabSession: %v", err)
+	}
+	resp, err := qSvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		TabID:        "tab-pg-ddl",
+		ExecID:       "exec-drop-create-sch",
+		ConnectionID: "pg-dev",
+		Database:     "app_db",
+		Schema:       "public",
+		SQL:          "DROP SCHEMA IF EXISTS analytics CASCADE; CREATE SCHEMA analytics;",
+		RunMode:      "all",
+	})
+	if err != nil || resp.Error != nil {
+		t.Fatalf("ExecuteSQL failed: err=%v respErr=%+v", err, resp.Error)
+	}
+	if resp.SchemaChanges == nil || len(resp.SchemaChanges.ChangedSchemaTargets) != 1 {
+		t.Fatalf("expected 1 ChangedSchemaTarget for analytics, got %+v", resp.SchemaChanges)
+	}
+	got := resp.SchemaChanges.ChangedSchemaTargets[0]
+	if got.Database != "app_db" || got.Schema != "analytics" {
+		t.Fatalf("unexpected ChangedSchemaTarget: %+v", got)
+	}
+}
+
+func TestExecuteSQL_SavepointRollbackDiscardsRolledBackDDL(t *testing.T) {
+	ctx := context.Background()
+	qSvc, _, _, _ := newPGSimFixture(t, "16.4", "app_db", "postgres", "app_db")
+
+	if _, err := qSvc.OpenTabSession(ctx, "tab-pg-sp", "pg-dev", "app_db", "public"); err != nil {
+		t.Fatalf("OpenTabSession: %v", err)
+	}
+	resp, err := qSvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		TabID:        "tab-pg-sp",
+		ExecID:       "exec-sp-ddl",
+		ConnectionID: "pg-dev",
+		Database:     "app_db",
+		Schema:       "public",
+		SQL:          "BEGIN; CREATE SCHEMA kept_s; SAVEPOINT sp1; DROP SCHEMA rolled_back_s CASCADE; ROLLBACK TO SAVEPOINT sp1; COMMIT;",
+		RunMode:      "all",
+	})
+	if err != nil || resp.Error != nil {
+		t.Fatalf("ExecuteSQL savepoint DDL failed: err=%v respErr=%+v", err, resp.Error)
+	}
+	if resp.SchemaChanges == nil || len(resp.SchemaChanges.ChangedSchemaTargets) != 1 {
+		t.Fatalf("expected ONLY kept_s in ChangedSchemaTargets after ROLLBACK TO SAVEPOINT, got %+v", resp.SchemaChanges)
+	}
+	if resp.SchemaChanges.ChangedSchemaTargets[0].Schema != "kept_s" {
+		t.Fatalf("expected kept_s, got %+v", resp.SchemaChanges.ChangedSchemaTargets)
 	}
 }
