@@ -121,6 +121,12 @@ type MigrationStepResult struct {
 	// these names cannot tell which object it shows now. A target the step stopped for any other reason is not
 	// listed, even when the step fails with ErrSchemaChanged.
 	ChangedTargets []string `json:"changedTargets,omitempty"`
+	// VerifyTargets lists the target names that post-check should verify when this step's outcome is unknown,
+	// combining this step's explicit Targets with any selected cascade candidates that were guarded in the same
+	// transaction (for example a column-owned sequence or partition on a PostgreSQL DROP whose COMMIT answer was
+	// lost). Targets continues to express only the explicit SQL targets; when VerifyTargets is empty, callers
+	// fall back to Targets.
+	VerifyTargets []string `json:"verifyTargets,omitempty"`
 }
 
 // RemovedTarget is a selected target of another step that a step removed.
@@ -258,8 +264,9 @@ type CleanupVerifyTargetResult struct {
 	ErrorCode  ErrorCode           `json:"errorCode,omitempty"`
 	RawDBError string              `json:"rawDbError,omitempty"`
 	// Disconnected reports, on a target that was not checked, that the run stopped because the connection is
-	// confirmed gone: the operation was disconnected, or the session was lost. False means an earlier check
-	// stopped the run for another reason (a canceled statement, a transaction whose end is not confirmed, ...).
+	// confirmed gone: the operation was disconnected (lifecycle or tunnel abort), or the session was lost.
+	// False means the check stopped for another reason (caller cancellation or deadline, a canceled statement,
+	// a transaction whose end is not confirmed, ...).
 	Disconnected bool `json:"disconnected,omitempty"`
 }
 
@@ -268,4 +275,55 @@ type CleanupVerifyResult struct {
 	Targets         []CleanupVerifyTargetResult `json:"targets"`
 	CredentialSaved bool                        `json:"credentialSaved,omitempty"`
 	SaveWarning     string                      `json:"saveWarning,omitempty"`
+}
+
+// DropVerifyRequest asks, after a DROP whose outcome is unknown, whether each target object name is currently
+// visible in the catalog on the report's original physical target. It is pinned to the report's TargetSnapshot
+// via AcquireOperation and returns results only for the requested targets.
+type DropVerifyRequest struct {
+	ConnectionID   string                  `json:"connectionId"`
+	Database       string                  `json:"database"`
+	Schema         string                  `json:"schema,omitempty"`
+	Targets        []string                `json:"targets"`
+	TargetSnapshot OperationTargetSnapshot `json:"targetSnapshot"`
+}
+
+// DropVerifyStatus is what checking one DROP target in the catalog found at the time of the check. Even a
+// visible same-named object may have been recreated afterward, so none of these statuses proves the DROP outcome.
+type DropVerifyStatus string
+
+const (
+	// DropVerifyVisible: an object with the target name is currently visible in the catalog (ActualKind tells
+	// its kind, or "" for a kind outside cleanup's supported object kinds).
+	DropVerifyVisible DropVerifyStatus = "visible"
+	// DropVerifyNotFound: no object with the target name is visible in the catalog to the current account.
+	DropVerifyNotFound DropVerifyStatus = "not_found"
+	// DropVerifyNoPrivilege: the current account may not inspect the catalog for the target; RawDBError keeps
+	// the server's own text.
+	DropVerifyNoPrivilege DropVerifyStatus = "no_privilege"
+	// DropVerifyFailed: the catalog check failed for another reason; ErrorCode and RawDBError tell which.
+	DropVerifyFailed DropVerifyStatus = "failed"
+	// DropVerifyNotChecked: the catalog check did not complete or never started; Disconnected tells whether a
+	// lost connection is the confirmed reason.
+	DropVerifyNotChecked DropVerifyStatus = "not_checked"
+)
+
+// DropVerifyTargetResult is the catalog check of one target object after an unknown DROP.
+type DropVerifyTargetResult struct {
+	Target       string           `json:"target"`
+	Status       DropVerifyStatus `json:"status"`
+	ActualKind   ObjectKind       `json:"actualKind,omitempty"`
+	ErrorCode    ErrorCode        `json:"errorCode,omitempty"`
+	RawDBError   string           `json:"rawDbError,omitempty"`
+	Disconnected bool             `json:"disconnected,omitempty"`
+}
+
+// DropVerifyResult lists the catalog check of every requested DROP target, in request order.
+type DropVerifyResult struct {
+	Targets []DropVerifyTargetResult `json:"targets"`
+	// BatchWarning reports a batch teardown error (such as failing to end a read-only transaction after all
+	// target lookups already completed) alongside the preserved per-target observations.
+	BatchWarning    string `json:"batchWarning,omitempty"`
+	CredentialSaved bool   `json:"credentialSaved,omitempty"`
+	SaveWarning     string `json:"saveWarning,omitempty"`
 }

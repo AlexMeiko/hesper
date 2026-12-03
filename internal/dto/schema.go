@@ -8,11 +8,28 @@ type DatabaseInfo struct {
 	IsSystem  bool   `json:"isSystem"`
 }
 
+// SchemaInfo represents a schema entry in the explorer tree with optional engine-level OID
+// (e.g. PostgreSQL pg_namespace.oid) so external drop-and-recreate under the same name is detected.
+type SchemaInfo struct {
+	Name string `json:"name"`
+	OID  uint32 `json:"oid,omitempty"`
+}
+
+// TableIdentity binds a browsed or previewed table to its engine-level physical object identity
+// (e.g. PostgreSQL database, schema, and relation OIDs) so drafts cannot be applied to a recreated
+// same-name, same-structure table.
+type TableIdentity struct {
+	DatabaseOID uint32 `json:"databaseOid,omitempty"`
+	SchemaOID   uint32 `json:"schemaOid,omitempty"`
+	RelationOID uint32 `json:"relationOid,omitempty"`
+}
+
 // TableSummary represents a table entry in the explorer tree.
 type TableSummary struct {
 	Database      string `json:"database"`
 	Schema        string `json:"schema,omitempty"`
 	Name          string `json:"name"`
+	OID           uint32 `json:"oid,omitempty"`
 	Engine        string `json:"engine,omitempty"`
 	EstimatedRows int64  `json:"estimatedRows"`
 	Comment       string `json:"comment,omitempty"`
@@ -23,6 +40,7 @@ type ObjectSummary struct {
 	Database string `json:"database"`
 	Schema   string `json:"schema,omitempty"`
 	Name     string `json:"name"`
+	OID      uint32 `json:"oid,omitempty"`
 	Kind     string `json:"kind"` // view | matview | sequence | function | procedure
 	Comment  string `json:"comment,omitempty"`
 }
@@ -38,8 +56,8 @@ type ColumnDetail struct {
 	DefaultValue   string `json:"defaultValue,omitempty"`
 	HasDefault     bool   `json:"hasDefault"`
 	AutoIncrement  bool   `json:"autoIncrement"`
-	GeneratedKind  string `json:"generatedKind,omitempty"`  // "" | "virtual" | "stored"
-	IdentityKind   string `json:"identityKind,omitempty"`   // "" | "always" | "by_default"
+	GeneratedKind  string `json:"generatedKind,omitempty"` // "" | "virtual" | "stored"
+	IdentityKind   string `json:"identityKind,omitempty"`  // "" | "always" | "by_default"
 	Insertable     bool   `json:"insertable"`
 	Updatable      bool   `json:"updatable"`
 	ReadOnlyReason string `json:"readOnlyReason,omitempty"`

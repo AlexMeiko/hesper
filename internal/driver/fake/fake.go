@@ -78,6 +78,12 @@ type FaultBehavior struct {
 	TableRowChecks             map[string]driver.TableRowCheck
 	TableRowCheckErrs          map[string]error
 	OnTableRowCheck            func(ctx context.Context, table string) error
+	CatalogObjects             map[string]driver.CatalogObjectCheck
+	CatalogCheckErr            error
+	CatalogTeardownErr         error
+	CatalogCheckTargetErrs     map[string]error
+	OnCatalogCheck             func(ctx context.Context, names []string) error
+	OnCatalogCheckTarget       func(ctx context.Context, name string) error
 	GuardIdentity              func(name string) (driver.RelationIdentity, bool)
 	GuardCheckErr              error
 	GuardSchemaMissing         bool
@@ -96,14 +102,16 @@ type FaultBehavior struct {
 }
 
 type Opener struct {
-	mu          sync.Mutex
-	Behavior    FaultBehavior
-	Opened      atomic.Int32
-	Closed      atomic.Int32
-	ExecLog     []driver.BoundStatement
-	QueryLog    []driver.BoundStatement
-	GuardLog    []GuardedDropCall
-	RowCheckLog []string
+	mu                  sync.Mutex
+	Behavior            FaultBehavior
+	Opened              atomic.Int32
+	Closed              atomic.Int32
+	ExecLog             []driver.BoundStatement
+	QueryLog            []driver.BoundStatement
+	GuardLog            []GuardedDropCall
+	RowCheckLog         []string
+	CatalogCheckLog     [][]string
+	CatalogCheckItemLog []string
 }
 
 // CheckedTables returns every table CheckTableRows was called for, in order.
@@ -111,6 +119,24 @@ func (o *Opener) CheckedTables() []string {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	return append([]string(nil), o.RowCheckLog...)
+}
+
+// CheckedCatalogTargets returns every name batch CheckCatalogObjects was called with, in order.
+func (o *Opener) CheckedCatalogTargets() [][]string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	out := make([][]string, len(o.CatalogCheckLog))
+	for i, batch := range o.CatalogCheckLog {
+		out[i] = append([]string(nil), batch...)
+	}
+	return out
+}
+
+// CheckedCatalogItems returns every individual target CheckCatalogObjects dispatched, in order.
+func (o *Opener) CheckedCatalogItems() []string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return append([]string(nil), o.CatalogCheckItemLog...)
 }
 
 // GuardedDropCall records one ExecGuardedDrop that got past the empty-guards check.
@@ -520,6 +546,16 @@ func (c *Conn) ExecGuardedDrop(
 		}
 	}
 	if b.GuardCandidateLockErr != nil && len(candidates) > 0 {
+		var appErr *dto.AppError
+		var sqlStateErr interface{ SQLState() string }
+		isMissing := (errors.As(b.GuardCandidateLockErr, &appErr) && appErr.SQLState == "42P01") ||
+			(errors.As(b.GuardCandidateLockErr, &sqlStateErr) && sqlStateErr.SQLState() == "42P01")
+		if isMissing {
+			// Mirror PostgreSQL: locking a missing candidate (42P01) reports an identity change with Err cleared.
+			return none, &driver.GuardedDropError{
+				Phase: driver.GuardedDropBeforeDrop, Changed: candidates[0].Name, Candidate: true, RollbackErr: b.GuardRollbackErr,
+			}
+		}
 		return none, &driver.GuardedDropError{
 			Phase: driver.GuardedDropBeforeDrop, Err: b.GuardCandidateLockErr, LockFailed: candidates[0].Name, Candidate: true, RollbackErr: b.GuardRollbackErr,
 			LockTimedOut: b.GuardLockTimedOut, LockWaitCap: b.lockWaitCap(),
@@ -674,6 +710,54 @@ func (c *Conn) CheckTableRows(ctx context.Context, _, _, table string) (driver.T
 		return check, nil
 	}
 	return driver.TableRowCheck{Finding: driver.TableHasRows}, nil
+}
+
+// CheckCatalogObjects implements optional driver.CatalogObjectChecker from FaultBehavior.CatalogObjects,
+// CatalogCheckErr, CatalogCheckTargetErrs, OnCatalogCheck and OnCatalogCheckTarget.
+func (c *Conn) CheckCatalogObjects(ctx context.Context, _, _ string, names []string) driver.CatalogObjectBatchResult {
+	if err := ctx.Err(); err != nil {
+		return driver.CatalogObjectBatchResult{FailedIndex: -1, Err: err}
+	}
+	c.opener.mu.Lock()
+	c.opener.CatalogCheckLog = append(c.opener.CatalogCheckLog, append([]string(nil), names...))
+	c.opener.mu.Unlock()
+	c.mu.Lock()
+	b := c.behavior
+	c.mu.Unlock()
+	if b.OnCatalogCheck != nil {
+		if err := b.OnCatalogCheck(ctx, names); err != nil {
+			return driver.CatalogObjectBatchResult{FailedIndex: -1, Err: err}
+		}
+	}
+	if b.CatalogCheckErr != nil {
+		return driver.CatalogObjectBatchResult{FailedIndex: -1, Err: b.CatalogCheckErr}
+	}
+	out := make(map[string]driver.CatalogObjectCheck, len(names))
+	for i, name := range names {
+		if err := ctx.Err(); err != nil {
+			return driver.CatalogObjectBatchResult{Checked: out, FailedIndex: i, Err: err}
+		}
+		c.opener.mu.Lock()
+		c.opener.CatalogCheckItemLog = append(c.opener.CatalogCheckItemLog, name)
+		c.opener.mu.Unlock()
+		if b.OnCatalogCheckTarget != nil {
+			if err := b.OnCatalogCheckTarget(ctx, name); err != nil {
+				return driver.CatalogObjectBatchResult{Checked: out, FailedIndex: i, Err: err}
+			}
+		}
+		if err := b.CatalogCheckTargetErrs[name]; err != nil {
+			return driver.CatalogObjectBatchResult{Checked: out, FailedIndex: i, Err: err}
+		}
+		if check, ok := b.CatalogObjects[name]; ok {
+			out[name] = check
+		} else {
+			out[name] = driver.CatalogObjectCheck{Finding: driver.CatalogObjectNotFound}
+		}
+	}
+	if b.CatalogTeardownErr != nil {
+		return driver.CatalogObjectBatchResult{Checked: out, FailedIndex: -1, Err: b.CatalogTeardownErr}
+	}
+	return driver.CatalogObjectBatchResult{Checked: out, FailedIndex: -1}
 }
 
 // ListViewDependencies implements optional driver.ViewDependencyInspector from FaultBehavior.ViewDependencies.

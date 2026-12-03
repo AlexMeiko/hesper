@@ -2,6 +2,7 @@ package driver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"sync"
@@ -42,17 +43,19 @@ type BoundStatement struct {
 
 // ServerFact reports raw server identity facts obtained from the database after handshake.
 type ServerFact struct {
-	DetectedType  dto.EngineType
-	ServerVersion string
-	CurrentDB     string
-	CurrentSchema string
-	ServerConnID  string
+	DetectedType      dto.EngineType
+	ServerVersion     string
+	CurrentDB         string
+	CurrentSchema     string
+	CurrentSearchPath string
+	ServerConnID      string
 }
 
 // ExecFact reports raw execution outcomes from non-row-returning statements.
 type ExecFact struct {
 	AffectedRows int64
 	LastInsertID int64
+	CommandTag   string
 }
 
 // BlobRegistrar allows drivers to offload binary or oversized cell values during streaming.
@@ -111,16 +114,75 @@ type ExecutionCanceler interface {
 	CancelInFlight(ctx context.Context, controlConn Conn) (confirmed bool, err error)
 }
 
+// ErrDatabaseSwitchUnverified wraps an error returned after a physical USE statement succeeded
+// (or may have taken effect on the server) when the driver could not verify the resulting database.
+var ErrDatabaseSwitchUnverified = errors.New("database switch unverified")
+
+// ProtocolDatabaseState reports the active database observed directly from the database
+// wire protocol (e.g., MySQL / MariaDB CLIENT_SESSION_TRACK SESSION_TRACK_SCHEMA) without
+// issuing any synthetic SQL statements on the user's connection.
+type ProtocolDatabaseState struct {
+	Database string
+	Known    bool
+	Trusted  bool
+	Seq      uint64
+}
+
+// ProtocolDatabaseTracker is an optional interface implemented by drivers (MySQL / MariaDB)
+// that track active database changes from protocol OK/EOF session state packets.
+type ProtocolDatabaseTracker interface {
+	ProtocolDatabaseState() ProtocolDatabaseState
+}
+
+// ProtocolTrackingVerifier is an optional interface implemented by drivers (MySQL / MariaDB)
+// that can independently verify live protocol tracking variables via a separate bypass control
+// connection (e.g. performance_schema.variables_by_thread) without issuing any SQL on the
+// user's physical connection (preserving ROW_COUNT(), LAST_INSERT_ID(), and warnings).
+type ProtocolTrackingVerifier interface {
+	NeedsControlTrackingVerify() bool
+	VerifyTrackingViaControl(ctx context.Context, controlConn Conn) (verified bool, err error)
+}
+
 // DatabaseSwitcher is implemented by drivers that can switch databases in-place on an existing connection (e.g., MySQL USE).
 // Drivers with Capabilities.SwitchDBReconnects == true (e.g., PostgreSQL) do NOT implement this and instead open a new connection.
 type DatabaseSwitcher interface {
 	SwitchDatabase(ctx context.Context, db string) error
 }
 
+// LiveDatabaseInspector is an optional interface implemented by engines whose active database
+// can change in-place on an existing physical connection (e.g., MySQL / MariaDB via USE or
+// DROP DATABASE of the current DB), allowing Session to query SELECT DATABASE() directly.
+type LiveDatabaseInspector interface {
+	CurrentDatabaseLive(ctx context.Context) (string, error)
+}
+
 // SchemaSwitcher is an optional interface exposed by second-driver (PostgreSQL) verification
 // for engines with a Database -> Schema -> Table hierarchy (e.g., SET search_path).
 type SchemaSwitcher interface {
 	SwitchSchema(ctx context.Context, schema string) error
+}
+
+// LiveSchemaInspector is an optional interface implemented by schema-bearing drivers (e.g. PostgreSQL)
+// to query the live resolved current_schema() directly on the physical connection after statements
+// such as ROLLBACK, ROLLBACK TO SAVEPOINT, COMMIT (ending SET LOCAL), or SET search_path.
+type LiveSchemaInspector interface {
+	CurrentSchemaLive(ctx context.Context) (string, error)
+}
+
+// LiveSearchPathInspector is an optional extension of LiveSchemaInspector (implemented by PostgreSQL)
+// that returns BOTH current_schema() and a signature of the full effective search_path
+// (current_schemas(false) + current_setting('search_path')) in one round-trip so changes to secondary
+// search_path entries also advance contextVersion and invalidate stale high-risk confirmations.
+type LiveSearchPathInspector interface {
+	CurrentSearchPathLive(ctx context.Context) (currentSchema string, effectivePath string, err error)
+}
+
+// RollbackCounter is an optional interface implemented by drivers (such as SQLite via sqlite3_rollback_hook)
+// that expose an engine-level monotonic counter of full-transaction rollbacks, allowing session management
+// to distinguish implicit transaction-ending rollbacks (e.g. INSERT OR ROLLBACK, ON CONFLICT ROLLBACK)
+// from statement-level ABORT errors that leave the transaction open.
+type RollbackCounter interface {
+	RollbackCount() uint64
 }
 
 // MetaInspector is consumed by SchemaService to inspect metadata and compute TableEditability.
@@ -138,6 +200,13 @@ type MetaInspector interface {
 // TableBrowser is consumed by QueryService for live table pagination (separate from Execute-Once SQL snapshots).
 type TableBrowser interface {
 	BrowseTable(ctx context.Context, req dto.BrowseTableRequest, editability dto.TableEditability) (*dto.BrowseTableResponse, error)
+}
+
+// AtomicTableBrowser is an optional interface implemented by drivers (e.g. PostgreSQL) that read table
+// structure, editability, physical TableIdentity, and the live page together inside one consistent read
+// transaction so writable editability and TableIdentity always refer to the exact same confirmed relation.
+type AtomicTableBrowser interface {
+	BrowseTableAtomic(ctx context.Context, req dto.BrowseTableRequest, clientReadOnly bool) (*dto.BrowseTableResponse, error)
 }
 
 // SequenceInspector is an optional capability interface implemented only by drivers supporting sequences (PG, MariaDB).
@@ -408,6 +477,47 @@ func (e *TableRowCheckError) Unwrap() error {
 	return e.RollbackErr
 }
 
+// CatalogObjectFinding is what CheckCatalogObjects found in the catalog for one target name.
+type CatalogObjectFinding string
+
+const (
+	// CatalogObjectVisible: an object under the name is currently visible in the catalog (Kind tells its kind,
+	// or "" for a kind outside cleanup's supported object kinds).
+	CatalogObjectVisible CatalogObjectFinding = "visible"
+	// CatalogObjectNotFound: no object under the name is visible in the catalog to the current account.
+	CatalogObjectNotFound CatalogObjectFinding = "not_found"
+)
+
+// CatalogObjectCheck is the catalog lookup result for one target name.
+type CatalogObjectCheck struct {
+	Finding CatalogObjectFinding
+	Kind    dto.ObjectKind
+}
+
+// CatalogObjectBatchResult reports the outcome of CheckCatalogObjects across the requested names in order.
+// Checked holds ONLY targets whose catalog lookup completed with an explicit CatalogObjectVisible or
+// CatalogObjectNotFound finding before any error. When Err != nil:
+//   - Any target present in Checked with an explicit finding is preserved in the service report (including when
+//     every lookup completed and only read-only transaction teardown such as ROLLBACK failed with FailedIndex < 0).
+//   - FailedIndex >= 0 (and < len(names)) identifies the target index where a per-target driver loop stopped
+//     (MySQL / MariaDB / SQLite): names[FailedIndex] is the failing or interrupted target, and
+//     names[FailedIndex+1:] were never dispatched.
+//   - FailedIndex < 0 indicates a batch-level failure (such as a single-query PG catalog read leaving Checked
+//     nil/empty, a pre-loop context / BEGIN error, or a post-lookup ROLLBACK error where Checked holds all items).
+type CatalogObjectBatchResult struct {
+	Checked     map[string]CatalogObjectCheck
+	FailedIndex int
+	Err         error
+}
+
+// CatalogObjectChecker is an optional interface for the snapshot-pinned read-only check, after a DROP whose
+// outcome is unknown, of whether each requested target name is currently visible in the catalog and its kind.
+// Every query is bound to ctx, reads only catalog metadata on the given connection, and preserves completed
+// lookups if a per-target driver fails mid-batch.
+type CatalogObjectChecker interface {
+	CheckCatalogObjects(ctx context.Context, db, schema string, names []string) CatalogObjectBatchResult
+}
+
 // ViewDependencyInspector is an optional interface implemented by drivers whose views and materialized
 // views can depend on each other in either direction (PostgreSQL). Cleanup uses it on the operation lease
 // connection to order per-object DROP ... RESTRICT steps before dispatching any of them.
@@ -481,12 +591,19 @@ type WriteSchema struct {
 	Database        string
 	Schema          string
 	Table           string
+	Identity        *dto.TableIdentity
 	StorageEngine   string
 	WithoutRowID    bool   // SQLite PRAGMA table_list wr == 1
 	Strict          bool   // SQLite PRAGMA table_list strict == 1
 	TableDefinition string // Canonical table DDL when catalog column metadata omits expressions (e.g. SQLite sqlite_schema.sql)
 	Editability     dto.TableEditability
 	Columns         []WriteColumn
+}
+
+// SchemaMetadataInspector is an optional capability for drivers that expose engine-level schema OIDs
+// alongside schema names (e.g. PostgreSQL pg_namespace.oid) to detect external drop-and-recreate.
+type SchemaMetadataInspector interface {
+	ListSchemaInfos(ctx context.Context, db string) ([]dto.SchemaInfo, error)
 }
 
 // CommitOutcome is the driver-authoritative tri-state result of TableWriteTx.Commit.

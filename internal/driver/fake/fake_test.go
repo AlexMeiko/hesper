@@ -44,3 +44,57 @@ func TestExecGuardedDropRejectsEmptyGuardsBeforeAnySQL(t *testing.T) {
 		t.Fatalf("nothing may be logged, got %d entries", n)
 	}
 }
+
+// Mirror PostgreSQL: a candidate lock failing with SQLSTATE 42P01 reports an identity change with Err cleared,
+// while other candidate lock errors (such as 55P03 lock timeout) stay on LockFailed and preserve rollback facts.
+func TestExecGuardedDropCandidateLock42P01MapsToChanged(t *testing.T) {
+	ctx := context.Background()
+	rbErr := errors.New("rollback err")
+	guards := []driver.RelationGuard{{Name: "t", Kind: dto.ObjectTable, OID: 10}}
+	candidates := []driver.RelationGuard{{Name: "s", Kind: dto.ObjectSequence, OID: 20}}
+	stmt := driver.BoundStatement{SQL: `DROP TABLE "public"."t" RESTRICT`}
+
+	t.Run("42P01_reports_changed_and_clears_err", func(t *testing.T) {
+		op := NewOpener(FaultBehavior{
+			DetectedType:          dto.EnginePostgres,
+			GuardCandidateLockErr: &dto.AppError{Code: dto.ErrInternal, Message: `relation "s" does not exist`, SQLState: "42P01"},
+			GuardRollbackErr:      rbErr,
+		})
+		conn, err := op.Open(ctx, driver.ResolvedConfig{})
+		if err != nil {
+			t.Fatalf("open fake: %v", err)
+		}
+		_, err = conn.(*Conn).ExecGuardedDrop(ctx, "public", guards, candidates, stmt)
+		var gdErr *driver.GuardedDropError
+		if !errors.As(err, &gdErr) {
+			t.Fatalf("want *GuardedDropError, got %v", err)
+		}
+		if gdErr.Phase != driver.GuardedDropBeforeDrop || !gdErr.Candidate || gdErr.Changed != "s" ||
+			gdErr.LockFailed != "" || gdErr.Err != nil || !errors.Is(gdErr.RollbackErr, rbErr) {
+			t.Fatalf("unexpected 42P01 candidate error: %+v", gdErr)
+		}
+	})
+
+	t.Run("55P03_stays_on_lock_failed", func(t *testing.T) {
+		lockErr := &dto.AppError{Code: dto.ErrInternal, Message: "canceling statement due to lock timeout", SQLState: "55P03"}
+		op := NewOpener(FaultBehavior{
+			DetectedType:          dto.EnginePostgres,
+			GuardCandidateLockErr: lockErr,
+			GuardLockTimedOut:     true,
+			GuardRollbackErr:      rbErr,
+		})
+		conn, err := op.Open(ctx, driver.ResolvedConfig{})
+		if err != nil {
+			t.Fatalf("open fake: %v", err)
+		}
+		_, err = conn.(*Conn).ExecGuardedDrop(ctx, "public", guards, candidates, stmt)
+		var gdErr *driver.GuardedDropError
+		if !errors.As(err, &gdErr) {
+			t.Fatalf("want *GuardedDropError, got %v", err)
+		}
+		if gdErr.Phase != driver.GuardedDropBeforeDrop || !gdErr.Candidate || gdErr.Changed != "" ||
+			gdErr.LockFailed != "s" || !errors.Is(gdErr.Err, lockErr) || !gdErr.LockTimedOut || !errors.Is(gdErr.RollbackErr, rbErr) {
+			t.Fatalf("unexpected 55P03 candidate error: %+v", gdErr)
+		}
+	})
+}

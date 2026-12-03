@@ -7,13 +7,13 @@ const (
 	KindNull     ValueKind = "null"
 	KindBool     ValueKind = "bool"
 	KindInt      ValueKind = "int"
-	KindBigInt   ValueKind = "bigint"   // Always transmitted as exact decimal string
-	KindDecimal  ValueKind = "decimal"  // Always transmitted as exact decimal string
+	KindBigInt   ValueKind = "bigint"  // Always transmitted as exact decimal string
+	KindDecimal  ValueKind = "decimal" // Always transmitted as exact decimal string
 	KindFloat    ValueKind = "float"
 	KindString   ValueKind = "string"
 	KindDateTime ValueKind = "datetime" // Raw database datetime text, no implicit TZ shift
 	KindJSON     ValueKind = "json"
-	KindBinary   ValueKind = "binary"   // Hex preview + ByteLength + StreamRef
+	KindBinary   ValueKind = "binary" // Hex preview + ByteLength + StreamRef
 	KindArray    ValueKind = "array"
 	KindEnum     ValueKind = "enum"
 )
@@ -65,20 +65,22 @@ type BrowseTableResponse struct {
 	StableOrderUsed bool             `json:"stableOrderUsed"`
 	OrderColumns    []string         `json:"orderColumns,omitempty"`
 	Editability     TableEditability `json:"editability"`
+	TableIdentity   *TableIdentity   `json:"tableIdentity,omitempty"`
 }
 
 // ExecuteSQLRequest runs SQL inside a dedicated query tab session with caller-generated ExecID.
 type ExecuteSQLRequest struct {
-	TabID        string `json:"tabId"`
-	ExecID       string `json:"execId"`
-	ConnectionID string `json:"connectionId"`
-	Database     string `json:"database,omitempty"`
-	Schema       string `json:"schema,omitempty"`
-	SQL          string `json:"sql"`
-	CursorOffset int    `json:"cursorOffset"`           // UTF-8 byte offset >=0 when RunMode == "current"
-	RunMode      string `json:"runMode"`                // "current" | "all" | "selection"
-	PageSize     int    `json:"pageSize"`               // initial page size returned from snapshot
-	ConfirmToken string `json:"confirmToken,omitempty"` // backend-issued token binding confirmation to exact high-risk statements
+	TabID                  string `json:"tabId"`
+	ExecID                 string `json:"execId"`
+	ConnectionID           string `json:"connectionId"`
+	Database               string `json:"database,omitempty"`
+	Schema                 string `json:"schema,omitempty"`
+	ExpectedContextVersion int64  `json:"expectedContextVersion,omitempty"`
+	SQL                    string `json:"sql"`
+	CursorOffset           int    `json:"cursorOffset"`           // UTF-8 byte offset >=0 when RunMode == "current"
+	RunMode                string `json:"runMode"`                // "current" | "all" | "selection"
+	PageSize               int    `json:"pageSize"`               // initial page size returned from snapshot
+	ConfirmToken           string `json:"confirmToken,omitempty"` // backend-issued token binding confirmation to exact high-risk statements
 }
 
 // HighRiskStatement describes one backend-identified high-risk statement requiring explicit user confirmation.
@@ -118,28 +120,46 @@ type SchemaObjectScope struct {
 // SchemaChanges summarizes backend-verified structural DDL mutations so the UI can refresh
 // affected Explorer nodes and invalidate stale caches without opening unnecessary DB connections.
 type SchemaChanges struct {
-	DatabasesChanged bool                `json:"databasesChanged,omitempty"`
-	DroppedDatabases []string            `json:"droppedDatabases,omitempty"`
-	ChangedSchemas   []string            `json:"changedSchemas,omitempty"`
-	ChangedObjects   []SchemaObjectScope `json:"changedObjects,omitempty"`
+	DatabasesChanged     bool                `json:"databasesChanged,omitempty"`
+	DroppedDatabases     []string            `json:"droppedDatabases,omitempty"`
+	ChangedSchemas       []string            `json:"changedSchemas,omitempty"`
+	ChangedSchemaTargets []SchemaObjectScope `json:"changedSchemaTargets,omitempty"`
+	ChangedObjects       []SchemaObjectScope `json:"changedObjects,omitempty"`
+}
+
+// ConfirmBatchStatement describes one statement in the exact ordered batch selected by the backend
+// for execution once the user confirms a production high-risk SQL prompt.
+type ConfirmBatchStatement struct {
+	Index      int      `json:"index"`
+	SQL        string   `json:"sql"`
+	HighRisk   bool     `json:"highRisk,omitempty"`
+	RiskLabels []string `json:"riskLabels,omitempty"`
 }
 
 // ExecuteSQLResponse carries all statement results and the authoritative post-execution SessionState.
 type ExecuteSQLResponse struct {
-	TabID              string              `json:"tabId"`
-	ExecID             string              `json:"execId"`
-	CurrentDB          string              `json:"currentDb"`
-	CurrentSchema      string              `json:"currentSchema,omitempty"`
-	SessionState       SessionState        `json:"sessionState"`
-	SessionEpoch       int64               `json:"sessionEpoch,omitempty"`
-	Statements         []StatementResult   `json:"statements"`
-	ExecutedAll        bool                `json:"executedAll,omitempty"`
-	TotalMs            int64               `json:"totalMs"`
-	RequiresConfirm    bool                `json:"requiresConfirm,omitempty"`
-	ConfirmToken       string              `json:"confirmToken,omitempty"`
-	HighRiskStatements []HighRiskStatement `json:"highRiskStatements,omitempty"`
-	SchemaChanges      *SchemaChanges      `json:"schemaChanges,omitempty"`
-	Error              *AppError           `json:"error,omitempty"`
+	TabID                 string                  `json:"tabId"`
+	ExecID                string                  `json:"execId"`
+	CurrentDB             string                  `json:"currentDb"`
+	CurrentDBKnown        bool                    `json:"currentDbKnown"`
+	PreviousDB            string                  `json:"previousDb,omitempty"`
+	CurrentSchema         string                  `json:"currentSchema,omitempty"`
+	CurrentSchemaKnown    bool                    `json:"currentSchemaKnown"`
+	EffectiveSearchPath   []string                `json:"effectiveSearchPath,omitempty"`
+	PreviousSearchPath    []string                `json:"previousSearchPath,omitempty"`
+	ConfirmContextChanged bool                    `json:"confirmContextChanged,omitempty"`
+	ContextVersion        int64                   `json:"contextVersion,omitempty"`
+	SessionState          SessionState            `json:"sessionState"`
+	SessionEpoch          int64                   `json:"sessionEpoch,omitempty"`
+	Statements            []StatementResult       `json:"statements"`
+	ExecutedAll           bool                    `json:"executedAll,omitempty"`
+	TotalMs               int64                   `json:"totalMs"`
+	RequiresConfirm       bool                    `json:"requiresConfirm,omitempty"`
+	ConfirmToken          string                  `json:"confirmToken,omitempty"`
+	HighRiskStatements    []HighRiskStatement     `json:"highRiskStatements,omitempty"`
+	ConfirmStatements     []ConfirmBatchStatement `json:"confirmStatements,omitempty"`
+	SchemaChanges         *SchemaChanges          `json:"schemaChanges,omitempty"`
+	Error                 *AppError               `json:"error,omitempty"`
 }
 
 // FetchResultPageRequest reads a page from an Execute-Once snapshot WITHOUT re-running SQL.
@@ -174,16 +194,19 @@ type CancelExecutionResponse struct {
 
 // TabSessionInfo reports current dedicated session metadata for UI display.
 type TabSessionInfo struct {
-	TabID           string       `json:"tabId"`
-	ConnectionID    string       `json:"connectionId"`
-	CurrentDB       string       `json:"currentDb"`
-	CurrentSchema   string       `json:"currentSchema,omitempty"`
-	SessionState    SessionState `json:"sessionState"`
-	SessionEpoch    int64        `json:"sessionEpoch,omitempty"`
-	ServerConnID    string       `json:"serverConnId,omitempty"`
-	ReadOnly        bool         `json:"readOnly"`
-	CredentialSaved bool         `json:"credentialSaved,omitempty"`
-	SaveWarning     string       `json:"saveWarning,omitempty"`
+	TabID              string       `json:"tabId"`
+	ConnectionID       string       `json:"connectionId"`
+	CurrentDB          string       `json:"currentDb"`
+	CurrentDBKnown     bool         `json:"currentDbKnown"`
+	CurrentSchema      string       `json:"currentSchema,omitempty"`
+	CurrentSchemaKnown bool         `json:"currentSchemaKnown"`
+	ContextVersion     int64        `json:"contextVersion,omitempty"`
+	SessionState       SessionState `json:"sessionState"`
+	SessionEpoch       int64        `json:"sessionEpoch,omitempty"`
+	ServerConnID       string       `json:"serverConnId,omitempty"`
+	ReadOnly           bool         `json:"readOnly"`
+	CredentialSaved    bool         `json:"credentialSaved,omitempty"`
+	SaveWarning        string       `json:"saveWarning,omitempty"`
 }
 
 // SessionStateEvent is emitted asynchronously over the Wails event bus whenever a tab's
