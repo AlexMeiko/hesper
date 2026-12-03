@@ -25,6 +25,35 @@ func BuildChangePlan(
 	ws driver.WriteSchema,
 	req dto.PreviewGridChangesRequest,
 ) (*ChangePlan, []dto.ChangeStepPreview, error) {
+	// 0. Enforce physical table identity binding before building any write plan (including pure INSERT drafts).
+	// For PostgreSQL, all three OIDs (database, schema, relation) MUST be present on both the browse snapshot
+	// request and the live WriteSchema and match identically; missing, incomplete, or mismatched identities
+	// fail closed with ErrSchemaChanged so stale or legacy drafts never bind to a replacement table.
+	if ws.Dialect == dto.EnginePostgres {
+		if !isCompleteTableIdentity(req.TableIdentity) || !isCompleteTableIdentity(ws.Identity) {
+			return nil, nil, dto.NewAppError(
+				dto.ErrSchemaChanged,
+				"缺少或无法核实 PostgreSQL 表的完整物理对象标识，为防止旧草稿写入同名新表已拒绝生成变更计划，请重新读取表数据",
+				fmt.Sprintf("requested=%+v live=%+v", req.TableIdentity, ws.Identity),
+			)
+		}
+		if !sameTableIdentity(req.TableIdentity, ws.Identity) {
+			return nil, nil, dto.NewAppError(
+				dto.ErrSchemaChanged,
+				"目标表已被删除或重建 (物理对象标识已变化)，为防止旧草稿写入同名新表已拒绝预览，请重新读取表数据",
+				fmt.Sprintf("expected=%+v live=%+v", req.TableIdentity, ws.Identity),
+			)
+		}
+	} else if hasTableIdentity(req.TableIdentity) {
+		if !sameTableIdentity(req.TableIdentity, ws.Identity) {
+			return nil, nil, dto.NewAppError(
+				dto.ErrSchemaChanged,
+				"目标表已被删除或重建 (物理对象标识已变化)，为防止旧草稿写入同名新表已拒绝预览，请重新读取表数据",
+				fmt.Sprintf("expected=%+v live=%+v", req.TableIdentity, ws.Identity),
+			)
+		}
+	}
+
 	// 1. Three-dimensional editability guards.
 	if !ws.Editability.CanWrite {
 		return nil, nil, dto.NewAppError(
@@ -372,6 +401,7 @@ func BuildChangePlan(
 
 	plan := &ChangePlan{
 		Source:            source,
+		ExpectedIdentity:  cloneTableIdentity(ws.Identity),
 		SchemaFingerprint: ComputeSchemaFingerprint(ws),
 		Steps:             steps,
 		DeleteCount:       deleteCount,

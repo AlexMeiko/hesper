@@ -35,11 +35,37 @@ type ChangeStep struct {
 // Execution state is owned exclusively by PlanStore, never stored on ChangePlan.
 type ChangePlan struct {
 	Source            SourceRef
+	ExpectedIdentity  *dto.TableIdentity
 	SchemaFingerprint string
 	Steps             []ChangeStep
 	DeleteCount       int
 	UpdateCount       int
 	InsertCount       int
+}
+
+func hasTableIdentity(id *dto.TableIdentity) bool {
+	return id != nil && (id.DatabaseOID != 0 || id.SchemaOID != 0 || id.RelationOID != 0)
+}
+
+func isCompleteTableIdentity(id *dto.TableIdentity) bool {
+	return id != nil && id.DatabaseOID != 0 && id.SchemaOID != 0 && id.RelationOID != 0
+}
+
+func sameTableIdentity(a, b *dto.TableIdentity) bool {
+	if !hasTableIdentity(a) || !hasTableIdentity(b) {
+		return false
+	}
+	return a.DatabaseOID == b.DatabaseOID &&
+		a.SchemaOID == b.SchemaOID &&
+		a.RelationOID == b.RelationOID
+}
+
+func cloneTableIdentity(id *dto.TableIdentity) *dto.TableIdentity {
+	if !hasTableIdentity(id) {
+		return nil
+	}
+	cp := *id
+	return &cp
 }
 
 // PlanState represents the single-owner lifecycle state machine in PlanStore:
