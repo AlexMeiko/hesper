@@ -2,10 +2,13 @@ package service_test
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"hesper/internal/driver"
 	"hesper/internal/driver/fake"
@@ -861,5 +864,204 @@ func TestSaveConnectionEditEmitsPositiveEpochSessionLostAndAllowsManualReconnect
 	}
 	if recInfo.SessionState != dto.SessionAliveIdle || recInfo.SessionEpoch <= lostEvt.SessionEpoch || !recInfo.ReadOnly {
 		t.Fatalf("expected recovered ReadOnly=true session with epoch > %d, got %+v", lostEvt.SessionEpoch, recInfo)
+	}
+}
+
+type closeTrackingConn struct {
+	driver.Conn
+	closed *atomic.Bool
+}
+
+func (c *closeTrackingConn) Close() error {
+	c.closed.Store(true)
+	return c.Conn.Close()
+}
+
+type raceFakeOpener struct {
+	inner driver.Opener
+
+	mu              sync.Mutex
+	openCount       int
+	ports           []int
+	gateCall        int
+	honorCancelCall int
+
+	dialStarted   chan struct{}
+	dialCanceled  chan struct{}
+	releaseDial   chan struct{}
+	gatedClosed   atomic.Bool
+	cancelStarted chan struct{}
+}
+
+func (o *raceFakeOpener) Type() dto.EngineType { return dto.EngineFake }
+
+func (o *raceFakeOpener) Open(ctx context.Context, cfg driver.ResolvedConfig) (driver.Conn, error) {
+	o.mu.Lock()
+	o.openCount++
+	call := o.openCount
+	o.ports = append(o.ports, cfg.Port)
+	gateCall := o.gateCall
+	honorCall := o.honorCancelCall
+	o.mu.Unlock()
+
+	if call == honorCall {
+		close(o.cancelStarted)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+
+	if call == gateCall {
+		// Simulate a slow dial on the old config that finishes returning a live connection
+		// AFTER SaveConnection has already invalidated the connection lifecycle.
+		close(o.dialStarted)
+		<-ctx.Done()
+		close(o.dialCanceled)
+		<-o.releaseDial
+		innerConn, err := o.inner.Open(context.Background(), cfg)
+		if err != nil {
+			return nil, err
+		}
+		return &closeTrackingConn{Conn: innerConn, closed: &o.gatedClosed}, nil
+	}
+
+	return o.inner.Open(ctx, cfg)
+}
+
+func TestSaveConnectionEditCancelsAndClosesConcurrentReconnectRace(t *testing.T) {
+	ctx := context.Background()
+	raceOp := &raceFakeOpener{
+		gateCall:        2,
+		honorCancelCall: 4,
+		dialStarted:     make(chan struct{}),
+		dialCanceled:    make(chan struct{}),
+		releaseDial:     make(chan struct{}),
+		cancelStarted:   make(chan struct{}),
+	}
+	st := newCleanupTestStack(t, fake.FaultBehavior{DetectedType: dto.EnginePostgres}, func(base *fake.Opener) driver.Opener {
+		raceOp.inner = base
+		return raceOp
+	})
+	qSvc := service.NewQueryService(st.sessMgr, resultbuf.NewManager(resultbuf.Options{}), st.repo)
+
+	conn, err := st.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+		Name:   "race-reconn-conn",
+		Driver: dto.EngineFake,
+		Params: dto.ConnectionParams{Host: "127.0.0.1", Port: 5432, DefaultDatabase: "app_db", Username: "u1"},
+	})
+	if err != nil {
+		t.Fatalf("SaveConnection create: %v", err)
+	}
+
+	// Open call #1 succeeds on port 5432, then ForceAbort puts tab into SessionLost.
+	if _, err := qSvc.OpenTabSession(ctx, "tab-race-1", conn.ID, "app_db", "public"); err != nil {
+		t.Fatalf("OpenTabSession: %v", err)
+	}
+	if abortInfo := qSvc.ForceAbortSession("tab-race-1"); abortInfo.SessionState != dto.SessionLost {
+		t.Fatalf("ForceAbortSession expected SessionLost, got %+v", abortInfo)
+	}
+
+	// Case 1: Reconnect starts dialing old config (port 5432); while in flight, user saves updated config
+	// (port 5433, ReadOnly=true). Even if the old dial ignores ctx cancel and returns a live connection
+	// AFTER SaveConnection completes, connectFresh MUST reject it, immediately close the stale physical
+	// connection, and leave the tab in SessionLost.
+	recErrCh := make(chan error, 1)
+	go func() {
+		_, rerr := qSvc.ReconnectTabSession(ctx, "tab-race-1", "app_db", "public")
+		recErrCh <- rerr
+	}()
+
+	select {
+	case <-raceOp.dialStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for reconnect dial to start")
+	}
+
+	if _, err := st.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+		ID:       conn.ID,
+		Name:     "race-reconn-conn-v2",
+		Driver:   dto.EngineFake,
+		ReadOnly: true,
+		Params:   dto.ConnectionParams{Host: "127.0.0.1", Port: 5433, DefaultDatabase: "app_db", Username: "u1"},
+	}); err != nil {
+		t.Fatalf("SaveConnection edit during reconnect: %v", err)
+	}
+
+	select {
+	case <-raceOp.dialCanceled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected SaveConnection to cancel in-flight reconnect dial context immediately")
+	}
+
+	// Now let the late old-config connection return from Open.
+	close(raceOp.releaseDial)
+
+	var recErr error
+	select {
+	case recErr = <-recErrCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for stale reconnect to finish")
+	}
+	var appErr *dto.AppError
+	if !errors.As(recErr, &appErr) || appErr.Code != dto.ErrSessionLost {
+		t.Fatalf("expected ErrSessionLost for stale reconnect after config edit, got %v", recErr)
+	}
+	if !raceOp.gatedClosed.Load() {
+		t.Fatalf("stale old-config physical connection MUST be closed immediately, not leaked")
+	}
+	ts, ok := st.sessMgr.GetTabSession("tab-race-1")
+	if !ok {
+		t.Fatalf("expected TabSession to remain registered for manual reconnect")
+	}
+	if ts.State() != dto.SessionLost {
+		t.Fatalf("expected tab to remain SessionLost after stale reconnect, got %s", ts.State())
+	}
+
+	// Manual reconnect (call #3) MUST dial the updated port 5433 with ReadOnly=true.
+	recInfo, err := qSvc.ReconnectTabSession(ctx, "tab-race-1", "app_db", "public")
+	if err != nil {
+		t.Fatalf("manual reconnect after config edit failed: %v", err)
+	}
+	if recInfo.SessionState != dto.SessionAliveIdle || !recInfo.ReadOnly {
+		t.Fatalf("expected ReadOnly=true SessionAliveIdle after recovery, got %+v", recInfo)
+	}
+
+	// Case 2: When an in-flight dial honors ctx.Done(), SaveConnection immediately aborts it with ErrSessionLost.
+	if abortInfo := qSvc.ForceAbortSession("tab-race-1"); abortInfo.SessionState != dto.SessionLost {
+		t.Fatalf("ForceAbortSession #2 expected SessionLost, got %+v", abortInfo)
+	}
+	recErrCh2 := make(chan error, 1)
+	go func() {
+		_, rerr := qSvc.ReconnectTabSession(ctx, "tab-race-1", "app_db", "public")
+		recErrCh2 <- rerr
+	}()
+	select {
+	case <-raceOp.cancelStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for second reconnect dial")
+	}
+	if _, err := st.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+		ID:       conn.ID,
+		Name:     "race-reconn-conn-v3",
+		Driver:   dto.EngineFake,
+		ReadOnly: true,
+		Params:   dto.ConnectionParams{Host: "127.0.0.1", Port: 5434, DefaultDatabase: "app_db", Username: "u1"},
+	}); err != nil {
+		t.Fatalf("SaveConnection #3: %v", err)
+	}
+	select {
+	case recErr2 := <-recErrCh2:
+		var appErr2 *dto.AppError
+		if !errors.As(recErr2, &appErr2) || appErr2.Code != dto.ErrSessionLost {
+			t.Fatalf("expected ErrSessionLost on ctx-canceled reconnect, got %v", recErr2)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("in-flight reconnect did not abort promptly when SaveConnection ran")
+	}
+
+	raceOp.mu.Lock()
+	gotPorts := append([]int(nil), raceOp.ports...)
+	raceOp.mu.Unlock()
+	if len(gotPorts) != 4 || gotPorts[0] != 5432 || gotPorts[1] != 5432 || gotPorts[2] != 5433 || gotPorts[3] != 5433 {
+		t.Fatalf("unexpected dial port sequence: %v", gotPorts)
 	}
 }

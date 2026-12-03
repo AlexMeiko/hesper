@@ -749,6 +749,8 @@ type TabSession struct {
 	cancelConfirmed      bool
 	cancelFailed         bool
 	closed               bool
+	dialSeq              uint64
+	dialCancel           context.CancelFunc
 }
 
 func (ts *TabSession) infoLocked() dto.TabSessionInfo {
@@ -980,9 +982,14 @@ func (ts *TabSession) markLostByConfigChange() {
 		ts.stateMu.Unlock()
 		return
 	}
+	cancelDial := ts.dialCancel
+	ts.dialCancel = nil
 	old, st, ep := ts.transitionToLostLocked(ts.inFlightMayCommit)
 	ts.stateMu.Unlock()
 
+	if cancelDial != nil {
+		cancelDial()
+	}
 	if old != nil {
 		_ = old.Close()
 	}
@@ -1510,28 +1517,124 @@ func (ts *TabSession) Reconnect(ctx context.Context, db, schema string) error {
 	return ts.connectFresh(ctx, db, schema)
 }
 
+// abortConnectLocked finishes an aborted connectFresh attempt.
+// Caller MUST hold ts.stateMu; this method releases ts.stateMu before closing connections or emitting events.
+func (ts *TabSession) abortConnectLocked(c driver.Conn, msg string) error {
+	var (
+		old      driver.Conn
+		emitEvt  bool
+		st       dto.SessionState
+		ep       int64
+		isClosed = ts.closed
+	)
+	if isClosed {
+		st = dto.SessionLost
+		ep = ts.sessionEpoch
+	} else if ts.conn != nil || (ts.state != dto.SessionLost && ts.state != dto.SessionCommitUnknown) {
+		old, st, ep = ts.transitionToLostLocked(false)
+		emitEvt = true
+	} else {
+		st = ts.state
+		ep = ts.sessionEpoch
+	}
+	ts.stateMu.Unlock()
+	if c != nil {
+		_ = c.Close()
+	}
+	if old != nil {
+		_ = old.Close()
+	}
+	if emitEvt {
+		ts.mgr.emitStateChanged(dto.SessionStateEvent{
+			TabID:        ts.tabID,
+			ConnectionID: ts.connID,
+			SessionState: st,
+			SessionEpoch: ep,
+		})
+	}
+	if isClosed {
+		return &dto.AppError{
+			Code:         dto.ErrSessionLost,
+			Message:      "标签页会话已关闭",
+			Session:      dto.SessionLost,
+			SessionEpoch: ep,
+		}
+	}
+	return &dto.AppError{
+		Code:         dto.ErrSessionLost,
+		Message:      msg,
+		Session:      st,
+		SessionEpoch: ep,
+	}
+}
+
 func (ts *TabSession) connectFresh(ctx context.Context, db, schema string) error {
-	cfg, err := ts.mgr.resolve(ctx, ts.connID, db)
+	dialCtx, dialCancel := context.WithCancel(ctx)
+	defer dialCancel()
+
+	ts.stateMu.Lock()
+	if ts.closed {
+		return ts.abortConnectLocked(nil, "标签页会话已关闭")
+	}
+	startLifecycle := ts.mgr.CurrentLifecycleEpoch(ts.connID)
+	ts.dialSeq++
+	myDialSeq := ts.dialSeq
+	ts.dialCancel = dialCancel
+	ts.stateMu.Unlock()
+
+	defer func() {
+		ts.stateMu.Lock()
+		if ts.dialSeq == myDialSeq {
+			ts.dialCancel = nil
+		}
+		ts.stateMu.Unlock()
+	}()
+
+	checkLifecycleAbort := func(c driver.Conn) error {
+		ts.stateMu.Lock()
+		if ts.closed || ts.mgr.CurrentLifecycleEpoch(ts.connID) != startLifecycle {
+			return ts.abortConnectLocked(c, "连接配置已更新或连接已关闭，本次连接已取消，请重新连接")
+		}
+		ts.stateMu.Unlock()
+		return nil
+	}
+
+	cfg, err := ts.mgr.resolve(dialCtx, ts.connID, db)
 	if err != nil {
+		if abortErr := checkLifecycleAbort(nil); abortErr != nil {
+			return abortErr
+		}
 		return err
 	}
-	c, err := ts.mgr.OpenTransient(ctx, cfg)
+	c, err := ts.mgr.OpenTransient(dialCtx, cfg)
 	if err != nil {
+		if abortErr := checkLifecycleAbort(nil); abortErr != nil {
+			return abortErr
+		}
 		return err
 	}
 	_, isSchemaSwitcher := c.(driver.SchemaSwitcher)
 	if schema != "" && isSchemaSwitcher {
-		if err := c.(driver.SchemaSwitcher).SwitchSchema(ctx, schema); err != nil {
+		if err := c.(driver.SchemaSwitcher).SwitchSchema(dialCtx, schema); err != nil {
+			if abortErr := checkLifecycleAbort(c); abortErr != nil {
+				return abortErr
+			}
 			_ = c.Close()
 			return err
 		}
 	}
-	fact, err := c.ServerFact(ctx)
+	fact, err := c.ServerFact(dialCtx)
 	if err != nil {
+		if abortErr := checkLifecycleAbort(c); abortErr != nil {
+			return abortErr
+		}
 		_ = c.Close()
 		return err
 	}
 	if schema != "" && isSchemaSwitcher && fact.CurrentSchema != schema {
+		if abortErr := checkLifecycleAbort(c); abortErr != nil {
+			return abortErr
+		}
 		_ = c.Close()
 		return dto.NewAppError(
 			dto.ErrSchemaChanged,
@@ -1549,16 +1652,8 @@ func (ts *TabSession) connectFresh(ctx context.Context, db, schema string) error
 	verifiedDB, verifiedDBKnown := verifyProtocolDatabase(c, fallbackDB, fact.CurrentDB, true, false, 0)
 
 	ts.stateMu.Lock()
-	if ts.closed {
-		ep := ts.sessionEpoch
-		ts.stateMu.Unlock()
-		_ = c.Close()
-		return &dto.AppError{
-			Code:         dto.ErrSessionLost,
-			Message:      "标签页会话已关闭",
-			Session:      dto.SessionLost,
-			SessionEpoch: ep,
-		}
+	if ts.closed || ts.mgr.CurrentLifecycleEpoch(ts.connID) != startLifecycle {
+		return ts.abortConnectLocked(c, "连接配置已更新或连接已关闭，本次连接已取消，请重新连接")
 	}
 	if cfg.TunnelGen > 0 && ts.mgr.isTunnelGenLost(ts.connID, cfg.TunnelGen) {
 		old, st, ep := ts.transitionToLostLocked(false)
@@ -3136,8 +3231,13 @@ func (ts *TabSession) ForceAbort() dto.TabSessionInfo {
 func (ts *TabSession) Close() error {
 	ts.stateMu.Lock()
 	ts.closed = true
+	cancelDial := ts.dialCancel
+	ts.dialCancel = nil
 	old, _, _ := ts.transitionToLostLocked(false)
 	ts.stateMu.Unlock()
+	if cancelDial != nil {
+		cancelDial()
+	}
 	if old != nil {
 		return old.Close()
 	}
