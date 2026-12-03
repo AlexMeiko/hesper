@@ -5101,4 +5101,2866 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
     view.unmount()
     sidebar.unmount()
   })
+
+  it('P1-3: accepts confirmed empty currentSchema from ExecuteSQL response, renders (无当前 Schema), and gates stale epochs', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const wsStore = useWorkspaceStore()
+
+    connStore.connections = [makeConn({ id: 'pg-r7-1', name: 'pg-r7-1', driver: EngineType.EnginePostgres })]
+    connStore.activeMap['pg-r7-1'] = makeConnectResult({
+      connectionId: 'pg-r7-1',
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'app_db',
+    })
+    schemaStore.schemasMap[schemaStore.dbKey('pg-r7-1', 'app_db')] = ['public', 'analytics']
+
+    const tab = makeQueryTab({
+      id: 'q-r7-1',
+      connectionId: 'pg-r7-1',
+      database: 'app_db',
+      schema: 'public',
+      sessionEpoch: 2,
+      sessionEstablished: true,
+      sessionState: SessionState.SessionAliveIdle,
+    })
+    wsStore.tabs.push(tab)
+    const reactiveTab = wsStore.tabs[wsStore.tabs.length - 1]
+    if (reactiveTab.kind !== 'query') throw new Error('expected query tab')
+    wsStore.activeTabId = reactiveTab.id
+
+    const view = mount(QueryTabView, {
+      props: { tab: reactiveTab, active: true },
+      global: { stubs: { SqlEditor: true, ResultPanel: true, QueryHistoryDrawer: true } },
+    })
+    await nextTick()
+    expect((view.find('[data-testid="query-schema-select"]').element as HTMLSelectElement).value).toBe('public')
+
+    const execSpy = vi.spyOn(api, 'executeSQL')
+    vi.spyOn(api, 'listHistory').mockResolvedValue([])
+    vi.spyOn(api, 'fetchCompletionCatalog').mockResolvedValue(null)
+
+    // Confirmed empty current_schema('') clears tab.schema and renders "(无当前 Schema)".
+    execSpy.mockResolvedValueOnce({
+      tabId: tab.id,
+      execId: 'e-1',
+      statements: [],
+      totalMs: 2,
+      currentDb: 'app_db',
+      currentDbKnown: true,
+      currentSchema: '',
+      currentSchemaKnown: true,
+      sessionState: SessionState.SessionAliveIdle,
+      sessionEpoch: 2,
+    })
+    await wsStore.executeQuery(tab.id, { runMode: 'current', sqlOverride: 'SET search_path TO ""', cursorOffset: 0 })
+    await nextTick()
+    expect(tab.schema).toBe('')
+    const selectEl = view.find('[data-testid="query-schema-select"]').element as HTMLSelectElement
+    expect(selectEl.value).toBe('')
+    expect(view.find('[data-testid="query-schema-select"]').text()).toContain('(无当前 Schema)')
+
+    // Stale epoch response MUST NOT overwrite tab.schema back to 'public'.
+    execSpy.mockResolvedValueOnce({
+      tabId: tab.id,
+      execId: 'e-old',
+      statements: [],
+      totalMs: 1,
+      currentDb: 'app_db',
+      currentDbKnown: true,
+      currentSchema: 'public',
+      currentSchemaKnown: true,
+      sessionState: SessionState.SessionAliveIdle,
+      sessionEpoch: 1,
+    })
+    await wsStore.executeQuery(tab.id, { runMode: 'current', sqlOverride: 'SELECT 1', cursorOffset: 0 })
+    await nextTick()
+    expect(tab.schema).toBe('')
+
+    // Confirmed switch to 'analytics', followed by unknown-schema failure response -> clears stale schema name
+    // and marks schemaKnown=false so UI renders "(Schema 未知)" instead of continuing to display 'analytics'.
+    execSpy.mockResolvedValueOnce({
+      tabId: tab.id,
+      execId: 'e-2',
+      statements: [],
+      totalMs: 2,
+      currentDb: 'app_db',
+      currentDbKnown: true,
+      currentSchema: 'analytics',
+      currentSchemaKnown: true,
+      sessionState: SessionState.SessionAliveIdle,
+      sessionEpoch: 2,
+    })
+    await wsStore.executeQuery(tab.id, { runMode: 'current', sqlOverride: 'SET search_path TO analytics', cursorOffset: 0 })
+    expect(tab.schema).toBe('analytics')
+    expect(tab.schemaKnown).toBe(true)
+
+    execSpy.mockResolvedValueOnce({
+      tabId: tab.id,
+      execId: 'e-3',
+      statements: [],
+      totalMs: 2,
+      currentDb: 'app_db',
+      currentDbKnown: true,
+      currentSchema: '',
+      currentSchemaKnown: false,
+      sessionState: SessionState.SessionAliveFailedTx,
+      sessionEpoch: 2,
+    })
+    await wsStore.executeQuery(tab.id, { runMode: 'current', sqlOverride: 'SELECT 1/0', cursorOffset: 0 })
+    await nextTick()
+    expect(tab.schemaKnown).toBe(false)
+    expect(tab.schema).toBe('')
+    expect(selectEl.value).toBe('__hesper_unknown_schema__')
+    expect(view.find('[data-testid="query-schema-select"]').text()).toContain('(Schema 未知)')
+
+    view.unmount()
+  })
+
+  it('P2-1: freezes tableIdentity in commitUnknown and rejects replacing tab.response when verify-reload sees a replaced PG table or missing identity', async () => {
+    const connStore = useConnectionsStore()
+    const wsStore = useWorkspaceStore()
+    const uiStore = useUiStore()
+    const gridEdit = useGridEditStore()
+
+    connStore.connections = [makeConn({ id: 'pg-r7-2', name: 'pg-r7-2', driver: EngineType.EnginePostgres, envColor: 'green' })]
+    connStore.activeMap['pg-r7-2'] = makeConnectResult({
+      connectionId: 'pg-r7-2',
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'app_db',
+    })
+
+    const origIdentity = { databaseOid: 16384, schemaOid: 2200, relationOid: 70001 }
+    const origResp: BrowseTableResponse = {
+      ...makeBrowseResponse('orders'),
+      rows: [[{ kind: ValueKind.KindInt, text: '1' }, { kind: ValueKind.KindString, text: 'original-row' }]],
+      tableIdentity: origIdentity,
+    }
+    const browseSpy = vi.spyOn(api, 'browseTable').mockResolvedValueOnce(origResp)
+    vi.spyOn(api, 'getTableDetail').mockResolvedValue({
+      database: 'app_db',
+      schema: 'public',
+      name: 'orders',
+      engine: '',
+      columns: [
+        { name: 'id', dataType: 'int4', columnType: 'integer', nullable: false, isPrimaryKey: true, hasDefault: false, autoIncrement: false, insertable: true, updatable: true, ordinalPos: 1 },
+        { name: 'name', dataType: 'text', columnType: 'text', nullable: true, isPrimaryKey: false, hasDefault: false, autoIncrement: false, insertable: true, updatable: true, ordinalPos: 2 },
+      ],
+      indexes: [{ name: 'orders_pkey', columns: ['id'], unique: true, primary: true }],
+      editability: origResp.editability,
+    })
+    vi.spyOn(api, 'previewGridChanges').mockResolvedValue({
+      planId: 'plan-r7-p21',
+      isProduction: false,
+      deleteCount: 0,
+      updateCount: 1,
+      insertCount: 0,
+      steps: [{ index: 0, op: 'update', rowKey: 'row-1', sql: 'UPDATE "public"."orders" SET "name" = $1 WHERE "id" = $2', previewSql: 'UPDATE "public"."orders" SET "name" = \'edited-row\' WHERE "id" = 1', params: ["'edited-row'", '1'] }],
+    })
+    vi.spyOn(api, 'applyGridChanges').mockResolvedValue({
+      planId: 'plan-r7-p21',
+      outcome: GridApplyOutcome.GridApplyUnknown,
+      appliedCount: 0,
+      deleteCount: 0,
+      updateCount: 0,
+      insertCount: 0,
+      error: { code: ErrorCode.ErrCommitOutcomeUnknown, message: 'COMMIT unknown', retrySafe: false },
+    })
+
+    const tab = await wsStore.openTableBrowse('pg-r7-2', 'app_db', 'public', 'orders')
+    gridEdit.setExistingCell(tab.id, 0, 'name', tab.response!.rows![0]![1], {
+      mode: CellInputMode.CellInputLiteral,
+      text: 'edited-row',
+    })
+
+    const wrapper = mount({
+      components: { TableBrowseView, ChangePlanModal },
+      setup: () => ({ tab }),
+      template: '<div><TableBrowseView :tab="tab" /><ChangePlanModal /></div>',
+    })
+    uiStore.openChangePlanModal(tab.id)
+    await flushPromises()
+    await wrapper.find('[data-testid="change-plan-submit-btn"]').trigger('click')
+    await flushPromises()
+
+    const unk = gridEdit.drafts[tab.id]?.commitUnknown
+    expect(unk?.tableIdentity).toEqual(origIdentity)
+    expect(unk?.refreshedOnSameTarget).toBe(false)
+
+    // Verify-reload returns a brand-new PG relation with DIFFERENT relationOid (same name/structure).
+    browseSpy.mockResolvedValueOnce({
+      ...origResp,
+      rows: [[{ kind: ValueKind.KindInt, text: '1' }, { kind: ValueKind.KindString, text: 'brand-new-table-row' }]],
+      tableIdentity: { databaseOid: 16384, schemaOid: 2200, relationOid: 70002 },
+    })
+    await wrapper.find('[data-testid="browse-refresh-unknown-btn"]').trigger('click')
+    await flushPromises()
+
+    // MUST NOT replace tab.response or mark refreshedOnSameTarget=true!
+    expect(tab.response?.rows?.[0]?.[1]?.text).toBe('original-row')
+    expect(gridEdit.drafts[tab.id]?.commitUnknown?.refreshedOnSameTarget).toBe(false)
+    expect(gridEdit.drafts[tab.id]?.commitUnknown?.targetInvalidatedReason).toContain('物理对象标识')
+    expect(wrapper.find('[data-testid="browse-unknown-frozen-summary"]').text()).toContain('edited-row')
+    expect(wrapper.find('[data-testid="browse-refresh-unknown-btn"]').exists()).toBe(false)
+
+    wrapper.unmount()
+  })
+
+  it('P2-2: blocks CleanupConfirmModal on object-list refresh/failure, invalidates on kind or PG OID change, aborts SSH retry via canRetry, and delivers already-dispatched reports', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const uiStore = useUiStore()
+
+    connStore.connections = [makeConn({ id: 'pg-r7-3', name: 'pg-r7-3', driver: EngineType.EnginePostgres, envColor: 'green' })]
+    connStore.activeMap['pg-r7-3'] = makeConnectResult({
+      connectionId: 'pg-r7-3',
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'app_db',
+    })
+    schemaStore.databasesMap['pg-r7-3'] = [{ name: 'app_db', isSystem: false }]
+    vi.spyOn(api, 'listSchemaInfos').mockResolvedValue(makeSchemaInfos(['public'], { public: 2200 }))
+    let liveTables = [{ database: 'app_db', schema: 'public', name: 'items', oid: 5001, engine: '', estimatedRows: 3 }]
+    let liveViews: Array<{ database: string; schema: string; name: string; kind: ObjectKind; oid: number }> = []
+    const listTablesSpy = vi.spyOn(api, 'listTables').mockImplementation(async () => liveTables)
+    vi.spyOn(api, 'listViews').mockImplementation(async () => liveViews)
+    vi.spyOn(api, 'listSequences').mockResolvedValue([])
+    mockPerTableDropPreview('pg-r7-3')
+
+    await schemaStore.loadSchemas('pg-r7-3', 'app_db', true)
+    await schemaStore.loadObjects('pg-r7-3', 'app_db', 'public', true)
+
+    const modal = mount({
+      components: { CleanupConfirmModal, SSHSecretModal },
+      template: '<div><CleanupConfirmModal /><SSHSecretModal /></div>',
+    })
+    uiStore.openCleanupModal({
+      action: CleanupAction.CleanupActionDrop,
+      connectionId: 'pg-r7-3',
+      database: 'app_db',
+      schema: 'public',
+      objects: [{ kind: ObjectKind.ObjectTable, name: 'items' }],
+    })
+    await flushPromises()
+    expect((modal.find('[data-testid="cleanup-confirm-btn"]').element as HTMLButtonElement).disabled).toBe(false)
+
+    // 1. Object list refresh in flight -> blocks with refreshing banner while preserving preview SQL.
+    let resolveObjRefresh!: (v: typeof liveTables) => void
+    let rejectObjRefresh!: (e: unknown) => void
+    listTablesSpy.mockReturnValueOnce(
+      new Promise((res, rej) => {
+        resolveObjRefresh = res
+        rejectObjRefresh = rej
+      }),
+    )
+    const p1 = schemaStore.loadObjects('pg-r7-3', 'app_db', 'public', true)
+    await nextTick()
+    expect(modal.find('[data-testid="cleanup-catalog-refreshing-banner"]').exists()).toBe(true)
+    expect(modal.find('[data-testid="cleanup-preview-sql"]').text()).toContain('DROP TABLE')
+    expect((modal.find('[data-testid="cleanup-confirm-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    // 2. Object list refresh fails -> shows failed banner and keeps execute disabled (offline preview still visible).
+    rejectObjRefresh({ code: ErrorCode.ErrInternal, message: 'catalog timeout', retrySafe: true })
+    await p1.catch(() => {})
+    await flushPromises()
+    expect(modal.find('[data-testid="cleanup-catalog-failed-banner"]').exists()).toBe(true)
+    expect((modal.find('[data-testid="cleanup-confirm-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    // 3. Reload recovers same OID -> execute re-enables; then kind changes from Table to View -> invalidates!
+    await schemaStore.loadObjects('pg-r7-3', 'app_db', 'public', true)
+    await flushPromises()
+    expect((modal.find('[data-testid="cleanup-confirm-btn"]').element as HTMLButtonElement).disabled).toBe(false)
+
+    liveTables = []
+    liveViews = [{ database: 'app_db', schema: 'public', name: 'items', kind: ObjectKind.ObjectView, oid: 5002 }]
+    await schemaStore.loadObjects('pg-r7-3', 'app_db', 'public', true)
+    await flushPromises()
+    expect(modal.find('[data-testid="cleanup-catalog-invalidated-banner"]').exists()).toBe(true)
+    expect((modal.find('[data-testid="cleanup-confirm-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+    uiStore.closeCleanupModal()
+
+    // 4. Same-schema PG OID replacement invalidates BOTH ExplorerSidebar context menu AND CleanupConfirmModal,
+    //    and aborts SSH challenge retry via canRetry before dropObjectsWithSSHSecret is called!
+    liveViews = []
+    liveTables = [{ database: 'app_db', schema: 'public', name: 'items', oid: 5001, engine: '', estimatedRows: 3 }]
+    await schemaStore.loadObjects('pg-r7-3', 'app_db', 'public', true)
+
+    const sidebar = mount(ExplorerSidebar)
+    await sidebar.find('[data-testid="explorer-conn-row"]').trigger('click')
+    await nextTick()
+    await sidebar.find('[data-testid="explorer-db-chevron"]').trigger('click')
+    await flushPromises()
+    const row = sidebar.findAll('.cursor-pointer').find((el) => el.text().includes('items'))
+    expect(row).toBeDefined()
+    await row!.trigger('contextmenu')
+    await nextTick()
+    expect(sidebar.text()).toContain('清空表')
+
+    // Replace PG table OID 5001 -> 5009 in-place -> sidebar context menu MUST close!
+    liveTables = [{ database: 'app_db', schema: 'public', name: 'items', oid: 5009, engine: '', estimatedRows: 0 }]
+    await schemaStore.loadObjects('pg-r7-3', 'app_db', 'public', true)
+    await flushPromises()
+    expect(sidebar.text()).not.toContain('清空表')
+    sidebar.unmount()
+
+    // Now test SSH challenge retry abort: first dropObjects requires SSH auth; before user enters password,
+    // OID changes 5009 -> 5099 -> submitting SSH modal aborts retry via canRetry (dropObjectsWithSSHSecret NOT called).
+    const dropSpy = vi.spyOn(api, 'dropObjects').mockRejectedValueOnce({
+      code: ErrorCode.ErrAuthFailed,
+      message: 'SSH 密码验证',
+      retrySafe: true,
+      sshAuthPrompt: {
+        connectionId: 'pg-r7-3',
+        hostPort: '10.0.0.1:22',
+        username: 'ops',
+        authMethod: 'password',
+      },
+    })
+    const dropWithSecretSpy = vi.spyOn(api, 'dropObjectsWithSSHSecret')
+
+    uiStore.openCleanupModal({
+      action: CleanupAction.CleanupActionDrop,
+      connectionId: 'pg-r7-3',
+      database: 'app_db',
+      schema: 'public',
+      objects: [{ kind: ObjectKind.ObjectTable, name: 'items' }],
+    })
+    await flushPromises()
+    await modal.find('[data-testid="cleanup-confirm-btn"]').trigger('click')
+    await flushPromises()
+    expect(dropSpy).toHaveBeenCalledTimes(1)
+    expect(modal.find('[data-testid="ssh-secret-input"]').exists()).toBe(true)
+
+    // Catalog changes while SSH modal is waiting!
+    liveTables = [{ database: 'app_db', schema: 'public', name: 'items', oid: 5099, engine: '', estimatedRows: 0 }]
+    await schemaStore.loadObjects('pg-r7-3', 'app_db', 'public', true)
+    await flushPromises()
+
+    await modal.find('[data-testid="ssh-secret-input"]').setValue('s3cr3t')
+    await modal.findComponent(SSHSecretModal).find('form').trigger('submit')
+    await flushPromises()
+    expect(uiStore.cleanupExecuting).toBe(false)
+    expect(modal.find('[data-testid="ssh-secret-input"]').exists()).toBe(false)
+    expect(dropWithSecretSpy).not.toHaveBeenCalled()
+    expect(modal.find('[data-testid="cleanup-catalog-invalidated-banner"]').exists()).toBe(true)
+    uiStore.closeCleanupModal()
+    await nextTick()
+
+    // 5. Already-dispatched RPC still delivers its real MigrationReport even if catalog changes while in flight!
+    let resolveInFlight!: (r: MigrationReport) => void
+    dropSpy.mockReturnValueOnce(new Promise((r) => (resolveInFlight = r)))
+    uiStore.openCleanupModal({
+      action: CleanupAction.CleanupActionDrop,
+      connectionId: 'pg-r7-3',
+      database: 'app_db',
+      schema: 'public',
+      objects: [{ kind: ObjectKind.ObjectTable, name: 'items' }],
+    })
+    await flushPromises()
+    await modal.find('[data-testid="cleanup-confirm-btn"]').trigger('click')
+    await nextTick()
+    expect(dropSpy).toHaveBeenCalledTimes(2)
+
+    // Background refresh removes 'items' while dropObjects RPC is ALREADY in flight.
+    liveTables = []
+    await schemaStore.loadObjects('pg-r7-3', 'app_db', 'public', true)
+    resolveInFlight({
+      action: CleanupAction.CleanupActionDrop,
+      planAtomicity: DDLAtomicity.AtomicityNonAtomic,
+      overallStatus: 'outcome_unknown',
+      stepResults: [dropTableStep(0, 'items', StepOutcome.StepOutcomeUnknown)],
+      requireInspectDdl: true,
+      succeededCount: 0,
+      failedCount: 0,
+      unknownCount: 1,
+    })
+    await flushPromises()
+    expect(uiStore.ddlReportModal?.report.overallStatus).toBe('outcome_unknown')
+
+    void resolveObjRefresh
+    modal.unmount()
+  })
+
+  it('P2-4: loads dropdown schema options without switching empty session schema, and auto-connects while preserving explicit schema on openOverviewQuery and openQuickQuery', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const wsStore = useWorkspaceStore()
+
+    connStore.connections = [makeConn({ id: 'pg-r7-4', name: 'pg-r7-4', driver: EngineType.EnginePostgres })]
+    connStore.activeMap['pg-r7-4'] = makeConnectResult({
+      connectionId: 'pg-r7-4',
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'app_db',
+    })
+    const listSchemasSpy = vi
+      .spyOn(api, 'listSchemaInfos')
+      .mockResolvedValue(makeSchemaInfos(['public', 'billing', 'analytics']))
+    const switchSchemaSpy = vi.spyOn(api, 'switchTabSchema')
+    vi.spyOn(api, 'fetchCompletionCatalog').mockResolvedValue(null)
+    vi.spyOn(api, 'listHistory').mockResolvedValue([])
+
+    // 1. Cold-start openQueryTab returning non-empty 'billing' STILL loads dropdown schema options!
+    const openSpy = vi.spyOn(api, 'openTabSession').mockResolvedValueOnce({
+      tabId: 'q-cold',
+      connectionId: 'pg-r7-4',
+      currentDb: 'app_db',
+      currentDbKnown: true,
+      currentSchema: 'billing',
+      currentSchemaKnown: true,
+      sessionState: SessionState.SessionAliveIdle,
+      sessionEpoch: 1,
+      serverConnId: '301',
+      readOnly: false,
+    })
+    const q1 = (await wsStore.openQueryTab('pg-r7-4', 'app_db'))!
+    expect(q1.schema).toBe('billing')
+    expect(schemaStore.schemasMap[schemaStore.dbKey('pg-r7-4', 'app_db')]).toEqual(['public', 'billing', 'analytics'])
+    expect(switchSchemaSpy).not.toHaveBeenCalled()
+
+    // 2. switchQueryDatabase returning empty currentSchema preserves '' and loads dropdown for new DB without switchTabSchema!
+    vi.spyOn(api, 'switchTabDatabase').mockResolvedValueOnce({
+      tabId: q1.id,
+      connectionId: 'pg-r7-4',
+      currentDb: 'other_db',
+      currentDbKnown: true,
+      currentSchema: '',
+      currentSchemaKnown: true,
+      sessionState: SessionState.SessionAliveIdle,
+      sessionEpoch: 2,
+      serverConnId: '302',
+      readOnly: false,
+    })
+    await wsStore.switchQueryDatabase(q1.id, 'other_db')
+    expect(q1.database).toBe('other_db')
+    expect(q1.schema).toBe('')
+    expect(switchSchemaSpy).not.toHaveBeenCalled()
+    expect(schemaStore.schemasMap[schemaStore.dbKey('pg-r7-4', 'other_db')]).toEqual(['public', 'billing', 'analytics'])
+
+    // 3. openOverviewQuery & openQuickQuery when disconnected (!activeMap) connect first and preserve explicit schema!
+    vi.spyOn(api, 'listTables').mockResolvedValue([])
+    vi.spyOn(api, 'listViews').mockResolvedValue([])
+    vi.spyOn(api, 'listSequences').mockResolvedValue([])
+    const ov = (await wsStore.openDatabaseOverview('pg-r7-4', 'app_db', 'analytics'))!
+    await flushPromises()
+    wsStore.setActiveTab(ov.id)
+
+    delete connStore.activeMap['pg-r7-4']
+    const connectSpy = vi.spyOn(connStore, 'connect').mockImplementation(async (id) => {
+      const res = makeConnectResult({ connectionId: id, detectedType: EngineType.EnginePostgres, currentDb: 'app_db' })
+      connStore.activeMap[id] = res
+      return res
+    })
+    openSpy.mockImplementation(async (tabId, connectionId, db, schema) => ({
+      tabId,
+      connectionId,
+      currentDb: db,
+      currentDbKnown: true,
+      currentSchema: schema,
+      currentSchemaKnown: true,
+      sessionState: SessionState.SessionAliveIdle,
+      sessionEpoch: 3,
+      serverConnId: '303',
+      readOnly: false,
+    }))
+
+    const qFromOv = await wsStore.openOverviewQuery(ov.id, 'orders')
+    expect(connectSpy).toHaveBeenCalledTimes(1)
+    expect(qFromOv?.schema).toBe('analytics')
+    expect(openSpy).toHaveBeenLastCalledWith(expect.any(String), 'pg-r7-4', 'app_db', 'analytics')
+
+    wsStore.setActiveTab(ov.id)
+    delete connStore.activeMap['pg-r7-4']
+    await wsStore.openQuickQuery()
+    expect(connectSpy).toHaveBeenCalledTimes(2)
+    expect(wsStore.activeTab?.kind === 'query' && wsStore.activeTab.schema).toBe('analytics')
+    expect(openSpy).toHaveBeenLastCalledWith(expect.any(String), 'pg-r7-4', 'app_db', 'analytics')
+    void listSchemasSpy
+  })
+
+  it('P2-5: aborts explicit openQueryTab on ErrSchemaChanged, gates QueryTabView and executeQuery until sessionEstablished, and recovers on 2nd reconnect via openTabSession', async () => {
+    const connStore = useConnectionsStore()
+    const wsStore = useWorkspaceStore()
+
+    connStore.connections = [makeConn({ id: 'pg-r7-5', name: 'pg-r7-5', driver: EngineType.EnginePostgres })]
+    connStore.activeMap['pg-r7-5'] = makeConnectResult({
+      connectionId: 'pg-r7-5',
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'app_db',
+    })
+    vi.spyOn(api, 'listSchemaInfos').mockResolvedValue(makeSchemaInfos(['public', 'analytics']))
+    vi.spyOn(api, 'fetchCompletionCatalog').mockResolvedValue(null)
+    vi.spyOn(api, 'listHistory').mockResolvedValue([])
+    const closeTabSpy = vi.spyOn(api, 'closeTab').mockResolvedValue()
+    const execSpy = vi.spyOn(api, 'executeSQL')
+
+    // 1. Explicit schema open receiving ErrSchemaChanged removes pending tab and returns null.
+    const openSpy = vi.spyOn(api, 'openTabSession').mockRejectedValueOnce({
+      code: ErrorCode.ErrSchemaChanged,
+      message: 'schema analytics not found',
+      retrySafe: false,
+    })
+    const rejectedTab = await wsStore.openQueryTab('pg-r7-5', 'app_db', 'analytics')
+    expect(rejectedTab).toBeNull()
+    expect(wsStore.tabs.filter((t) => t.kind === 'query')).toHaveLength(0)
+
+    // 2. While openTabSession is still pending (sessionEstablished === false), QueryTabView disables Run/RunAll/Schema
+    //    and executeQuery refuses to call api.executeSQL.
+    let resolveOpen!: (v: Awaited<ReturnType<typeof api.openTabSession>>) => void
+    openSpy.mockReturnValueOnce(new Promise((r) => (resolveOpen = r)))
+    const openP = wsStore.openQueryTab('pg-r7-5', 'app_db', 'analytics')
+    await nextTick()
+    const pendingTab = wsStore.tabs.find((t) => t.kind === 'query')!
+    expect(pendingTab.kind === 'query' && pendingTab.sessionEstablished).toBe(false)
+    expect(wsStore.isQueryTabReady(pendingTab)).toBe(false)
+
+    const view = mount(QueryTabView, {
+      props: { tab: pendingTab, active: true },
+      global: { stubs: { SqlEditor: true, ResultPanel: true, QueryHistoryDrawer: true } },
+    })
+    await nextTick()
+    expect((view.find('[data-testid="query-run-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+    expect((view.find('[data-testid="query-run-all-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+    expect((view.find('[data-testid="query-schema-select"]').element as HTMLSelectElement).disabled).toBe(true)
+    await wsStore.executeQuery(pendingTab.id, { runMode: 'current', sqlOverride: 'SELECT 1', cursorOffset: 0 })
+    expect(execSpy).not.toHaveBeenCalled()
+
+    // Resolve openTabSession -> tab becomes ready.
+    resolveOpen({
+      tabId: pendingTab.id,
+      connectionId: 'pg-r7-5',
+      currentDb: 'app_db',
+      currentDbKnown: true,
+      currentSchema: 'analytics',
+      currentSchemaKnown: true,
+      sessionState: SessionState.SessionAliveIdle,
+      sessionEpoch: 1,
+      serverConnId: '401',
+      readOnly: false,
+    })
+    await openP
+    await nextTick()
+    expect(wsStore.isQueryTabReady(pendingTab)).toBe(true)
+
+    // 3. First reconnect returns mismatched schema ('public' instead of 'analytics') -> closes backend tab and
+    //    resets sessionEstablished = false. Second reconnect MUST call openTabSession (NOT reconnectTabSession) and recover!
+    const reconnectSpy = vi.spyOn(api, 'reconnectTabSession').mockResolvedValueOnce({
+      tabId: pendingTab.id,
+      connectionId: 'pg-r7-5',
+      currentDb: 'app_db',
+      currentDbKnown: true,
+      currentSchema: 'public',
+      currentSchemaKnown: true,
+      sessionState: SessionState.SessionAliveIdle,
+      sessionEpoch: 2,
+      serverConnId: '402',
+      readOnly: false,
+    })
+    await wsStore.reconnectQueryTab(pendingTab.id)
+    expect(closeTabSpy).toHaveBeenCalledWith(pendingTab.id)
+    expect(pendingTab.sessionEstablished).toBe(false)
+    expect(pendingTab.sessionState).toBe(SessionState.SessionLost)
+
+    openSpy.mockResolvedValueOnce({
+      tabId: pendingTab.id,
+      connectionId: 'pg-r7-5',
+      currentDb: 'app_db',
+      currentDbKnown: true,
+      currentSchema: 'analytics',
+      currentSchemaKnown: true,
+      sessionState: SessionState.SessionAliveIdle,
+      sessionEpoch: 3,
+      serverConnId: '403',
+      readOnly: false,
+    })
+    await wsStore.reconnectQueryTab(pendingTab.id)
+    expect(reconnectSpy).toHaveBeenCalledTimes(1)
+    expect(openSpy).toHaveBeenLastCalledWith(pendingTab.id, 'pg-r7-5', 'app_db', 'analytics')
+    expect(pendingTab.sessionEstablished).toBe(true)
+    expect(pendingTab.sessionState).toBe(SessionState.SessionAliveIdle)
+    expect(pendingTab.schema).toBe('analytics')
+
+    view.unmount()
+  })
+
+  it('P2-6: wakes up initial schema-load initiator immediately from empty cache when a newer forced loadSchemas finishes first (overview and ExplorerSidebar)', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const wsStore = useWorkspaceStore()
+
+    connStore.connections = [makeConn({ id: 'pg-r7-6', name: 'pg-r7-6', driver: EngineType.EnginePostgres })]
+    connStore.activeMap['pg-r7-6'] = makeConnectResult({
+      connectionId: 'pg-r7-6',
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'app_db',
+    })
+    schemaStore.databasesMap['pg-r7-6'] = [{ name: 'app_db', isSystem: false }]
+    vi.spyOn(api, 'listTables').mockResolvedValue([
+      { database: 'app_db', schema: 'analytics', name: 'metrics', oid: 6001, engine: '', estimatedRows: 1 },
+    ])
+    vi.spyOn(api, 'listViews').mockResolvedValue([])
+    vi.spyOn(api, 'listSequences').mockResolvedValue([])
+    vi.spyOn(api, 'getTableDetail').mockResolvedValue(null)
+    vi.spyOn(api, 'browseTable').mockResolvedValue(makeBrowseResponse('metrics'))
+
+    // 1. From EMPTY schemasMap cache, openDatabaseOverview initiates hung 1st loadSchemas; newer forced refresh finishes first.
+    const dHung1 = new Promise<ReturnType<typeof makeSchemaInfos>>(() => {})
+    let resolveFast1!: (v: ReturnType<typeof makeSchemaInfos>) => void
+    const dFast1 = new Promise<ReturnType<typeof makeSchemaInfos>>((r) => (resolveFast1 = r))
+    const listSchemasSpy = vi.spyOn(api, 'listSchemaInfos').mockReturnValueOnce(dHung1).mockReturnValueOnce(dFast1)
+
+    const ovP = wsStore.openDatabaseOverview('pg-r7-6', 'app_db', 'analytics')
+    await nextTick()
+    const forceP1 = schemaStore.loadSchemas('pg-r7-6', 'app_db', true)
+    resolveFast1(makeSchemaInfos(['public', 'analytics'], { public: 2200, analytics: 61001 }))
+    await forceP1
+    const ovTab = await ovP
+    expect(ovTab?.schema).toBe('analytics')
+    expect(ovTab?.desiredSchema).toBe('analytics')
+
+    // 2. Same empty-cache initiator wake-up in ExplorerSidebar.syncExplorerToActiveBrowseTab!
+    delete schemaStore.schemasMap[schemaStore.dbKey('pg-r7-6', 'app_db')]
+    delete schemaStore.objectsMap[schemaStore.objKey('pg-r7-6', 'app_db', 'analytics')]
+
+    const dHung2 = new Promise<ReturnType<typeof makeSchemaInfos>>(() => {})
+    let resolveFast2!: (v: ReturnType<typeof makeSchemaInfos>) => void
+    const dFast2 = new Promise<ReturnType<typeof makeSchemaInfos>>((r) => (resolveFast2 = r))
+    listSchemasSpy.mockReturnValueOnce(dHung2).mockReturnValueOnce(dFast2)
+
+    const browseTab = await wsStore.openTableBrowse('pg-r7-6', 'app_db', 'analytics', 'metrics')
+    wsStore.setActiveTab(browseTab.id)
+    const sidebar = mount(ExplorerSidebar)
+    await nextTick()
+    const forceP2 = schemaStore.loadSchemas('pg-r7-6', 'app_db', true)
+    resolveFast2(makeSchemaInfos(['public', 'analytics'], { public: 2200, analytics: 61001 }))
+    await forceP2
+    await flushPromises()
+    expect(schemaStore.objectsMap[schemaStore.objKey('pg-r7-6', 'app_db', 'analytics')]?.tables.map((t) => t.name)).toEqual(['metrics'])
+    sidebar.unmount()
+  })
+
+  it('P2-7 and P3-1: preserves BrowseTab drafts and commitUnknown on no-op changedSchemaTargets and handles __proto__ schema name safely in Map-based OID tracking', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const wsStore = useWorkspaceStore()
+    const gridEdit = useGridEditStore()
+
+    connStore.connections = [makeConn({ id: 'pg-r7-7', name: 'pg-r7-7', driver: EngineType.EnginePostgres })]
+    connStore.activeMap['pg-r7-7'] = makeConnectResult({
+      connectionId: 'pg-r7-7',
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'app_db',
+    })
+    vi.spyOn(api, 'listTables').mockResolvedValue([])
+    vi.spyOn(api, 'listViews').mockResolvedValue([])
+    vi.spyOn(api, 'listSequences').mockResolvedValue([])
+    vi.spyOn(api, 'getTableDetail').mockResolvedValue(null)
+    vi.spyOn(api, 'browseTable').mockImplementation(async (req) => makeBrowseResponse(req.table))
+
+    const listSchemasSpy = vi.spyOn(api, 'listSchemaInfos').mockResolvedValueOnce([
+      { name: 'public', oid: 2200 },
+      { name: 'analytics', oid: 30001 },
+      { name: '__proto__', oid: 77777 },
+    ])
+    await schemaStore.loadSchemas('pg-r7-7', 'app_db', true)
+
+    const draftTab = await wsStore.openTableBrowse('pg-r7-7', 'app_db', 'analytics', 'orders')
+    gridEdit.addInsertRow(draftTab.id)
+    const unkTab = await wsStore.openTableBrowse('pg-r7-7', 'app_db', 'analytics', 'invoices')
+    gridEdit.setCommitUnknown(unkTab.id, {
+      error: { code: ErrorCode.ErrCommitOutcomeUnknown, message: 'EOF', retrySafe: false },
+      planId: 'p-unk',
+      connEpoch: connStore.getConnectionEpoch('pg-r7-7'),
+      connectionId: 'pg-r7-7',
+      connectionName: 'pg-r7-7',
+      targetSummary: 'pg-r7-7 · app_db / analytics',
+      database: 'app_db',
+      schema: 'analytics',
+      table: 'invoices',
+      tableIdentity: { databaseOid: 16384, schemaOid: 30001, relationOid: 80001 },
+      deleteCount: 0,
+      updateCount: 1,
+      insertCount: 0,
+      stepsPreview: [],
+      refreshedOnSameTarget: false,
+    })
+    const protoTab = await wsStore.openTableBrowse('pg-r7-7', 'app_db', '__proto__', 'weird')
+    gridEdit.addInsertRow(protoTab.id)
+
+    // 1. P2-7: No-op Schema DDL (same OID 30001) + P3-1: same OID 77777 for '__proto__' -> NOTHING invalidated!
+    listSchemasSpy.mockResolvedValueOnce([
+      { name: 'public', oid: 2200 },
+      { name: 'analytics', oid: 30001 },
+      { name: '__proto__', oid: 77777 },
+    ])
+    await schemaStore.applySchemaChanges('pg-r7-7', {
+      changedSchemas: ['app_db'],
+      changedSchemaTargets: [{ database: 'app_db', schema: 'analytics' }],
+    })
+    await flushPromises()
+    expect(draftTab.staleConnectionNotice).toBe('')
+    expect(gridEdit.hasChanges(draftTab.id)).toBe(true)
+    expect(gridEdit.drafts[unkTab.id]?.commitUnknown?.targetInvalidatedReason).toBeUndefined()
+    expect(protoTab.staleConnectionNotice).toBe('')
+    expect(gridEdit.hasChanges(protoTab.id)).toBe(true)
+
+    // 2. Real OID change for BOTH 'analytics' (30001 -> 30002) and '__proto__' (77777 -> 77778) -> BOTH invalidated!
+    listSchemasSpy.mockResolvedValueOnce([
+      { name: 'public', oid: 2200 },
+      { name: 'analytics', oid: 30002 },
+      { name: '__proto__', oid: 77778 },
+    ])
+    await schemaStore.applySchemaChanges('pg-r7-7', {
+      changedSchemas: ['app_db'],
+      changedSchemaTargets: [{ database: 'app_db', schema: 'analytics' }],
+    })
+    await flushPromises()
+    expect(draftTab.staleConnectionNotice).toContain('重建')
+    expect(gridEdit.drafts[unkTab.id]?.commitUnknown?.targetInvalidatedReason).toContain('重建')
+    expect(protoTab.staleConnectionNotice).toContain('重建')
+  })
+
+  it('R8 P1-A: blocks executeQuery and disables controls while DB/Schema switch is in flight, sends expectedContextVersion, and aborts high-risk confirm if context changed', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const wsStore = useWorkspaceStore()
+    const uiStore = useUiStore()
+
+    connStore.connections = [makeConn({ id: 'pg-r8-1', name: 'pg-r8-1', driver: EngineType.EnginePostgres, envColor: 'red' })]
+    connStore.activeMap['pg-r8-1'] = makeConnectResult({
+      connectionId: 'pg-r8-1',
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'db_a',
+    })
+    schemaStore.databasesMap['pg-r8-1'] = [
+      { name: 'db_a', isSystem: false },
+      { name: 'db_b', isSystem: false },
+    ]
+    schemaStore.schemasMap[schemaStore.dbKey('pg-r8-1', 'db_a')] = ['public', 'analytics']
+    schemaStore.schemasMap[schemaStore.dbKey('pg-r8-1', 'db_b')] = ['public']
+    vi.spyOn(api, 'listSchemaInfos').mockResolvedValue(makeSchemaInfos(['public']))
+    vi.spyOn(api, 'fetchCompletionCatalog').mockResolvedValue(null)
+    vi.spyOn(api, 'listHistory').mockResolvedValue([])
+
+    const rawTab = makeQueryTab({
+      id: 'q-r8-1',
+      connectionId: 'pg-r8-1',
+      database: 'db_a',
+      schema: 'public',
+      schemaKnown: true,
+      contextVersion: 5,
+      sql: 'DELETE FROM t;',
+      sessionEstablished: true,
+      sessionState: SessionState.SessionAliveIdle,
+      sessionEpoch: 1,
+    })
+    wsStore.tabs.push(rawTab)
+    const tab = wsStore.tabs[wsStore.tabs.length - 1]
+    if (tab.kind !== 'query') throw new Error('expected query tab')
+    wsStore.activeTabId = tab.id
+
+    const wrapper = mount({
+      components: { QueryTabView, ConfirmDialog },
+      setup: () => ({ tab }),
+      template: '<div><QueryTabView :tab="tab" :active="true" /><ConfirmDialog /></div>',
+      global: { stubs: { SqlEditor: true, ResultPanel: true, QueryHistoryDrawer: true } },
+    })
+
+    // 1. Start switching DB from db_a -> db_b (hangs in flight): Run/RunAll/DB/Schema disabled & executeQuery blocked!
+    let resolveSwitch!: (v: Awaited<ReturnType<typeof api.switchTabDatabase>>) => void
+    vi.spyOn(api, 'switchTabDatabase').mockReturnValueOnce(new Promise((r) => (resolveSwitch = r)))
+    const execSpy = vi.spyOn(api, 'executeSQL')
+
+    const swP = wsStore.switchQueryDatabase(tab.id, 'db_b')
+    await nextTick()
+    expect(tab.pendingOp).toBe('switching_db')
+    expect(wsStore.isQueryTabReady(tab)).toBe(false)
+    expect((wrapper.find('[data-testid="query-run-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+    expect((wrapper.find('[data-testid="query-db-select"]').element as HTMLSelectElement).disabled).toBe(true)
+    expect((wrapper.find('[data-testid="query-schema-select"]').element as HTMLSelectElement).disabled).toBe(true)
+
+    await wsStore.executeQuery(tab.id, { runMode: 'all', cursorOffset: 0 })
+    expect(execSpy).not.toHaveBeenCalled()
+
+    resolveSwitch({
+      tabId: tab.id,
+      connectionId: 'pg-r8-1',
+      currentDb: 'db_b',
+      currentDbKnown: true,
+      currentSchema: 'public',
+      currentSchemaKnown: true,
+      contextVersion: 6,
+      sessionState: SessionState.SessionAliveIdle,
+      sessionEpoch: 2,
+      serverConnId: '501',
+      readOnly: false,
+    })
+    await swP
+    await nextTick()
+    expect(tab.pendingOp).toBe('')
+    expect(tab.database).toBe('db_b')
+    expect(tab.contextVersion).toBe(6)
+
+    // 2. High-risk confirmation: executeQuery sends expectedContextVersion=6; if context changes while ConfirmDialog is open,
+    //    confirming MUST abort and NEVER dispatch the 2nd executeSQL!
+    execSpy.mockResolvedValueOnce({
+      tabId: tab.id,
+      execId: 'hr-1',
+      currentDb: 'db_b',
+      currentDbKnown: true,
+      currentSchema: 'public',
+      currentSchemaKnown: true,
+      contextVersion: 6,
+      sessionState: SessionState.SessionAliveIdle,
+      sessionEpoch: 2,
+      statements: [],
+      totalMs: 1,
+      requiresConfirm: true,
+      confirmToken: 'tok-6',
+      highRiskStatements: [{ kind: 'delete_no_where', label: '无 WHERE 的 DELETE', sql: 'DELETE FROM t' }],
+    })
+    const notifySpy = vi.spyOn(uiStore, 'notify')
+    const execP = wsStore.executeQuery(tab.id, { runMode: 'all', cursorOffset: 0 })
+    await flushPromises()
+    expect(execSpy).toHaveBeenCalledTimes(1)
+    expect(execSpy.mock.calls[0][0].expectedContextVersion).toBe(6)
+    expect(wrapper.find('[data-testid="confirm-dialog-confirm-btn"]').exists()).toBe(true)
+
+    // Simulate context switch occurring while ConfirmDialog is waiting.
+    tab.database = 'db_a'
+    tab.contextVersion = 7
+    await wrapper.find('[data-testid="confirm-dialog-confirm-btn"]').trigger('click')
+    await execP
+    expect(execSpy).toHaveBeenCalledTimes(1)
+    expect(notifySpy.mock.calls.some(([k, title]) => k === 'warning' && title === '目标上下文已变化')).toBe(true)
+
+    wrapper.unmount()
+  })
+
+  it('R8 P2-1: freezes tableIdentity BEFORE first Apply dispatch so mutating tab.response mid-flight cannot corrupt commitUnknown identity', async () => {
+    const connStore = useConnectionsStore()
+    const wsStore = useWorkspaceStore()
+    const uiStore = useUiStore()
+    const gridEdit = useGridEditStore()
+
+    connStore.connections = [makeConn({ id: 'pg-r8-2', name: 'pg-r8-2', driver: EngineType.EnginePostgres, envColor: 'green' })]
+    connStore.activeMap['pg-r8-2'] = makeConnectResult({
+      connectionId: 'pg-r8-2',
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'app_db',
+    })
+
+    const origId = { databaseOid: 16384, schemaOid: 2200, relationOid: 90001 }
+    const origResp: BrowseTableResponse = {
+      ...makeBrowseResponse('orders'),
+      tableIdentity: origId,
+    }
+    vi.spyOn(api, 'browseTable').mockResolvedValueOnce(origResp)
+    vi.spyOn(api, 'getTableDetail').mockResolvedValue({
+      database: 'app_db',
+      schema: 'public',
+      name: 'orders',
+      engine: '',
+      columns: [
+        { name: 'id', dataType: 'int4', columnType: 'integer', nullable: false, isPrimaryKey: true, hasDefault: false, autoIncrement: false, insertable: true, updatable: true, ordinalPos: 1 },
+        { name: 'name', dataType: 'text', columnType: 'text', nullable: true, isPrimaryKey: false, hasDefault: false, autoIncrement: false, insertable: true, updatable: true, ordinalPos: 2 },
+      ],
+      indexes: [{ name: 'orders_pkey', columns: ['id'], unique: true, primary: true }],
+      editability: origResp.editability,
+    })
+    vi.spyOn(api, 'previewGridChanges').mockResolvedValue({
+      planId: 'plan-r8-freeze',
+      isProduction: false,
+      deleteCount: 0,
+      updateCount: 1,
+      insertCount: 0,
+      steps: [{ index: 0, op: 'update', rowKey: 'row-1', sql: 'UPDATE', previewSql: 'UPDATE "public"."orders"', params: [] }],
+    })
+    let resolveApply!: (r: Awaited<ReturnType<typeof api.applyGridChanges>>) => void
+    vi.spyOn(api, 'applyGridChanges').mockReturnValueOnce(new Promise((r) => (resolveApply = r)))
+
+    const tab = await wsStore.openTableBrowse('pg-r8-2', 'app_db', 'public', 'orders')
+    gridEdit.setExistingCell(tab.id, 0, 'name', tab.response!.rows![0]![1], {
+      mode: CellInputMode.CellInputLiteral,
+      text: 'v2',
+    })
+
+    const modal = mount(ChangePlanModal, { global: { stubs: { teleport: true } } })
+    uiStore.openChangePlanModal(tab.id)
+    await flushPromises()
+    await modal.find('[data-testid="change-plan-submit-btn"]').trigger('click')
+    await nextTick()
+
+    // Mutate tab.response.tableIdentity WHILE Apply is in flight!
+    tab.response = { ...origResp, tableIdentity: { databaseOid: 16384, schemaOid: 2200, relationOid: 99999 } }
+
+    resolveApply({
+      planId: 'plan-r8-freeze',
+      outcome: GridApplyOutcome.GridApplyUnknown,
+      appliedCount: 0,
+      deleteCount: 0,
+      updateCount: 0,
+      insertCount: 0,
+      error: { code: ErrorCode.ErrCommitOutcomeUnknown, message: 'EOF', retrySafe: false },
+    })
+    await flushPromises()
+
+    expect(gridEdit.drafts[tab.id]?.commitUnknown?.tableIdentity).toEqual(origId)
+    modal.unmount()
+  })
+
+  it('R8 P2-2: CleanupConfirmModal SSH retry aborts when a blocking submitting tab appears during SSH wait while already-dispatched RPC still delivers its report', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const wsStore = useWorkspaceStore()
+    const gridEdit = useGridEditStore()
+    const uiStore = useUiStore()
+
+    connStore.connections = [makeConn({ id: 'pg-r8-3', name: 'pg-r8-3', driver: EngineType.EnginePostgres, envColor: 'green' })]
+    connStore.activeMap['pg-r8-3'] = makeConnectResult({
+      connectionId: 'pg-r8-3',
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'app_db',
+    })
+    seedPgCatalogScope(schemaStore, 'pg-r8-3', 'app_db', 'public', {
+      tables: [{ name: 'items', oid: 5101 }, { name: 'other', oid: 5102 }],
+    })
+    vi.spyOn(api, 'browseTable').mockResolvedValue(makeBrowseResponse('items'))
+    vi.spyOn(api, 'getTableDetail').mockResolvedValue(null)
+    vi.spyOn(api, 'listTables').mockResolvedValue([])
+    vi.spyOn(api, 'listViews').mockResolvedValue([])
+    vi.spyOn(api, 'listSequences').mockResolvedValue([])
+    mockPerTableDropPreview('pg-r8-3')
+
+    const browseTab = await wsStore.openTableBrowse('pg-r8-3', 'app_db', 'public', 'items')
+    const dropSpy = vi.spyOn(api, 'dropObjects').mockRejectedValueOnce({
+      code: ErrorCode.ErrAuthFailed,
+      message: 'SSH 密码验证',
+      retrySafe: true,
+      sshAuthPrompt: { connectionId: 'pg-r8-3', hostPort: '10.0.0.1:22', username: 'ops', authMethod: 'password' },
+    })
+    const dropWithSecretSpy = vi.spyOn(api, 'dropObjectsWithSSHSecret')
+
+    const modal = mount({
+      components: { CleanupConfirmModal, SSHSecretModal },
+      template: '<div><CleanupConfirmModal /><SSHSecretModal /></div>',
+    })
+    uiStore.openCleanupModal({
+      action: CleanupAction.CleanupActionDrop,
+      connectionId: 'pg-r8-3',
+      database: 'app_db',
+      schema: 'public',
+      objects: [{ kind: ObjectKind.ObjectTable, name: 'items' }],
+    })
+    await flushPromises()
+    await modal.find('[data-testid="cleanup-confirm-btn"]').trigger('click')
+    await flushPromises()
+    expect(dropSpy).toHaveBeenCalledTimes(1)
+    expect(modal.find('[data-testid="ssh-secret-input"]').exists()).toBe(true)
+
+    // While waiting for SSH password, browseTab enters submitting -> retry MUST abort!
+    gridEdit.beginSubmitting(browseTab.id, 'plan-concurrent')
+    await modal.find('[data-testid="ssh-secret-input"]').setValue('pw')
+    await modal.findComponent(SSHSecretModal).find('form').trigger('submit')
+    await flushPromises()
+
+    expect(dropWithSecretSpy).not.toHaveBeenCalled()
+    expect(uiStore.cleanupExecuting).toBe(false)
+    expect(modal.text()).toContain('正在提交或结果未知的表浏览页')
+    gridEdit.finishSubmittingIdle(browseTab.id)
+    uiStore.closeCleanupModal()
+    modal.unmount()
+  })
+
+  it('R8 P2-5: preserves user-edited SQL when slow explicit-schema open fails with ErrSchemaChanged, and awaits closeTab before allowing a 2nd reconnect', async () => {
+    const connStore = useConnectionsStore()
+    const wsStore = useWorkspaceStore()
+
+    connStore.connections = [makeConn({ id: 'pg-r8-4', name: 'pg-r8-4', driver: EngineType.EnginePostgres })]
+    connStore.activeMap['pg-r8-4'] = makeConnectResult({
+      connectionId: 'pg-r8-4',
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'app_db',
+    })
+    vi.spyOn(api, 'listSchemaInfos').mockResolvedValue(makeSchemaInfos(['public', 'analytics']))
+    vi.spyOn(api, 'fetchCompletionCatalog').mockResolvedValue(null)
+    vi.spyOn(api, 'listHistory').mockResolvedValue([])
+
+    // 1. Slow open: user types SQL while openTabSession is pending -> ErrSchemaChanged MUST keep tab, SQL, and desiredSchema!
+    let rejectOpen!: (e: unknown) => void
+    const openSpy = vi.spyOn(api, 'openTabSession').mockReturnValueOnce(new Promise((_, rej) => (rejectOpen = rej)))
+    const openP = wsStore.openQueryTab('pg-r8-4', 'app_db', 'analytics', '', '', { explicitSchema: true })
+    await nextTick()
+    const pendingTab = wsStore.tabs.find((t) => t.kind === 'query')!
+    if (pendingTab.kind !== 'query') throw new Error('expected query tab')
+    pendingTab.sql = 'SELECT * FROM unsaved_draft_query;'
+
+    rejectOpen({ code: ErrorCode.ErrSchemaChanged, message: 'schema analytics missing', retrySafe: false })
+    const resTab = await openP
+    expect(resTab).not.toBeNull()
+    expect(wsStore.tabs.some((t) => t.id === pendingTab.id)).toBe(true)
+    expect(pendingTab.sql).toBe('SELECT * FROM unsaved_draft_query;')
+    expect(pendingTab.sessionEstablished).toBe(false)
+    expect(pendingTab.sessionState).toBe(SessionState.SessionLost)
+    expect(pendingTab.schema).toBe('')
+    expect(pendingTab.schemaKnown).toBe(false)
+    expect(pendingTab.desiredSchema).toBe('analytics')
+    expect(wsStore.isQueryTabReady(pendingTab)).toBe(false)
+
+    // 2. Directly click Reconnect from the failed tab WITHOUT mutating tab state:
+    //    MUST still request 'analytics' (never falling back to '' / default 'public'),
+    //    reject a mismatched 'public' response, await closeTab before allowing a 2nd reconnect,
+    //    and keep desiredSchema === 'analytics' until verified!
+    openSpy.mockResolvedValueOnce({
+      tabId: pendingTab.id,
+      connectionId: 'pg-r8-4',
+      currentDb: 'app_db',
+      currentDbKnown: true,
+      currentSchema: 'public',
+      currentSchemaKnown: true,
+      contextVersion: 2,
+      sessionState: SessionState.SessionAliveIdle,
+      sessionEpoch: 2,
+      serverConnId: '601',
+      readOnly: false,
+    })
+    let resolveClose!: () => void
+    const closeSpy = vi.spyOn(api, 'closeTab').mockReturnValueOnce(new Promise((r) => (resolveClose = r)))
+    openSpy.mockResolvedValueOnce({
+      tabId: pendingTab.id,
+      connectionId: 'pg-r8-4',
+      currentDb: 'app_db',
+      currentDbKnown: true,
+      currentSchema: 'analytics',
+      currentSchemaKnown: true,
+      contextVersion: 3,
+      sessionState: SessionState.SessionAliveIdle,
+      sessionEpoch: 3,
+      serverConnId: '602',
+      readOnly: false,
+    })
+
+    const rec1 = wsStore.reconnectQueryTab(pendingTab.id)
+    await flushPromises()
+    expect(openSpy).toHaveBeenNthCalledWith(2, pendingTab.id, 'pg-r8-4', 'app_db', 'analytics')
+    expect(closeSpy).toHaveBeenCalledWith(pendingTab.id)
+    expect(pendingTab.pendingOp).toBe('reconnecting')
+
+    // Attempting a 2nd reconnect BEFORE closeTab resolves MUST be blocked (openTabSession NOT called a 3rd time)!
+    await wsStore.reconnectQueryTab(pendingTab.id)
+    expect(openSpy).toHaveBeenCalledTimes(2)
+
+    resolveClose()
+    await rec1
+    expect(pendingTab.pendingOp).toBe('')
+    expect(pendingTab.sessionEstablished).toBe(false)
+    expect(pendingTab.schema).toBe('')
+    expect(pendingTab.schemaKnown).toBe(false)
+    expect(pendingTab.desiredSchema).toBe('analytics')
+    expect(wsStore.isQueryTabReady(pendingTab)).toBe(false)
+
+    // Now 2nd reconnect STILL requests 'analytics' and opens Run ONLY after 'analytics' is verified!
+    await wsStore.reconnectQueryTab(pendingTab.id)
+    expect(openSpy).toHaveBeenCalledTimes(3)
+    expect(openSpy).toHaveBeenNthCalledWith(3, pendingTab.id, 'pg-r8-4', 'app_db', 'analytics')
+    expect(pendingTab.sessionEstablished).toBe(true)
+    expect(pendingTab.schema).toBe('analytics')
+    expect(pendingTab.schemaKnown).toBe(true)
+    expect(pendingTab.desiredSchema).toBe('')
+    expect(wsStore.isQueryTabReady(pendingTab)).toBe(true)
+    expect(pendingTab.sessionEstablished).toBe(true)
+  })
+
+  it('R8 Issue 8: protects uncommitted drafts on stale TableBrowseView reload and ChangePlanModal discardAndRefresh (confirm, keep on cancel, keep on failed reload, clear only after success)', async () => {
+    const connStore = useConnectionsStore()
+    const wsStore = useWorkspaceStore()
+    const gridEdit = useGridEditStore()
+    const uiStore = useUiStore()
+
+    connStore.connections = [makeConn({ id: 'pg-r8-5', name: 'pg-r8-5', driver: EngineType.EnginePostgres, envColor: 'green' })]
+    connStore.activeMap['pg-r8-5'] = makeConnectResult({
+      connectionId: 'pg-r8-5',
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'app_db',
+    })
+    const origResp: BrowseTableResponse = {
+      ...makeBrowseResponse('orders'),
+      tableIdentity: { databaseOid: 16384, schemaOid: 2200, relationOid: 71001 },
+    }
+    const browseSpy = vi.spyOn(api, 'browseTable').mockResolvedValueOnce(origResp)
+    vi.spyOn(api, 'getTableDetail').mockResolvedValue({
+      database: 'app_db',
+      schema: 'public',
+      name: 'orders',
+      engine: '',
+      columns: [
+        { name: 'id', dataType: 'int4', columnType: 'integer', nullable: false, isPrimaryKey: true, hasDefault: false, autoIncrement: false, insertable: true, updatable: true, ordinalPos: 1 },
+        { name: 'name', dataType: 'text', columnType: 'text', nullable: true, isPrimaryKey: false, hasDefault: false, autoIncrement: false, insertable: true, updatable: true, ordinalPos: 2 },
+      ],
+      indexes: [{ name: 'orders_pkey', columns: ['id'], unique: true, primary: true }],
+      editability: origResp.editability,
+    })
+
+    const tab = await wsStore.openTableBrowse('pg-r8-5', 'app_db', 'public', 'orders')
+    gridEdit.setExistingCell(tab.id, 0, 'name', tab.response!.rows![0]![1], {
+      mode: CellInputMode.CellInputLiteral,
+      text: 'precious-edit',
+    })
+    wsStore.markBrowseTabStale(tab.id, '目标表结构已变更，请重新读取表数据')
+
+    const wrapper = mount({
+      components: { TableBrowseView, ChangePlanModal, ConfirmDialog },
+      setup: () => ({ tab }),
+      template: '<div><TableBrowseView :tab="tab" /><ChangePlanModal /><ConfirmDialog /></div>',
+    })
+
+    // 1. TableBrowseView stale reload: opens ConfirmDialog with change count; canceling keeps drafts!
+    await wrapper.find('[data-testid="browse-stale-reload-btn"]').trigger('click')
+    await nextTick()
+    expect(wrapper.find('[data-testid="confirm-dialog-confirm-btn"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('修改 1 行')
+    await wrapper.find('[data-testid="confirm-dialog-cancel-btn"]').trigger('click')
+    await flushPromises()
+    expect(gridEdit.hasChanges(tab.id)).toBe(true)
+
+    // 2. Confirming stale reload when browseTable FAILS still keeps drafts!
+    browseSpy.mockRejectedValueOnce({ code: ErrorCode.ErrInternal, message: 'network blip', retrySafe: true })
+    await wrapper.find('[data-testid="browse-stale-reload-btn"]').trigger('click')
+    await nextTick()
+    await wrapper.find('[data-testid="confirm-dialog-confirm-btn"]').trigger('click')
+    await flushPromises()
+    expect(gridEdit.hasChanges(tab.id)).toBe(true)
+
+    // 3. ChangePlanModal discardAndRefresh: confirms first, keeps drafts on cancel AND on failed reload,
+    //    and clears drafts + closes modal ONLY when reload succeeds!
+    uiStore.openChangePlanModal(tab.id)
+    await flushPromises()
+    expect(wrapper.find('[data-testid="change-plan-reload-table-btn"]').exists()).toBe(true)
+
+    // 3a. Cancel -> drafts intact, modal stays open!
+    await wrapper.find('[data-testid="change-plan-reload-table-btn"]').trigger('click')
+    await nextTick()
+    expect(wrapper.find('[data-testid="confirm-dialog-confirm-btn"]').exists()).toBe(true)
+    await wrapper.find('[data-testid="confirm-dialog-cancel-btn"]').trigger('click')
+    await flushPromises()
+    expect(gridEdit.hasChanges(tab.id)).toBe(true)
+    expect(uiStore.changePlanTabId).toBe(tab.id)
+
+    // 3b. Confirm + reload fails -> drafts STILL intact (NEVER discarded before request)!
+    browseSpy.mockRejectedValueOnce({ code: ErrorCode.ErrInternal, message: 'server offline', retrySafe: true })
+    await wrapper.find('[data-testid="change-plan-reload-table-btn"]').trigger('click')
+    await nextTick()
+    await wrapper.find('[data-testid="confirm-dialog-confirm-btn"]').trigger('click')
+    await flushPromises()
+    expect(gridEdit.hasChanges(tab.id)).toBe(true)
+    expect(uiStore.changePlanTabId).toBe(tab.id)
+
+    // 3c. Confirm + reload succeeds -> drafts cleared and modal closed!
+    browseSpy.mockResolvedValueOnce(origResp)
+    await wrapper.find('[data-testid="change-plan-reload-table-btn"]').trigger('click')
+    await nextTick()
+    await wrapper.find('[data-testid="confirm-dialog-confirm-btn"]').trigger('click')
+    await flushPromises()
+    expect(gridEdit.hasChanges(tab.id)).toBe(false)
+    expect(uiStore.changePlanTabId).toBeNull()
+
+    wrapper.unmount()
+  })
+
+  it('R8 Issue 11 & 12: clears stale completion catalog on PG empty/unknown schema without requesting public, and stops ExplorerSidebar schema wait loop on evictDatabaseCache', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const wsStore = useWorkspaceStore()
+
+    connStore.connections = [makeConn({ id: 'pg-r8-6', name: 'pg-r8-6', driver: EngineType.EnginePostgres })]
+    connStore.activeMap['pg-r8-6'] = makeConnectResult({
+      connectionId: 'pg-r8-6',
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'app_db',
+    })
+    schemaStore.databasesMap['pg-r8-6'] = [{ name: 'app_db', isSystem: false }]
+    schemaStore.catalogMap[schemaStore.objKey('pg-r8-6', 'app_db', '')] = {
+      database: 'app_db',
+      schema: '',
+      tables: { ghost_public_tbl: ['id'] },
+    }
+
+    const fetchCatSpy = vi.spyOn(api, 'fetchCompletionCatalog').mockResolvedValue({
+      database: 'app_db',
+      schema: 'public',
+      tables: { real_public_tbl: ['id'] },
+    })
+    vi.spyOn(api, 'listHistory').mockResolvedValue([])
+    vi.spyOn(api, 'listSchemaInfos').mockResolvedValue(makeSchemaInfos(['public']))
+
+    // 1. Issue 11: Tri-state PG schema (known 'public' -> unknown currentSchemaKnown:false -> confirmed empty '')
+    //    must display distinct select values, clear stale completionCatalog, and never fetch public on empty/unknown.
+    vi.spyOn(api, 'openTabSession').mockResolvedValueOnce({
+      tabId: 'q-tri-schema',
+      connectionId: 'pg-r8-6',
+      currentDb: 'app_db',
+      currentDbKnown: true,
+      currentSchema: 'public',
+      currentSchemaKnown: true,
+      contextVersion: 1,
+      sessionState: SessionState.SessionAliveIdle,
+      sessionEpoch: 1,
+      serverConnId: '701',
+      readOnly: false,
+    })
+    const qTab = (await wsStore.openQueryTab('pg-r8-6', 'app_db'))!
+    await flushPromises()
+    expect(qTab.schema).toBe('public')
+    expect(qTab.schemaKnown).toBe(true)
+    expect(fetchCatSpy).toHaveBeenCalledTimes(1)
+    expect(fetchCatSpy).toHaveBeenLastCalledWith('pg-r8-6', 'app_db', 'public')
+
+    const qWrapper = mount(QueryTabView, {
+      props: { tab: qTab, active: true },
+      global: {
+        stubs: {
+          SqlEditor: {
+            props: ['catalog', 'modelValue', 'dialect', 'theme', 'active'],
+            template:
+              '<div data-testid="sql-editor-catalog">{{ catalog ? Object.keys(catalog.tables).join(",") : "EMPTY" }}</div>',
+          },
+          ResultPanel: true,
+          QueryHistoryDrawer: true,
+        },
+      },
+    })
+    await nextTick()
+    expect(qWrapper.find('[data-testid="sql-editor-catalog"]').text()).toBe('real_public_tbl')
+    expect((qWrapper.find('[data-testid="query-schema-select"]').element as HTMLSelectElement).value).toBe('public')
+
+    // Transition to unknown schema (currentSchemaKnown: false, e.g. SET LOCAL inside fresh tx before first query)
+    qTab.sql = 'BEGIN; SET LOCAL search_path TO analytics;'
+    vi.spyOn(api, 'executeSQL').mockResolvedValueOnce({
+      tabId: qTab.id,
+      execId: 'e-unk',
+      totalMs: 2,
+      sessionState: SessionState.SessionAliveInTx,
+      sessionEpoch: 1,
+      contextVersion: 2,
+      currentDb: 'app_db',
+      currentDbKnown: true,
+      currentSchema: '',
+      currentSchemaKnown: false,
+      statements: [{ index: 0, sql: 'BEGIN', startLine: 1, isResultSet: false, affectedRows: 0, durationMs: 1 }],
+    })
+    await wsStore.executeQuery(qTab.id, { runMode: 'all', cursorOffset: 0 })
+    await flushPromises()
+    expect(qTab.schemaKnown).toBe(false)
+    expect(qTab.schema).toBe('')
+    expect((qWrapper.find('[data-testid="query-schema-select"]').element as HTMLSelectElement).value).toBe(
+      '__hesper_unknown_schema__',
+    )
+    expect(qWrapper.find('[data-testid="sql-editor-catalog"]').text()).toBe('EMPTY')
+    expect(fetchCatSpy).toHaveBeenCalledTimes(1)
+
+    // Transition to confirmed empty schema (currentSchemaKnown: true, currentSchema: '')
+    qTab.sql = 'SELECT 1'
+    vi.spyOn(api, 'executeSQL').mockResolvedValueOnce({
+      tabId: qTab.id,
+      execId: 'e-empty',
+      totalMs: 2,
+      sessionState: SessionState.SessionAliveInTx,
+      sessionEpoch: 1,
+      contextVersion: 3,
+      currentDb: 'app_db',
+      currentDbKnown: true,
+      currentSchema: '',
+      currentSchemaKnown: true,
+      statements: [{ index: 0, sql: 'SELECT 1', startLine: 1, isResultSet: true, affectedRows: 0, durationMs: 1 }],
+    })
+    await wsStore.executeQuery(qTab.id, { runMode: 'all', cursorOffset: 0 })
+    await flushPromises()
+    expect(qTab.schemaKnown).toBe(true)
+    expect(qTab.schema).toBe('')
+    expect((qWrapper.find('[data-testid="query-schema-select"]').element as HTMLSelectElement).value).toBe('')
+    expect(qWrapper.find('[data-testid="sql-editor-catalog"]').text()).toBe('EMPTY')
+    expect(fetchCatSpy).toHaveBeenCalledTimes(1)
+    qWrapper.unmount()
+
+    // 2. Issue 12: ExplorerSidebar wait loop exits immediately on evictDatabaseCache with 0 extra listSchemaInfos calls!
+    const dHung = new Promise<ReturnType<typeof makeSchemaInfos>>(() => {})
+    const listSchemasSpy = vi.spyOn(api, 'listSchemaInfos').mockReturnValueOnce(dHung)
+    vi.spyOn(api, 'getTableDetail').mockResolvedValue(null)
+    vi.spyOn(api, 'browseTable').mockResolvedValue(makeBrowseResponse('orders'))
+    delete schemaStore.schemasMap[schemaStore.dbKey('pg-r8-6', 'app_db')]
+
+    const browseTab = await wsStore.openTableBrowse('pg-r8-6', 'app_db', 'analytics', 'orders')
+    wsStore.setActiveTab(browseTab.id)
+    const sidebar = mount(ExplorerSidebar)
+    await nextTick()
+    expect(listSchemasSpy).toHaveBeenCalledTimes(1)
+
+    // Evict app_db cache (e.g. DROP DATABASE) -> wakes waiter, loop MUST exit with 0 extra listSchemaInfos calls!
+    schemaStore.evictDatabaseCache('pg-r8-6', 'app_db')
+    await flushPromises()
+    expect(listSchemasSpy).toHaveBeenCalledTimes(1)
+    sidebar.unmount()
+  })
+
+  it('R9 P1-1 & Conflict Draft Reload: handles real Go JSON payload with currentSchema omitted and currentSchemaKnown:false across FailedTx ROLLBACK and COMMIT AND CHAIN, and protects drafts on TableBrowseView conflict discardAndRefresh', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const wsStore = useWorkspaceStore()
+    const gridEdit = useGridEditStore()
+    const uiStore = useUiStore()
+
+    connStore.connections = [makeConn({ id: 'pg-r9-1', name: 'pg-r9-1', driver: EngineType.EnginePostgres })]
+    connStore.activeMap['pg-r9-1'] = makeConnectResult({
+      connectionId: 'pg-r9-1',
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'app_db',
+    })
+    schemaStore.databasesMap['pg-r9-1'] = [{ name: 'app_db', isSystem: false }]
+    vi.spyOn(api, 'listSchemaInfos').mockResolvedValue(makeSchemaInfos(['public']))
+    vi.spyOn(api, 'listHistory').mockResolvedValue([])
+    vi.spyOn(api, 'fetchCompletionCatalog').mockResolvedValue({
+      database: 'app_db',
+      schema: 'public',
+      tables: { real_public_tbl: ['id'] },
+    })
+    vi.spyOn(api, 'openTabSession').mockResolvedValueOnce(
+      JSON.parse(
+        JSON.stringify({
+          tabId: 'q-r9-json',
+          connectionId: 'pg-r9-1',
+          currentDb: 'app_db',
+          currentDbKnown: true,
+          currentSchema: 'public',
+          currentSchemaKnown: true,
+          contextVersion: 10,
+          sessionState: SessionState.SessionAliveIdle,
+          sessionEpoch: 1,
+          serverConnId: '901',
+          readOnly: false,
+        }),
+      ),
+    )
+
+    const qTab = (await wsStore.openQueryTab('pg-r9-1', 'app_db', 'public'))!
+    await flushPromises()
+
+    const qWrapper = mount(QueryTabView, {
+      props: { tab: qTab, active: true },
+      global: {
+        stubs: {
+          SqlEditor: {
+            props: ['catalog', 'modelValue', 'dialect', 'theme', 'active'],
+            template:
+              '<div data-testid="sql-editor-catalog">{{ catalog ? Object.keys(catalog.tables).join(",") : "EMPTY" }}</div>',
+          },
+          ResultPanel: true,
+          QueryHistoryDrawer: true,
+        },
+      },
+    })
+    await nextTick()
+    expect(qWrapper.find('[data-testid="sql-editor-catalog"]').text()).toBe('real_public_tbl')
+
+    // 1. Simulate REAL Go JSON payload where currentSchema is omitted (omitempty) and currentSchemaKnown:false IS present!
+    const execSpy = vi.spyOn(api, 'executeSQL')
+    const realFailedTxJSON = `{"tabId":"${qTab.id}","execId":"e-fail","currentDb":"app_db","currentSchemaKnown":false,"contextVersion":11,"sessionState":"alive_failed_tx","sessionEpoch":2,"statements":[{"index":0,"sql":"SELECT * FROM missing","startLine":1,"isResultSet":false,"affectedRows":0,"durationMs":1,"error":{"code":"ERR_QUERY_SYNTAX","message":"relation missing does not exist","retrySafe":false}}],"totalMs":1}`
+    execSpy.mockResolvedValueOnce(JSON.parse(realFailedTxJSON))
+
+    qTab.sql = 'SELECT * FROM missing;'
+    await wsStore.executeQuery(qTab.id, { runMode: 'all', cursorOffset: 0 })
+    await flushPromises()
+    expect(qTab.schemaKnown).toBe(false)
+    expect(qTab.schema).toBe('')
+    expect((qWrapper.find('[data-testid="query-schema-select"]').element as HTMLSelectElement).value).toBe(
+      '__hesper_unknown_schema__',
+    )
+    expect(qWrapper.find('[data-testid="sql-editor-catalog"]').text()).toBe('EMPTY')
+
+    // Subsequent ROLLBACK MUST send schema:'' (never stale 'public') and succeed!
+    const realRollbackJSON = `{"tabId":"${qTab.id}","execId":"e-rb","currentDb":"app_db","currentSchema":"public","currentSchemaKnown":true,"contextVersion":12,"sessionState":"alive_idle","sessionEpoch":3,"statements":[{"index":0,"sql":"ROLLBACK","startLine":1,"isResultSet":false,"affectedRows":0,"durationMs":1}],"executedAll":true,"totalMs":1}`
+    execSpy.mockResolvedValueOnce(JSON.parse(realRollbackJSON))
+    qTab.sql = 'ROLLBACK;'
+    await wsStore.executeQuery(qTab.id, { runMode: 'all', cursorOffset: 0 })
+    await flushPromises()
+    expect(execSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        schema: '',
+        expectedContextVersion: 11,
+        sql: 'ROLLBACK;',
+      }),
+    )
+    expect(qTab.schemaKnown).toBe(true)
+    expect(qTab.schema).toBe('public')
+
+    // COMMIT AND CHAIN real Go JSON payload (currentSchema omitted, currentSchemaKnown:false)
+    const realChainJSON = `{"tabId":"${qTab.id}","execId":"e-chain","currentDb":"app_db","currentSchemaKnown":false,"contextVersion":13,"sessionState":"alive_in_tx","sessionEpoch":4,"statements":[{"index":0,"sql":"COMMIT AND CHAIN","startLine":1,"isResultSet":false,"affectedRows":0,"durationMs":1}],"executedAll":true,"totalMs":1}`
+    execSpy.mockResolvedValueOnce(JSON.parse(realChainJSON))
+    qTab.sql = 'COMMIT AND CHAIN;'
+    await wsStore.executeQuery(qTab.id, { runMode: 'all', cursorOffset: 0 })
+    await flushPromises()
+    expect(qTab.schemaKnown).toBe(false)
+    expect(qTab.schema).toBe('')
+    expect(qWrapper.find('[data-testid="sql-editor-catalog"]').text()).toBe('EMPTY')
+
+    const realAfterChainJSON = `{"tabId":"${qTab.id}","execId":"e-after","currentDb":"app_db","currentSchema":"public","currentSchemaKnown":true,"contextVersion":14,"sessionState":"alive_in_tx","sessionEpoch":4,"statements":[{"index":0,"sql":"SELECT 1","startLine":1,"isResultSet":true,"affectedRows":0,"durationMs":1}],"executedAll":true,"totalMs":1}`
+    execSpy.mockResolvedValueOnce(JSON.parse(realAfterChainJSON))
+    qTab.sql = 'SELECT 1;'
+    await wsStore.executeQuery(qTab.id, { runMode: 'all', cursorOffset: 0 })
+    await flushPromises()
+    expect(execSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        schema: '',
+        expectedContextVersion: 13,
+        sql: 'SELECT 1;',
+      }),
+    )
+    expect(qTab.schemaKnown).toBe(true)
+    expect(qTab.schema).toBe('public')
+    qWrapper.unmount()
+
+    // 2. TableBrowseView conflict banner "放弃草稿并刷新" MUST confirm, preserve drafts on cancel or failed reload, and clear only on success!
+    const browseSpy = vi.spyOn(api, 'browseTable').mockResolvedValueOnce(makeBrowseResponse('orders'))
+    vi.spyOn(api, 'getTableDetail').mockResolvedValue(null)
+    const bTab = await wsStore.openTableBrowse('pg-r9-1', 'app_db', 'public', 'orders')
+    gridEdit.setExistingCell(bTab.id, 0, 'name', bTab.response!.rows![0]![1], {
+      mode: CellInputMode.CellInputLiteral,
+      text: 'edited-conflict',
+    })
+    gridEdit.setConflict(bTab.id, 'row-1', 'row changed concurrently')
+    expect(gridEdit.hasChanges(bTab.id)).toBe(true)
+
+    const bWrapper = mount(TableBrowseView, {
+      props: { tab: bTab },
+      global: { stubs: { DataGrid: true, PaginationBar: true, SessionBanner: true, ValueInspectorDrawer: true } },
+    })
+    await nextTick()
+    const conflictBtn = bWrapper.find('[data-testid="browse-conflict-banner"] button:last-of-type')
+    expect(conflictBtn.exists()).toBe(true)
+
+    // Cancel confirm -> drafts & conflict preserved, browseTable NOT called again
+    const reqConfirmSpy = vi.spyOn(uiStore, 'requestConfirm').mockResolvedValueOnce(false)
+    await conflictBtn.trigger('click')
+    await flushPromises()
+    expect(reqConfirmSpy).toHaveBeenCalledTimes(1)
+    expect(browseSpy).toHaveBeenCalledTimes(1)
+    expect(gridEdit.hasChanges(bTab.id)).toBe(true)
+    expect(gridEdit.drafts[bTab.id]?.conflictRowKey).toBe('row-1')
+
+    // Confirm + failed reload -> drafts STILL preserved so user can still inspect them!
+    reqConfirmSpy.mockResolvedValueOnce(true)
+    browseSpy.mockRejectedValueOnce(new Error('network blip'))
+    await conflictBtn.trigger('click')
+    await flushPromises()
+    expect(browseSpy).toHaveBeenCalledTimes(2)
+    expect(gridEdit.hasChanges(bTab.id)).toBe(true)
+
+    // Confirm + successful reload -> drafts cleared cleanly!
+    reqConfirmSpy.mockResolvedValueOnce(true)
+    browseSpy.mockResolvedValueOnce(makeBrowseResponse('orders'))
+    await conflictBtn.trigger('click')
+    await flushPromises()
+    expect(browseSpy).toHaveBeenCalledTimes(3)
+    expect(gridEdit.hasChanges(bTab.id)).toBe(false)
+    bWrapper.unmount()
+  })
+
+  it('R10 P2-1: refreshes all loaded PG schemas (including analytics) when unknown-schema transactional DDL reports empty schema scope without requesting empty schema', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+
+    connStore.connections = [makeConn({ id: 'pg-r10-1', name: 'pg-r10-1', driver: EngineType.EnginePostgres })]
+    connStore.activeMap['pg-r10-1'] = makeConnectResult({
+      connectionId: 'pg-r10-1',
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'app_db',
+    })
+    schemaStore.databasesMap['pg-r10-1'] = [{ name: 'app_db', isSystem: false }]
+    schemaStore.schemasMap[schemaStore.dbKey('pg-r10-1', 'app_db')] = ['public', 'analytics']
+    schemaStore.objectsMap[schemaStore.objKey('pg-r10-1', 'app_db', 'public')] = {
+      tables: [{ database: 'app_db', schema: 'public', name: 'pub_tbl', estimatedRows: 1 }],
+      views: [],
+      sequences: [],
+      loaded: true,
+      loading: false,
+    }
+    schemaStore.objectsMap[schemaStore.objKey('pg-r10-1', 'app_db', 'analytics')] = {
+      tables: [{ database: 'app_db', schema: 'analytics', name: 'old_ana_tbl', estimatedRows: 1 }],
+      views: [],
+      sequences: [],
+      loaded: true,
+      loading: false,
+    }
+
+    const listTablesSpy = vi.spyOn(api, 'listTables').mockImplementation(async (_connId, _db, schema) => {
+      if (schema === 'analytics') {
+        return [
+          { database: 'app_db', schema: 'analytics', name: 'old_ana_tbl', estimatedRows: 1 },
+          { database: 'app_db', schema: 'analytics', name: 'v10_ana_tbl', estimatedRows: 0 },
+        ]
+      }
+      if (schema === 'public') {
+        return [{ database: 'app_db', schema: 'public', name: 'pub_tbl', estimatedRows: 1 }]
+      }
+      throw new Error(`unexpected empty/unknown schema listTables call: ${schema}`)
+    })
+    vi.spyOn(api, 'listViews').mockResolvedValue([])
+    vi.spyOn(api, 'listSequences').mockResolvedValue([])
+
+    // Backend reports ChangedObjects with schema:"" (unknown schema from BEGIN; SET LOCAL search_path TO analytics; CREATE TABLE v10_ana_tbl; COMMIT;)
+    await schemaStore.applySchemaChanges('pg-r10-1', {
+      changedObjects: [{ database: 'app_db', schema: '' }],
+    })
+    await flushPromises()
+
+    expect(listTablesSpy).toHaveBeenCalledWith('pg-r10-1', 'app_db', 'analytics')
+    expect(listTablesSpy).not.toHaveBeenCalledWith('pg-r10-1', 'app_db', '')
+    const anaTables = (schemaStore.objectsMap[schemaStore.objKey('pg-r10-1', 'app_db', 'analytics')]?.tables ?? []).map(
+      (t) => t.name,
+    )
+    expect(anaTables).toContain('v10_ana_tbl')
+  })
+
+  it('R11 P2: high-risk production confirm syncs backend-advanced contextVersion before dialog so first confirm succeeds, and shows ERR_PLAN_INVALIDATED without re-prompting when path changes during dialog', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const wsStore = useWorkspaceStore()
+    const uiStore = useUiStore()
+
+    connStore.connections = [
+      makeConn({ id: 'pg-r11-prod', name: 'PG Prod R11', driver: EngineType.EnginePostgres, envColor: 'red' }),
+    ]
+    connStore.activeMap['pg-r11-prod'] = makeConnectResult({
+      connectionId: 'pg-r11-prod',
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'app_db',
+    })
+    schemaStore.databasesMap['pg-r11-prod'] = [{ name: 'app_db', isSystem: false }]
+    schemaStore.schemasMap[schemaStore.dbKey('pg-r11-prod', 'app_db')] = ['common', 's_a', 's_b']
+
+    const rawTab = makeQueryTab({
+      id: 'q-r11-hr',
+      connectionId: 'pg-r11-prod',
+      database: 'app_db',
+      schema: 'common',
+      schemaKnown: true,
+      contextVersion: 10,
+      sql: 'DELETE FROM target_tbl;',
+      sessionEstablished: true,
+      sessionState: SessionState.SessionAliveIdle,
+      sessionEpoch: 1,
+    })
+    wsStore.tabs.push(rawTab)
+    const tab = wsStore.tabs[wsStore.tabs.length - 1]
+    if (tab.kind !== 'query') throw new Error('expected query tab')
+    wsStore.activeTabId = tab.id
+
+    const notifySpy = vi.spyOn(uiStore, 'notify')
+    const execSpy = vi.spyOn(api, 'executeSQL')
+
+    // Case 1: Search path changed BEFORE token issue -> backend live check advances contextVersion 10 -> 11
+    //         and returns confirmToken bound to version 11. Frontend MUST sync tab.contextVersion to 11
+    //         before opening dialog so the user's very first confirm succeeds (NOT falsely canceled!).
+    execSpy
+      .mockResolvedValueOnce({
+        tabId: tab.id,
+        execId: 'e1',
+        currentDb: 'app_db',
+        currentDbKnown: true,
+        currentSchema: 'common',
+        currentSchemaKnown: true,
+        contextVersion: 11,
+        sessionState: SessionState.SessionAliveIdle,
+        sessionEpoch: 1,
+        statements: [],
+        totalMs: 1,
+        requiresConfirm: true,
+        confirmToken: 'tok-v11',
+        highRiskStatements: [{ kind: 'delete_no_where', label: '无 WHERE 条件 DELETE', sql: 'DELETE FROM target_tbl' }],
+      })
+      .mockResolvedValueOnce({
+        tabId: tab.id,
+        execId: 'e1-confirmed',
+        currentDb: 'app_db',
+        currentDbKnown: true,
+        currentSchema: 'common',
+        currentSchemaKnown: true,
+        contextVersion: 11,
+        sessionState: SessionState.SessionAliveIdle,
+        sessionEpoch: 1,
+        statements: [{ index: 0, sql: 'DELETE FROM target_tbl', startLine: 1, isResultSet: false, affectedRows: 1, durationMs: 2 }],
+        executedAll: true,
+        totalMs: 2,
+      })
+
+    const run1 = wsStore.executeQuery(tab.id, { runMode: 'all', cursorOffset: 0 })
+    await flushPromises()
+    expect(uiStore.confirmDialog).not.toBeNull()
+    expect(tab.contextVersion).toBe(11)
+
+    uiStore.resolveConfirm(true)
+    await run1
+    expect(execSpy).toHaveBeenCalledTimes(2)
+    expect(execSpy).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({
+        database: 'app_db',
+        schema: 'common',
+        expectedContextVersion: 11,
+        confirmToken: 'tok-v11',
+      }),
+    )
+    expect(notifySpy).not.toHaveBeenCalledWith('warning', '目标上下文已变化', expect.anything())
+    expect(tab.statements).toHaveLength(1)
+    expect(tab.statements[0].affectedRows).toBe(1)
+
+    // Case 2: Search path changes AFTER token issue while confirm dialog is open ->
+    //         backend rejects old token with ERR_PLAN_INVALIDATED (no requiresConfirm / no new token)
+    //         and advances contextVersion 11 -> 12. Frontend MUST surface the error visibly, update
+    //         tab.contextVersion to 12, NOT execute SQL, and NOT pop up a second confirm dialog until re-run!
+    execSpy
+      .mockResolvedValueOnce({
+        tabId: tab.id,
+        execId: 'e2',
+        currentDb: 'app_db',
+        currentDbKnown: true,
+        currentSchema: 'common',
+        currentSchemaKnown: true,
+        contextVersion: 11,
+        sessionState: SessionState.SessionAliveIdle,
+        sessionEpoch: 1,
+        statements: [],
+        totalMs: 1,
+        requiresConfirm: true,
+        confirmToken: 'tok-v11-stale',
+        highRiskStatements: [{ kind: 'delete_no_where', label: '无 WHERE 条件 DELETE', sql: 'DELETE FROM target_tbl' }],
+      })
+      .mockResolvedValueOnce({
+        tabId: tab.id,
+        execId: 'e2-stale-reject',
+        currentDb: 'app_db',
+        currentDbKnown: true,
+        currentSchema: 'common',
+        currentSchemaKnown: true,
+        contextVersion: 12,
+        sessionState: SessionState.SessionAliveIdle,
+        sessionEpoch: 1,
+        statements: [],
+        totalMs: 1,
+        error: {
+          code: ErrorCode.ErrPlanInvalidated,
+          message: '确认期间当前会话的 Schema、有效 search_path 或待执行语句已变化，原确认已失效，未执行 SQL',
+          retrySafe: false,
+        },
+      })
+
+    const run2 = wsStore.executeQuery(tab.id, { runMode: 'all', cursorOffset: 0 })
+    await flushPromises()
+    expect(uiStore.confirmDialog).not.toBeNull()
+    uiStore.resolveConfirm(true)
+    await run2
+
+    expect(uiStore.confirmDialog).toBeNull()
+    expect(tab.contextVersion).toBe(12)
+    expect(tab.bannerError?.code).toBe(ErrorCode.ErrPlanInvalidated)
+    expect(tab.statements).toHaveLength(0)
+
+    // User explicitly re-runs -> uses updated contextVersion 12 to obtain a fresh confirmToken and executes cleanly!
+    execSpy
+      .mockResolvedValueOnce({
+        tabId: tab.id,
+        execId: 'e3',
+        currentDb: 'app_db',
+        currentDbKnown: true,
+        currentSchema: 'common',
+        currentSchemaKnown: true,
+        contextVersion: 12,
+        sessionState: SessionState.SessionAliveIdle,
+        sessionEpoch: 1,
+        statements: [],
+        totalMs: 1,
+        requiresConfirm: true,
+        confirmToken: 'tok-v12',
+        highRiskStatements: [{ kind: 'delete_no_where', label: '无 WHERE 条件 DELETE', sql: 'DELETE FROM target_tbl' }],
+      })
+      .mockResolvedValueOnce({
+        tabId: tab.id,
+        execId: 'e3-confirmed',
+        currentDb: 'app_db',
+        currentDbKnown: true,
+        currentSchema: 'common',
+        currentSchemaKnown: true,
+        contextVersion: 12,
+        sessionState: SessionState.SessionAliveIdle,
+        sessionEpoch: 1,
+        statements: [{ index: 0, sql: 'DELETE FROM target_tbl', startLine: 1, isResultSet: false, affectedRows: 1, durationMs: 2 }],
+        executedAll: true,
+        totalMs: 2,
+      })
+
+    const run3 = wsStore.executeQuery(tab.id, { runMode: 'all', cursorOffset: 0 })
+    await flushPromises()
+    expect(execSpy).toHaveBeenNthCalledWith(
+      5,
+      expect.objectContaining({ expectedContextVersion: 12 }),
+    )
+    expect(uiStore.confirmDialog).not.toBeNull()
+    uiStore.resolveConfirm(true)
+    await run3
+    expect(execSpy).toHaveBeenNthCalledWith(
+      6,
+      expect.objectContaining({ expectedContextVersion: 12, confirmToken: 'tok-v12' }),
+    )
+    expect(tab.bannerError).toBeNull()
+    expect(tab.statements).toHaveLength(1)
+
+    // Case 2b (defensive): Even if a response somehow carries BOTH error=ERR_PLAN_INVALIDATED and requiresConfirm=true,
+    //                      error MUST win: surface bannerError, sync epoch-verified contextVersion, and NEVER pop ConfirmDialog!
+    execSpy.mockResolvedValueOnce({
+      tabId: tab.id,
+      execId: 'e4-both',
+      currentDb: 'app_db',
+      currentDbKnown: true,
+      currentSchema: 'common',
+      currentSchemaKnown: true,
+      contextVersion: 13,
+      sessionState: SessionState.SessionAliveIdle,
+      sessionEpoch: 1,
+      statements: [],
+      totalMs: 1,
+      requiresConfirm: true,
+      confirmToken: 'tok-should-ignore',
+      highRiskStatements: [{ kind: 'delete_no_where', label: '无 WHERE 条件 DELETE', sql: 'DELETE FROM target_tbl' }],
+      error: {
+        code: ErrorCode.ErrPlanInvalidated,
+        message: '上下文已变化，未执行 SQL',
+        retrySafe: false,
+      },
+    })
+    await wsStore.executeQuery(tab.id, { runMode: 'all', cursorOffset: 0 })
+    expect(uiStore.confirmDialog).toBeNull()
+    expect(tab.bannerError?.code).toBe(ErrorCode.ErrPlanInvalidated)
+    expect(tab.contextVersion).toBe(13)
+    expect(tab.statements).toHaveLength(0)
+
+    // Case 2c (epoch guard): A stale-epoch requiresConfirm response (epoch 1 when tab has moved to epoch 2)
+    //                        MUST NOT mutate tab.contextVersion or open ConfirmDialog.
+    tab.sessionEpoch = 2
+    tab.bannerError = null
+    execSpy.mockResolvedValueOnce({
+      tabId: tab.id,
+      execId: 'e5-stale-epoch',
+      currentDb: 'app_db',
+      currentDbKnown: true,
+      currentSchema: 's_b',
+      currentSchemaKnown: true,
+      contextVersion: 99,
+      sessionState: SessionState.SessionAliveIdle,
+      sessionEpoch: 1,
+      statements: [],
+      totalMs: 1,
+      requiresConfirm: true,
+      confirmToken: 'tok-stale-epoch',
+      highRiskStatements: [{ kind: 'delete_no_where', label: '无 WHERE 条件 DELETE', sql: 'DELETE FROM target_tbl' }],
+    })
+    await wsStore.executeQuery(tab.id, { runMode: 'all', cursorOffset: 0 })
+    expect(uiStore.confirmDialog).toBeNull()
+    expect(tab.contextVersion).toBe(13)
+    expect(tab.schema).toBe('common')
+  })
+
+  it('R12 P2: ConfirmDialog displays database, current schema, ordered effective search_path, and explicit context-changed warning when secondary search_path entry changes before confirm', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const wsStore = useWorkspaceStore()
+
+    connStore.connections = [
+      makeConn({ id: 'pg-r12-prod', name: 'PG Prod R12', driver: EngineType.EnginePostgres, envColor: 'red' }),
+    ]
+    connStore.activeMap['pg-r12-prod'] = makeConnectResult({
+      connectionId: 'pg-r12-prod',
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'app_db',
+    })
+    schemaStore.databasesMap['pg-r12-prod'] = [{ name: 'app_db', isSystem: false }]
+    schemaStore.schemasMap[schemaStore.dbKey('pg-r12-prod', 'app_db')] = ['common', 'a', 'b']
+
+    const rawTab = makeQueryTab({
+      id: 'q-r12-hr',
+      connectionId: 'pg-r12-prod',
+      database: 'app_db',
+      schema: 'common',
+      schemaKnown: true,
+      contextVersion: 10,
+      sql: 'DELETE FROM target_tbl;',
+      sessionEstablished: true,
+      sessionState: SessionState.SessionAliveIdle,
+      sessionEpoch: 1,
+    })
+    wsStore.tabs.push(rawTab)
+    const tab = wsStore.tabs[wsStore.tabs.length - 1]
+    if (tab.kind !== 'query') throw new Error('expected query tab')
+    wsStore.activeTabId = tab.id
+
+    const wrapper = mount(ConfirmDialog, { attachTo: document.body })
+    vi.spyOn(schemaStore, 'loadCompletionCatalog').mockResolvedValue(null)
+    vi.spyOn(schemaStore, 'loadSchemas').mockResolvedValue([])
+    const execSpy = vi.spyOn(api, 'executeSQL')
+
+    try {
+      // 1. Secondary schema 'a' revoked by another connection before confirm: current_schema() stays 'common',
+      //    while effectiveSearchPath changes from ['pg_catalog', 'common', 'a', 'b'] -> ['pg_catalog', 'common', 'b']
+      //    and contextVersion advances 10 -> 11. ConfirmDialog MUST clearly display DB, schema, ordered new path,
+      //    previous path, and an explicit context-changed warning BEFORE the user confirms!
+      execSpy.mockResolvedValueOnce({
+        tabId: tab.id,
+        execId: 'r12-e1',
+        currentDb: 'app_db',
+        currentDbKnown: true,
+        currentSchema: 'common',
+        currentSchemaKnown: true,
+        effectiveSearchPath: ['pg_catalog', 'common', 'b'],
+        previousSearchPath: ['pg_catalog', 'common', 'a', 'b'],
+        confirmContextChanged: true,
+        contextVersion: 11,
+        sessionState: SessionState.SessionAliveIdle,
+        sessionEpoch: 1,
+        statements: [],
+        totalMs: 1,
+        requiresConfirm: true,
+        confirmToken: 'tok-r12-v11',
+        highRiskStatements: [{ kind: 'delete_no_where', label: '无 WHERE 条件 DELETE', sql: 'DELETE FROM target_tbl' }],
+      })
+
+      const run1 = wsStore.executeQuery(tab.id, { runMode: 'all', cursorOffset: 0 })
+      await flushPromises()
+      await nextTick()
+
+      const notice = wrapper.find('[data-testid="confirm-context-changed-notice"]')
+      expect(notice.exists()).toBe(true)
+      expect(notice.text()).toContain('执行上下文已变化')
+      expect(wrapper.find('[data-testid="confirm-context-db"]').text()).toBe('app_db')
+      expect(wrapper.find('[data-testid="confirm-context-schema"]').text()).toBe('common')
+      expect(
+        wrapper.findAll('[data-testid="confirm-context-search-path-item"]').map((n) => n.text()),
+      ).toEqual(['pg_catalog', 'common', 'b'])
+      expect(
+        wrapper.findAll('[data-testid="confirm-context-prev-search-path-item"]').map((n) => n.text()),
+      ).toEqual(['pg_catalog', 'common', 'a', 'b'])
+      expect(tab.contextVersion).toBe(11)
+
+      // User sees 'a' is missing and cancels -> SQL MUST NOT execute.
+      await wrapper.find('[data-testid="confirm-dialog-cancel-btn"]').trigger('click')
+      await run1
+      expect(execSpy).toHaveBeenCalledTimes(1)
+      expect(tab.statements).toHaveLength(0)
+
+      // 2. Stable re-run at version 11 (unchanged path): ConfirmDialog STILL displays DB, schema, and ordered
+      //    effectiveSearchPath, without showing a stale context-changed warning; confirming executes cleanly.
+      execSpy
+        .mockResolvedValueOnce({
+          tabId: tab.id,
+          execId: 'r12-e2',
+          currentDb: 'app_db',
+          currentDbKnown: true,
+          currentSchema: 'common',
+          currentSchemaKnown: true,
+          effectiveSearchPath: ['pg_catalog', 'common', 'b'],
+          confirmContextChanged: false,
+          contextVersion: 11,
+          sessionState: SessionState.SessionAliveIdle,
+          sessionEpoch: 1,
+          statements: [],
+          totalMs: 1,
+          requiresConfirm: true,
+          confirmToken: 'tok-r12-v11-2',
+          highRiskStatements: [{ kind: 'delete_no_where', label: '无 WHERE 条件 DELETE', sql: 'DELETE FROM target_tbl' }],
+        })
+        .mockResolvedValueOnce({
+          tabId: tab.id,
+          execId: 'r12-e2-exec',
+          currentDb: 'app_db',
+          currentDbKnown: true,
+          currentSchema: 'common',
+          currentSchemaKnown: true,
+          contextVersion: 11,
+          sessionState: SessionState.SessionAliveIdle,
+          sessionEpoch: 1,
+          statements: [{ index: 0, sql: 'DELETE FROM target_tbl', startLine: 1, isResultSet: false, affectedRows: 1, durationMs: 2 }],
+          executedAll: true,
+          totalMs: 2,
+        })
+
+      const run2 = wsStore.executeQuery(tab.id, { runMode: 'all', cursorOffset: 0 })
+      await flushPromises()
+      await nextTick()
+
+      expect(wrapper.find('[data-testid="confirm-context-changed-notice"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="confirm-context-prev-search-path"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="confirm-context-db"]').text()).toBe('app_db')
+      expect(wrapper.find('[data-testid="confirm-context-schema"]').text()).toBe('common')
+      expect(
+        wrapper.findAll('[data-testid="confirm-context-search-path-item"]').map((n) => n.text()),
+      ).toEqual(['pg_catalog', 'common', 'b'])
+
+      await wrapper.find('[data-testid="confirm-dialog-confirm-btn"]').trigger('click')
+      await run2
+      expect(execSpy).toHaveBeenCalledTimes(3)
+      expect(execSpy).toHaveBeenNthCalledWith(
+        3,
+        expect.objectContaining({ expectedContextVersion: 11, confirmToken: 'tok-r12-v11-2' }),
+      )
+      expect(tab.statements).toHaveLength(1)
+
+      // 3. Even if backend only bumps contextVersion (11 -> 12) when pg_temp_3 enters front of search_path,
+      //    frontend still flags contextChanged and displays pg_temp_3 first in lookup order.
+      execSpy.mockResolvedValueOnce({
+        tabId: tab.id,
+        execId: 'r12-e3',
+        currentDb: 'app_db',
+        currentDbKnown: true,
+        currentSchema: 'common',
+        currentSchemaKnown: true,
+        effectiveSearchPath: ['pg_temp_3', 'pg_catalog', 'common', 'b'],
+        contextVersion: 12,
+        sessionState: SessionState.SessionAliveIdle,
+        sessionEpoch: 1,
+        statements: [],
+        totalMs: 1,
+        requiresConfirm: true,
+        confirmToken: 'tok-r12-v12',
+        highRiskStatements: [{ kind: 'delete_no_where', label: '无 WHERE 条件 DELETE', sql: 'DELETE FROM target_tbl' }],
+      })
+
+      const run3 = wsStore.executeQuery(tab.id, { runMode: 'all', cursorOffset: 0 })
+      await flushPromises()
+      await nextTick()
+
+      expect(wrapper.find('[data-testid="confirm-context-changed-notice"]').exists()).toBe(true)
+      expect(
+        wrapper.findAll('[data-testid="confirm-context-search-path-item"]').map((n) => n.text()),
+      ).toEqual(['pg_temp_3', 'pg_catalog', 'common', 'b'])
+
+      await wrapper.find('[data-testid="confirm-dialog-cancel-btn"]').trigger('click')
+      await run3
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('R13 P1/P2/P3: ConfirmDialog shows start-of-batch DB/Schema and collapsible full ordered batch preview (USE / SET search_path), keeps single-statement preview for runMode=current, and preserves consecutive spaces via whitespace-break-spaces', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const wsStore = useWorkspaceStore()
+
+    connStore.connections = [
+      makeConn({ id: 'mysql-r13-prod', name: 'MariaDB Prod R13', driver: EngineType.EngineMariaDB, envColor: 'red' }),
+      makeConn({ id: 'pg-r13-prod', name: 'PG Prod R13', driver: EngineType.EnginePostgres, envColor: 'red' }),
+    ]
+    connStore.activeMap['mysql-r13-prod'] = makeConnectResult({
+      connectionId: 'mysql-r13-prod',
+      detectedType: EngineType.EngineMariaDB,
+      currentDb: 'ops east',
+      capabilities: {
+        hasDatabases: true,
+        hasSchemas: false,
+        switchDbReconnects: false,
+        supportsCancel: true,
+        supportsViews: true,
+        supportsMatViews: false,
+        supportsRoutines: true,
+        supportsTriggers: true,
+        supportsSequences: true,
+        supportsSavepoint: true,
+        supportsExplain: true,
+        ddlTransactional: false,
+        supportsSingleStmtAlterAll: false,
+      },
+    })
+    connStore.activeMap['pg-r13-prod'] = makeConnectResult({
+      connectionId: 'pg-r13-prod',
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'app_db',
+    })
+    schemaStore.databasesMap['mysql-r13-prod'] = [
+      { name: 'ops east', isSystem: false },
+      { name: 'ops  east', isSystem: false },
+    ]
+    schemaStore.databasesMap['pg-r13-prod'] = [{ name: 'app_db', isSystem: false }]
+    schemaStore.schemasMap[schemaStore.dbKey('pg-r13-prod', 'app_db')] = ['ops east', 'ops  east']
+
+    wsStore.tabs.push(
+      makeQueryTab({
+        id: 'q-r13-mysql',
+        connectionId: 'mysql-r13-prod',
+        database: 'ops east',
+        schema: '',
+        schemaKnown: true,
+        contextVersion: 5,
+        sql: 'USE `ops  east`;\nUPDATE items SET v = 2;',
+        sessionEstablished: true,
+        sessionState: SessionState.SessionAliveIdle,
+        sessionEpoch: 1,
+      }),
+      makeQueryTab({
+        id: 'q-r13-pg',
+        connectionId: 'pg-r13-prod',
+        database: 'app_db',
+        schema: 'ops east',
+        schemaKnown: true,
+        contextVersion: 8,
+        sql: 'SET search_path TO "ops  east";\nDELETE FROM target_tbl;',
+        sessionEstablished: true,
+        sessionState: SessionState.SessionAliveIdle,
+        sessionEpoch: 1,
+      }),
+    )
+    const mysqlTab = wsStore.tabs[wsStore.tabs.length - 2]
+    const pgTab = wsStore.tabs[wsStore.tabs.length - 1]
+    if (mysqlTab.kind !== 'query' || pgTab.kind !== 'query') throw new Error('expected query tabs')
+
+    const wrapper = mount(ConfirmDialog, { attachTo: document.body })
+    vi.spyOn(schemaStore, 'loadCompletionCatalog').mockResolvedValue(null)
+    vi.spyOn(schemaStore, 'loadSchemas').mockResolvedValue([])
+    const execSpy = vi.spyOn(api, 'executeSQL')
+
+    try {
+      // 1. MySQL/MariaDB multi-statement batch: USE `ops  east`; UPDATE items SET v = 2;
+      //    Must label "批次开始时的数据库", show exact spaced DB with whitespace-break-spaces,
+      //    and display BOTH statements in exact order with UPDATE highlighted as high-risk!
+      execSpy.mockResolvedValueOnce({
+        tabId: mysqlTab.id,
+        execId: 'r13-m1',
+        currentDb: 'ops east',
+        currentDbKnown: true,
+        currentSchemaKnown: true,
+        contextVersion: 5,
+        sessionState: SessionState.SessionAliveIdle,
+        sessionEpoch: 1,
+        statements: [],
+        totalMs: 1,
+        requiresConfirm: true,
+        confirmToken: 'tok-m1',
+        highRiskStatements: [{ kind: 'update_no_where', label: '无 WHERE 条件 UPDATE', sql: 'UPDATE items SET v = 2' }],
+        confirmStatements: [
+          { index: 0, sql: 'USE `ops  east`', highRisk: false },
+          { index: 1, sql: 'UPDATE items SET v = 2', highRisk: true, riskLabels: ['无 WHERE 条件 UPDATE'] },
+        ],
+      })
+
+      const runM1 = wsStore.executeQuery(mysqlTab.id, { runMode: 'all', cursorOffset: 0 })
+      await flushPromises()
+      await nextTick()
+
+      expect(wrapper.find('[data-testid="confirm-context-db-label"]').text()).toBe('批次开始时的数据库')
+      expect(wrapper.find('[data-testid="confirm-batch-context-note"]').text()).toContain('USE / SET search_path')
+      const dbEl = wrapper.find('[data-testid="confirm-context-db"]')
+      expect(dbEl.text()).toBe('ops east')
+      expect(dbEl.classes()).toContain('whitespace-break-spaces')
+      expect(wrapper.find('[data-testid="confirm-single-code-preview"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="confirm-batch-preview"]').exists()).toBe(true)
+
+      const stmt0 = wrapper.find('[data-testid="confirm-batch-stmt-0"]')
+      const stmt1 = wrapper.find('[data-testid="confirm-batch-stmt-1"]')
+      expect(stmt0.attributes('data-high-risk')).toBe('false')
+      expect(stmt0.find('[data-testid="confirm-batch-stmt-sql-0"]').text()).toBe('USE `ops  east`')
+      expect(stmt1.attributes('data-high-risk')).toBe('true')
+      expect(stmt1.find('[data-testid="confirm-batch-stmt-risk-badge"]').text()).toBe('高危')
+      expect(stmt1.find('[data-testid="confirm-batch-stmt-sql-1"]').text()).toBe('UPDATE items SET v = 2')
+
+      await wrapper.find('[data-testid="confirm-dialog-cancel-btn"]').trigger('click')
+      await runM1
+
+      // 2. Single-statement runMode='current' preserves single-statement preview and non-batch labels!
+      execSpy.mockResolvedValueOnce({
+        tabId: mysqlTab.id,
+        execId: 'r13-m2',
+        currentDb: 'ops  east',
+        currentDbKnown: true,
+        previousDb: 'ops east',
+        confirmContextChanged: true,
+        currentSchemaKnown: true,
+        contextVersion: 6,
+        sessionState: SessionState.SessionAliveIdle,
+        sessionEpoch: 1,
+        statements: [],
+        totalMs: 1,
+        requiresConfirm: true,
+        confirmToken: 'tok-m2',
+        highRiskStatements: [{ kind: 'update_no_where', label: '无 WHERE 条件 UPDATE', sql: 'UPDATE items SET v = 2' }],
+        confirmStatements: [
+          { index: 0, sql: 'UPDATE items SET v = 2', highRisk: true, riskLabels: ['无 WHERE 条件 UPDATE'] },
+        ],
+      })
+
+      const runM2 = wsStore.executeQuery(mysqlTab.id, { runMode: 'current', cursorOffset: 20 })
+      await flushPromises()
+      await nextTick()
+
+      expect(wrapper.find('[data-testid="confirm-context-db-label"]').text()).toBe('数据库')
+      expect(wrapper.find('[data-testid="confirm-context-db"]').text()).toBe('ops  east')
+      expect(wrapper.find('[data-testid="confirm-context-db"]').classes()).toContain('whitespace-break-spaces')
+      expect(wrapper.find('[data-testid="confirm-context-prev-db"]').text()).toBe('ops east')
+      expect(wrapper.find('[data-testid="confirm-context-prev-db"]').classes()).toContain('whitespace-break-spaces')
+      expect(wrapper.find('[data-testid="confirm-batch-preview"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="confirm-single-code-preview"]').text()).toBe('UPDATE items SET v = 2')
+
+      await wrapper.find('[data-testid="confirm-dialog-cancel-btn"]').trigger('click')
+      await runM2
+
+      // 3. PG long multi-statement batch (8 statements, including SET search_path, one long SQL > 240 chars,
+      //    high-risk DELETE at #8, AND consecutive-space schema names 'ops east' -> 'ops  east'):
+      //    Must label start-of-batch Schema/search_path, preserve consecutive spaces via whitespace-break-spaces
+      //    on schema + current/previous search_path items, and allow expanding both the collapsed batch and long SQL!
+      const longSelectSql = `SELECT '${'x'.repeat(280)}' AS long_payload_tail_marker`
+      execSpy.mockResolvedValueOnce({
+        tabId: pgTab.id,
+        execId: 'r13-p1',
+        currentDb: 'app_db',
+        currentDbKnown: true,
+        currentSchema: 'ops  east',
+        currentSchemaKnown: true,
+        effectiveSearchPath: ['pg_catalog', 'ops  east'],
+        previousSearchPath: ['pg_catalog', 'ops east'],
+        confirmContextChanged: true,
+        contextVersion: 9,
+        sessionState: SessionState.SessionAliveIdle,
+        sessionEpoch: 1,
+        statements: [],
+        totalMs: 1,
+        requiresConfirm: true,
+        confirmToken: 'tok-p1',
+        highRiskStatements: [{ kind: 'delete_no_where', label: '无 WHERE 条件 DELETE', sql: 'DELETE FROM target_tbl' }],
+        confirmStatements: [
+          { index: 0, sql: 'SET search_path TO "ops  east"', highRisk: false },
+          { index: 1, sql: longSelectSql, highRisk: false },
+          { index: 2, sql: 'SELECT 2', highRisk: false },
+          { index: 3, sql: 'SELECT 3', highRisk: false },
+          { index: 4, sql: 'SELECT 4', highRisk: false },
+          { index: 5, sql: 'SELECT 5', highRisk: false },
+          { index: 6, sql: 'SELECT 6', highRisk: false },
+          { index: 7, sql: 'DELETE FROM target_tbl', highRisk: true, riskLabels: ['无 WHERE 条件 DELETE'] },
+        ],
+      })
+
+      const runP1 = wsStore.executeQuery(pgTab.id, { runMode: 'all', cursorOffset: 0 })
+      await flushPromises()
+      await nextTick()
+
+      expect(wrapper.find('[data-testid="confirm-context-schema-label"]').text()).toBe('批次开始时的 Schema')
+      expect(wrapper.find('[data-testid="confirm-context-search-path-label"]').text()).toContain('批次开始时的有效 search_path')
+
+      const schemaEl = wrapper.find('[data-testid="confirm-context-schema"]')
+      expect(schemaEl.text()).toBe('ops  east')
+      expect(schemaEl.classes()).toContain('whitespace-break-spaces')
+
+      const curPathItems = wrapper.findAll('[data-testid="confirm-context-search-path-item"]')
+      const prevPathItems = wrapper.findAll('[data-testid="confirm-context-prev-search-path-item"]')
+      expect(curPathItems.map((n) => n.text())).toEqual(['pg_catalog', 'ops  east'])
+      expect(prevPathItems.map((n) => n.text())).toEqual(['pg_catalog', 'ops east'])
+      expect(curPathItems.every((n) => n.classes().includes('whitespace-break-spaces'))).toBe(true)
+      expect(prevPathItems.every((n) => n.classes().includes('whitespace-break-spaces'))).toBe(true)
+
+      // Long statement #2 is initially collapsed and expands cleanly on click to reveal its tail marker.
+      expect(wrapper.find('[data-testid="confirm-batch-stmt-sql-1"]').text()).not.toContain('long_payload_tail_marker')
+      await wrapper.find('[data-testid="confirm-batch-stmt-toggle-1"]').trigger('click')
+      await nextTick()
+      expect(wrapper.find('[data-testid="confirm-batch-stmt-sql-1"]').text()).toContain('long_payload_tail_marker')
+
+      // Batch > 6 statements is initially collapsed, and expanding reveals statement #8 (DELETE FROM target_tbl)!
+      expect(wrapper.find('[data-testid="confirm-batch-stmt-7"]').exists()).toBe(false)
+      const toggleAll = wrapper.find('[data-testid="confirm-batch-toggle-all"]')
+      expect(toggleAll.exists()).toBe(true)
+      expect(toggleAll.text()).toContain('含 1 条高危')
+      await toggleAll.trigger('click')
+      await nextTick()
+      const stmt7 = wrapper.find('[data-testid="confirm-batch-stmt-7"]')
+      expect(stmt7.exists()).toBe(true)
+      expect(stmt7.attributes('data-high-risk')).toBe('true')
+      expect(stmt7.find('[data-testid="confirm-batch-stmt-sql-7"]').text()).toBe('DELETE FROM target_tbl')
+
+      await wrapper.find('[data-testid="confirm-dialog-cancel-btn"]').trigger('click')
+      await runP1
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('R14 P2: dropping current database clears tab.database via real Go JSON empty currentDb and keeps two consecutive confirms free of stale DB', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const wsStore = useWorkspaceStore()
+
+    const connId = 'r14-mysql-drop-db'
+    connStore.connections = [
+      makeConn({
+        id: connId,
+        name: '生产 MySQL',
+        driver: EngineType.EngineMySQL,
+        envColor: 'red',
+        params: {
+          host: '127.0.0.1',
+          port: 3306,
+          username: 'root',
+          defaultDatabase: 'old_db',
+          tls: { mode: 'disable' },
+        },
+      }),
+    ]
+    connStore.activeMap[connId] = makeConnectResult({
+      connectionId: connId,
+      detectedType: EngineType.EngineMySQL,
+      serverVersion: '8.4.13',
+      currentDb: 'old_db',
+      capabilities: {
+        ...makeConnectResult().capabilities,
+        hasDatabases: true,
+        hasSchemas: false,
+        switchDbReconnects: false,
+      },
+    })
+    schemaStore.databasesMap[connId] = [
+      { name: 'old_db', charset: 'utf8mb4', collation: 'utf8mb4_0900_ai_ci', isSystem: false },
+      { name: 'other_db', charset: 'utf8mb4', collation: 'utf8mb4_0900_ai_ci', isSystem: false },
+    ]
+    vi.spyOn(api, 'listDatabases').mockResolvedValue([
+      { name: 'other_db', charset: 'utf8mb4', collation: 'utf8mb4_0900_ai_ci', isSystem: false },
+    ])
+    vi.spyOn(api, 'fetchCompletionCatalog').mockResolvedValue(null)
+    vi.spyOn(api, 'listHistory').mockResolvedValue([])
+
+    const tab = makeQueryTab({
+      id: 'q-r14-p2',
+      connectionId: connId,
+      database: 'old_db',
+      schema: '',
+      schemaKnown: true,
+      contextVersion: 1,
+      sessionEpoch: 1,
+      sql: 'DROP DATABASE old_db;',
+    })
+    wsStore.tabs = [tab]
+    wsStore.activeTabId = tab.id
+
+    // Mount both QueryTabView and ConfirmDialog to verify DOM toolbar selector + confirm modal end-to-end.
+    const wrapper = mount(
+      {
+        components: { QueryTabView, ConfirmDialog },
+        props: ['tab'],
+        template: '<div><QueryTabView :tab="tab" /><ConfirmDialog /></div>',
+      },
+      { props: { tab } },
+    )
+
+    try {
+      const sentRequests: Array<{ database?: string; expectedContextVersion?: number; confirmToken?: string }> = []
+      const execSpy = vi.spyOn(api, 'executeSQL').mockImplementation(async (req) => {
+        sentRequests.push({
+          database: req.database,
+          expectedContextVersion: req.expectedContextVersion,
+          confirmToken: req.confirmToken,
+        })
+        return null
+      })
+
+      // Helper reproducing exact Go json.Marshal output (currentDb:"", currentDbKnown:true, confirmContextChanged omitted when false).
+      const realGoJSON = <T>(obj: T): T => JSON.parse(JSON.stringify(obj)) as T
+
+      // Step 1: Execute DROP DATABASE old_db -> backend responds with currentDb: "", currentDbKnown: true, contextVersion: 2.
+      execSpy.mockImplementationOnce(async (req) => {
+        sentRequests.push({
+          database: req.database,
+          expectedContextVersion: req.expectedContextVersion,
+          confirmToken: req.confirmToken,
+        })
+        return realGoJSON({
+          tabId: tab.id,
+          execId: 'r14-drop',
+          currentDb: '',
+          currentDbKnown: true,
+          currentSchemaKnown: false,
+          contextVersion: 2,
+          sessionState: SessionState.SessionAliveIdle,
+          sessionEpoch: 2,
+          statements: [
+            {
+              index: 0,
+              sql: 'DROP DATABASE old_db',
+              startLine: 1,
+              isResultSet: false,
+              affectedRows: 0,
+              durationMs: 3,
+            },
+          ],
+          executedAll: true,
+          totalMs: 3,
+          schemaChanges: {
+            databasesChanged: true,
+            droppedDatabases: ['old_db'],
+          },
+        })
+      })
+
+      await wsStore.executeQuery(tab.id, { runMode: 'all', cursorOffset: 0 })
+      await flushPromises()
+      await nextTick()
+
+      // Immediately after DROP DATABASE, tab.database and toolbar selector MUST be empty (never old_db).
+      expect(tab.database).toBe('')
+      expect(tab.contextVersion).toBe(2)
+      const dbSelect = wrapper.find('[data-testid="query-db-select"]').element as HTMLSelectElement
+      expect(dbSelect.value).toBe('')
+
+      // Step 2: Consecutive high-risk confirmation #1 while DB remains empty (confirmContextChanged is false/omitted!).
+      tab.sql = 'DELETE FROM other_db.items;'
+      execSpy.mockImplementationOnce(async (req) => {
+        sentRequests.push({
+          database: req.database,
+          expectedContextVersion: req.expectedContextVersion,
+          confirmToken: req.confirmToken,
+        })
+        return realGoJSON({
+          tabId: tab.id,
+          execId: 'r14-c1',
+          currentDb: '',
+          currentDbKnown: true,
+          currentSchemaKnown: false,
+          contextVersion: 2,
+          sessionState: SessionState.SessionAliveIdle,
+          sessionEpoch: 2,
+          statements: [],
+          totalMs: 1,
+          requiresConfirm: true,
+          confirmToken: 'tok-r14-1',
+          highRiskStatements: [{ kind: 'delete_no_where', label: '无 WHERE 条件 DELETE', sql: 'DELETE FROM other_db.items' }],
+          confirmStatements: [
+            { index: 0, sql: 'DELETE FROM other_db.items', highRisk: true, riskLabels: ['无 WHERE 条件 DELETE'] },
+          ],
+        })
+      })
+
+      const runC1 = wsStore.executeQuery(tab.id, { runMode: 'all', cursorOffset: 0 })
+      await flushPromises()
+      await nextTick()
+
+      expect(sentRequests[1].database).toBe('')
+      expect(tab.database).toBe('')
+      expect(wrapper.find('[data-testid="confirm-context-db"]').text()).toBe('(未指定)')
+      expect(wrapper.find('[data-testid="confirm-context-db"]').text()).not.toContain('old_db')
+
+      await wrapper.find('[data-testid="confirm-dialog-cancel-btn"]').trigger('click')
+      await runC1
+
+      // Step 3: Consecutive high-risk confirmation #2 while DB remains empty (still confirmContextChanged=false!).
+      tab.sql = 'TRUNCATE TABLE other_db.items;'
+      execSpy
+        .mockImplementationOnce(async (req) => {
+          sentRequests.push({
+            database: req.database,
+            expectedContextVersion: req.expectedContextVersion,
+            confirmToken: req.confirmToken,
+          })
+          return realGoJSON({
+            tabId: tab.id,
+            execId: 'r14-c2',
+            currentDb: '',
+            currentDbKnown: true,
+            currentSchemaKnown: false,
+            contextVersion: 2,
+            sessionState: SessionState.SessionAliveIdle,
+            sessionEpoch: 2,
+            statements: [],
+            totalMs: 1,
+            requiresConfirm: true,
+            confirmToken: 'tok-r14-2',
+            highRiskStatements: [{ kind: 'truncate', label: 'TRUNCATE 清空表', sql: 'TRUNCATE TABLE other_db.items' }],
+            confirmStatements: [
+              { index: 0, sql: 'TRUNCATE TABLE other_db.items', highRisk: true, riskLabels: ['TRUNCATE 清空表'] },
+            ],
+          })
+        })
+        .mockImplementationOnce(async (req) => {
+          sentRequests.push({
+            database: req.database,
+            expectedContextVersion: req.expectedContextVersion,
+            confirmToken: req.confirmToken,
+          })
+          return realGoJSON({
+            tabId: tab.id,
+            execId: 'r14-c2-exec',
+            currentDb: '',
+            currentDbKnown: true,
+            currentSchemaKnown: false,
+            contextVersion: 2,
+            sessionState: SessionState.SessionAliveIdle,
+            sessionEpoch: 2,
+            statements: [
+              {
+                index: 0,
+                sql: 'TRUNCATE TABLE other_db.items',
+                startLine: 1,
+                isResultSet: false,
+                affectedRows: 0,
+                durationMs: 2,
+              },
+            ],
+            executedAll: true,
+            totalMs: 2,
+          })
+        })
+
+      const runC2 = wsStore.executeQuery(tab.id, { runMode: 'all', cursorOffset: 0 })
+      await flushPromises()
+      await nextTick()
+
+      expect(sentRequests[2].database).toBe('')
+      expect(tab.database).toBe('')
+      expect(wrapper.find('[data-testid="confirm-context-db"]').text()).toBe('(未指定)')
+      expect(wrapper.find('[data-testid="confirm-context-db"]').text()).not.toContain('old_db')
+
+      await wrapper.find('[data-testid="confirm-dialog-confirm-btn"]').trigger('click')
+      await runC2
+      await flushPromises()
+
+      expect(sentRequests[3]).toMatchObject({ database: '', confirmToken: 'tok-r14-2' })
+      expect(tab.database).toBe('')
+
+      // Step 4: Even if tab.database still held stale 'old_db' before confirm AND backend returns
+      // currentDb: "" with confirmContextChanged omitted/false, confirm branch MUST clear tab.database and show '(未指定)'.
+      tab.database = 'old_db'
+      execSpy.mockResolvedValueOnce(
+        realGoJSON({
+          tabId: tab.id,
+          execId: 'r14-c3',
+          currentDb: '',
+          currentDbKnown: true,
+          currentSchemaKnown: false,
+          contextVersion: 2,
+          sessionState: SessionState.SessionAliveIdle,
+          sessionEpoch: 2,
+          statements: [],
+          totalMs: 1,
+          requiresConfirm: true,
+          confirmToken: 'tok-r14-3',
+          highRiskStatements: [{ kind: 'delete_no_where', label: '无 WHERE 条件 DELETE', sql: 'DELETE FROM other_db.items' }],
+          confirmStatements: [
+            { index: 0, sql: 'DELETE FROM other_db.items', highRisk: true, riskLabels: ['无 WHERE 条件 DELETE'] },
+          ],
+        }),
+      )
+      const runC3 = wsStore.executeQuery(tab.id, { runMode: 'all', cursorOffset: 0 })
+      await flushPromises()
+      await nextTick()
+      expect(tab.database).toBe('')
+      expect(wrapper.find('[data-testid="confirm-context-db"]').text()).toBe('(未指定)')
+      await wrapper.find('[data-testid="confirm-dialog-cancel-btn"]').trigger('click')
+      await runC3
+
+      // Step 5: Stale sessionEpoch response MUST NOT clear a newer tab.database; omitted currentDb (undefined) preserves tab.database.
+      tab.database = 'other_db'
+      tab.sessionEpoch = 5
+      execSpy.mockResolvedValueOnce(
+        realGoJSON({
+          tabId: tab.id,
+          execId: 'r14-stale-ep',
+          currentDb: '',
+          currentDbKnown: true,
+          currentSchemaKnown: false,
+          contextVersion: 2,
+          sessionState: SessionState.SessionAliveIdle,
+          sessionEpoch: 3, // stale!
+          statements: [],
+          executedAll: true,
+          totalMs: 1,
+        }),
+      )
+      await wsStore.executeQuery(tab.id, { runMode: 'all', cursorOffset: 0 })
+      await flushPromises()
+      expect(tab.database).toBe('other_db')
+
+      execSpy.mockResolvedValueOnce({
+        tabId: tab.id,
+        execId: 'r14-undef-db',
+        currentDb: undefined as unknown as string,
+        currentDbKnown: true,
+        currentSchemaKnown: false,
+        contextVersion: 6,
+        sessionState: SessionState.SessionAliveIdle,
+        sessionEpoch: 5,
+        statements: [],
+        executedAll: true,
+        totalMs: 1,
+      })
+      await wsStore.executeQuery(tab.id, { runMode: 'all', cursorOffset: 0 })
+      await flushPromises()
+      expect(tab.database).toBe('other_db')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('R15 P2: openQueryTab and reconnectQueryTab ignore stale older-epoch replies after a newer SessionLost event and allow manual reconnect', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const uiStore = useUiStore()
+    const wsStore = useWorkspaceStore()
+
+    const connId = 'r15-stale-epoch'
+    connStore.connections = [
+      makeConn({
+        id: connId,
+        name: 'PG 乱序代次测试',
+        driver: EngineType.EnginePostgres,
+        envColor: 'green',
+        params: {
+          host: '127.0.0.1',
+          port: 5432,
+          username: 'postgres',
+          defaultDatabase: 'app_db',
+          tls: { mode: 'disable' },
+        },
+      }),
+    ]
+    connStore.activeMap[connId] = makeConnectResult({
+      connectionId: connId,
+      detectedType: EngineType.EnginePostgres,
+      serverVersion: '16.16',
+      currentDb: 'app_db',
+    })
+
+    const loadSchemasSpy = vi.spyOn(schemaStore, 'loadSchemas').mockResolvedValue([])
+    const loadCatalogSpy = vi.spyOn(schemaStore, 'loadCompletionCatalog').mockResolvedValue(null)
+    const notifySpy = vi.spyOn(uiStore, 'notify')
+
+    // --- Path 1: openQueryTab receives epoch 12 disconnect event BEFORE late epoch 11 openTabSession reply ---
+    let resolveOpen!: (info: TabSessionInfo) => void
+    const openSpy = vi.spyOn(api, 'openTabSession').mockImplementationOnce(
+      () =>
+        new Promise<TabSessionInfo>((resolve) => {
+          resolveOpen = resolve
+        }),
+    )
+
+    const openPromise = wsStore.openQueryTab(connId, 'app_db', 'public')
+    await flushPromises()
+    expect(openSpy).toHaveBeenCalledTimes(1)
+    const openedTab = wsStore.tabs.find((t) => t.kind === 'query')
+    expect(openedTab).toBeTruthy()
+    if (!openedTab || openedTab.kind !== 'query') throw new Error('expected query tab')
+
+    // Newer epoch 12 SessionLost event arrives while openTabSession is still resolving.
+    wsStore.applySessionStateEvent({
+      tabId: openedTab.id,
+      connectionId: connId,
+      sessionState: SessionState.SessionLost,
+      sessionEpoch: 12,
+    })
+    expect(openedTab.sessionState).toBe(SessionState.SessionLost)
+    expect(openedTab.sessionEpoch).toBe(12)
+
+    // Now late epoch 11 openTabSession reply arrives.
+    resolveOpen({
+      tabId: openedTab.id,
+      connectionId: connId,
+      currentDb: 'stale_db',
+      currentDbKnown: true,
+      currentSchema: 'stale_schema',
+      currentSchemaKnown: true,
+      contextVersion: 55,
+      sessionState: SessionState.SessionAliveIdle,
+      sessionEpoch: 11,
+      serverConnId: 'stale-conn-11',
+      readOnly: true,
+    })
+    await openPromise
+    await flushPromises()
+
+    // Stale epoch 11 reply MUST NOT overwrite state, serverConnId, contextVersion, DB/Schema, or load catalogs!
+    expect(openedTab.sessionState).toBe(SessionState.SessionLost)
+    expect(openedTab.sessionEpoch).toBe(12)
+    expect(openedTab.serverConnId).toBe('')
+    expect(openedTab.contextVersion).toBe(0)
+    expect(openedTab.database).toBe('app_db')
+    expect(openedTab.schema).toBe('public')
+    expect(openedTab.readOnly).toBe(false)
+    expect(openedTab.bannerError?.code).toBe(ErrorCode.ErrSessionLost)
+    expect(openedTab.pendingOp).toBe('')
+    expect(wsStore.isQueryTabReady(openedTab)).toBe(false)
+    expect(loadSchemasSpy).not.toHaveBeenCalled()
+    expect(loadCatalogSpy).not.toHaveBeenCalled()
+
+    // User can still manually reconnect afterwards (using reconnectTabSession with fresh epoch 13)!
+    const reconnectSpy = vi.spyOn(api, 'reconnectTabSession').mockResolvedValueOnce({
+      tabId: openedTab.id,
+      connectionId: connId,
+      currentDb: 'app_db',
+      currentDbKnown: true,
+      currentSchema: 'public',
+      currentSchemaKnown: true,
+      contextVersion: 60,
+      sessionState: SessionState.SessionAliveIdle,
+      sessionEpoch: 13,
+      serverConnId: 'fresh-conn-13',
+      readOnly: false,
+    })
+    await wsStore.reconnectQueryTab(openedTab.id)
+    await flushPromises()
+
+    expect(reconnectSpy).toHaveBeenCalledTimes(1)
+    expect(openSpy).toHaveBeenCalledTimes(1)
+    expect(openedTab.sessionState).toBe(SessionState.SessionAliveIdle)
+    expect(openedTab.sessionEpoch).toBe(13)
+    expect(openedTab.serverConnId).toBe('fresh-conn-13')
+    expect(openedTab.contextVersion).toBe(60)
+    expect(openedTab.bannerError).toBeNull()
+    expect(wsStore.isQueryTabReady(openedTab)).toBe(true)
+
+    // --- Path 2: reconnectQueryTab receives epoch 12 disconnect event BEFORE late epoch 11 reconnect reply ---
+    loadSchemasSpy.mockClear()
+    loadCatalogSpy.mockClear()
+    notifySpy.mockClear()
+
+    const tab2 = makeQueryTab({
+      id: 'q-r15-reconn',
+      connectionId: connId,
+      database: 'app_db',
+      schema: 'public',
+      schemaKnown: true,
+      contextVersion: 5,
+      sessionState: SessionState.SessionLost,
+      sessionEpoch: 10,
+      sessionEstablished: true,
+      serverConnId: 'old-conn-10',
+      noticeMessage: '',
+    })
+    wsStore.tabs.push(tab2)
+
+    let resolveReconn!: (info: TabSessionInfo) => void
+    reconnectSpy.mockImplementationOnce(
+      () =>
+        new Promise<TabSessionInfo>((resolve) => {
+          resolveReconn = resolve
+        }),
+    )
+
+    const reconnPromise = wsStore.reconnectQueryTab(tab2.id)
+    await flushPromises()
+
+    // Newer epoch 12 disconnect event arrives while reconnectTabSession is still in flight.
+    wsStore.applySessionStateEvent({
+      tabId: tab2.id,
+      connectionId: connId,
+      sessionState: SessionState.SessionLost,
+      sessionEpoch: 12,
+    })
+
+    // Late epoch 11 reconnectTabSession reply arrives afterwards.
+    resolveReconn({
+      tabId: tab2.id,
+      connectionId: connId,
+      currentDb: 'stale_db',
+      currentDbKnown: true,
+      currentSchema: 'stale_schema',
+      currentSchemaKnown: true,
+      contextVersion: 99,
+      sessionState: SessionState.SessionAliveIdle,
+      sessionEpoch: 11,
+      serverConnId: 'stale-reconn-11',
+      readOnly: true,
+    })
+    await reconnPromise
+    await flushPromises()
+
+    // Stale epoch 11 reply MUST NOT update contextVersion, DB/Schema, serverConnId, load catalogs, or show success toast!
+    expect(tab2.sessionState).toBe(SessionState.SessionLost)
+    expect(tab2.sessionEpoch).toBe(12)
+    expect(tab2.contextVersion).toBe(5)
+    expect(tab2.database).toBe('app_db')
+    expect(tab2.schema).toBe('public')
+    expect(tab2.serverConnId).toBe('old-conn-10')
+    expect(tab2.readOnly).toBe(false)
+    expect(tab2.noticeMessage).toBe('')
+    expect(tab2.bannerError?.code).toBe(ErrorCode.ErrSessionLost)
+    expect(tab2.pendingOp).toBe('')
+    expect(loadSchemasSpy).not.toHaveBeenCalled()
+    expect(loadCatalogSpy).not.toHaveBeenCalled()
+    expect(notifySpy).not.toHaveBeenCalledWith('success', '已建立新会话', expect.anything())
+
+    // Manual reconnect afterwards succeeds cleanly with epoch 13!
+    reconnectSpy.mockResolvedValueOnce({
+      tabId: tab2.id,
+      connectionId: connId,
+      currentDb: 'app_db',
+      currentDbKnown: true,
+      currentSchema: 'public',
+      currentSchemaKnown: true,
+      contextVersion: 100,
+      sessionState: SessionState.SessionAliveIdle,
+      sessionEpoch: 13,
+      serverConnId: 'fresh-reconn-13',
+      readOnly: false,
+    })
+    await wsStore.reconnectQueryTab(tab2.id)
+    await flushPromises()
+
+    expect(tab2.sessionState).toBe(SessionState.SessionAliveIdle)
+    expect(tab2.sessionEpoch).toBe(13)
+    expect(tab2.contextVersion).toBe(100)
+    expect(tab2.serverConnId).toBe('fresh-reconn-13')
+    expect(tab2.bannerError).toBeNull()
+    expect(notifySpy).toHaveBeenCalledWith('success', '已建立新会话', '连接 ID: #fresh-reconn-13')
+    expect(wsStore.isQueryTabReady(tab2)).toBe(true)
+  })
+
+  it('R16 P3: late un-epoched reconnect auth error preserves newer disconnect banner in mounted SessionBanner while still notifying and allowing manual reconnect', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const uiStore = useUiStore()
+    const wsStore = useWorkspaceStore()
+
+    vi.spyOn(schemaStore, 'loadSchemas').mockResolvedValue([])
+    vi.spyOn(schemaStore, 'loadCompletionCatalog').mockResolvedValue(null)
+
+    const connId = 'r16-reconn-err-banner'
+    connStore.connections = [
+      makeConn({
+        id: connId,
+        name: 'PG 重连横幅保护',
+        driver: EngineType.EnginePostgres,
+        envColor: 'green',
+      }),
+    ]
+    connStore.activeMap[connId] = makeConnectResult({
+      connectionId: connId,
+      detectedType: EngineType.EnginePostgres,
+      serverVersion: '16.16',
+      currentDb: 'app_db',
+    })
+
+    wsStore.tabs = [
+      makeQueryTab({
+        id: 'q-r16-banner',
+        connectionId: connId,
+        database: 'app_db',
+        schema: 'public',
+        schemaKnown: true,
+        contextVersion: 7,
+        sessionState: SessionState.SessionLost,
+        sessionEpoch: 10,
+        sessionEstablished: true,
+        serverConnId: 'conn-10',
+      }),
+    ]
+    const tab = wsStore.tabs[0]
+    if (!tab || tab.kind !== 'query') throw new Error('expected reactive query tab')
+    wsStore.activeTabId = tab.id
+
+    const wrapper = mount(
+      {
+        components: { SessionBanner },
+        props: ['tab'],
+        template:
+          '<SessionBanner :session-state="tab.sessionState" :error="tab.bannerError" :notice="tab.noticeMessage" @reconnect="onReconnect" />',
+        setup() {
+          return {
+            onReconnect: () => void wsStore.reconnectQueryTab(tab.id),
+          }
+        },
+      },
+      { props: { tab } },
+    )
+
+    try {
+      const notifySpy = vi.spyOn(uiStore, 'notify')
+      let rejectReconn!: (err: unknown) => void
+      const reconnectSpy = vi.spyOn(api, 'reconnectTabSession').mockImplementationOnce(
+        () =>
+          new Promise<TabSessionInfo>((_resolve, reject) => {
+            rejectReconn = reject
+          }),
+      )
+
+      // Start reconnect while tab is at epoch 10.
+      const reconnPromise = wsStore.reconnectQueryTab(tab.id)
+      await flushPromises()
+
+      // Newer epoch 12 disconnect event arrives BEFORE the reconnect RPC rejects.
+      wsStore.applySessionStateEvent({
+        tabId: tab.id,
+        connectionId: connId,
+        sessionState: SessionState.SessionLost,
+        sessionEpoch: 12,
+      })
+      await nextTick()
+
+      const bannerBefore = wrapper.find('[data-testid="session-lost-banner"]')
+      expect(bannerBefore.exists()).toBe(true)
+      expect(bannerBefore.text()).toContain('原会话已结束')
+      expect(bannerBefore.text()).toContain('后台检测到数据库连接或 SSH 隧道已断开')
+
+      // Late un-epoched auth error returns from the older reconnect attempt.
+      rejectReconn({
+        code: ErrorCode.ErrAuthFailed,
+        message: '数据库认证或访问权限失败',
+        detail: 'password authentication failed',
+        retrySafe: false,
+      })
+      await reconnPromise
+      await flushPromises()
+      await nextTick()
+
+      // Mounted SessionBanner MUST preserve the newer epoch 12 disconnect explanation (NOT overwritten by auth error),
+      // while the auth error is still reported via toast notification and manual reconnect remains usable!
+      const bannerAfter = wrapper.find('[data-testid="session-lost-banner"]')
+      expect(bannerAfter.exists()).toBe(true)
+      expect(bannerAfter.text()).toContain('原会话已结束')
+      expect(bannerAfter.text()).toContain('后台检测到数据库连接或 SSH 隧道已断开')
+      expect(bannerAfter.text()).not.toContain('数据库认证或访问权限失败')
+      expect(tab.bannerError?.code).toBe(ErrorCode.ErrSessionLost)
+      expect(notifySpy).toHaveBeenCalledWith('error', '重新连接失败', '数据库认证或访问权限失败')
+
+      // Clicking the reconnect button in SessionBanner triggers manual reconnect (epoch 13) and recovers cleanly!
+      reconnectSpy.mockResolvedValueOnce({
+        tabId: tab.id,
+        connectionId: connId,
+        currentDb: 'app_db',
+        currentDbKnown: true,
+        currentSchema: 'public',
+        currentSchemaKnown: true,
+        contextVersion: 8,
+        sessionState: SessionState.SessionAliveIdle,
+        sessionEpoch: 13,
+        serverConnId: 'conn-13',
+        readOnly: false,
+      })
+      await bannerAfter.find('button').trigger('click')
+      await flushPromises()
+      await nextTick()
+
+      expect(tab.sessionState).toBe(SessionState.SessionAliveIdle)
+      expect(tab.sessionEpoch).toBe(13)
+      expect(tab.bannerError).toBeNull()
+      expect(wrapper.find('[data-testid="session-lost-banner"]').exists()).toBe(false)
+
+      // Positive control: when NO newer terminal event arrived during reconnect, auth failure DOES update bannerError.
+      tab.sessionState = SessionState.SessionLost
+      tab.sessionEpoch = 14
+      tab.bannerError = {
+        code: ErrorCode.ErrSessionLost,
+        message: '旧断连说明',
+        retrySafe: false,
+        sessionState: SessionState.SessionLost,
+        sessionEpoch: 14,
+      }
+      reconnectSpy.mockRejectedValueOnce({
+        code: ErrorCode.ErrAuthFailed,
+        message: '密码错误 (当前代次)',
+        retrySafe: false,
+      })
+      await wsStore.reconnectQueryTab(tab.id)
+      await flushPromises()
+      await nextTick()
+      expect(tab.bannerError?.code).toBe(ErrorCode.ErrAuthFailed)
+      expect(wrapper.find('[data-testid="session-lost-banner"]').text()).toContain('密码错误 (当前代次)')
+    } finally {
+      wrapper.unmount()
+    }
+  })
 })
