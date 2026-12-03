@@ -7963,4 +7963,441 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
       wrapper.unmount()
     }
   })
+
+  it('CodeRabbit #2: editing a saved connection moves open query tab to positive-epoch SessionLost with reconnect banner, rejects SQL without replay, recovers on manual reconnect, and ignores older epochs', async () => {
+    const connStore = useConnectionsStore()
+    const wsStore = useWorkspaceStore()
+    const connId = 'pg-cr-edit'
+    connStore.connections = [makeConn({ id: connId, name: 'pg-cr-edit', driver: EngineType.EnginePostgres })]
+    connStore.activeMap[connId] = makeConnectResult({ connectionId: connId, currentDb: 'app_db' })
+
+    wsStore.tabs = [
+      makeQueryTab({
+        id: 'q-cr-edit',
+        connectionId: connId,
+        database: 'app_db',
+        schema: 'public',
+        schemaKnown: true,
+        contextVersion: 3,
+        sessionState: SessionState.SessionAliveIdle,
+        sessionEpoch: 5,
+        sessionEstablished: true,
+        sql: 'DELETE FROM orders;',
+      }),
+    ]
+    const tab = wsStore.tabs[0]
+    if (!tab || tab.kind !== 'query') throw new Error('expected query tab')
+    wsStore.activeTabId = tab.id
+
+    const wrapper = mount(
+      {
+        components: { SessionBanner },
+        props: ['tab'],
+        template:
+          '<SessionBanner :session-state="tab.sessionState" :error="tab.bannerError" :notice="tab.noticeMessage" @reconnect="onReconnect" />',
+        setup() {
+          return { onReconnect: () => void wsStore.reconnectQueryTab(tab.id) }
+        },
+      },
+      { props: { tab } },
+    )
+
+    try {
+      vi.spyOn(api, 'saveConnection').mockResolvedValueOnce(
+        makeConn({ id: connId, name: 'pg-cr-edit-v2', driver: EngineType.EnginePostgres, readOnly: true }),
+      )
+      vi.spyOn(api, 'listConnections').mockResolvedValueOnce([
+        makeConn({ id: connId, name: 'pg-cr-edit-v2', driver: EngineType.EnginePostgres, readOnly: true }),
+      ])
+      await connStore.saveConnection({
+        id: connId,
+        name: 'pg-cr-edit-v2',
+        driver: EngineType.EnginePostgres,
+        envColor: 'green',
+        readOnly: true,
+        updatePassword: false,
+        params: {
+          host: '127.0.0.1',
+          port: 5432,
+          defaultDatabase: 'app_db',
+          username: 'u1',
+          tls: { mode: 'disable' },
+        },
+      })
+
+      // Even if user runs SQL before the background event arrives, backend returns positive epoch 6 SessionLost.
+      const execSpy = vi.spyOn(api, 'executeSQL').mockResolvedValueOnce({
+        tabId: tab.id,
+        execId: 'exec-1',
+        currentDb: 'app_db',
+        currentDbKnown: true,
+        currentSchema: '',
+        currentSchemaKnown: false,
+        contextVersion: 4,
+        sessionState: SessionState.SessionLost,
+        sessionEpoch: 6,
+        statements: [],
+        totalMs: 0,
+        error: {
+          code: ErrorCode.ErrSessionLost,
+          message: '原会话已结束，请点击重新连接建立新会话',
+          retrySafe: false,
+          sessionState: SessionState.SessionLost,
+          sessionEpoch: 6,
+        },
+      })
+      await wsStore.executeQuery(tab.id, { runMode: 'all', cursorOffset: 0 })
+      await flushPromises()
+      await nextTick()
+
+      expect(execSpy).toHaveBeenCalledTimes(1)
+      expect(tab.sessionState).toBe(SessionState.SessionLost)
+      expect(tab.sessionEpoch).toBe(6)
+      expect(wrapper.find('[data-testid="session-lost-banner"]').exists()).toBe(true)
+
+      // Stale older-epoch (epoch 4 < 6) event MUST still be rejected by monotonic epoch gate.
+      wsStore.applySessionStateEvent({
+        tabId: tab.id,
+        connectionId: connId,
+        sessionState: SessionState.SessionAliveIdle,
+        sessionEpoch: 4,
+      })
+      expect(tab.sessionState).toBe(SessionState.SessionLost)
+      expect(tab.sessionEpoch).toBe(6)
+
+      // Manual reconnect recovers cleanly at epoch 7 and never replays the editor SQL.
+      vi.spyOn(api, 'reconnectTabSession').mockResolvedValueOnce({
+        tabId: tab.id,
+        connectionId: connId,
+        currentDb: 'app_db',
+        currentDbKnown: true,
+        currentSchema: 'public',
+        currentSchemaKnown: true,
+        contextVersion: 5,
+        sessionState: SessionState.SessionAliveIdle,
+        sessionEpoch: 7,
+        serverConnId: 'conn-7',
+        readOnly: true,
+      })
+      vi.spyOn(api, 'listSchemaInfos').mockResolvedValueOnce(makeSchemaInfos(['public']))
+      vi.spyOn(api, 'fetchCompletionCatalog').mockResolvedValueOnce({ database: 'app_db', schema: 'public', tables: {} })
+
+      await wrapper.find('[data-testid="session-lost-banner"] button').trigger('click')
+      await flushPromises()
+      await nextTick()
+
+      expect(tab.sessionState).toBe(SessionState.SessionAliveIdle)
+      expect(tab.sessionEpoch).toBe(7)
+      expect(wrapper.find('[data-testid="session-lost-banner"]').exists()).toBe(false)
+      expect(execSpy).toHaveBeenCalledTimes(1)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('CodeRabbit #7 & #8 & #12: CleanupConfirmModal resets previewLoading on catalog invalidation, preserves preview across transient SSH catalog_not_ready, and invalidates preview on generic/transport RPC errors', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const uiStore = useUiStore()
+    const connId = 'pg-cr-cleanup'
+    connStore.connections = [
+      makeConn({ id: connId, name: 'pg-cr-cleanup', driver: EngineType.EnginePostgres, envColor: 'green' }),
+    ]
+    connStore.activeMap[connId] = makeConnectResult({ connectionId: connId, currentDb: 'app_db' })
+    seedPgCatalogScope(schemaStore, connId, 'app_db', 'public', { tables: [{ name: 't1', oid: 1001 }] })
+
+    const modal = mount(
+      {
+        components: { CleanupConfirmModal, SSHSecretModal },
+        template: '<div><CleanupConfirmModal /><SSHSecretModal /></div>',
+      },
+      { global: { stubs: { teleport: true } } },
+    )
+
+    try {
+      // Case #7: catalog invalidation while preview is still loading MUST reset previewLoading (no stuck spinner).
+      let resolveSlowPreview!: (v: CleanupPreview) => void
+      const previewSpy = vi.spyOn(api, 'previewCleanup').mockImplementationOnce(
+        () =>
+          new Promise<CleanupPreview>((resolve) => {
+            resolveSlowPreview = resolve
+          }),
+      )
+      uiStore.openCleanupModal({
+        action: CleanupAction.CleanupActionTruncate,
+        connectionId: connId,
+        database: 'app_db',
+        schema: 'public',
+        tables: ['t1'],
+      })
+      await nextTick()
+      expect(modal.text()).toContain('正在向后端生成精确执行 SQL')
+
+      // Background catalog update removes t1 while preview is still in flight.
+      schemaStore.objectsMap[schemaStore.objKey(connId, 'app_db', 'public')].tables = []
+      await nextTick()
+      expect(modal.find('[data-testid="cleanup-catalog-invalidated-banner"]').exists()).toBe(true)
+      expect(modal.text()).not.toContain('正在向后端生成精确执行 SQL')
+
+      // Late preview reply from superseded seq MUST be ignored and must not re-enable execute.
+      resolveSlowPreview({
+        action: CleanupAction.CleanupActionTruncate,
+        engine: EngineType.EnginePostgres,
+        targetSnapshot: makeSnapshot({ connectionId: connId }),
+        planAtomicity: DDLAtomicity.AtomicityTransactional,
+        steps: [{ index: 0, targets: ['t1'], title: '清空 t1', sql: 'TRUNCATE TABLE "public"."t1"' }],
+        confirmTarget: 'app_db',
+      })
+      await flushPromises()
+      expect((modal.find('[data-testid="cleanup-confirm-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+      uiStore.closeCleanupModal()
+      await nextTick()
+
+      // Case #8: SSH retry hitting transient catalog_not_ready keeps preview intact so recovery succeeds.
+      seedPgCatalogScope(schemaStore, connId, 'app_db', 'public', { tables: [{ name: 't1', oid: 1001 }] })
+      previewSpy.mockResolvedValueOnce({
+        action: CleanupAction.CleanupActionTruncate,
+        engine: EngineType.EnginePostgres,
+        targetSnapshot: makeSnapshot({ connectionId: connId }),
+        planAtomicity: DDLAtomicity.AtomicityTransactional,
+        steps: [{ index: 0, targets: ['t1'], title: '清空 t1', sql: 'TRUNCATE TABLE "public"."t1"' }],
+        confirmTarget: 'app_db',
+      })
+      uiStore.openCleanupModal({
+        action: CleanupAction.CleanupActionTruncate,
+        connectionId: connId,
+        database: 'app_db',
+        schema: 'public',
+        tables: ['t1'],
+      })
+      await flushPromises()
+
+      const truncSpy = vi.spyOn(api, 'truncateTables').mockRejectedValueOnce({
+        code: ErrorCode.ErrAuthFailed,
+        message: '需要 SSH 密码',
+        retrySafe: true,
+        sshAuthPrompt: { connectionId: connId, hostPort: '127.0.0.1:22', username: 'ops', authMethod: 'password' },
+      })
+      const truncSSH = vi.spyOn(api, 'truncateTablesWithSSHSecret')
+
+      await modal.find('[data-testid="cleanup-confirm-btn"]').trigger('click')
+      await flushPromises()
+      await nextTick()
+      // Mark object list temporarily refreshing while SSH modal is open, then submit SSH secret.
+      const oKey = schemaStore.objKey(connId, 'app_db', 'public')
+      schemaStore.objectsMap[oKey].loading = true
+      await modal.find('[data-testid="ssh-secret-input"]').setValue('secret')
+      await modal.findComponent(SSHSecretModal).find('form').trigger('submit')
+      await flushPromises()
+      await nextTick()
+
+      // Transient catalog_not_ready MUST NOT set sticky catalogInvalidatedReason or wipe preview!
+      expect(truncSSH).not.toHaveBeenCalled()
+      expect(modal.find('[data-testid="cleanup-catalog-invalidated-banner"]').exists()).toBe(false)
+      expect(modal.find('[data-testid="cleanup-exec-error"]').exists()).toBe(true)
+
+      // Once catalog finishes refreshing with intact OID, confirm button re-enables!
+      schemaStore.objectsMap[oKey].loading = false
+      await nextTick()
+      expect((modal.find('[data-testid="cleanup-confirm-btn"]').element as HTMLButtonElement).disabled).toBe(false)
+
+      // Case #12: explicit pre-dispatch rejection keeps preview; generic/transport rejection invalidates preview!
+      truncSpy.mockRejectedValueOnce({
+        code: ErrorCode.ErrReadOnlyDenied,
+        message: '只读模式拒绝执行',
+        retrySafe: false,
+      })
+      await modal.find('[data-testid="cleanup-confirm-btn"]').trigger('click')
+      await flushPromises()
+      await nextTick()
+      expect(modal.find('[data-testid="cleanup-exec-uncertain-banner"]').exists()).toBe(false)
+      expect((modal.find('[data-testid="cleanup-confirm-btn"]').element as HTMLButtonElement).disabled).toBe(false)
+
+      truncSpy.mockRejectedValueOnce({
+        code: ErrorCode.ErrInternal,
+        message: 'IPC transport closed unexpectedly',
+        retrySafe: false,
+      })
+      await modal.find('[data-testid="cleanup-confirm-btn"]').trigger('click')
+      await flushPromises()
+      await nextTick()
+      expect(modal.find('[data-testid="cleanup-exec-uncertain-banner"]').exists()).toBe(true)
+      expect(modal.find('[data-testid="cleanup-exec-error"]').text()).toContain('IPC transport closed unexpectedly')
+      expect((modal.find('[data-testid="cleanup-confirm-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+    } finally {
+      uiStore.closeCleanupModal()
+      modal.unmount()
+    }
+  })
+
+  it('CodeRabbit #9: applySchemaChanges on DROP SCHEMA CASCADE invalidates and refreshes sibling schema caches without clearing sibling BrowseTab drafts', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const wsStore = useWorkspaceStore()
+    const gridEdit = useGridEditStore()
+    const connId = 'pg-cr-cascade'
+    connStore.connections = [makeConn({ id: connId, name: 'pg-cr-cascade', driver: EngineType.EnginePostgres })]
+    connStore.activeMap[connId] = makeConnectResult({ connectionId: connId, currentDb: 'app_db' })
+
+    seedPgCatalogScope(schemaStore, connId, 'app_db', 'analytics', {
+      tables: [{ name: 'base_tbl', oid: 5001 }],
+      schemaOid: 2200,
+    })
+    seedPgCatalogScope(schemaStore, connId, 'app_db', 'reporting', {
+      views: [{ name: 'dep_view', oid: 6001 }],
+      tables: [{ name: 'summary', oid: 6002 }],
+      schemaOid: 2201,
+      schemas: ['analytics', 'reporting'],
+    })
+    const repKey = schemaStore.objKey(connId, 'app_db', 'reporting')
+    schemaStore.catalogMap[repKey] = { database: 'app_db', schema: 'reporting', tables: { dep_view: ['id'] } }
+
+    // Open BrowseTab on sibling schema 'reporting' with an unsaved grid edit draft.
+    const browseTab = {
+      id: 'b-rep-1',
+      kind: 'browse' as const,
+      title: 'reporting.summary',
+      connectionId: connId,
+      database: 'app_db',
+      schema: 'reporting',
+      table: 'summary',
+      page: 1,
+      pageSize: 50,
+      sortColumn: '',
+      sortDir: '' as const,
+      filterInput: '',
+      appliedFilterWhere: '',
+      loading: false,
+      showExecutedSql: false,
+      response: null,
+      tableDetail: null,
+      tableDetailError: '',
+      loadedConnEpoch: 0,
+      staleConnectionNotice: '',
+      error: null,
+    }
+    wsStore.tabs = [browseTab]
+    gridEdit.addInsertRow(browseTab.id)
+    expect(gridEdit.hasChanges(browseTab.id)).toBe(true)
+
+    vi.spyOn(api, 'listSchemaInfos').mockResolvedValueOnce(makeSchemaInfos(['reporting'], { reporting: 2201 }))
+    const listTablesSpy = vi.spyOn(api, 'listTables').mockResolvedValueOnce([
+      { database: 'app_db', schema: 'reporting', name: 'summary', oid: 6002, engine: '', estimatedRows: 1 },
+    ])
+    vi.spyOn(api, 'listViews').mockResolvedValueOnce([])
+    vi.spyOn(api, 'listSequences').mockResolvedValueOnce([])
+    const catSpy = vi.spyOn(api, 'fetchCompletionCatalog').mockResolvedValueOnce({
+      database: 'app_db',
+      schema: 'reporting',
+      tables: { summary: ['id'] },
+    })
+
+    await schemaStore.applySchemaChanges(connId, {
+      changedSchemas: ['app_db'],
+      changedSchemaTargets: [{ database: 'app_db', schema: 'analytics' }],
+      crossSchemaDatabases: ['app_db'],
+    })
+
+    // Sibling schema 'reporting' objects & completion catalog were reloaded with dep_view gone.
+    expect(listTablesSpy).toHaveBeenCalledWith(connId, 'app_db', 'reporting')
+    expect(catSpy).toHaveBeenCalledWith(connId, 'app_db', 'reporting')
+    expect(schemaStore.objectsMap[repKey]?.views).toEqual([])
+    expect(schemaStore.catalogMap[repKey]?.tables).toEqual({ summary: ['id'] })
+    // User grid drafts on sibling BrowseTab MUST remain preserved!
+    expect(gridEdit.hasChanges(browseTab.id)).toBe(true)
+  })
+
+  it('CodeRabbit #10: QueryTabView omits UNKNOWN_SCHEMA_SENTINEL option when schemaKnown is true so a real schema with that name is selectable without collision', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const connId = 'pg-cr-sentinel'
+    const sentinelName = '__hesper_unknown_schema__'
+    connStore.connections = [makeConn({ id: connId, name: 'pg-cr-sentinel', driver: EngineType.EnginePostgres })]
+    connStore.activeMap[connId] = makeConnectResult({ connectionId: connId, currentDb: 'app_db' })
+    schemaStore.schemasMap[schemaStore.dbKey(connId, 'app_db')] = ['public', sentinelName]
+
+    const tab = makeQueryTab({
+      id: 'q-cr-sentinel',
+      connectionId: connId,
+      database: 'app_db',
+      schema: sentinelName,
+      schemaKnown: true,
+      sessionEstablished: true,
+    })
+
+    const wrapper = mount(QueryTabView, {
+      props: { tab, active: true },
+      global: { stubs: { SqlEditor: true, DataGrid: true, PaginationBar: true } },
+    })
+    try {
+      const sel = wrapper.find('[data-testid="query-schema-select"]')
+      const optsKnown = sel.findAll('option')
+      expect(optsKnown.map((o) => o.text().trim())).toEqual(['public', sentinelName])
+      expect((sel.element as HTMLSelectElement).value).toBe(sentinelName)
+      expect(optsKnown.every((o) => !o.text().includes('(Schema 未知)'))).toBe(true)
+
+      // When schemaKnown becomes false, the unknown placeholder option renders and is selected.
+      await wrapper.setProps({ tab: { ...tab, schemaKnown: false, schema: '' } })
+      await nextTick()
+      const optsUnknown = wrapper.find('[data-testid="query-schema-select"]').findAll('option')
+      expect(optsUnknown[0]?.text().trim()).toBe('(Schema 未知)')
+      expect((wrapper.find('[data-testid="query-schema-select"]').element as HTMLSelectElement).value).toBe(sentinelName)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('CodeRabbit #14: evaluateCleanupTargets validates mixed-kind batches and PG OIDs via single-pass lookup index', () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const connId = 'pg-cr-idx-eval'
+    connStore.connections = [makeConn({ id: connId, name: 'pg-cr-idx-eval', driver: EngineType.EnginePostgres })]
+    connStore.activeMap[connId] = makeConnectResult({ connectionId: connId, currentDb: 'app_db' })
+    seedPgCatalogScope(schemaStore, connId, 'app_db', 'public', {
+      tables: [
+        { name: 't1', oid: 101 },
+        { name: 't2', oid: 102 },
+      ],
+      views: [
+        { name: 'v1', oid: 201, kind: ObjectKind.ObjectView },
+        { name: 'mv1', oid: 202, kind: ObjectKind.ObjectMatView },
+      ],
+      sequences: [{ name: 's1', oid: 301 }],
+    })
+
+    expect(
+      schemaStore.evaluateCleanupTargets({
+        connectionId: connId,
+        database: 'app_db',
+        schema: 'public',
+        targets: [
+          { kind: ObjectKind.ObjectTable, name: 't1', initialOid: 101 },
+          { kind: ObjectKind.ObjectTable, name: 't2', initialOid: 102 },
+          { kind: ObjectKind.ObjectView, name: 'v1', initialOid: 201 },
+          { kind: ObjectKind.ObjectMatView, name: 'mv1', initialOid: 202 },
+          { kind: ObjectKind.ObjectSequence, name: 's1', initialOid: 301 },
+        ],
+      }).status,
+    ).toBe('valid')
+
+    // Kind mismatch (v1 checked as matview) MUST invalidate!
+    expect(
+      schemaStore.evaluateCleanupTargets({
+        connectionId: connId,
+        database: 'app_db',
+        schema: 'public',
+        targets: [{ kind: ObjectKind.ObjectMatView, name: 'v1', initialOid: 201 }],
+      }).status,
+    ).toBe('invalidated')
+
+    // PG OID mismatch MUST invalidate!
+    expect(
+      schemaStore.evaluateCleanupTargets({
+        connectionId: connId,
+        database: 'app_db',
+        schema: 'public',
+        targets: [{ kind: ObjectKind.ObjectTable, name: 't2', initialOid: 999 }],
+      }).status,
+    ).toBe('invalidated')
+  })
 })
