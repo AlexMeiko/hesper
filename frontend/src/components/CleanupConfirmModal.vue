@@ -46,9 +46,20 @@ const previewLoading = ref(false)
 const previewError = ref<AppError | null>(null)
 const invalidatedNotice = ref('')
 const catalogInvalidatedReason = ref('')
+const execUncertainReason = ref('')
 const execError = ref<AppError | null>(null)
 const initialSchemaInvalidationVer = ref(0)
 const initialTargets = ref<CleanupTargetRef[]>([])
+
+// Structured backend error codes guaranteed to be rejected BEFORE any cleanup SQL is dispatched.
+const PRE_DISPATCH_ERROR_CODES = new Set<ErrorCode>([
+  ErrorCode.ErrInvalidArgument,
+  ErrorCode.ErrReadOnlyDenied,
+  ErrorCode.ErrUnsupported,
+  ErrorCode.ErrAuthFailed,
+  ErrorCode.ErrSchemaChanged,
+  ErrorCode.ErrPlanInvalidated,
+])
 
 let previewSeq = 0
 
@@ -133,6 +144,7 @@ const canExecute = computed(() => {
       !previewLoading.value &&
       !previewError.value &&
       !catalogInvalidatedReason.value &&
+      !execUncertainReason.value &&
       catalogEval.value.status === 'valid' &&
       !uiStore.cleanupExecuting &&
       !hasBlockingTabs.value &&
@@ -221,9 +233,11 @@ watch(
   req,
   (next) => {
     previewSeq++
+    previewLoading.value = false
     preview.value = null
     previewError.value = null
     execError.value = null
+    execUncertainReason.value = ''
     invalidatedNotice.value = ''
     catalogInvalidatedReason.value = ''
     typedConfirm.value = ''
@@ -265,19 +279,20 @@ watch(
       catalogInvalidatedReason.value =
         evalRes.reason || '目标目录状态已失效，当前清理确认已作废，请关闭后从最新对象列表重新选择。'
       preview.value = null
+      previewLoading.value = false
       previewSeq++
     }
   },
 )
 
 watch([restartIdentity, cascade, continueOnError], () => {
-  if (!req.value) return
+  if (!req.value || catalogInvalidatedReason.value || execUncertainReason.value) return
   invalidatedNotice.value = ''
   void loadPreview()
 })
 
 watch(connEpoch, (next, prev) => {
-  if (!req.value || next === prev || uiStore.cleanupExecuting) return
+  if (!req.value || next === prev || uiStore.cleanupExecuting || execUncertainReason.value) return
   invalidatedNotice.value = '检测到连接配置或状态已变化，已自动重新拉取最新预览，请核对目标与 SQL。'
   typedConfirm.value = ''
   void loadPreview()
@@ -354,8 +369,9 @@ async function handleExecute() {
     if (preDispatch.kind === 'catalog_invalidated') {
       catalogInvalidatedReason.value = preDispatch.reason
       preview.value = null
+      previewLoading.value = false
       previewSeq++
-    } else if (preDispatch.kind === 'blocking_tabs') {
+    } else if (preDispatch.kind === 'blocking_tabs' || preDispatch.kind === 'catalog_not_ready') {
       execError.value = { code: ErrorCode.ErrPlanInvalidated, message: preDispatch.reason, retrySafe: false }
     }
     return
@@ -418,11 +434,16 @@ async function handleExecute() {
           invalidatedNotice.value = retryCheck.reason
           typedConfirm.value = ''
           void loadPreview()
+        } else if (!retryCheck.ok && retryCheck.kind === 'catalog_not_ready') {
+          // Transient catalog refresh/failure: keep preview intact so once catalog settles and
+          // confirms targets are still valid, user can continue without reopening the modal.
+          execError.value = { code: ErrorCode.ErrPlanInvalidated, message: retryCheck.reason, retrySafe: false }
         } else {
           catalogInvalidatedReason.value =
             (!retryCheck.ok ? retryCheck.reason : '') ||
             'SSH 验证重试前目录状态已变化，已中止执行，请关闭后从最新对象列表重新选择。'
           preview.value = null
+          previewLoading.value = false
           previewSeq++
         }
         return
@@ -437,7 +458,18 @@ async function handleExecute() {
         void loadPreview()
         return
       }
-      execError.value = appErr ?? parseAppError(new Error('执行清理操作失败'))
+      const parsedErr = appErr ?? parseAppError(new Error('执行清理操作失败'))
+      execError.value = parsedErr
+      if (!PRE_DISPATCH_ERROR_CODES.has(parsedErr.code)) {
+        // Generic / transport / unknown RPC rejection may occur after backend already began dispatching.
+        // Invalidate the preview and require refreshing & verifying target objects rather than allowing blind replay.
+        execUncertainReason.value =
+          '清理请求可能已派发但未收到明确执行报告，当前预览已作废。请关闭弹窗并刷新核对目标对象的实际状态，切勿直接重复执行。'
+        preview.value = null
+        previewLoading.value = false
+        previewSeq++
+        typedConfirm.value = ''
+      }
       return
     }
 
@@ -745,16 +777,6 @@ async function notifyCatalogRefresh(refresh: Promise<SchemaRefreshResult> | null
           </div>
         </div>
 
-        <!-- Execution Transport / Validation Error -->
-        <div
-          v-if="execError"
-          data-testid="cleanup-exec-error"
-          class="rounded-lg border border-danger bg-danger-soft text-danger px-3 py-2 flex items-start gap-2"
-        >
-          <AlertOctagon class="w-4 h-4 shrink-0 mt-0.5" />
-          <div class="min-w-0 break-all">{{ execError.message }}</div>
-        </div>
-
         <!-- Production Environment Double Confirmation Input -->
         <div
           v-if="isProduction && preview.confirmTarget"
@@ -775,6 +797,26 @@ async function notifyCatalogRefresh(refresh: Promise<SchemaRefreshResult> | null
           />
         </div>
       </template>
+
+      <!-- Uncertain Execution Outcome Banner (invalidates preview after transport/unknown RPC rejection) -->
+      <div
+        v-if="execUncertainReason"
+        data-testid="cleanup-exec-uncertain-banner"
+        class="rounded-lg border border-danger bg-danger-soft text-danger px-3 py-2 flex items-start gap-2"
+      >
+        <AlertOctagon class="w-4 h-4 shrink-0 mt-0.5" />
+        <span>{{ execUncertainReason }}</span>
+      </div>
+
+      <!-- Execution Transport / Validation Error -->
+      <div
+        v-if="execError"
+        data-testid="cleanup-exec-error"
+        class="rounded-lg border border-danger bg-danger-soft text-danger px-3 py-2 flex items-start gap-2"
+      >
+        <AlertOctagon class="w-4 h-4 shrink-0 mt-0.5" />
+        <div class="min-w-0 break-all">{{ execError.message }}</div>
+      </div>
     </div>
 
     <template #footer>

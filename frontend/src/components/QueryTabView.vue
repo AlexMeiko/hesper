@@ -300,18 +300,18 @@ function onGridCopied(notice: GridCopyNotice) {
             @change="wsStore.switchQuerySchema(tab.id, ($event.target as HTMLSelectElement).value)"
           >
             <option
+              v-if="!tab.schemaKnown"
               :value="UNKNOWN_SCHEMA_SENTINEL"
               disabled
-              :hidden="tab.schemaKnown"
-              :selected="!tab.schemaKnown"
+              selected
             >
               (Schema 未知)
             </option>
             <option
+              v-if="tab.schemaKnown && !tab.schema"
               value=""
               disabled
-              :hidden="!tab.schemaKnown || Boolean(tab.schema)"
-              :selected="tab.schemaKnown && !tab.schema"
+              selected
             >
               (无当前 Schema)
             </option>

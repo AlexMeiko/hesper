@@ -187,6 +187,51 @@ export const useSchemaStore = defineStore('schema', () => {
     return Boolean(objectsMap.value[objKey(connId, effectiveDb, schema)]?.loading)
   }
 
+  function buildCatalogObjectLookup(entry: SchemaObjects): {
+    tables: Map<string, number | undefined>
+    views: Map<string, number | undefined>
+    matviews: Map<string, number | undefined>
+    sequences: Map<string, number | undefined>
+  } {
+    const tables = new Map<string, number | undefined>()
+    for (const t of entry.tables) {
+      tables.set(t.name, t.oid)
+    }
+    const views = new Map<string, number | undefined>()
+    const matviews = new Map<string, number | undefined>()
+    for (const v of entry.views) {
+      if (v.kind === 'matview') {
+        matviews.set(v.name, v.oid)
+      } else {
+        views.set(v.name, v.oid)
+      }
+    }
+    const sequences = new Map<string, number | undefined>()
+    for (const s of entry.sequences) {
+      sequences.set(s.name, s.oid)
+    }
+    return { tables, views, matviews, sequences }
+  }
+
+  function lookupCatalogObjectInIndex(
+    idx: ReturnType<typeof buildCatalogObjectLookup>,
+    kind: ObjectKind,
+    name: string,
+  ): { exists: boolean; oid?: number } {
+    switch (kind) {
+      case ObjectKind.ObjectTable:
+        return idx.tables.has(name) ? { exists: true, oid: idx.tables.get(name) } : { exists: false }
+      case ObjectKind.ObjectView:
+        return idx.views.has(name) ? { exists: true, oid: idx.views.get(name) } : { exists: false }
+      case ObjectKind.ObjectMatView:
+        return idx.matviews.has(name) ? { exists: true, oid: idx.matviews.get(name) } : { exists: false }
+      case ObjectKind.ObjectSequence:
+        return idx.sequences.has(name) ? { exists: true, oid: idx.sequences.get(name) } : { exists: false }
+      default:
+        return { exists: false }
+    }
+  }
+
   /**
    * Looks up one object strictly by its exact ObjectKind in the cached object list for (connId, db, schema)
    * without mixing tables, views, materialized views, and sequences.
@@ -313,8 +358,9 @@ export const useSchemaStore = defineStore('schema', () => {
       }
     }
 
+    const lookupIndex = buildCatalogObjectLookup(objEntry)
     for (const target of params.targets) {
-      const found = findCatalogObject(params.connectionId, effectiveDb, params.schema, target.kind, target.name)
+      const found = lookupCatalogObjectInIndex(lookupIndex, target.kind, target.name)
       if (!found.exists) {
         return {
           status: 'invalidated',
@@ -898,13 +944,16 @@ export const useSchemaStore = defineStore('schema', () => {
    * Invalidates object and completion caches for all OTHER schemas within the same database
    * (e.g. after PostgreSQL DROP ... CASCADE may have removed dependent views in sibling schemas).
    */
-  function invalidateDatabaseOtherSchemas(connId: string, db: string, excludeSchema: string) {
+  function invalidateDatabaseOtherSchemas(connId: string, db: string, excludeSchemas: string | ReadonlySet<string>) {
     if (!connId) return
     const matchesOtherSchema = (k: string): boolean => {
       const parsed = parseObjKey(k)
       if (!parsed || parsed[0] !== connId) return false
       if (db && parsed[1] !== db) return false
-      return parsed[2] !== excludeSchema
+      if (typeof excludeSchemas === 'string') {
+        return parsed[2] !== excludeSchemas
+      }
+      return !excludeSchemas.has(parsed[2])
     }
     for (const k of Object.keys(objectsMap.value)) {
       if (matchesOtherSchema(k)) {
@@ -1070,6 +1119,77 @@ export const useSchemaStore = defineStore('schema', () => {
     }
 
     const wsStoreForObjs = useWorkspaceStore()
+    if (active.capabilities.hasSchemas && (changes.crossSchemaDatabases?.length ?? 0) > 0) {
+      // Schema-level DROP / CASCADE DDL may remove dependent objects in sibling schemas of the same DB.
+      // Invalidate sibling object & completion caches (including in-flight first loads) and reload open/active
+      // sibling scopes WITHOUT clearing user grid drafts on sibling browse tabs.
+      const changedTargetsByDb = new Map<string, Set<string>>()
+      for (const scope of changes.changedSchemaTargets ?? []) {
+        const targetDb = resolveEffectiveDatabase(connId, scope.database)
+        if (!targetDb || !scope.schema) continue
+        let set = changedTargetsByDb.get(targetDb)
+        if (!set) {
+          set = new Set<string>()
+          changedTargetsByDb.set(targetDb, set)
+        }
+        set.add(scope.schema)
+      }
+      for (const rawDb of changes.crossSchemaDatabases ?? []) {
+        const effectiveDb = resolveEffectiveDatabase(connId, rawDb)
+        if (!effectiveDb || droppedSet.has(effectiveDb)) continue
+        const excludedTargets = changedTargetsByDb.get(effectiveDb) ?? new Set<string>()
+        const siblingReloadObjects = new Set<string>()
+        const siblingReloadCatalog = new Set<string>()
+        const collectSibling = (k: string, into: Set<string>) => {
+          const parsed = parseObjKey(k)
+          if (parsed && parsed[0] === connId && parsed[1] === effectiveDb && parsed[2] && !excludedTargets.has(parsed[2])) {
+            into.add(parsed[2])
+          }
+        }
+        for (const k of Object.keys(objectsMap.value)) {
+          if (objectsMap.value[k]?.loaded) collectSibling(k, siblingReloadObjects)
+        }
+        for (const k of inflightObjects.keys()) collectSibling(k, siblingReloadObjects)
+        for (const k of Object.keys(catalogMap.value)) collectSibling(k, siblingReloadCatalog)
+        for (const k of inflightCatalog.keys()) collectSibling(k, siblingReloadCatalog)
+        for (const t of wsStoreForObjs.tabs) {
+          if (t.connectionId === connId && t.database === effectiveDb && t.schema && !excludedTargets.has(t.schema)) {
+            if (t.kind === 'overview' || t.kind === 'browse') {
+              siblingReloadObjects.add(t.schema)
+            } else if (t.kind === 'query' && t.schemaKnown) {
+              siblingReloadCatalog.add(t.schema)
+            }
+          }
+        }
+        // Drop cached objects & completion catalogs and advance in-flight sequences across sibling schemas
+        // (leaving changedSchemaTargets intact for loadSchemas to detect real disappearance/OID replacement).
+        invalidateDatabaseOtherSchemas(connId, effectiveDb, excludedTargets)
+        const allSiblings = new Set<string>([...siblingReloadObjects, ...siblingReloadCatalog])
+        for (const sch of allSiblings) {
+          const dedupKey = objKey(connId, effectiveDb, sch)
+          if (refreshedObjTargets.has(dedupKey)) continue
+          refreshedObjTargets.add(dedupKey)
+          if (siblingReloadObjects.has(sch)) {
+            tasks.push(
+              loadObjects(connId, effectiveDb, sch, true).catch(() => {}),
+            )
+          }
+          if (siblingReloadCatalog.has(sch)) {
+            tasks.push(
+              fetchCompletionCatalog(connId, effectiveDb, sch, true, (o) => {
+                if (o === 'failed') {
+                  useUiStore().notify(
+                    'warning',
+                    'SQL 补全目录未能自动刷新',
+                    `${describeScope(connId, effectiveDb, sch)} 的补全目录会在下次使用时重新加载`,
+                  )
+                }
+              }),
+            )
+          }
+        }
+      }
+    }
     for (const scope of changes.changedObjects ?? []) {
       const effectiveDb = resolveEffectiveDatabase(connId, scope.database)
       if (effectiveDb && droppedSet.has(effectiveDb)) continue
