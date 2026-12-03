@@ -40,13 +40,20 @@ func NewOpener() *Opener { return &Opener{} }
 
 func (o *Opener) Type() dto.EngineType { return dto.EngineSQLite }
 
+// IsPrivateMemoryPath reports whether filePath is opened by this SQLite driver as a private,
+// per-connection in-memory database whose contents cannot be observed from a separate connection.
+func IsPrivateMemoryPath(filePath string) bool {
+	p := strings.TrimSpace(filePath)
+	return p == ":memory:" || strings.HasPrefix(p, "file::memory:")
+}
+
 func (o *Opener) Open(ctx context.Context, cfg driver.ResolvedConfig) (driver.Conn, error) {
 	filePath := strings.TrimSpace(cfg.FilePath)
 	if filePath == "" {
 		return nil, dto.NewAppError(dto.ErrInvalidArgument, "SQLite 数据库文件路径不能为空", "")
 	}
 
-	isMemory := filePath == ":memory:" || strings.HasPrefix(filePath, "file::memory:")
+	isMemory := IsPrivateMemoryPath(filePath)
 	if !isMemory {
 		info, err := os.Stat(filePath)
 		if err != nil {
@@ -88,14 +95,28 @@ func (o *Opener) Open(ctx context.Context, cfg driver.ResolvedConfig) (driver.Co
 	}
 
 	id := connIDSeq.Add(1)
-	return &Conn{
+	c := &Conn{
 		db:           db,
 		conn:         conn,
 		filePath:     filePath,
 		version:      versionStr,
 		serverConnID: fmt.Sprintf("sqlite-%d", id),
 		readOnly:     cfg.ReadOnly,
-	}, nil
+	}
+	// Register SQLite's native rollback hook so session management can authoritatively detect
+	// implicit full-transaction rollbacks (e.g. INSERT OR ROLLBACK, ON CONFLICT ROLLBACK, RAISE(ROLLBACK))
+	// without confusing them with statement-level ABORT constraint errors that keep the tx open.
+	_ = conn.Raw(func(driverConn any) error {
+		if h, ok := driverConn.(interface {
+			RegisterRollbackHook(moderncsqlite.RollbackHookFn)
+		}); ok {
+			h.RegisterRollbackHook(func() {
+				c.rollbackCount.Add(1)
+			})
+		}
+		return nil
+	})
+	return c, nil
 }
 
 func buildDSN(filePath string, isMemory, readOnly bool) string {
@@ -163,6 +184,13 @@ type Conn struct {
 	cancelMu        sync.Mutex
 	activeCancel    context.CancelFunc
 	activeCancelSeq uint64
+	rollbackCount   atomic.Uint64
+}
+
+// RollbackCount implements driver.RollbackCounter, returning the monotonic count of full-transaction
+// rollbacks reported by SQLite's sqlite3_rollback_hook on this connection.
+func (c *Conn) RollbackCount() uint64 {
+	return c.rollbackCount.Load()
 }
 
 func (c *Conn) Ping(ctx context.Context) error {
@@ -306,12 +334,26 @@ func (c *Conn) ExecWithContext(ctx context.Context, stmt driver.BoundStatement) 
 	return c.Exec(ctx, stmt)
 }
 
+// validateSQLiteMainDB enforces that SQLite cleanup verification only targets the "main" database: empty defaults
+// to "main", case variants of "main" are accepted, and any other name is rejected verbatim without trimming.
+func validateSQLiteMainDB(db string) error {
+	if db == "" || strings.EqualFold(db, "main") {
+		return nil
+	}
+	return dto.NewAppError(dto.ErrInvalidArgument, fmt.Sprintf("SQLite 核对仅支持 main 数据库，不支持 %q", db), db)
+}
+
 // CheckTableRows implements optional driver.TableRowChecker in one read transaction: SQLite serves every
 // statement of a transaction from the same snapshot of the file, its schema included, so the object the lookup in
-// sqlite_master finds is the one the read reads, whatever other connections commit meanwhile. Only a table is read,
-// with SELECT 1 ... LIMIT 1; names match without regard to case, as SQLite resolves them. Every statement is bound
-// to ctx, which modernc.org/sqlite turns into sqlite3_interrupt.
-func (c *Conn) CheckTableRows(ctx context.Context, _, _, table string) (driver.TableRowCheck, error) {
+// main.sqlite_master finds is the one the read reads, whatever other connections commit meanwhile. Both the
+// catalog lookup and row probe are explicitly qualified with "main" so temporary objects cannot shadow them, and
+// non-main database names are rejected before opening a transaction. Only a table is read, with SELECT 1 ... LIMIT 1;
+// names match without regard to case, as SQLite resolves them. Every statement is bound to ctx, which
+// modernc.org/sqlite turns into sqlite3_interrupt.
+func (c *Conn) CheckTableRows(ctx context.Context, db, _, table string) (driver.TableRowCheck, error) {
+	if err := validateSQLiteMainDB(db); err != nil {
+		return driver.TableRowCheck{}, err
+	}
 	if err := ctx.Err(); err != nil {
 		return driver.TableRowCheck{}, err
 	}
@@ -331,7 +373,7 @@ func (c *Conn) CheckTableRows(ctx context.Context, _, _, table string) (driver.T
 func (c *Conn) checkTableRowsInTx(ctx context.Context, table string) (driver.TableRowCheck, error) {
 	var kind string
 	err := c.conn.QueryRowContext(ctx,
-		"SELECT type FROM sqlite_master WHERE name = ? COLLATE NOCASE AND type IN ('table', 'view')", table).Scan(&kind)
+		`SELECT type FROM "main".sqlite_master WHERE name = ? COLLATE NOCASE AND type IN ('table', 'view')`, table).Scan(&kind)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return driver.TableRowCheck{Finding: driver.TableMissing}, nil
@@ -343,7 +385,7 @@ func (c *Conn) checkTableRowsInTx(ctx context.Context, table string) (driver.Tab
 	if afterTableLookup != nil {
 		afterTableLookup()
 	}
-	rows, err := c.conn.QueryContext(ctx, "SELECT 1 FROM "+QuoteIdent(table)+" LIMIT 1")
+	rows, err := c.conn.QueryContext(ctx, `SELECT 1 FROM "main".`+QuoteIdent(table)+" LIMIT 1")
 	if err != nil {
 		return driver.TableRowCheck{}, err
 	}
@@ -358,6 +400,62 @@ func (c *Conn) checkTableRowsInTx(ctx context.Context, table string) (driver.Tab
 		return driver.TableRowCheck{Finding: driver.TableHasRows}, nil
 	}
 	return driver.TableRowCheck{Finding: driver.TableNoRows}, nil
+}
+
+// CheckCatalogObjects implements optional driver.CatalogObjectChecker against "main".sqlite_master in one read
+// transaction so all requested names are checked on one snapshot without temporary objects shadowing main.
+// Tables, views and indexes share the main namespace in SQLite; indexes are reported as visible with empty Kind
+// ("其他类型") so a name now occupied by an index is not misreported as absent.
+func (c *Conn) CheckCatalogObjects(ctx context.Context, db, _ string, names []string) driver.CatalogObjectBatchResult {
+	if err := validateSQLiteMainDB(db); err != nil {
+		return driver.CatalogObjectBatchResult{FailedIndex: -1, Err: err}
+	}
+	if err := ctx.Err(); err != nil {
+		return driver.CatalogObjectBatchResult{FailedIndex: -1, Err: err}
+	}
+	out := make(map[string]driver.CatalogObjectCheck, len(names))
+	if len(names) == 0 {
+		return driver.CatalogObjectBatchResult{Checked: out, FailedIndex: -1}
+	}
+	failedIdx := -1
+	_, err := c.conn.ExecContext(ctx, "BEGIN")
+	if err == nil {
+		for i, name := range names {
+			if cerr := ctx.Err(); cerr != nil {
+				failedIdx = i
+				err = cerr
+				break
+			}
+			var kind string
+			qerr := c.conn.QueryRowContext(ctx,
+				`SELECT type FROM "main".sqlite_master WHERE name = ? COLLATE NOCASE AND type IN ('table', 'view', 'index')`, name).Scan(&kind)
+			switch {
+			case errors.Is(qerr, sql.ErrNoRows):
+				out[name] = driver.CatalogObjectCheck{Finding: driver.CatalogObjectNotFound}
+			case qerr != nil:
+				failedIdx = i
+				err = qerr
+			case kind == "table":
+				out[name] = driver.CatalogObjectCheck{Finding: driver.CatalogObjectVisible, Kind: dto.ObjectTable}
+			case kind == "view":
+				out[name] = driver.CatalogObjectCheck{Finding: driver.CatalogObjectVisible, Kind: dto.ObjectView}
+			default:
+				out[name] = driver.CatalogObjectCheck{Finding: driver.CatalogObjectVisible}
+			}
+			if err != nil {
+				break
+			}
+		}
+	}
+	rbCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, rbErr := c.conn.ExecContext(rbCtx, "ROLLBACK"); rbErr != nil && !isSQLiteNoTransaction(rbErr) && err == nil {
+		return driver.CatalogObjectBatchResult{Checked: out, FailedIndex: -1, Err: rbErr}
+	}
+	if err != nil {
+		return driver.CatalogObjectBatchResult{Checked: out, FailedIndex: failedIdx, Err: err}
+	}
+	return driver.CatalogObjectBatchResult{Checked: out, FailedIndex: -1}
 }
 
 // afterTableLookup, when a test of this package sets it, runs in CheckTableRows between the lookup that found a
