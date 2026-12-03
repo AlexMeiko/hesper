@@ -549,7 +549,8 @@ func (c *Conn) ListSchemas(ctx context.Context, db string) ([]string, error) {
 func (c *Conn) ListSchemaInfos(ctx context.Context, _ string) ([]dto.SchemaInfo, error) {
 	rows, err := c.conn.Query(ctx, `
 		SELECT nspname, oid FROM pg_catalog.pg_namespace
-		WHERE pg_catalog.left(nspname::pg_catalog.text, 3) <> 'pg_' AND nspname <> 'information_schema'
+		WHERE pg_catalog.left(nspname::pg_catalog.text, 3) OPERATOR(pg_catalog.<>) 'pg_'
+		  AND nspname::pg_catalog.text OPERATOR(pg_catalog.<>) 'information_schema'
 		ORDER BY nspname`)
 	if err != nil {
 		return nil, c.classifyError(err)
@@ -1320,7 +1321,20 @@ func (c *Conn) checkBoundTableRows(ctx context.Context, schema, table string) (d
 				return driver.TableRowCheck{}, idErr
 			}
 			id, ok := ids[table]
-			if !ok || id.namespace != nspBefore {
+			if !ok {
+				// No lock was held on the non-table relation after rollback to savepoint; check
+				// whether the schema itself is unchanged (meaning the index vanished concurrently)
+				// versus the schema having moved/disappeared.
+				nspAfter, stillExists, nsErr := c.namespaceIdentity(ctx, schema)
+				if nsErr != nil {
+					return driver.TableRowCheck{}, nsErr
+				}
+				if stillExists && nspAfter == nspBefore {
+					return driver.TableRowCheck{Finding: driver.TableMissing}, nil
+				}
+				return driver.TableRowCheck{Finding: driver.TableSchemaChanged}, nil
+			}
+			if id.namespace != nspBefore {
 				return driver.TableRowCheck{Finding: driver.TableSchemaChanged}, nil
 			}
 			if id.relation.Kind != dto.ObjectTable {

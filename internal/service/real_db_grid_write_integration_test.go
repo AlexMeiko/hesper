@@ -7945,13 +7945,32 @@ func TestRealPG16_CodeRabbit_ListSchemaInfosHijackAndIndexCheckTableRows(t *test
 	if err != nil {
 		t.Fatalf("connect PG admin: %v", err)
 	}
-	defer func() { _ = adminConn.Close(context.Background()) }()
+	// Register adminConn.Close BEFORE schema cleanup so LIFO t.Cleanup drops schemas while adminConn is still open.
+	t.Cleanup(func() {
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer closeCancel()
+		if err := adminConn.Close(closeCtx); err != nil {
+			t.Errorf("close PG admin conn: %v", err)
+		}
+	})
 
 	suffix := strconv.FormatInt(time.Now().UnixNano(), 36)
 	trapSchema := fmt.Sprintf("cr_trap_%s", suffix)
 	idxSchema := fmt.Sprintf("cr_idx_%s", suffix)
 	qTrap := pgdrv.QuoteIdent(trapSchema)
 	qIdx := pgdrv.QuoteIdent(idxSchema)
+
+	// Register schema cleanup BEFORE creating schemas so a failure on the 2nd CREATE still cleans up the 1st.
+	t.Cleanup(func() {
+		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cleanCancel()
+		if _, err := adminConn.Exec(cleanCtx, "DROP SCHEMA IF EXISTS "+qTrap+" CASCADE"); err != nil {
+			t.Errorf("cleanup drop schema %s: %v", qTrap, err)
+		}
+		if _, err := adminConn.Exec(cleanCtx, "DROP SCHEMA IF EXISTS "+qIdx+" CASCADE"); err != nil {
+			t.Errorf("cleanup drop schema %s: %v", qIdx, err)
+		}
+	})
 
 	for _, ddl := range []string{
 		"CREATE SCHEMA " + qTrap,
@@ -7961,23 +7980,33 @@ func TestRealPG16_CodeRabbit_ListSchemaInfosHijackAndIndexCheckTableRows(t *test
 			t.Fatalf("setup %q: %v", ddl, err)
 		}
 	}
-	t.Cleanup(func() {
-		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cleanCancel()
-		_, _ = adminConn.Exec(cleanCtx, "DROP SCHEMA IF EXISTS "+qTrap+" CASCADE")
-		_, _ = adminConn.Exec(cleanCtx, "DROP SCHEMA IF EXISTS "+qIdx+" CASCADE")
-	})
 
-	// 1. Install a trap left(name, integer) overload in trapSchema that raises an error if invoked,
-	//    then open a real pgdrv.Conn, set search_path = trapSchema, public, and call ListSchemaInfos.
-	trapFn := fmt.Sprintf(`
-		CREATE FUNCTION %s.left(name, integer) RETURNS text LANGUAGE plpgsql AS $$
-		BEGIN
-			RAISE EXCEPTION 'hijacked left(name, integer) executed';
-		END;
-		$$`, qTrap)
-	if _, err := adminConn.Exec(ctx, trapFn); err != nil {
-		t.Fatalf("create trap left(name,int): %v", err)
+	// 1. Install both a trap left(name, integer) overload AND a trap <> operator in trapSchema,
+	//    then set search_path = trapSchema, pg_catalog (explicitly placing trapSchema before pg_catalog)
+	//    and verify ListSchemaInfos succeeds without invoking either trap.
+	for _, trapDDL := range []string{
+		fmt.Sprintf(`
+			CREATE FUNCTION %s.left(name, integer) RETURNS text LANGUAGE plpgsql AS $$
+			BEGIN
+				RAISE EXCEPTION 'hijacked left(name, integer) executed';
+			END;
+			$$`, qTrap),
+		fmt.Sprintf(`
+			CREATE FUNCTION %s.trap_ne(text, text) RETURNS boolean LANGUAGE plpgsql AS $$
+			BEGIN
+				RAISE EXCEPTION 'hijacked <> operator executed';
+			END;
+			$$`, qTrap),
+		fmt.Sprintf(`
+			CREATE OPERATOR %s.<> (
+				LEFTARG = text,
+				RIGHTARG = text,
+				PROCEDURE = %s.trap_ne
+			)`, qTrap, qTrap),
+	} {
+		if _, err := adminConn.Exec(ctx, trapDDL); err != nil {
+			t.Fatalf("create trap object: %v", err)
+		}
 	}
 
 	rawConn, err := pgdrv.NewOpener().Open(ctx, driver.ResolvedConfig{
@@ -7996,8 +8025,8 @@ func TestRealPG16_CodeRabbit_ListSchemaInfosHijackAndIndexCheckTableRows(t *test
 	pgConn := rawConn.(*pgdrv.Conn)
 	defer func() { _ = pgConn.Close() }()
 
-	if _, err := pgConn.Exec(ctx, driver.BoundStatement{SQL: fmt.Sprintf("SET search_path TO %s, public", qTrap)}); err != nil {
-		t.Fatalf("SET search_path to trapSchema: %v", err)
+	if _, err := pgConn.Exec(ctx, driver.BoundStatement{SQL: fmt.Sprintf("SET search_path TO %s, pg_catalog", qTrap)}); err != nil {
+		t.Fatalf("SET search_path to trapSchema, pg_catalog: %v", err)
 	}
 	infos, err := pgConn.ListSchemaInfos(ctx, "sqlm_demo")
 	if err != nil {
