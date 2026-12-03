@@ -2874,4 +2874,2231 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
     expect(partitionTab.staleConnectionNotice).toContain('「events_2025」的原对象已随步骤 1 删除，当前对象需重新读取')
     expect(gridEdit.hasChanges(partitionTab.id)).toBe(true)
   })
+
+  it('pins DROP outcome_unknown verification to targetSnapshot, renders every status, handles missing/invalidated snapshots, and preserves outcome_unknown', async () => {
+    const connStore = useConnectionsStore()
+    const uiStore = useUiStore()
+
+    connStore.connections = [makeConn({ id: 'pg-drop-chk', name: 'pg-drop-chk', driver: EngineType.EnginePostgres })]
+    connStore.activeMap['pg-drop-chk'] = makeConnectResult({ connectionId: 'pg-drop-chk', currentDb: 'app_db' })
+    const listTablesSpy = vi.spyOn(api, 'listTables').mockResolvedValue([])
+    const listViewsSpy = vi.spyOn(api, 'listViews').mockResolvedValue([])
+    const listSeqSpy = vi.spyOn(api, 'listSequences').mockResolvedValue([])
+
+    const snap = makeSnapshot({ connectionId: 'pg-drop-chk', database: 'app_db', schema: 'public', configVersion: 7 })
+    const targets = ['t_vis', 'v_vis', 'mv_vis', 'seq_vis', 'other_vis', 'gone', 'denied', 'broken', 'disc', 'aborted']
+    const verifyDropSpy = vi.spyOn(api, 'verifyDropTargets').mockResolvedValueOnce({
+      targets: [
+        { target: 't_vis', status: DropVerifyStatus.DropVerifyVisible, actualKind: ObjectKind.ObjectTable },
+        { target: 'v_vis', status: DropVerifyStatus.DropVerifyVisible, actualKind: ObjectKind.ObjectView },
+        { target: 'mv_vis', status: DropVerifyStatus.DropVerifyVisible, actualKind: ObjectKind.ObjectMatView },
+        { target: 'seq_vis', status: DropVerifyStatus.DropVerifyVisible, actualKind: ObjectKind.ObjectSequence },
+        { target: 'other_vis', status: DropVerifyStatus.DropVerifyVisible },
+        { target: 'gone', status: DropVerifyStatus.DropVerifyNotFound },
+        { target: 'denied', status: DropVerifyStatus.DropVerifyNoPrivilege, rawDbError: 'permission denied for schema public (SQLSTATE 42501)' },
+        { target: 'broken', status: DropVerifyStatus.DropVerifyFailed, rawDbError: 'catalog timeout' },
+        { target: 'disc', status: DropVerifyStatus.DropVerifyNotChecked, disconnected: true },
+        { target: 'aborted', status: DropVerifyStatus.DropVerifyNotChecked, disconnected: false },
+      ],
+    })
+
+    const report: MigrationReport = {
+      action: CleanupAction.CleanupActionDrop,
+      planAtomicity: DDLAtomicity.AtomicitySingleStmt,
+      overallStatus: 'outcome_unknown',
+      stepResults: [
+        {
+          index: 0,
+          targets,
+          title: '删除对象',
+          sql: 'DROP TABLE "public"."t_vis" RESTRICT',
+          outcome: StepOutcome.StepOutcomeUnknown,
+          recoveryFact: 'verify_object_exists',
+          rawDbError: 'EOF',
+        },
+      ],
+      requireInspectDdl: true,
+      succeededCount: 0,
+      failedCount: 0,
+      unknownCount: 1,
+    }
+    uiStore.openDdlReportModal({
+      connectionId: 'pg-drop-chk',
+      database: 'app_db',
+      schema: 'public',
+      report,
+      targetSnapshot: snap,
+      connEpoch: connStore.getConnectionEpoch('pg-drop-chk'),
+      targetSummary: 'pg-drop-chk · 127.0.0.1:5432 / app_db / public',
+    })
+    const modal = mount(DDLReportModal, { global: { stubs: { teleport: true } } })
+    await flushPromises()
+
+    await modal.find('[data-testid="ddl-verify-objects-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(verifyDropSpy).toHaveBeenCalledTimes(1)
+    expect(verifyDropSpy).toHaveBeenCalledWith({
+      connectionId: 'pg-drop-chk',
+      database: 'app_db',
+      schema: 'public',
+      targets,
+      targetSnapshot: snap,
+    })
+    expect(listTablesSpy).not.toHaveBeenCalled()
+    expect(listViewsSpy).not.toHaveBeenCalled()
+    expect(listSeqSpy).not.toHaveBeenCalled()
+
+    const rows = modal.findAll('[data-testid="ddl-verify-drop-result"]')
+    expect(rows.map((r) => [r.attributes('data-target'), r.attributes('data-status')])).toEqual([
+      ['t_vis', 'visible'],
+      ['v_vis', 'visible'],
+      ['mv_vis', 'visible'],
+      ['seq_vis', 'visible'],
+      ['other_vis', 'visible'],
+      ['gone', 'not_found'],
+      ['denied', 'no_privilege'],
+      ['broken', 'failed'],
+      ['disc', 'not_checked'],
+      ['aborted', 'not_checked'],
+    ])
+    expect(rows[0].text()).toContain('同名对象当前可见 (表)')
+    expect(rows[1].text()).toContain('同名对象当前可见 (视图)')
+    expect(rows[2].text()).toContain('同名对象当前可见 (物化视图)')
+    expect(rows[3].text()).toContain('同名对象当前可见 (序列)')
+    expect(rows[4].text()).toContain('同名对象当前可见 (其他类型)')
+    expect(rows[5].text()).toContain('当前账号目录中未见')
+    expect(rows[6].text()).toContain('无法核对：当前账号无权核对该目标')
+    expect(rows[6].text()).toContain('permission denied for schema public (SQLSTATE 42501)')
+    expect(rows[7].text()).toContain('无法核对：目录读取失败')
+    expect(rows[7].text()).toContain('catalog timeout')
+    expect(rows[8].text()).toContain('未核对：连接已断开，本对象未核对')
+    expect(rows[9].text()).toContain('未核对：核对已中止，本对象未核对')
+    expect(rows[9].text()).not.toContain('断开')
+    expect(modal.find('[data-testid="ddl-verify-drop-time"]').text()).toContain('本批核对完成于')
+    expect(modal.find('[data-testid="ddl-verify-drop-time"]').text()).toContain('即使同名对象当前可见也可能是事后重建的')
+    expect(modal.find('[data-testid="ddl-report-overall-badge"]').text()).toBe('存在结果未知步骤')
+    expect(uiStore.ddlReportModal).not.toBeNull()
+
+    // Invalidated snapshot error from backend renders inside the modal without a completion timestamp.
+    verifyDropSpy.mockRejectedValueOnce({
+      code: ErrorCode.ErrPlanInvalidated,
+      message: '无法确认仍是报告中的原执行目标，已停止核对，请手动连接原目标核实',
+      retrySafe: false,
+    })
+    await modal.find('[data-testid="ddl-verify-objects-btn"]').trigger('click')
+    await flushPromises()
+    expect(modal.find('[data-testid="ddl-verify-drop-error"]').text()).toContain('请手动连接原目标核实')
+    expect(modal.find('[data-testid="ddl-verify-drop-time"]').exists()).toBe(false)
+    expect(modal.find('[data-testid="ddl-report-overall-badge"]').text()).toBe('存在结果未知步骤')
+
+    // Missing snapshot refuses locally without calling verifyDropTargets or showing a completion timestamp.
+    uiStore.openDdlReportModal({
+      connectionId: 'pg-drop-chk',
+      database: 'app_db',
+      schema: 'public',
+      report,
+      connEpoch: connStore.getConnectionEpoch('pg-drop-chk'),
+      targetSummary: 'pg-drop-chk · 127.0.0.1:5432 / app_db / public',
+    })
+    await nextTick()
+    await modal.find('[data-testid="ddl-verify-objects-btn"]').trigger('click')
+    await flushPromises()
+    expect(verifyDropSpy).toHaveBeenCalledTimes(2)
+    expect(modal.find('[data-testid="ddl-verify-drop-error"]').text()).toContain('报告缺少原执行目标信息')
+    expect(modal.find('[data-testid="ddl-verify-drop-time"]').exists()).toBe(false)
+
+    // Unknown PG DROP with guarded cascade candidates (verifyTargets) submits both table and owned sequence
+    // (deduped), while step targets remain explicit SQL targets and the report stays outcome_unknown.
+    const cascadeUnknownReport: MigrationReport = {
+      action: CleanupAction.CleanupActionDrop,
+      planAtomicity: DDLAtomicity.AtomicityNonAtomic,
+      overallStatus: 'outcome_unknown',
+      stepResults: [
+        {
+          index: 0,
+          targets: ['a5_t'],
+          verifyTargets: ['a5_t', 'a5_seq', 'a5_t'],
+          title: '删除表 a5_t',
+          sql: 'DROP TABLE "public"."a5_t" RESTRICT',
+          outcome: StepOutcome.StepOutcomeUnknown,
+          recoveryFact: 'verify_object_exists',
+          rawDbError: 'EOF',
+        },
+        {
+          index: 1,
+          targets: ['a5_seq'],
+          title: '删除序列 a5_seq',
+          sql: 'DROP SEQUENCE "public"."a5_seq" RESTRICT',
+          outcome: StepOutcome.StepNotRun,
+        },
+      ],
+      requireInspectDdl: true,
+      succeededCount: 0,
+      failedCount: 0,
+      unknownCount: 1,
+    }
+    verifyDropSpy.mockResolvedValueOnce({
+      targets: [
+        { target: 'a5_t', status: DropVerifyStatus.DropVerifyNotFound },
+        { target: 'a5_seq', status: DropVerifyStatus.DropVerifyNotFound },
+      ],
+    })
+    uiStore.openDdlReportModal({
+      connectionId: 'pg-drop-chk',
+      database: 'app_db',
+      schema: 'public',
+      report: cascadeUnknownReport,
+      targetSnapshot: snap,
+      connEpoch: connStore.getConnectionEpoch('pg-drop-chk'),
+      targetSummary: 'pg-drop-chk · 127.0.0.1:5432 / app_db / public',
+    })
+    await nextTick()
+    await modal.find('[data-testid="ddl-verify-objects-btn"]').trigger('click')
+    await flushPromises()
+    expect(verifyDropSpy).toHaveBeenLastCalledWith({
+      connectionId: 'pg-drop-chk',
+      database: 'app_db',
+      schema: 'public',
+      targets: ['a5_t', 'a5_seq'],
+      targetSnapshot: snap,
+    })
+    expect(modal.findAll('[data-testid="ddl-verify-drop-result"]').map((r) => r.attributes('data-target'))).toEqual([
+      'a5_t',
+      'a5_seq',
+    ])
+    expect(modal.find('[data-testid="ddl-verify-drop-time"]').exists()).toBe(true)
+    expect(modal.find('[data-testid="ddl-report-overall-badge"]').text()).toBe('存在结果未知步骤')
+
+    // Preserved observations alongside a read-only transaction teardown warning render both results and warning,
+    // while keeping outcome_unknown intact.
+    verifyDropSpy.mockResolvedValueOnce({
+      targets: [
+        { target: 'a5_t', status: DropVerifyStatus.DropVerifyVisible, actualKind: ObjectKind.ObjectTable },
+        { target: 'a5_seq', status: DropVerifyStatus.DropVerifyNotFound },
+      ],
+      batchWarning: '只读目录查询已完成，但结束只读事务失败：SQLITE_BUSY',
+    })
+    await modal.find('[data-testid="ddl-verify-objects-btn"]').trigger('click')
+    await flushPromises()
+    expect(modal.find('[data-testid="ddl-verify-drop-warning"]').text()).toContain('结束只读事务失败')
+    const teardownRows = modal.findAll('[data-testid="ddl-verify-drop-result"]')
+    expect(teardownRows[0].text()).toContain('同名对象当前可见 (表)')
+    expect(teardownRows[1].text()).toContain('当前账号目录中未见')
+    expect(modal.find('[data-testid="ddl-report-overall-badge"]').text()).toBe('存在结果未知步骤')
+  })
+
+  it('reports the latest completion catalog refresh failure once when applySchemaChanges takes over, and keeps superseded failures silent', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const uiStore = useUiStore()
+
+    connStore.connections = [makeConn({ id: 'pg-ddl-cat', name: 'pg-ddl-cat', driver: EngineType.EnginePostgres })]
+    connStore.activeMap['pg-ddl-cat'] = makeConnectResult({ connectionId: 'pg-ddl-cat', currentDb: 'app_db' })
+    const failure = { code: ErrorCode.ErrInternal, message: 'catalog load failed', retrySafe: true }
+    type Gate = { resolve: () => void; reject: () => void }
+    const tableLoads: Gate[] = []
+    vi.spyOn(api, 'listTables').mockImplementation(
+      () =>
+        new Promise((resolve, reject) => {
+          tableLoads.push({ resolve: () => resolve([]), reject: () => reject(failure) })
+        }),
+    )
+    vi.spyOn(api, 'listViews').mockResolvedValue([])
+    vi.spyOn(api, 'listSequences').mockResolvedValue([])
+    const catalogLoads: Gate[] = []
+    vi.spyOn(api, 'fetchCompletionCatalog').mockImplementation(
+      (_connId, db, schema) =>
+        new Promise((resolve, reject) => {
+          catalogLoads.push({
+            resolve: () => resolve({ database: db, schema, tables: {} }),
+            reject: () => reject(failure),
+          })
+        }),
+    )
+    const notifySpy = vi.spyOn(uiStore, 'notify')
+    const notices = () => notifySpy.mock.calls.map(([kind, title]) => `${kind}|${title}`)
+
+    // Seed cached catalog so refreshSchemaAfterDDL reloads it.
+    const seed = schemaStore.loadCompletionCatalog('pg-ddl-cat', 'app_db', 'public')
+    catalogLoads[0].resolve()
+    await seed
+
+    // 1. Cleanup refresh starts; SQL DDL applySchemaChanges supersedes it and its catalog reload fails ->
+    //    exactly one warning is reported by applySchemaChanges; the older superseded catalog settling stays silent.
+    const cleanupRefresh = schemaStore.refreshSchemaAfterDDL('pg-ddl-cat', 'app_db', 'public', { reloadObjects: true })
+    const ddlTakeover = schemaStore.applySchemaChanges('pg-ddl-cat', {
+      changedObjects: [{ database: 'app_db', schema: 'public' }],
+    })
+    tableLoads[1].resolve()
+    catalogLoads[2].reject()
+    await ddlTakeover
+    tableLoads[0].resolve()
+    catalogLoads[1].reject()
+    const cleanupOutcome = (await cleanupRefresh).current()
+    expect(cleanupOutcome.catalog).toBe('superseded')
+    expect(notices()).toEqual(['warning|SQL 补全目录未能自动刷新'])
+
+    // 2. A SQL DDL catalog reload that is itself superseded by a newer reload fails late -> silent.
+    notifySpy.mockClear()
+    const seed2 = schemaStore.loadCompletionCatalog('pg-ddl-cat', 'app_db', 'public')
+    catalogLoads[3].resolve()
+    await seed2
+
+    const ddlFirst = schemaStore.applySchemaChanges('pg-ddl-cat', {
+      changedObjects: [{ database: 'app_db', schema: 'public' }],
+    })
+    const ddlSecond = schemaStore.applySchemaChanges('pg-ddl-cat', {
+      changedObjects: [{ database: 'app_db', schema: 'public' }],
+    })
+    tableLoads[3].resolve()
+    catalogLoads[5].resolve()
+    await ddlSecond
+    tableLoads[2].resolve()
+    catalogLoads[4].reject()
+    await ddlFirst
+    expect(notices()).toEqual([])
+  })
+
+  it('follows the replacement schema load when a superseded loadSchemas rejects, and stops openDatabaseOverview when the database is evicted', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const wsStore = useWorkspaceStore()
+    const uiStore = useUiStore()
+
+    connStore.connections = [makeConn({ id: 'pg-sch-edge', name: 'pg-sch-edge', driver: EngineType.EnginePostgres })]
+    connStore.activeMap['pg-sch-edge'] = makeConnectResult({ connectionId: 'pg-sch-edge', currentDb: 'app_db' })
+    const schemaLoads: Array<{ resolve: (list: string[]) => void; reject: () => void }> = []
+    const listSchemasSpy = vi.spyOn(api, 'listSchemaInfos').mockImplementation(
+      () =>
+        new Promise((resolve, reject) => {
+          schemaLoads.push({
+            resolve: (names) => resolve(makeSchemaInfos(names)),
+            reject: () => reject({ code: ErrorCode.ErrInternal, message: 'stale schemas err', retrySafe: true }),
+          })
+        }),
+    )
+    vi.spyOn(api, 'listTables').mockResolvedValue([])
+    vi.spyOn(api, 'listViews').mockResolvedValue([])
+    vi.spyOn(api, 'listSequences').mockResolvedValue([])
+    const notifySpy = vi.spyOn(uiStore, 'notify')
+    const overviewTabs = () => wsStore.tabs.filter((t) => t.kind === 'overview' && t.connectionId === 'pg-sch-edge')
+
+    // 1. Superseded loadSchemas rejects while replacement load is in flight: no error toast, follows replacement.
+    const opening = wsStore.openDatabaseOverview('pg-sch-edge', 'app_db')
+    const ddl = schemaStore.applySchemaChanges('pg-sch-edge', { changedSchemas: ['app_db'] })
+    expect(listSchemasSpy).toHaveBeenCalledTimes(2)
+    schemaLoads[0].reject()
+    await flushPromises()
+    expect(notifySpy).not.toHaveBeenCalled()
+    expect(overviewTabs()).toHaveLength(0)
+
+    schemaLoads[1].resolve(['fresh'])
+    const openedTab = await opening
+    await ddl
+    expect(openedTab?.schema).toBe('fresh')
+    expect(overviewTabs()).toHaveLength(1)
+    expect(notifySpy).not.toHaveBeenCalled()
+
+    // 1b. Replacement load finishes FIRST, then the older superseded load rejects late: loadSchemas resolves
+    //     to null (never throws) and openDatabaseOverview still opens with the replacement schema and no error.
+    await wsStore.closeTab(openedTab!.id)
+    schemaStore.evictDatabaseCache('pg-sch-edge', 'app_db')
+    const openingLate = wsStore.openDatabaseOverview('pg-sch-edge', 'app_db')
+    const ddlLate = schemaStore.applySchemaChanges('pg-sch-edge', { changedSchemas: ['app_db'] })
+    schemaLoads[3].resolve(['after_late_reject'])
+    await ddlLate
+    schemaLoads[2].reject()
+    const openedLateTab = await openingLate
+    expect(openedLateTab?.schema).toBe('after_late_reject')
+    expect(notifySpy).not.toHaveBeenCalled()
+
+    // 2. Database evicted (droppedDatabases) while loadSchemas is pending: openDatabaseOverview ends without
+    //    re-requesting listSchemas or opening an overview tab.
+    await wsStore.closeTab(openedLateTab!.id)
+    schemaStore.evictDatabaseCache('pg-sch-edge', 'app_db')
+    const evictedOpening = wsStore.openDatabaseOverview('pg-sch-edge', 'app_db')
+    expect(listSchemasSpy).toHaveBeenCalledTimes(5)
+    await schemaStore.applySchemaChanges('pg-sch-edge', { droppedDatabases: ['app_db'] })
+    schemaLoads[4].resolve(['stale'])
+    expect(await evictedOpening).toBeNull()
+    expect(listSchemasSpy).toHaveBeenCalledTimes(5)
+    expect(overviewTabs()).toHaveLength(0)
+
+    // 3. Pre-existing cache -> forced reload L0 in flight -> replacement L1 fails FIRST -> older L0 settles later:
+    //    overview must NOT reuse the pre-DDL cached schema, reports L1's error once, opens with empty schema,
+    //    and dispatches zero extra listSchemas calls.
+    notifySpy.mockClear()
+    const dKey = schemaStore.dbKey('pg-sch-edge', 'app_db')
+    schemaStore.schemasMap[dKey] = ['deleted_schema']
+    const l0 = schemaStore.loadSchemas('pg-sch-edge', 'app_db', true)
+    const openingCached = wsStore.openDatabaseOverview('pg-sch-edge', 'app_db')
+    const ddlFail = schemaStore.applySchemaChanges('pg-sch-edge', { changedSchemas: ['app_db'] })
+    expect(listSchemasSpy).toHaveBeenCalledTimes(7)
+    // Replacement L1 (index 6) fails FIRST while older L0 (index 5) is still in flight.
+    schemaLoads[6].reject()
+    await ddlFail
+    // Pre-DDL cache must already be cleared on latest forced reload failure.
+    expect(schemaStore.schemasMap[dKey]).toBeUndefined()
+    // Now older L0 settles with the stale schema list: must be ignored and overview must report L1's failure once.
+    schemaLoads[5].resolve(['deleted_schema'])
+    await l0
+    const failedOverview = await openingCached
+    expect(failedOverview).not.toBeNull()
+    expect(failedOverview!.schema).toBe('')
+    expect(listSchemasSpy).toHaveBeenCalledTimes(7)
+    expect(notifySpy.mock.calls.map(([kind, title, detail]) => `${kind}|${title}|${detail}`)).toEqual([
+      'error|加载 Schema 列表失败|连接 pg-sch-edge · 库 app_db：stale schemas err',
+    ])
+
+    // 3b. Database evicted while superseded L0 and replacement L1 are still in flight: overview wakes up
+    //     immediately on eviction and ends cleanly without error or tab (even before L0/L1 settle).
+    await wsStore.closeTab(failedOverview!.id)
+    notifySpy.mockClear()
+    schemaStore.schemasMap[dKey] = ['deleted_schema']
+    const l0Evict = schemaStore.loadSchemas('pg-sch-edge', 'app_db', true)
+    const openingThenEvict = wsStore.openDatabaseOverview('pg-sch-edge', 'app_db')
+    const ddlFail2 = schemaStore.applySchemaChanges('pg-sch-edge', { changedSchemas: ['app_db'] })
+    await schemaStore.applySchemaChanges('pg-sch-edge', { droppedDatabases: ['app_db'] })
+    schemaLoads[8].reject()
+    await ddlFail2
+    schemaLoads[7].resolve(['deleted_schema'])
+    await l0Evict
+    expect(await openingThenEvict).toBeNull()
+    expect(overviewTabs()).toHaveLength(0)
+    expect(notifySpy).not.toHaveBeenCalled()
+  })
+
+  it('preserves existing browse tab error across rejected loads and clears it only when an accepted load succeeds', async () => {
+    const connStore = useConnectionsStore()
+    const wsStore = useWorkspaceStore()
+
+    connStore.connections = [makeConn({ id: 'pg-err-keep', name: 'pg-err-keep', driver: EngineType.EnginePostgres })]
+    connStore.activeMap['pg-err-keep'] = makeConnectResult({ connectionId: 'pg-err-keep', currentDb: 'app_db' })
+    vi.spyOn(api, 'getTableDetail').mockResolvedValue(null)
+
+    const reads: Array<{ resolve: () => void; reject: (msg: string) => void }> = []
+    const browseSpy = vi.spyOn(api, 'browseTable').mockImplementation((req) => {
+      if (browseSpy.mock.calls.length === 1) return Promise.resolve(makeBrowseResponse(req.table))
+      return new Promise((resolve, reject) => {
+        reads.push({
+          resolve: () => resolve(makeBrowseResponse(req.table)),
+          reject: (msg) => reject({ code: ErrorCode.ErrInternal, message: msg, retrySafe: true }),
+        })
+      })
+    })
+
+    const opened = await wsStore.openTableBrowse('pg-err-keep', 'app_db', 'public', 'orders')
+    if (!opened) throw new Error('browse tab not opened')
+    const tab = () => {
+      const t = wsStore.tabs.find((x) => x.id === opened.id)
+      if (!t || t.kind !== 'browse') throw new Error('browse tab missing')
+      return t
+    }
+
+    // Seed an existing browse error on the tab.
+    const failing = wsStore.refreshBrowseTab(opened.id)
+    await flushPromises()
+    reads[0].reject('previous browse error')
+    expect(await failing).toBe(false)
+    expect(tab().error?.message).toBe('previous browse error')
+
+    // A bound load starts and is later rejected by its guard: tab.error must stay intact both in flight and after.
+    let wanted = true
+    const rejectedLoad = wsStore.refreshBrowseTab(opened.id, {
+      expectedConnEpoch: connStore.getConnectionEpoch('pg-err-keep'),
+      guard: () => wanted,
+    })
+    await flushPromises()
+    expect(tab().error?.message).toBe('previous browse error')
+    wanted = false
+    reads[1].resolve()
+    expect(await rejectedLoad).toBe(false)
+    expect(tab().error?.message).toBe('previous browse error')
+
+    // An accepted successful load clears tab.error.
+    const acceptedLoad = wsStore.refreshBrowseTab(opened.id, {
+      expectedConnEpoch: connStore.getConnectionEpoch('pg-err-keep'),
+      guard: () => true,
+    })
+    await flushPromises()
+    expect(tab().error?.message).toBe('previous browse error')
+    reads[2].resolve()
+    expect(await acceptedLoad).toBe(true)
+    expect(tab().error).toBeNull()
+  })
+
+  it('never loads public or displays stale cached objects when PG schema list loading fails across new open, reuse, old schema click, and manual refresh, reports once, and loads only the confirmed schema on retry', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const wsStore = useWorkspaceStore()
+    const uiStore = useUiStore()
+
+    const pgConn = makeConn({ id: 'pg-r45', name: 'pg-r45', driver: EngineType.EnginePostgres, envColor: 'green' })
+    connStore.connections = [pgConn]
+    connStore.activeMap['pg-r45'] = makeConnectResult({
+      connectionId: 'pg-r45',
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'app_db',
+      capabilities: {
+        hasDatabases: true,
+        hasSchemas: true,
+        switchDbReconnects: true,
+        supportsCancel: true,
+        supportsViews: true,
+        supportsMatViews: true,
+        supportsRoutines: true,
+        supportsTriggers: true,
+        supportsSequences: true,
+        supportsSavepoint: true,
+        supportsExplain: true,
+        ddlTransactional: true,
+        supportsSingleStmtAlterAll: true,
+      },
+    })
+    schemaStore.setDatabases('pg-r45', [{ name: 'app_db', isSystem: false }])
+
+    // Seed an existing cached object list under old_schema AND make the backend return public tables whenever
+    // schema is empty or 'public' (mirroring the PG driver defaulting empty schema to public).
+    const oldSchemaObjKey = schemaStore.objKey('pg-r45', 'app_db', 'old_schema')
+    schemaStore.objectsMap[oldSchemaObjKey] = {
+      tables: [{ database: 'app_db', name: 'legacy_cached_tbl', engine: '', estimatedRows: 10 }],
+      views: [],
+      sequences: [],
+      loaded: true,
+      loading: false,
+    }
+
+    const listTablesSpy = vi.spyOn(api, 'listTables').mockImplementation(async (_connId, db, schema) => {
+      if (!schema || schema === 'public') {
+        return [{ database: db, name: 'pub_secret_tbl', engine: '', estimatedRows: 99 }]
+      }
+      if (schema === 'analytics') {
+        return [{ database: db, name: 'analytics_tbl', engine: '', estimatedRows: 7 }]
+      }
+      return [{ database: db, name: 'legacy_cached_tbl', engine: '', estimatedRows: 10 }]
+    })
+    const listViewsSpy = vi.spyOn(api, 'listViews').mockResolvedValue([])
+    const listSeqSpy = vi.spyOn(api, 'listSequences').mockResolvedValue([])
+    const listSchemasSpy = vi.spyOn(api, 'listSchemaInfos').mockRejectedValueOnce({
+      code: ErrorCode.ErrInternal,
+      message: 'schemas unavailable',
+      retrySafe: true,
+    })
+    const notifySpy = vi.spyOn(uiStore, 'notify')
+    const errorNotices = () =>
+      notifySpy.mock.calls
+        .filter(([kind]) => kind === 'error')
+        .map(([, title, detail]) => `${title}|${detail ?? ''}`)
+
+    // 1. Collapsed DB click in ExplorerSidebar when listSchemas fails: single notice, ZERO object API calls,
+    //    overview opens with empty schema, no public or cached rows, no cleanup buttons, and offers retry.
+    const sidebar = mount(ExplorerSidebar)
+    await sidebar.find('[data-testid="explorer-conn-row"]').trigger('click')
+    await nextTick()
+    const dbRow = sidebar.findAll('[data-testid="explorer-db-row"]')[0]
+    await dbRow.trigger('click')
+    await flushPromises()
+
+    expect(listSchemasSpy).toHaveBeenCalledTimes(1)
+    expect(listTablesSpy).not.toHaveBeenCalled()
+    expect(listViewsSpy).not.toHaveBeenCalled()
+    expect(listSeqSpy).not.toHaveBeenCalled()
+    expect(errorNotices()).toEqual(['加载 Schema 列表失败|连接 pg-r45 · 库 app_db：schemas unavailable'])
+
+    const overviewTab = wsStore.tabs.find((t) => t.kind === 'overview' && t.connectionId === 'pg-r45')
+    expect(overviewTab).toBeDefined()
+    if (!overviewTab || overviewTab.kind !== 'overview') throw new Error('overview tab missing')
+    expect(overviewTab.schema).toBe('')
+
+    const view = mount(DatabaseOverviewView, { props: { tab: overviewTab, active: true } })
+    await flushPromises()
+    expect(view.findAll('[data-testid="overview-object-row"]')).toHaveLength(0)
+    expect(view.text()).not.toContain('pub_secret_tbl')
+    expect(view.text()).not.toContain('legacy_cached_tbl')
+    expect(view.text()).not.toContain('清空')
+    expect(view.find('[data-testid="overview-schema-unconfirmed"]').exists()).toBe(true)
+    expect(view.find('[data-testid="overview-retry-schemas-btn"]').exists()).toBe(true)
+
+    // 2. Load old_schema successfully, select its row (opening batch cleanup bar), then fail a forced schema
+    //    reload: reuse tab, click old_schema node, and click manual refresh -> ZERO object calls, old_schema rows
+    //    and cleanup entry are cleared, and each failed load reports once.
+    listSchemasSpy.mockResolvedValueOnce(makeSchemaInfos(['old_schema', 'public']))
+    await view.find('[data-testid="overview-retry-schemas-btn"]').trigger('click')
+    await flushPromises()
+    wsStore.setOverviewSchema(overviewTab.id, 'old_schema')
+    await flushPromises()
+    expect(overviewTab.schema).toBe('old_schema')
+    expect(view.findAll('[data-testid="overview-object-row"]').map((r) => r.attributes('data-object-name'))).toEqual([
+      'legacy_cached_tbl',
+    ])
+    await view.find('[data-testid="overview-row-check-legacy_cached_tbl"]').setValue(true)
+    await nextTick()
+    expect(view.text()).toContain('批量清空')
+
+    // Reset object call counts and force schema reload to fail (e.g. via SQL DDL changedSchemas).
+    listTablesSpy.mockClear()
+    listViewsSpy.mockClear()
+    listSeqSpy.mockClear()
+    notifySpy.mockClear()
+    listSchemasSpy.mockRejectedValueOnce({ code: ErrorCode.ErrInternal, message: 'ddl reload failed', retrySafe: true })
+    await schemaStore.applySchemaChanges('pg-r45', { changedSchemas: ['app_db'] })
+    await nextTick()
+    // Even before clicking anything, stale old_schema rows, tab counts, and batch cleanup bar are cleared immediately.
+    expect(view.findAll('[data-testid="overview-object-row"]')).toHaveLength(0)
+    expect(view.find('[data-testid="overview-section-tables"]').text()).toContain('0')
+    expect(view.text()).not.toContain('legacy_cached_tbl')
+    expect(view.text()).not.toContain('批量清空')
+
+    // Reusing existing tab while schema load fails clears existing.schema and calls ZERO object APIs.
+    listSchemasSpy.mockRejectedValueOnce({ code: ErrorCode.ErrInternal, message: 'reuse failed', retrySafe: true })
+    await wsStore.openDatabaseOverview('pg-r45', 'app_db')
+    await flushPromises()
+    expect(overviewTab.schema).toBe('')
+    expect(listTablesSpy).not.toHaveBeenCalled()
+    expect(errorNotices()).toEqual(['加载 Schema 列表失败|连接 pg-r45 · 库 app_db：reuse failed'])
+
+    // Clicking old_schema node while schema load fails refuses unconfirmed old_schema and calls ZERO object APIs.
+    notifySpy.mockClear()
+    listSchemasSpy.mockRejectedValueOnce({ code: ErrorCode.ErrInternal, message: 'schema node failed', retrySafe: true })
+    await wsStore.openDatabaseOverview('pg-r45', 'app_db', 'old_schema')
+    await flushPromises()
+    expect(overviewTab.schema).toBe('')
+    expect(listTablesSpy).not.toHaveBeenCalled()
+    expect(view.findAll('[data-testid="overview-object-row"]')).toHaveLength(0)
+    expect(errorNotices()).toEqual(['加载 Schema 列表失败|连接 pg-r45 · 库 app_db：schema node failed'])
+
+    // Clicking toolbar Refresh while schema load fails calls ZERO object APIs and keeps overview + retry button.
+    notifySpy.mockClear()
+    listSchemasSpy.mockRejectedValueOnce({ code: ErrorCode.ErrInternal, message: 'manual refresh failed', retrySafe: true })
+    await view.find('[data-testid="overview-refresh-btn"]').trigger('click')
+    await flushPromises()
+    expect(overviewTab.schema).toBe('')
+    expect(listTablesSpy).not.toHaveBeenCalled()
+    expect(view.findAll('[data-testid="overview-object-row"]')).toHaveLength(0)
+    expect(view.find('[data-testid="overview-retry-schemas-btn"]').exists()).toBe(true)
+    expect(errorNotices()).toEqual(['加载 Schema 列表失败|连接 pg-r45 · 库 app_db：manual refresh failed'])
+
+    // 3. Retry succeeds returning ['public', 'old_schema']: desiredSchema ('old_schema') is restored instead of
+    //    falling back to 'public', and ONLY old_schema objects are fetched and shown.
+    notifySpy.mockClear()
+    listSchemasSpy.mockResolvedValueOnce(makeSchemaInfos(['public', 'old_schema']))
+    await view.find('[data-testid="overview-retry-schemas-btn"]').trigger('click')
+    await flushPromises()
+    expect(overviewTab.schema).toBe('old_schema')
+    expect(overviewTab.desiredSchema).toBe('old_schema')
+    expect(listTablesSpy).toHaveBeenCalledTimes(1)
+    expect(listTablesSpy).toHaveBeenCalledWith('pg-r45', 'app_db', 'old_schema')
+    expect(view.findAll('[data-testid="overview-object-row"]').map((r) => r.attributes('data-object-name'))).toEqual([
+      'legacy_cached_tbl',
+    ])
+    expect(view.text()).not.toContain('pub_secret_tbl')
+    expect(errorNotices()).toEqual([])
+
+    // 4. Refresh succeeds returning ['analytics', 'public'] where 'old_schema' disappeared: NEVER silently switch
+    //    to 'analytics' or 'public'; prompt the user to re-select, then load ONLY the schema they explicitly pick.
+    listTablesSpy.mockClear()
+    listSchemasSpy.mockResolvedValueOnce(makeSchemaInfos(['analytics', 'public']))
+    await view.find('[data-testid="overview-refresh-btn"]').trigger('click')
+    await flushPromises()
+    expect(overviewTab.schema).toBe('')
+    expect(overviewTab.desiredSchema).toBe('old_schema')
+    expect(listTablesSpy).not.toHaveBeenCalled()
+    expect(view.findAll('[data-testid="overview-object-row"]')).toHaveLength(0)
+    expect(view.find('[data-testid="overview-schema-unconfirmed"]').attributes('data-schema-state')).toBe(
+      'desired_missing',
+    )
+    expect(view.text()).toContain('原选择的 Schema「old_schema」不在当前列表中')
+    expect(view.text()).not.toContain('清空')
+
+    await view.find('[data-testid="overview-schema-select"]').setValue('analytics')
+    await flushPromises()
+    expect(overviewTab.schema).toBe('analytics')
+    expect(overviewTab.desiredSchema).toBe('analytics')
+    expect(listTablesSpy).toHaveBeenCalledTimes(1)
+    expect(listTablesSpy).toHaveBeenCalledWith('pg-r45', 'app_db', 'analytics')
+    expect(view.findAll('[data-testid="overview-object-row"]').map((r) => r.attributes('data-object-name'))).toEqual([
+      'analytics_tbl',
+    ])
+    expect(view.text()).not.toContain('pub_secret_tbl')
+    expect(view.text()).not.toContain('legacy_cached_tbl')
+    expect(errorNotices()).toEqual([])
+  })
+
+  it('preserves desiredSchema across failed refreshes, prompts when chosen schema disappears, and distinguishes empty schema list from load failure', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const wsStore = useWorkspaceStore()
+
+    const pgConn = makeConn({ id: 'pg-p2-1', name: 'pg-p2-1', driver: EngineType.EnginePostgres })
+    connStore.connections = [pgConn]
+    connStore.activeMap['pg-p2-1'] = makeConnectResult({
+      connectionId: 'pg-p2-1',
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'app_db',
+    })
+    schemaStore.databasesMap['pg-p2-1'] = [
+      { name: 'app_db', isSystem: false },
+      { name: 'empty_db', isSystem: false },
+    ]
+
+    const listTablesSpy = vi.spyOn(api, 'listTables').mockImplementation(async (_connId, db, schema) => {
+      if (schema === 'analytics') {
+        return [{ database: db, name: 'analytics_orders', engine: '', estimatedRows: 12 }]
+      }
+      return [{ database: db, name: 'public_users', engine: '', estimatedRows: 30 }]
+    })
+    vi.spyOn(api, 'listViews').mockResolvedValue([])
+    vi.spyOn(api, 'listSequences').mockResolvedValue([])
+    const listSchemasSpy = vi.spyOn(api, 'listSchemaInfos')
+
+    // 1. Open on analytics, fail manual refresh, then retry returning ['public', 'analytics']:
+    //    MUST stay on analytics and NEVER jump to public.
+    listSchemasSpy.mockResolvedValueOnce(makeSchemaInfos(['public', 'analytics']))
+    const tab = (await wsStore.openDatabaseOverview('pg-p2-1', 'app_db', 'analytics'))!
+    await flushPromises()
+    expect(tab.schema).toBe('analytics')
+    expect(tab.desiredSchema).toBe('analytics')
+
+    const view = mount(DatabaseOverviewView, { props: { tab, active: true } })
+    await flushPromises()
+    expect(view.findAll('[data-testid="overview-object-row"]').map((r) => r.attributes('data-object-name'))).toEqual([
+      'analytics_orders',
+    ])
+
+    listTablesSpy.mockClear()
+    listSchemasSpy.mockRejectedValueOnce({ code: ErrorCode.ErrInternal, message: 'transient fail', retrySafe: true })
+    await view.find('[data-testid="overview-refresh-btn"]').trigger('click')
+    await flushPromises()
+    expect(tab.schema).toBe('')
+    expect(tab.desiredSchema).toBe('analytics')
+    expect(listTablesSpy).not.toHaveBeenCalled()
+    expect(view.find('[data-testid="overview-schema-unconfirmed"]').attributes('data-schema-state')).toBe('load_failed')
+    expect(view.find('[data-testid="overview-retry-schemas-btn"]').exists()).toBe(true)
+
+    listSchemasSpy.mockResolvedValueOnce(makeSchemaInfos(['public', 'analytics']))
+    await view.find('[data-testid="overview-retry-schemas-btn"]').trigger('click')
+    await flushPromises()
+    expect(tab.schema).toBe('analytics')
+    expect(tab.desiredSchema).toBe('analytics')
+    expect(tab.title).toBe('app_db.analytics')
+    expect(listTablesSpy).toHaveBeenCalledTimes(1)
+    expect(listTablesSpy).toHaveBeenCalledWith('pg-p2-1', 'app_db', 'analytics')
+    expect(view.findAll('[data-testid="overview-object-row"]').map((r) => r.attributes('data-object-name'))).toEqual([
+      'analytics_orders',
+    ])
+    expect(view.text()).not.toContain('public_users')
+
+    // 2. Manual refresh returns only ['public'] (analytics disappeared): do NOT silently open public;
+    //    keep objects & cleanup empty and prompt re-selection until the user explicitly chooses 'public'.
+    listTablesSpy.mockClear()
+    listSchemasSpy.mockResolvedValueOnce(makeSchemaInfos(['public']))
+    await view.find('[data-testid="overview-refresh-btn"]').trigger('click')
+    await flushPromises()
+    expect(tab.schema).toBe('')
+    expect(tab.desiredSchema).toBe('analytics')
+    expect(listTablesSpy).not.toHaveBeenCalled()
+    expect(view.findAll('[data-testid="overview-object-row"]')).toHaveLength(0)
+    expect(view.find('[data-testid="overview-schema-unconfirmed"]').attributes('data-schema-state')).toBe(
+      'desired_missing',
+    )
+    expect(view.text()).toContain('原选择的 Schema「analytics」不在当前列表中')
+    expect(view.text()).not.toContain('清空')
+
+    await view.find('[data-testid="overview-schema-select"]').setValue('public')
+    await flushPromises()
+    expect(tab.schema).toBe('public')
+    expect(tab.desiredSchema).toBe('public')
+    expect(listTablesSpy).toHaveBeenCalledTimes(1)
+    expect(listTablesSpy).toHaveBeenCalledWith('pg-p2-1', 'app_db', 'public')
+    expect(view.findAll('[data-testid="overview-object-row"]').map((r) => r.attributes('data-object-name'))).toEqual([
+      'public_users',
+    ])
+    view.unmount()
+
+    // 3. Sidebar explicitly opens a disappeared schema on a fresh tab: do NOT silently switch to 'public'.
+    await wsStore.closeTab(tab.id)
+    delete schemaStore.schemasMap[schemaStore.dbKey('pg-p2-1', 'app_db')]
+    listTablesSpy.mockClear()
+    listSchemasSpy.mockResolvedValueOnce(makeSchemaInfos(['public']))
+    const missingTab = (await wsStore.openDatabaseOverview('pg-p2-1', 'app_db', 'analytics'))!
+    await flushPromises()
+    expect(missingTab.schema).toBe('')
+    expect(missingTab.desiredSchema).toBe('analytics')
+    expect(listTablesSpy).not.toHaveBeenCalled()
+    const missingView = mount(DatabaseOverviewView, { props: { tab: missingTab, active: true } })
+    await flushPromises()
+    expect(missingView.find('[data-testid="overview-schema-unconfirmed"]').attributes('data-schema-state')).toBe(
+      'desired_missing',
+    )
+    expect(missingView.findAll('[data-testid="overview-object-row"]')).toHaveLength(0)
+    expect(missingView.text()).not.toContain('public_users')
+    missingView.unmount()
+
+    // 4. Query succeeds returning [] (empty schema list): show "当前库没有可用的 Schema" distinct from load failure.
+    listTablesSpy.mockClear()
+    listSchemasSpy.mockResolvedValueOnce(makeSchemaInfos([]))
+    const emptyTab = (await wsStore.openDatabaseOverview('pg-p2-1', 'empty_db'))!
+    await flushPromises()
+    expect(emptyTab.schema).toBe('')
+    expect(emptyTab.desiredSchema).toBe('')
+    expect(listTablesSpy).not.toHaveBeenCalled()
+    const emptyView = mount(DatabaseOverviewView, { props: { tab: emptyTab, active: true } })
+    await flushPromises()
+    const emptyNotice = emptyView.find('[data-testid="overview-schema-unconfirmed"]')
+    expect(emptyNotice.attributes('data-schema-state')).toBe('empty_list')
+    expect(emptyNotice.text()).toContain('当前库没有可用的 Schema')
+    expect(emptyNotice.text()).not.toContain('未能加载')
+    expect(emptyView.find('[data-testid="overview-retry-schemas-btn"]').exists()).toBe(false)
+    emptyView.unmount()
+  })
+
+  it('prevents an older late-arriving F5 refresh from overwriting a newer schema choice or emitting duplicate error notices', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const wsStore = useWorkspaceStore()
+    const uiStore = useUiStore()
+
+    const pgConn = makeConn({ id: 'pg-p2-2', name: 'pg-p2-2', driver: EngineType.EnginePostgres })
+    connStore.connections = [pgConn]
+    connStore.activeMap['pg-p2-2'] = makeConnectResult({
+      connectionId: 'pg-p2-2',
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'app_db',
+    })
+    schemaStore.databasesMap['pg-p2-2'] = [{ name: 'app_db', isSystem: false }]
+
+    const listTablesSpy = vi.spyOn(api, 'listTables').mockImplementation(async (_connId, db, schema) => {
+      if (schema === 'analytics') {
+        return [{ database: db, name: 'analytics_tbl', engine: '', estimatedRows: 5 }]
+      }
+      return [{ database: db, name: 'public_tbl', engine: '', estimatedRows: 20 }]
+    })
+    vi.spyOn(api, 'listViews').mockResolvedValue([])
+    vi.spyOn(api, 'listSequences').mockResolvedValue([])
+    const notifySpy = vi.spyOn(uiStore, 'notify')
+    const errorNotices = () =>
+      notifySpy.mock.calls
+        .filter(([kind]) => kind === 'error')
+        .map(([, title, detail]) => `${title}|${detail ?? ''}`)
+
+    type Deferred<T> = { promise: Promise<T>; resolve: (v: T) => void; reject: (e: unknown) => void }
+    const makeDeferred = <T,>(): Deferred<T> => {
+      let resolve!: (v: T) => void
+      let reject!: (e: unknown) => void
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res
+        reject = rej
+      })
+      return { promise, resolve, reject }
+    }
+
+    const listSchemasSpy = vi
+      .spyOn(api, 'listSchemaInfos')
+      .mockResolvedValue(makeSchemaInfos(['public', 'billing']))
+      .mockResolvedValueOnce(makeSchemaInfos(['public', 'analytics']))
+    const tab = (await wsStore.openDatabaseOverview('pg-p2-2', 'app_db', 'public'))!
+    await flushPromises()
+    wsStore.setActiveTab(tab.id)
+
+    const { useShortcuts } = await import('@/composables/useShortcuts')
+    const ShortcutHarness = {
+      template: '<div />',
+      setup() {
+        useShortcuts()
+        return {}
+      },
+    }
+    const scWrapper = mount(ShortcutHarness)
+    const view = mount(DatabaseOverviewView, { props: { tab, active: true } })
+    await flushPromises()
+    expect(tab.schema).toBe('public')
+
+    const pressF5 = () => {
+      const ev = new KeyboardEvent('keydown', { key: 'F5', cancelable: true })
+      window.dispatchEvent(ev)
+      expect(ev.defaultPrevented).toBe(true)
+    }
+
+    // 1. On 'public', press F5 twice (R1, R2). R2 completes first -> user switches dropdown to 'analytics' ->
+    //    R1 resolves late: final title & rows stay on 'analytics' with ZERO extra listTables calls for 'public'.
+    const d1 = makeDeferred<ReturnType<typeof makeSchemaInfos>>()
+    const d2 = makeDeferred<ReturnType<typeof makeSchemaInfos>>()
+    listSchemasSpy.mockReturnValueOnce(d1.promise).mockReturnValueOnce(d2.promise)
+    listTablesSpy.mockClear()
+
+    pressF5()
+    pressF5()
+    expect(listSchemasSpy).toHaveBeenCalledTimes(3)
+
+    d2.resolve(makeSchemaInfos(['public', 'analytics']))
+    await flushPromises()
+    expect(tab.schema).toBe('public')
+    expect(listTablesSpy).toHaveBeenCalledTimes(1)
+    expect(listTablesSpy).toHaveBeenLastCalledWith('pg-p2-2', 'app_db', 'public')
+
+    listTablesSpy.mockClear()
+    await view.find('[data-testid="overview-schema-select"]').setValue('analytics')
+    await flushPromises()
+    expect(tab.schema).toBe('analytics')
+    expect(tab.title).toBe('app_db.analytics')
+    expect(listTablesSpy).toHaveBeenCalledTimes(1)
+    expect(listTablesSpy).toHaveBeenCalledWith('pg-p2-2', 'app_db', 'analytics')
+    expect(view.findAll('[data-testid="overview-object-row"]').map((r) => r.attributes('data-object-name'))).toEqual([
+      'analytics_tbl',
+    ])
+
+    // Now the older R1 resolves late: MUST NOT revert tab to 'public' or fetch 'public' tables again!
+    d1.resolve(makeSchemaInfos(['public', 'analytics']))
+    await flushPromises()
+    expect(tab.schema).toBe('analytics')
+    expect(tab.desiredSchema).toBe('analytics')
+    expect(tab.title).toBe('app_db.analytics')
+    expect(view.findAll('[data-testid="overview-object-row"]').map((r) => r.attributes('data-object-name'))).toEqual([
+      'analytics_tbl',
+    ])
+    expect(listTablesSpy).toHaveBeenCalledTimes(1)
+    expect(listTablesSpy.mock.calls.filter(([, , s]) => s === 'public')).toHaveLength(0)
+
+    // 2. Press F5 twice (R1, R2); R2 fails first, then R1 rejects late -> error reported EXACTLY ONCE.
+    await view.find('[data-testid="overview-schema-select"]').setValue('public')
+    await flushPromises()
+    listTablesSpy.mockClear()
+    notifySpy.mockClear()
+
+    const failR1 = makeDeferred<ReturnType<typeof makeSchemaInfos>>()
+    const failR2 = makeDeferred<ReturnType<typeof makeSchemaInfos>>()
+    listSchemasSpy.mockReturnValueOnce(failR1.promise).mockReturnValueOnce(failR2.promise)
+    pressF5()
+    pressF5()
+
+    failR2.reject({ code: ErrorCode.ErrInternal, message: 'r2 failed', retrySafe: true })
+    await flushPromises()
+    expect(tab.schema).toBe('')
+    expect(tab.desiredSchema).toBe('public')
+    expect(errorNotices()).toEqual(['加载 Schema 列表失败|连接 pg-p2-2 · 库 app_db：r2 failed'])
+
+    failR1.reject({ code: ErrorCode.ErrInternal, message: 'r1 late failed', retrySafe: true })
+    await flushPromises()
+    expect(tab.schema).toBe('')
+    expect(tab.desiredSchema).toBe('public')
+    expect(listTablesSpy).not.toHaveBeenCalled()
+    expect(errorNotices()).toEqual(['加载 Schema 列表失败|连接 pg-p2-2 · 库 app_db：r2 failed'])
+
+    // 3. Same double F5 when R2 fails first and R1 resolves late -> still reported EXACTLY ONCE and schema stays unconfirmed.
+    notifySpy.mockClear()
+    const lateResolveR1 = makeDeferred<ReturnType<typeof makeSchemaInfos>>()
+    const fail2R2 = makeDeferred<ReturnType<typeof makeSchemaInfos>>()
+    listSchemasSpy.mockReturnValueOnce(lateResolveR1.promise).mockReturnValueOnce(fail2R2.promise)
+    pressF5()
+    pressF5()
+
+    fail2R2.reject({ code: ErrorCode.ErrInternal, message: 'r2 second fail', retrySafe: true })
+    await flushPromises()
+    expect(errorNotices()).toEqual(['加载 Schema 列表失败|连接 pg-p2-2 · 库 app_db：r2 second fail'])
+
+    lateResolveR1.resolve(makeSchemaInfos(['public', 'analytics']))
+    await flushPromises()
+    expect(tab.schema).toBe('')
+    expect(tab.desiredSchema).toBe('public')
+    expect(listTablesSpy).not.toHaveBeenCalled()
+    expect(errorNotices()).toEqual(['加载 Schema 列表失败|连接 pg-p2-2 · 库 app_db：r2 second fail'])
+
+    // 4. Sidebar reuse targeting 'analytics' while an F5 refresh for 'public' is still in flight supersedes R1.
+    notifySpy.mockClear()
+    const inFlight = makeDeferred<ReturnType<typeof makeSchemaInfos>>()
+    listSchemasSpy.mockReturnValueOnce(inFlight.promise)
+    pressF5()
+    const reusePromise = wsStore.openDatabaseOverview('pg-p2-2', 'app_db', 'analytics')
+    inFlight.resolve(makeSchemaInfos(['public', 'analytics']))
+    await reusePromise
+    await flushPromises()
+    expect(tab.schema).toBe('analytics')
+    expect(tab.desiredSchema).toBe('analytics')
+    expect(tab.title).toBe('app_db.analytics')
+    expect(listTablesSpy.mock.calls.filter(([, , s]) => s === 'public')).toHaveLength(0)
+
+    // 5. Dropdown switch supersedes an earlier F5 refresh even when the newer schema list came from a
+    //    background DDL reload (which does not itself touch overviewTabOpSeq).
+    await view.find('[data-testid="overview-schema-select"]').setValue('public')
+    await flushPromises()
+    listTablesSpy.mockClear()
+    const slowRefresh = makeDeferred<ReturnType<typeof makeSchemaInfos>>()
+    const fastBgReload = makeDeferred<ReturnType<typeof makeSchemaInfos>>()
+    listSchemasSpy.mockReturnValueOnce(slowRefresh.promise).mockReturnValueOnce(fastBgReload.promise)
+    pressF5()
+    const bgPromise = schemaStore.applySchemaChanges('pg-p2-2', { changedSchemas: ['app_db'] })
+    fastBgReload.resolve(makeSchemaInfos(['public', 'analytics']))
+    await bgPromise
+    await flushPromises()
+    await view.find('[data-testid="overview-schema-select"]').setValue('analytics')
+    await flushPromises()
+    expect(tab.schema).toBe('analytics')
+    listTablesSpy.mockClear()
+
+    slowRefresh.resolve(makeSchemaInfos(['public', 'analytics']))
+    await flushPromises()
+    expect(tab.schema).toBe('analytics')
+    expect(tab.desiredSchema).toBe('analytics')
+    expect(tab.title).toBe('app_db.analytics')
+    expect(listTablesSpy).not.toHaveBeenCalled()
+
+    view.unmount()
+    scWrapper.unmount()
+  })
+
+  it('preserves sidebar schema selection when F5 is pressed immediately before schema list settles in any completion order', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const wsStore = useWorkspaceStore()
+
+    const pgConn = makeConn({ id: 'pg-r5-1', name: 'pg-r5-1', driver: EngineType.EnginePostgres })
+    connStore.connections = [pgConn]
+    connStore.activeMap['pg-r5-1'] = makeConnectResult({
+      connectionId: 'pg-r5-1',
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'app_db',
+    })
+    schemaStore.databasesMap['pg-r5-1'] = [{ name: 'app_db', isSystem: false }]
+
+    const listTablesSpy = vi.spyOn(api, 'listTables').mockImplementation(async (_connId, db, schema) => {
+      if (schema === 'analytics') {
+        return [{ database: db, name: 'analytics_tbl', engine: '', estimatedRows: 11 }]
+      }
+      return [{ database: db, name: 'public_tbl', engine: '', estimatedRows: 22 }]
+    })
+    vi.spyOn(api, 'listViews').mockResolvedValue([])
+    vi.spyOn(api, 'listSequences').mockResolvedValue([])
+
+    type Deferred<T> = { promise: Promise<T>; resolve: (v: T) => void; reject: (e: unknown) => void }
+    const makeDeferred = <T,>(): Deferred<T> => {
+      let resolve!: (v: T) => void
+      let reject!: (e: unknown) => void
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res
+        reject = rej
+      })
+      return { promise, resolve, reject }
+    }
+
+    const listSchemasSpy = vi
+      .spyOn(api, 'listSchemaInfos')
+      .mockResolvedValue(makeSchemaInfos(['public', 'billing']))
+      .mockResolvedValueOnce(makeSchemaInfos(['public', 'analytics']))
+    const tab = (await wsStore.openDatabaseOverview('pg-r5-1', 'app_db', 'public'))!
+    await flushPromises()
+    wsStore.setActiveTab(tab.id)
+
+    const { useShortcuts } = await import('@/composables/useShortcuts')
+    const ShortcutHarness = {
+      template: '<div />',
+      setup() {
+        useShortcuts()
+        return {}
+      },
+    }
+    const scWrapper = mount(ShortcutHarness)
+    const view = mount(DatabaseOverviewView, { props: { tab, active: true } })
+    await flushPromises()
+    expect(tab.schema).toBe('public')
+
+    const pressF5 = () => {
+      const ev = new KeyboardEvent('keydown', { key: 'F5', cancelable: true })
+      window.dispatchEvent(ev)
+      expect(ev.defaultPrevented).toBe(true)
+    }
+
+    // Order A: schema refresh in flight -> click sidebar 'analytics' -> press F5 immediately ->
+    //          initial refresh resolves first, F5 refresh resolves second.
+    const dInitA = makeDeferred<ReturnType<typeof makeSchemaInfos>>()
+    const dF5A = makeDeferred<ReturnType<typeof makeSchemaInfos>>()
+    listSchemasSpy.mockReturnValueOnce(dInitA.promise).mockReturnValueOnce(dF5A.promise)
+    listTablesSpy.mockClear()
+
+    void schemaStore.loadSchemas('pg-r5-1', 'app_db', true)
+    const sidebarOpenA = wsStore.openDatabaseOverview('pg-r5-1', 'app_db', 'analytics')
+    expect(tab.desiredSchema).toBe('analytics')
+    expect(tab.schema).toBe('')
+    pressF5()
+
+    dInitA.resolve(makeSchemaInfos(['public', 'analytics']))
+    await flushPromises()
+    dF5A.resolve(makeSchemaInfos(['public', 'analytics']))
+    await sidebarOpenA
+    await flushPromises()
+
+    expect(tab.desiredSchema).toBe('analytics')
+    expect(tab.schema).toBe('analytics')
+    expect(tab.title).toBe('app_db.analytics')
+    expect(view.findAll('[data-testid="overview-object-row"]').map((r) => r.attributes('data-object-name'))).toEqual([
+      'analytics_tbl',
+    ])
+    expect(listTablesSpy.mock.calls.filter(([, , s]) => s === 'public')).toHaveLength(0)
+    expect(listTablesSpy).toHaveBeenCalledWith('pg-r5-1', 'app_db', 'analytics')
+
+    // Order B: switch back to 'public', then schema refresh in flight -> click sidebar 'analytics' ->
+    //          press F5 immediately -> F5 refresh resolves FIRST, earlier refresh resolves LATE.
+    await view.find('[data-testid="overview-schema-select"]').setValue('public')
+    await flushPromises()
+    expect(tab.schema).toBe('public')
+
+    const dInitB = makeDeferred<ReturnType<typeof makeSchemaInfos>>()
+    const dF5B = makeDeferred<ReturnType<typeof makeSchemaInfos>>()
+    listSchemasSpy.mockReturnValueOnce(dInitB.promise).mockReturnValueOnce(dF5B.promise)
+    listTablesSpy.mockClear()
+
+    void schemaStore.loadSchemas('pg-r5-1', 'app_db', true)
+    const sidebarOpenB = wsStore.openDatabaseOverview('pg-r5-1', 'app_db', 'analytics')
+    expect(tab.desiredSchema).toBe('analytics')
+    pressF5()
+
+    dF5B.resolve(makeSchemaInfos(['public', 'analytics']))
+    await flushPromises()
+    dInitB.resolve(makeSchemaInfos(['public', 'analytics']))
+    await sidebarOpenB
+    await flushPromises()
+
+    expect(tab.desiredSchema).toBe('analytics')
+    expect(tab.schema).toBe('analytics')
+    expect(tab.title).toBe('app_db.analytics')
+    expect(view.findAll('[data-testid="overview-object-row"]').map((r) => r.attributes('data-object-name'))).toEqual([
+      'analytics_tbl',
+    ])
+    expect(listTablesSpy.mock.calls.filter(([, , s]) => s === 'public')).toHaveLength(0)
+
+    // Order C: if 'analytics' actually disappeared when F5 settles, keep desiredSchema='analytics' and prompt re-select.
+    await view.find('[data-testid="overview-schema-select"]').setValue('public')
+    await flushPromises()
+    const dInitC = makeDeferred<ReturnType<typeof makeSchemaInfos>>()
+    const dF5C = makeDeferred<ReturnType<typeof makeSchemaInfos>>()
+    listSchemasSpy.mockReturnValueOnce(dInitC.promise).mockReturnValueOnce(dF5C.promise)
+    listTablesSpy.mockClear()
+
+    void schemaStore.loadSchemas('pg-r5-1', 'app_db', true)
+    const sidebarOpenC = wsStore.openDatabaseOverview('pg-r5-1', 'app_db', 'analytics')
+    pressF5()
+    dF5C.resolve(makeSchemaInfos(['public']))
+    dInitC.resolve(makeSchemaInfos(['public', 'analytics']))
+    await sidebarOpenC
+    await flushPromises()
+
+    expect(tab.desiredSchema).toBe('analytics')
+    expect(tab.schema).toBe('')
+    expect(listTablesSpy).not.toHaveBeenCalled()
+    expect(view.find('[data-testid="overview-schema-unconfirmed"]').attributes('data-schema-state')).toBe(
+      'desired_missing',
+    )
+
+    view.unmount()
+    scWrapper.unmount()
+  })
+
+  it('blocks stale schema queries across overview, topbar, Ctrl+N, sidebar schema/db/context-menu, and browse entries until a valid schema is re-selected', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const wsStore = useWorkspaceStore()
+    const uiStore = useUiStore()
+
+    const pgConn = makeConn({ id: 'pg-r5-2', name: 'pg-r5-2', driver: EngineType.EnginePostgres })
+    connStore.connections = [pgConn]
+    connStore.activeMap['pg-r5-2'] = makeConnectResult({
+      connectionId: 'pg-r5-2',
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'app_db',
+    })
+    schemaStore.databasesMap['pg-r5-2'] = [
+      { name: 'app_db', isSystem: false },
+      { name: 'fresh_db', isSystem: false },
+    ]
+
+    vi.spyOn(api, 'listTables').mockImplementation(async (_connId, db, schema) => {
+      if (schema === 'analytics') {
+        return [{ database: db, name: 'analytics_tbl', engine: '', estimatedRows: 3 }]
+      }
+      return [{ database: db, name: 'public_tbl', engine: '', estimatedRows: 8 }]
+    })
+    vi.spyOn(api, 'listViews').mockResolvedValue([])
+    vi.spyOn(api, 'listSequences').mockResolvedValue([])
+    vi.spyOn(api, 'fetchCompletionCatalog').mockResolvedValue(null)
+    vi.spyOn(api, 'listHistory').mockResolvedValue([])
+
+    const openTabSessionSpy = vi.spyOn(api, 'openTabSession').mockImplementation(
+      async (tabId, connectionId, db, schema) => ({
+        tabId,
+        connectionId,
+        currentDb: db,
+        currentDbKnown: true,
+        currentSchema: schema,
+        currentSchemaKnown: true,
+        sessionState: SessionState.SessionAliveIdle,
+        sessionEpoch: 1,
+        serverConnId: '101',
+        readOnly: false,
+      }),
+    )
+    const notifySpy = vi.spyOn(uiStore, 'notify')
+
+    const listSchemasSpy = vi
+      .spyOn(api, 'listSchemaInfos')
+      .mockResolvedValue(makeSchemaInfos(['public', 'billing']))
+      .mockResolvedValueOnce(makeSchemaInfos(['public', 'analytics']))
+    const tab = (await wsStore.openDatabaseOverview('pg-r5-2', 'app_db', 'analytics'))!
+    await flushPromises()
+    wsStore.setActiveTab(tab.id)
+    expect(wsStore.getConfirmedQueryTarget(tab)).toEqual({ database: 'app_db', schema: 'analytics' })
+
+    const { useShortcuts } = await import('@/composables/useShortcuts')
+    const ShortcutHarness = {
+      template: '<div />',
+      setup() {
+        useShortcuts()
+        return {}
+      },
+    }
+    const scWrapper = mount(ShortcutHarness)
+    const view = mount(DatabaseOverviewView, { props: { tab, active: true } })
+    const topBar = mount(TopBar)
+    const sidebar = mount(ExplorerSidebar)
+    await flushPromises()
+
+    // Expand connection and app_db in sidebar so DB / Schema buttons exist in DOM.
+    await sidebar.find('[data-testid="explorer-conn-row"]').trigger('click')
+    await nextTick()
+    const dbChevron = sidebar.findAll('[data-testid="explorer-db-chevron"]')[0]
+    await dbChevron.trigger('click')
+    await flushPromises()
+
+    // 1. 'analytics' disappears from catalog via DDL refresh -> overview enters unconfirmed state.
+    listSchemasSpy.mockResolvedValueOnce(makeSchemaInfos(['public']))
+    await schemaStore.applySchemaChanges('pg-r5-2', { changedSchemas: ['app_db'] })
+    await flushPromises()
+
+    expect(tab.schema).toBe('')
+    expect(tab.desiredSchema).toBe('analytics')
+    expect(wsStore.getConfirmedQueryTarget(tab)).toBeNull()
+    expect(topBar.text()).not.toContain('.analytics')
+
+    openTabSessionSpy.mockClear()
+    notifySpy.mockClear()
+
+    // (a) Overview toolbar "新建查询"
+    await view.find('[data-testid="overview-new-query-btn"]').trigger('click')
+    await flushPromises()
+    expect(openTabSessionSpy).not.toHaveBeenCalled()
+
+    // (b) Overview object-row "查询"
+    await wsStore.openOverviewQuery(tab.id, 'analytics_tbl')
+    await flushPromises()
+    expect(openTabSessionSpy).not.toHaveBeenCalled()
+
+    // (c) TopBar "新建查询"
+    await topBar.find('[data-testid="topbar-new-query-btn"]').trigger('click')
+    await flushPromises()
+    expect(openTabSessionSpy).not.toHaveBeenCalled()
+
+    // (d) Ctrl+N shortcut
+    const ctrlN = new KeyboardEvent('keydown', { key: 'n', ctrlKey: true, cancelable: true })
+    window.dispatchEvent(ctrlN)
+    await flushPromises()
+    expect(ctrlN.defaultPrevented).toBe(true)
+    expect(openTabSessionSpy).not.toHaveBeenCalled()
+
+    // (e) Sidebar DB node "在此库新建查询" while existing overview for app_db is unconfirmed
+    await sidebar.findAll('[data-testid="explorer-db-new-query-btn"]')[0].trigger('click')
+    await flushPromises()
+    expect(openTabSessionSpy).not.toHaveBeenCalled()
+
+    // (f) Sidebar Schema node "在此 Schema 新建查询" for disappeared 'analytics'
+    await wsStore.openSchemaQuery('pg-r5-2', 'app_db', 'analytics')
+    await flushPromises()
+    expect(openTabSessionSpy).not.toHaveBeenCalled()
+
+    // (g) Sidebar table context menu / BrowseTab query for disappeared 'analytics'
+    await wsStore.openSchemaQuery('pg-r5-2', 'app_db', 'analytics', 'SELECT * FROM "analytics"."analytics_tbl"', '查询 analytics_tbl')
+    await flushPromises()
+    expect(openTabSessionSpy).not.toHaveBeenCalled()
+
+    // All invalid attempts emitted guidance warnings and created ZERO query tabs.
+    expect(wsStore.tabs.filter((t) => t.kind === 'query')).toHaveLength(0)
+    expect(notifySpy.mock.calls.some(([kind, title]) => kind === 'warning' && title.includes('Schema'))).toBe(true)
+
+    // 2. Opening from a PG database node with NO overview tab honors the role's actual default search_path
+    //    (passes empty schema instead of forcing 'public', so a role defaulting to 'billing' stays on 'billing').
+    openTabSessionSpy.mockResolvedValueOnce({
+      tabId: 'fresh-q',
+      connectionId: 'pg-r5-2',
+      currentDb: 'fresh_db',
+      currentDbKnown: true,
+      currentSchema: 'billing',
+      currentSchemaKnown: true,
+      sessionState: SessionState.SessionAliveIdle,
+      sessionEpoch: 1,
+      serverConnId: '102',
+      readOnly: false,
+    })
+    await sidebar.findAll('[data-testid="explorer-db-new-query-btn"]')[1].trigger('click')
+    await flushPromises()
+    expect(openTabSessionSpy).toHaveBeenCalledTimes(1)
+    expect(openTabSessionSpy).toHaveBeenLastCalledWith(expect.any(String), 'pg-r5-2', 'fresh_db', '')
+    const freshQueryTab = wsStore.tabs.find((t) => t.kind === 'query' && t.database === 'fresh_db')
+    expect(freshQueryTab?.schema).toBe('billing')
+
+    // 3. Re-select valid 'public' on app_db overview -> ALL query entry points recover cleanly with 'public'.
+    wsStore.setActiveTab(tab.id)
+    openTabSessionSpy.mockClear()
+    await view.find('[data-testid="overview-schema-select"]').setValue('public')
+    await flushPromises()
+    expect(wsStore.getConfirmedQueryTarget(tab)).toEqual({ database: 'app_db', schema: 'public' })
+
+    // Overview toolbar button
+    await view.find('[data-testid="overview-new-query-btn"]').trigger('click')
+    await flushPromises()
+    expect(openTabSessionSpy).toHaveBeenLastCalledWith(expect.any(String), 'pg-r5-2', 'app_db', 'public')
+
+    // Overview object-row query button
+    wsStore.setActiveTab(tab.id)
+    await nextTick()
+    await view.find('[data-testid="overview-row-query-public_tbl"]').trigger('click')
+    await flushPromises()
+    expect(openTabSessionSpy).toHaveBeenLastCalledWith(expect.any(String), 'pg-r5-2', 'app_db', 'public')
+
+    // TopBar button
+    wsStore.setActiveTab(tab.id)
+    await nextTick()
+    await topBar.find('[data-testid="topbar-new-query-btn"]').trigger('click')
+    await flushPromises()
+    expect(openTabSessionSpy).toHaveBeenLastCalledWith(expect.any(String), 'pg-r5-2', 'app_db', 'public')
+
+    // Ctrl+N shortcut
+    wsStore.setActiveTab(tab.id)
+    await nextTick()
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'n', ctrlKey: true, cancelable: true }))
+    await flushPromises()
+    expect(openTabSessionSpy).toHaveBeenLastCalledWith(expect.any(String), 'pg-r5-2', 'app_db', 'public')
+
+    // Sidebar Schema node button (for confirmed 'public')
+    await sidebar.find('[data-testid="explorer-schema-new-query-btn"]').trigger('click')
+    await flushPromises()
+    expect(openTabSessionSpy).toHaveBeenLastCalledWith(expect.any(String), 'pg-r5-2', 'app_db', 'public')
+    expect(openTabSessionSpy).toHaveBeenCalledTimes(5)
+
+    // 4. When schema list load fails, getConfirmedQueryTarget returns null and TopBar / Ctrl+N refuse to open.
+    wsStore.setActiveTab(tab.id)
+    openTabSessionSpy.mockClear()
+    listSchemasSpy.mockRejectedValueOnce({ code: ErrorCode.ErrInternal, message: 'down', retrySafe: true })
+    await wsStore.refreshOverviewTab(tab.id)
+    await flushPromises()
+    expect(wsStore.getConfirmedQueryTarget(tab)).toBeNull()
+    await topBar.find('[data-testid="topbar-new-query-btn"]').trigger('click')
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'n', ctrlKey: true, cancelable: true }))
+    await flushPromises()
+    expect(openTabSessionSpy).not.toHaveBeenCalled()
+
+    sidebar.unmount()
+    topBar.unmount()
+    view.unmount()
+    scWrapper.unmount()
+  })
+
+  it('evicts objects, completion catalog, and in-flight loads when a schema disappears so same-name recreation never shows stale objects', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const wsStore = useWorkspaceStore()
+
+    const pgConn = makeConn({ id: 'pg-r5-3', name: 'pg-r5-3', driver: EngineType.EnginePostgres })
+    connStore.connections = [pgConn]
+    connStore.activeMap['pg-r5-3'] = makeConnectResult({
+      connectionId: 'pg-r5-3',
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'app_db',
+    })
+    schemaStore.databasesMap['pg-r5-3'] = [{ name: 'app_db', isSystem: false }]
+
+    type Deferred<T> = { promise: Promise<T>; resolve: (v: T) => void; reject: (e: unknown) => void }
+    const makeDeferred = <T,>(): Deferred<T> => {
+      let resolve!: (v: T) => void
+      let reject!: (e: unknown) => void
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res
+        reject = rej
+      })
+      return { promise, resolve, reject }
+    }
+
+    let phase: 'old' | 'new' = 'old'
+    const listTablesSpy = vi.spyOn(api, 'listTables').mockImplementation(async (_connId, db, schema) => {
+      if (schema === 'analytics') {
+        return [
+          {
+            database: db,
+            name: phase === 'old' ? 'old_table' : 'new_table',
+            engine: '',
+            estimatedRows: phase === 'old' ? 10 : 1,
+          },
+        ]
+      }
+      return [{ database: db, name: 'public_tbl', engine: '', estimatedRows: 5 }]
+    })
+    const listViewsSpy = vi.spyOn(api, 'listViews').mockImplementation(async (_connId, db, schema) => {
+      if (schema === 'analytics') {
+        return [{ database: db, name: phase === 'old' ? 'old_view' : 'new_view', kind: ObjectKind.ObjectView }]
+      }
+      return []
+    })
+    const listSeqSpy = vi.spyOn(api, 'listSequences').mockImplementation(async (_connId, db, schema) => {
+      if (schema === 'analytics') {
+        return [{ database: db, name: phase === 'old' ? 'old_seq' : 'new_seq', kind: ObjectKind.ObjectSequence }]
+      }
+      return []
+    })
+    const fetchCatalogSpy = vi.spyOn(api, 'fetchCompletionCatalog').mockImplementation(async (_connId, db, schema) => ({
+      database: db,
+      schema,
+      tables: phase === 'old' ? { old_table: ['id'] } : { new_table: ['id'] },
+    }))
+    const listSchemasSpy = vi
+      .spyOn(api, 'listSchemaInfos')
+      .mockResolvedValue(makeSchemaInfos(['public', 'billing']))
+      .mockResolvedValueOnce(makeSchemaInfos(['public', 'analytics']))
+
+    // 1. Load old analytics objects + completion catalog.
+    const tab = (await wsStore.openDatabaseOverview('pg-r5-3', 'app_db', 'analytics'))!
+    await flushPromises()
+    await schemaStore.loadCompletionCatalog('pg-r5-3', 'app_db', 'analytics')
+    const oKey = schemaStore.objKey('pg-r5-3', 'app_db', 'analytics')
+    expect(schemaStore.objectsMap[oKey]?.tables.map((t) => t.name)).toEqual(['old_table'])
+    expect(Object.keys(schemaStore.catalogMap[oKey]?.tables ?? {})).toEqual(['old_table'])
+
+    const view = mount(DatabaseOverviewView, { props: { tab, active: true } })
+    await flushPromises()
+    expect(view.findAll('[data-testid="overview-object-row"]').map((r) => r.attributes('data-object-name'))).toEqual([
+      'old_table',
+    ])
+
+    // 2. Start in-flight object + catalog loads for old analytics, then analytics disappears from schema list.
+    const lateObj = makeDeferred<Array<{ database: string; name: string; engine: string; estimatedRows: number }>>()
+    const lateCat = makeDeferred<CompletionCatalog>()
+    listTablesSpy.mockReturnValueOnce(lateObj.promise)
+    fetchCatalogSpy.mockReturnValueOnce(lateCat.promise)
+    const pendingObjLoad = schemaStore.loadObjects('pg-r5-3', 'app_db', 'analytics', true)
+    const pendingCatLoad = schemaStore.loadCompletionCatalog('pg-r5-3', 'app_db', 'analytics', true)
+
+    listSchemasSpy.mockResolvedValueOnce(makeSchemaInfos(['public']))
+    await schemaStore.loadSchemas('pg-r5-3', 'app_db', true)
+    await flushPromises()
+
+    // Removed schema's caches are purged immediately and overview tab becomes unconfirmed.
+    expect(schemaStore.objectsMap[oKey]).toBeUndefined()
+    expect(schemaStore.catalogMap[oKey]).toBeUndefined()
+    expect(tab.schema).toBe('')
+    expect(tab.desiredSchema).toBe('analytics')
+    expect(view.findAll('[data-testid="overview-object-row"]')).toHaveLength(0)
+
+    // 3. Old in-flight object & catalog loads arrive late -> MUST NOT write back stale objects/catalog!
+    lateObj.resolve([{ database: 'app_db', name: 'stale_inflight_table', engine: '', estimatedRows: 99 }])
+    lateCat.resolve({
+      database: 'app_db',
+      schema: 'analytics',
+      tables: { stale_inflight_table: ['id'] },
+    })
+    await Promise.all([pendingObjLoad, pendingCatLoad])
+    await flushPromises()
+    expect(schemaStore.objectsMap[oKey]).toBeUndefined()
+    expect(schemaStore.catalogMap[oKey]).toBeUndefined()
+
+    // 4. Same-name schema 'analytics' is recreated with 'new_table' -> refresh MUST re-fetch tables/views/sequences
+    //    and completion catalog, showing ONLY 'new_table' and NEVER 'old_table'.
+    phase = 'new'
+    listTablesSpy.mockClear()
+    listViewsSpy.mockClear()
+    listSeqSpy.mockClear()
+    fetchCatalogSpy.mockClear()
+
+    listSchemasSpy.mockResolvedValueOnce(makeSchemaInfos(['public', 'analytics']))
+    await schemaStore.loadSchemas('pg-r5-3', 'app_db', true)
+    await flushPromises()
+    // Re-open / select recreated 'analytics' via dropdown (does NOT pass force=true, proving cache was evicted!).
+    await view.find('[data-testid="overview-schema-select"]').setValue('analytics')
+    await flushPromises()
+
+    expect(listTablesSpy).toHaveBeenCalledTimes(1)
+    expect(listTablesSpy).toHaveBeenCalledWith('pg-r5-3', 'app_db', 'analytics')
+    expect(listViewsSpy).toHaveBeenCalledTimes(1)
+    expect(listSeqSpy).toHaveBeenCalledTimes(1)
+    expect(view.findAll('[data-testid="overview-object-row"]').map((r) => r.attributes('data-object-name'))).toEqual([
+      'new_table',
+    ])
+    expect(view.text()).not.toContain('old_table')
+    expect(view.text()).not.toContain('stale_inflight_table')
+
+    const freshCat = await schemaStore.loadCompletionCatalog('pg-r5-3', 'app_db', 'analytics')
+    expect(fetchCatalogSpy).toHaveBeenCalledTimes(1)
+    expect(Object.keys(freshCat?.tables ?? {})).toEqual(['new_table'])
+
+    view.unmount()
+  })
+
+  it('notifies once when sidebar refresh and overview open share a failing schema load, and suppresses notices after tab close or replacement', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const wsStore = useWorkspaceStore()
+    const uiStore = useUiStore()
+
+    const pgConn = makeConn({ id: 'pg-r5-4', name: 'pg-r5-4', driver: EngineType.EnginePostgres })
+    connStore.connections = [pgConn]
+    connStore.activeMap['pg-r5-4'] = makeConnectResult({
+      connectionId: 'pg-r5-4',
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'app_db',
+    })
+    schemaStore.databasesMap['pg-r5-4'] = [
+      { name: 'app_db', isSystem: false },
+      { name: 'other_db', isSystem: false },
+    ]
+
+    vi.spyOn(api, 'listTables').mockResolvedValue([])
+    vi.spyOn(api, 'listViews').mockResolvedValue([])
+    vi.spyOn(api, 'listSequences').mockResolvedValue([])
+    const notifySpy = vi.spyOn(uiStore, 'notify')
+    const errorNotices = () =>
+      notifySpy.mock.calls
+        .filter(([kind]) => kind === 'error')
+        .map(([, title, detail]) => `${title}|${detail ?? ''}`)
+
+    type Deferred<T> = { promise: Promise<T>; resolve: (v: T) => void; reject: (e: unknown) => void }
+    const makeDeferred = <T,>(): Deferred<T> => {
+      let resolve!: (v: T) => void
+      let reject!: (e: unknown) => void
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res
+        reject = rej
+      })
+      return { promise, resolve, reject }
+    }
+
+    const listSchemasSpy = vi.spyOn(api, 'listSchemaInfos')
+    const sidebar = mount(ExplorerSidebar)
+    await sidebar.find('[data-testid="explorer-conn-row"]').trigger('click')
+    await nextTick()
+
+    // 1. Order A: click sidebar DB refresh FIRST, then click DB node to open overview -> shared in-flight request
+    //    fails -> EXACTLY ONE scoped error notice.
+    const dSharedA = makeDeferred<ReturnType<typeof makeSchemaInfos>>()
+    listSchemasSpy.mockReturnValueOnce(dSharedA.promise)
+    notifySpy.mockClear()
+
+    await sidebar.findAll('[data-testid="explorer-db-refresh-btn"]')[0].trigger('click')
+    await sidebar.findAll('[data-testid="explorer-db-row"]')[0].trigger('click')
+    expect(listSchemasSpy).toHaveBeenCalledTimes(1)
+
+    dSharedA.reject({ code: ErrorCode.ErrInternal, message: 'shared fail A', retrySafe: true })
+    await flushPromises()
+    expect(errorNotices()).toEqual(['加载 Schema 列表失败|连接 pg-r5-4 · 库 app_db：shared fail A'])
+
+    // 2. Order B: click DB node FIRST, then click sidebar DB refresh -> forced refresh supersedes initial load
+    //    and both await the same second request -> fails -> EXACTLY ONE scoped error notice.
+    notifySpy.mockClear()
+    const dInitB = makeDeferred<ReturnType<typeof makeSchemaInfos>>()
+    const dRefreshB = makeDeferred<ReturnType<typeof makeSchemaInfos>>()
+    listSchemasSpy.mockReturnValueOnce(dInitB.promise).mockReturnValueOnce(dRefreshB.promise)
+
+    await sidebar.findAll('[data-testid="explorer-db-row"]')[0].trigger('click')
+    await sidebar.findAll('[data-testid="explorer-db-refresh-btn"]')[0].trigger('click')
+
+    dInitB.resolve(makeSchemaInfos(['public']))
+    dRefreshB.reject({ code: ErrorCode.ErrInternal, message: 'shared fail B', retrySafe: true })
+    await flushPromises()
+    expect(errorNotices()).toEqual(['加载 Schema 列表失败|连接 pg-r5-4 · 库 app_db：shared fail B'])
+
+    // 3. Closing the overview tab before a refresh fails -> late failure emits ZERO notices.
+    const appTab = wsStore.tabs.find((t) => t.kind === 'overview' && t.database === 'app_db')!
+    listSchemasSpy.mockResolvedValueOnce(makeSchemaInfos(['public']))
+    await wsStore.refreshOverviewTab(appTab.id)
+    await flushPromises()
+    notifySpy.mockClear()
+
+    const dClose = makeDeferred<ReturnType<typeof makeSchemaInfos>>()
+    listSchemasSpy.mockReturnValueOnce(dClose.promise)
+    const refreshP = wsStore.refreshOverviewTab(appTab.id)
+    await wsStore.closeTab(appTab.id)
+    dClose.reject({ code: ErrorCode.ErrInternal, message: 'late after close', retrySafe: true })
+    await refreshP
+    await flushPromises()
+    expect(errorNotices()).toEqual([])
+
+    // 4. Replacing a pending overview open with another database before the earlier load fails -> ZERO notices.
+    delete schemaStore.schemasMap[schemaStore.dbKey('pg-r5-4', 'app_db')]
+    notifySpy.mockClear()
+    const dOldDb = makeDeferred<ReturnType<typeof makeSchemaInfos>>()
+    listSchemasSpy.mockReturnValueOnce(dOldDb.promise).mockResolvedValueOnce(makeSchemaInfos(['public']))
+
+    const openOld = wsStore.openDatabaseOverview('pg-r5-4', 'app_db')
+    const otherTab = await wsStore.openDatabaseOverview('pg-r5-4', 'other_db')
+    expect(otherTab?.database).toBe('other_db')
+
+    dOldDb.reject({ code: ErrorCode.ErrInternal, message: 'late after replace', retrySafe: true })
+    await openOld
+    await flushPromises()
+    expect(errorNotices()).toEqual([])
+    expect(wsStore.activeTab?.kind === 'overview' && wsStore.activeTab.database).toBe('other_db')
+
+    sidebar.unmount()
+  })
+
+  it('invalidates open BrowseTab drafts, ChangePlanModal preview, and commit-unknown target when schema disappears or is OID-replaced', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const wsStore = useWorkspaceStore()
+    const gridEdit = useGridEditStore()
+    const uiStore = useUiStore()
+
+    const pgConn = makeConn({ id: 'pg-r6-1', name: 'pg-r6-1', driver: EngineType.EnginePostgres, envColor: 'green' })
+    connStore.connections = [pgConn]
+    connStore.activeMap['pg-r6-1'] = makeConnectResult({
+      connectionId: 'pg-r6-1',
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'app_db',
+    })
+    schemaStore.databasesMap['pg-r6-1'] = [{ name: 'app_db', isSystem: false }]
+
+    const listSchemasSpy = vi
+      .spyOn(api, 'listSchemaInfos')
+      .mockResolvedValueOnce(makeSchemaInfos(['public', 'analytics'], { public: 2200, analytics: 20001 }))
+    vi.spyOn(api, 'listTables').mockResolvedValue([{ database: 'app_db', name: 'items', engine: '', estimatedRows: 1 }])
+    vi.spyOn(api, 'listViews').mockResolvedValue([])
+    vi.spyOn(api, 'listSequences').mockResolvedValue([])
+    vi.spyOn(api, 'getTableDetail').mockResolvedValue({
+      database: 'app_db',
+      schema: 'analytics',
+      name: 'items',
+      columns: [
+        {
+          name: 'id',
+          dataType: 'int4',
+          columnType: 'integer',
+          nullable: false,
+          isPrimaryKey: true,
+          hasDefault: false,
+          autoIncrement: false,
+          insertable: true,
+          updatable: true,
+          ordinalPos: 1,
+        },
+        {
+          name: 'name',
+          dataType: 'text',
+          columnType: 'text',
+          nullable: false,
+          isPrimaryKey: false,
+          hasDefault: false,
+          autoIncrement: false,
+          insertable: true,
+          updatable: true,
+          ordinalPos: 2,
+        },
+      ],
+      indexes: [],
+      editability: {
+        canWrite: true,
+        rowIdentity: RowIdentityKind.RowIdentityPrimaryKey,
+        keyColumns: ['id'],
+        batchTransactional: true,
+      },
+    })
+    const origIdentity = { databaseOid: 10001, schemaOid: 20001, relationOid: 30001 }
+    const browseSpy = vi.spyOn(api, 'browseTable').mockResolvedValue({
+      columns: [
+        { name: 'id', databaseType: 'int4', kind: ValueKind.KindInt, nullable: false, isPrimaryKey: true },
+        { name: 'name', databaseType: 'text', kind: ValueKind.KindString, nullable: false, isPrimaryKey: false },
+      ],
+      rows: [[{ kind: ValueKind.KindInt, text: '1' }, { kind: ValueKind.KindString, text: 'old' }]],
+      page: 1,
+      pageSize: 50,
+      hasMore: false,
+      totalKnown: true,
+      totalRows: 1,
+      durationMs: 1,
+      executedSql: 'SELECT * FROM "analytics"."items"',
+      stableOrderUsed: true,
+      editability: {
+        canWrite: true,
+        rowIdentity: RowIdentityKind.RowIdentityPrimaryKey,
+        keyColumns: ['id'],
+        batchTransactional: true,
+      },
+      tableIdentity: origIdentity,
+    })
+    const previewSpy = vi.spyOn(api, 'previewGridChanges').mockResolvedValue({
+      planId: 'plan-oid-1',
+      steps: [
+        {
+          index: 0,
+          op: 'insert',
+          rowKey: 'insert#1',
+          sql: 'INSERT INTO "analytics"."items" ("id", "name") VALUES ($1, $2)',
+          previewSql: 'INSERT INTO "analytics"."items" ("id", "name") VALUES (99, \'draft\')',
+        },
+      ],
+      deleteCount: 0,
+      updateCount: 0,
+      insertCount: 1,
+      isProduction: false,
+    })
+
+    await schemaStore.loadSchemas('pg-r6-1', 'app_db', true)
+    const browseTab = await wsStore.openTableBrowse('pg-r6-1', 'app_db', 'analytics', 'items')
+    await flushPromises()
+    expect(browseTab.response?.tableIdentity).toEqual(origIdentity)
+
+    // Add a pure INSERT draft row and open ChangePlanModal -> preview request carries TableIdentity.
+    const insRowKey = gridEdit.addInsertRow(browseTab.id)
+    expect(insRowKey).toBeTruthy()
+    gridEdit.setInsertCell(browseTab.id, insRowKey!, 'id', { mode: CellInputMode.CellInputLiteral, text: '99' })
+    gridEdit.setInsertCell(browseTab.id, insRowKey!, 'name', { mode: CellInputMode.CellInputLiteral, text: 'draft' })
+
+    const modal = mount(ChangePlanModal, { global: { stubs: { teleport: true } } })
+    uiStore.openChangePlanModal(browseTab.id)
+    await flushPromises()
+    expect(previewSpy).toHaveBeenCalledTimes(1)
+    expect(previewSpy.mock.calls[0][0].tableIdentity).toEqual(origIdentity)
+    expect(modal.find('[data-testid="change-plan-submit-btn"]').exists()).toBe(true)
+    expect(modal.find('[data-testid="change-plan-submit-btn"]').attributes('disabled')).toBeUndefined()
+
+    // Also create a second BrowseTab with an active commitUnknown frozen summary on the same schema.
+    const unknownTab = await wsStore.openTableBrowse('pg-r6-1', 'app_db', 'analytics', 'orders')
+    await flushPromises()
+    gridEdit.setCommitUnknown(unknownTab.id, {
+      error: { code: ErrorCode.ErrCommitOutcomeUnknown, message: 'commit unknown', retrySafe: false },
+      planId: 'plan-unk-1',
+      connEpoch: connStore.getConnectionEpoch('pg-r6-1'),
+      connectionId: 'pg-r6-1',
+      connectionName: 'pg-r6-1',
+      targetSummary: 'app_db.analytics.orders',
+      database: 'app_db',
+      schema: 'analytics',
+      table: 'orders',
+      deleteCount: 0,
+      updateCount: 1,
+      insertCount: 0,
+      stepsPreview: ['UPDATE "analytics"."orders" ...'],
+      refreshedOnSameTarget: false,
+    })
+
+    // 1. Directory refresh confirms 'analytics' disappeared -> BrowseTab turns stale, draft preserved,
+    //    open ChangePlanModal preview invalidated & submit disabled, commitUnknown summary preserved & invalidated!
+    listSchemasSpy.mockResolvedValueOnce(makeSchemaInfos(['public'], { public: 2200 }))
+    await schemaStore.loadSchemas('pg-r6-1', 'app_db', true)
+    await flushPromises()
+
+    expect(wsStore.isBrowseTabStale(browseTab)).toBe(true)
+    expect(browseTab.staleConnectionNotice).toContain('Schema')
+    expect(gridEdit.getChangeCounts(browseTab.id).insertCount).toBe(1)
+    expect(modal.find('[data-testid="change-plan-submit-btn"]').exists()).toBe(false)
+    expect(modal.find('[data-testid="change-plan-reload-table-btn"]').exists()).toBe(true)
+    expect(modal.text()).toContain('Schema')
+    expect(gridEdit.isCommitUnknown(unknownTab.id)).toBe(true)
+    expect(gridEdit.getDraft(unknownTab.id)?.commitUnknown?.targetInvalidatedReason).toContain('Schema')
+
+    // 2. Recreating 'analytics' with a new OID (even without an intermediate absence!) also invalidates caches & BrowseTab!
+    listSchemasSpy.mockResolvedValueOnce(makeSchemaInfos(['public', 'analytics'], { public: 2200, analytics: 20002 }))
+    await schemaStore.loadSchemas('pg-r6-1', 'app_db', true)
+    await flushPromises()
+    // Clear stale notice to simulate a user who had already reloaded on OID 20002, then external drop+recreate happens -> OID 20003.
+    browseTab.staleConnectionNotice = ''
+    const oKey = schemaStore.objKey('pg-r6-1', 'app_db', 'analytics')
+    schemaStore.objectsMap[oKey] = {
+      tables: [{ database: 'app_db', name: 'old_table_oid2', engine: '', estimatedRows: 1 }],
+      views: [],
+      sequences: [],
+      loaded: true,
+      loading: false,
+    }
+    schemaStore.catalogMap[oKey] = { database: 'app_db', schema: 'analytics', tables: { old_table_oid2: ['id'] } }
+
+    listSchemasSpy.mockResolvedValueOnce(makeSchemaInfos(['public', 'analytics'], { public: 2200, analytics: 20003 }))
+    await schemaStore.loadSchemas('pg-r6-1', 'app_db', true)
+    await flushPromises()
+    expect(schemaStore.objectsMap[oKey]).toBeUndefined()
+    expect(schemaStore.catalogMap[oKey]).toBeUndefined()
+    expect(wsStore.isBrowseTabStale(browseTab)).toBe(true)
+    expect(browseTab.staleConnectionNotice).toContain('重建')
+
+    // 3. Re-clicking the recreated same-name table while drafts exist activates the stale tab WITHOUT discarding drafts
+    //    or reloading; once drafts are discarded, re-clicking reloads fresh rows and new tableIdentity.
+    const callsBeforeReopen = browseSpy.mock.calls.length
+    await wsStore.openTableBrowse('pg-r6-1', 'app_db', 'analytics', 'items')
+    expect(wsStore.activeTabId).toBe(browseTab.id)
+    expect(wsStore.isBrowseTabStale(browseTab)).toBe(true)
+    expect(gridEdit.getChangeCounts(browseTab.id).insertCount).toBe(1)
+    expect(browseSpy.mock.calls.length).toBe(callsBeforeReopen)
+
+    const newIdentity = { databaseOid: 10001, schemaOid: 20003, relationOid: 30099 }
+    browseSpy.mockResolvedValueOnce({
+      columns: [
+        { name: 'id', databaseType: 'int4', kind: ValueKind.KindInt, nullable: false, isPrimaryKey: true },
+        { name: 'name', databaseType: 'text', kind: ValueKind.KindString, nullable: false, isPrimaryKey: false },
+      ],
+      rows: [],
+      page: 1,
+      pageSize: 50,
+      hasMore: false,
+      totalKnown: true,
+      totalRows: 0,
+      durationMs: 1,
+      executedSql: 'SELECT * FROM "analytics"."items"',
+      stableOrderUsed: true,
+      editability: {
+        canWrite: true,
+        rowIdentity: RowIdentityKind.RowIdentityPrimaryKey,
+        keyColumns: ['id'],
+        batchTransactional: true,
+      },
+      tableIdentity: newIdentity,
+    })
+    gridEdit.discardDrafts(browseTab.id)
+    await wsStore.openTableBrowse('pg-r6-1', 'app_db', 'analytics', 'items')
+    await flushPromises()
+    expect(wsStore.isBrowseTabStale(browseTab)).toBe(false)
+    expect(browseTab.response?.tableIdentity).toEqual(newIdentity)
+
+    // 4. Even after an intermediate loadSchemas failure wipes schemasMap, a subsequent retry returning ['public']
+    //    STILL detects analytics vanished and marks browseTab stale.
+    listSchemasSpy.mockRejectedValueOnce(new Error('transient net error'))
+    await expect(schemaStore.loadSchemas('pg-r6-1', 'app_db', true)).rejects.toThrow('transient net error')
+    listSchemasSpy.mockResolvedValueOnce(makeSchemaInfos(['public'], { public: 2200 }))
+    await schemaStore.loadSchemas('pg-r6-1', 'app_db', true)
+    await flushPromises()
+    expect(wsStore.isBrowseTabStale(browseTab)).toBe(true)
+
+    uiStore.closeChangePlanModal()
+    modal.unmount()
+  })
+
+  it('dismisses stale sidebar context menu and invalidates open CleanupConfirmModal when catalog removes/replaces target or while schema list is refreshing', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const uiStore = useUiStore()
+
+    const pgConn = makeConn({ id: 'pg-r6-2', name: 'pg-r6-2', driver: EngineType.EnginePostgres, envColor: 'green' })
+    connStore.connections = [pgConn]
+    connStore.activeMap['pg-r6-2'] = makeConnectResult({
+      connectionId: 'pg-r6-2',
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'app_db',
+    })
+    schemaStore.databasesMap['pg-r6-2'] = [{ name: 'app_db', isSystem: false }]
+    const listSchemasSpy = vi
+      .spyOn(api, 'listSchemaInfos')
+      .mockResolvedValueOnce(makeSchemaInfos(['public', 'analytics'], { public: 2200, analytics: 30001 }))
+    let analyticsTables = [
+      { database: 'app_db', schema: 'analytics', name: 'orders', oid: 40001, engine: '', estimatedRows: 10 },
+    ]
+    const listTablesSpy = vi.spyOn(api, 'listTables').mockImplementation(async (_c, _db, schema) =>
+      schema === 'analytics' ? analyticsTables : [],
+    )
+    vi.spyOn(api, 'listViews').mockResolvedValue([])
+    vi.spyOn(api, 'listSequences').mockResolvedValue([])
+    vi.spyOn(api, 'previewCleanup').mockResolvedValue({
+      action: CleanupAction.CleanupActionDrop,
+      engine: EngineType.EnginePostgres,
+      planAtomicity: DDLAtomicity.AtomicityTransactional,
+      steps: [
+        {
+          index: 0,
+          targets: ['orders'],
+          title: '删除表 orders',
+          sql: 'DROP TABLE "analytics"."orders" RESTRICT',
+        },
+      ],
+      confirmTarget: 'orders',
+      mayAffectOtherTables: true,
+      targetSnapshot: {
+        connectionId: 'pg-r6-2',
+        configVersion: 1,
+        lifecycleEpoch: 1,
+        engine: EngineType.EnginePostgres,
+        database: 'app_db',
+        schema: 'analytics',
+        readOnly: false,
+      },
+    })
+
+    const sidebar = mount(ExplorerSidebar)
+    await sidebar.find('[data-testid="explorer-conn-row"]').trigger('click')
+    await nextTick()
+    await sidebar.find('[data-testid="explorer-db-chevron"]').trigger('click')
+    await flushPromises()
+    const analyticsChevron = sidebar
+      .findAll('[data-testid="explorer-schema-chevron"]')
+      .find((el) => el.element.parentElement?.textContent?.includes('analytics'))
+    expect(analyticsChevron).toBeDefined()
+    await analyticsChevron!.trigger('click')
+    await flushPromises()
+
+    // 1. Open right-click menu on table 'orders' in sidebar, then background object refresh removes 'orders':
+    //    context menu MUST immediately close from DOM!
+    const tableRow = sidebar.findAll('.cursor-pointer').find((el) => el.text().includes('orders'))
+    expect(tableRow).toBeDefined()
+    await tableRow!.trigger('contextmenu')
+    await nextTick()
+    expect(sidebar.text()).toContain('清空表')
+
+    analyticsTables = []
+    await schemaStore.loadObjects('pg-r6-2', 'app_db', 'analytics', true)
+    await flushPromises()
+    expect(sidebar.text()).not.toContain('清空表')
+
+    // 2. Open CleanupConfirmModal for 'analytics.orders', verify execute enabled; while schema refresh is in flight,
+    //    execute MUST be deferred; when schema is OID-replaced or removed, modal MUST invalidate and disable execute!
+    analyticsTables = [
+      { database: 'app_db', schema: 'analytics', name: 'orders', oid: 40001, engine: '', estimatedRows: 10 },
+    ]
+    await schemaStore.loadObjects('pg-r6-2', 'app_db', 'analytics', true)
+    await flushPromises()
+
+    const modal = mount(CleanupConfirmModal, { global: { stubs: { teleport: true } } })
+    uiStore.openCleanupModal({
+      action: CleanupAction.CleanupActionDrop,
+      connectionId: 'pg-r6-2',
+      database: 'app_db',
+      schema: 'analytics',
+      objects: [{ kind: ObjectKind.ObjectTable, name: 'orders' }],
+    })
+    await flushPromises()
+    expect(modal.find('[data-testid="cleanup-confirm-btn"]').attributes('disabled')).toBeUndefined()
+
+    // Schema list refresh starts -> dangerous execution is paused while refreshing.
+    let resolveSchemas!: (v: ReturnType<typeof makeSchemaInfos>) => void
+    listSchemasSpy.mockReturnValueOnce(new Promise((r) => (resolveSchemas = r)))
+    const refreshP = schemaStore.loadSchemas('pg-r6-2', 'app_db', true)
+    await nextTick()
+    expect(modal.find('[data-testid="cleanup-catalog-refreshing-banner"]').exists()).toBe(true)
+    expect(modal.find('[data-testid="cleanup-confirm-btn"]').attributes('disabled')).toBeDefined()
+
+    // Refresh completes reporting a brand-new OID for 'analytics' -> modal invalidates immediately!
+    resolveSchemas(makeSchemaInfos(['public', 'analytics'], { public: 2200, analytics: 30002 }))
+    await refreshP
+    await flushPromises()
+    expect(modal.find('[data-testid="cleanup-catalog-invalidated-banner"]').exists()).toBe(true)
+    expect(modal.find('[data-testid="cleanup-confirm-btn"]').attributes('disabled')).toBeDefined()
+
+    uiStore.closeCleanupModal()
+    modal.unmount()
+    sidebar.unmount()
+  })
+
+  it('preserves explicit schema across auto-connect and rejects mismatched physical currentSchema on open, switch, and reconnect', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const wsStore = useWorkspaceStore()
+    const uiStore = useUiStore()
+
+    const pgConn = makeConn({ id: 'pg-r6-3', name: 'pg-r6-3', driver: EngineType.EnginePostgres })
+    connStore.connections = [pgConn]
+    // Connection is NOT yet in activeMap when openSchemaQuery is invoked!
+    const connectSpy = vi.spyOn(connStore, 'connect').mockImplementation(async (id) => {
+      const res = makeConnectResult({ connectionId: id, detectedType: EngineType.EnginePostgres, currentDb: 'app_db' })
+      connStore.activeMap[id] = res
+      return res
+    })
+    vi.spyOn(api, 'listSchemaInfos').mockResolvedValue(makeSchemaInfos(['public', 'analytics']))
+    vi.spyOn(api, 'fetchCompletionCatalog').mockResolvedValue(null)
+    vi.spyOn(api, 'listHistory').mockResolvedValue([])
+    const closeTabSpy = vi.spyOn(api, 'closeTab').mockResolvedValue()
+    const notifySpy = vi.spyOn(uiStore, 'notify')
+
+    // 1. openSchemaQuery when activeMap is initially absent -> connects first, preserves 'analytics' (never clears to ''),
+    //    and rejects if physical session returns mismatched currentSchema ('public' instead of 'analytics').
+    const openSessionSpy = vi.spyOn(api, 'openTabSession').mockResolvedValueOnce({
+      tabId: 'q-mismatch',
+      connectionId: 'pg-r6-3',
+      currentDb: 'app_db',
+      currentDbKnown: true,
+      currentSchema: 'public',
+      currentSchemaKnown: true,
+      sessionState: SessionState.SessionAliveIdle,
+      sessionEpoch: 1,
+      serverConnId: '201',
+      readOnly: false,
+    })
+
+    const badTab = await wsStore.openSchemaQuery('pg-r6-3', 'app_db', 'analytics')
+    expect(connectSpy).toHaveBeenCalledTimes(1)
+    expect(openSessionSpy).toHaveBeenCalledWith(expect.any(String), 'pg-r6-3', 'app_db', 'analytics')
+    expect(badTab).toBeNull()
+    expect(closeTabSpy).toHaveBeenCalledTimes(1)
+    expect(wsStore.tabs.filter((t) => t.kind === 'query')).toHaveLength(0)
+
+    // 2. When backend confirms currentSchema === 'analytics', tab opens cleanly on 'analytics'.
+    openSessionSpy.mockResolvedValueOnce({
+      tabId: 'q-ok',
+      connectionId: 'pg-r6-3',
+      currentDb: 'app_db',
+      currentDbKnown: true,
+      currentSchema: 'analytics',
+      currentSchemaKnown: true,
+      sessionState: SessionState.SessionAliveIdle,
+      sessionEpoch: 1,
+      serverConnId: '202',
+      readOnly: false,
+    })
+    const okTab = (await wsStore.openSchemaQuery('pg-r6-3', 'app_db', 'analytics'))!
+    expect(okTab).not.toBeNull()
+    expect(okTab.schema).toBe('analytics')
+
+    // 3. switchQuerySchema returns mismatched schema ('public' instead of 'secret') -> MUST NOT display 'secret'!
+    vi.spyOn(api, 'switchTabSchema').mockResolvedValueOnce({
+      tabId: okTab.id,
+      connectionId: 'pg-r6-3',
+      currentDb: 'app_db',
+      currentDbKnown: true,
+      currentSchema: 'analytics',
+      currentSchemaKnown: true,
+      sessionState: SessionState.SessionAliveIdle,
+      sessionEpoch: 1,
+      serverConnId: '202',
+      readOnly: false,
+    })
+    await wsStore.switchQuerySchema(okTab.id, 'secret')
+    expect(okTab.schema).toBe('analytics')
+    expect(notifySpy.mock.calls.some(([k, t]) => k === 'warning' && t === '切换 Schema 失败')).toBe(true)
+
+    // 4. reconnectQueryTab returns mismatched schema ('public' instead of 'analytics') -> closes session & marks SessionLost!
+    vi.spyOn(api, 'reconnectTabSession').mockResolvedValueOnce({
+      tabId: okTab.id,
+      connectionId: 'pg-r6-3',
+      currentDb: 'app_db',
+      currentDbKnown: true,
+      currentSchema: 'public',
+      currentSchemaKnown: true,
+      sessionState: SessionState.SessionAliveIdle,
+      sessionEpoch: 2,
+      serverConnId: '203',
+      readOnly: false,
+    })
+    closeTabSpy.mockClear()
+    await wsStore.reconnectQueryTab(okTab.id)
+    expect(closeTabSpy).toHaveBeenCalledWith(okTab.id)
+    expect(okTab.sessionState).toBe(SessionState.SessionLost)
+    expect(schemaStore.schemasMap[schemaStore.dbKey('pg-r6-3', 'app_db')]).toEqual(['public', 'analytics'])
+  })
+
+  it('prevents ExplorerSidebar browse sync from caching an empty loaded list for a vanished schema and invalidates caches on changedSchemaTargets', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const wsStore = useWorkspaceStore()
+
+    const pgConn = makeConn({ id: 'pg-r6-4', name: 'pg-r6-4', driver: EngineType.EnginePostgres })
+    connStore.connections = [pgConn]
+    connStore.activeMap['pg-r6-4'] = makeConnectResult({
+      connectionId: 'pg-r6-4',
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'app_db',
+    })
+    schemaStore.databasesMap['pg-r6-4'] = [{ name: 'app_db', isSystem: false }]
+
+    const listSchemasSpy = vi
+      .spyOn(api, 'listSchemaInfos')
+      .mockResolvedValueOnce(makeSchemaInfos(['public', 'analytics']))
+    let phase: 'old' | 'new' = 'old'
+    const listTablesSpy = vi.spyOn(api, 'listTables').mockImplementation(async (_c, db, schema) => {
+      if (schema === 'analytics') {
+        return [{ database: db, name: phase === 'old' ? 'old_tbl' : 'recreated_tbl', engine: '', estimatedRows: 1 }]
+      }
+      return [{ database: db, name: 'pub_tbl', engine: '', estimatedRows: 1 }]
+    })
+    vi.spyOn(api, 'listViews').mockResolvedValue([])
+    vi.spyOn(api, 'listSequences').mockResolvedValue([])
+    vi.spyOn(api, 'getTableDetail').mockResolvedValue(null)
+    vi.spyOn(api, 'browseTable').mockResolvedValue(null)
+
+    await schemaStore.loadSchemas('pg-r6-4', 'app_db', true)
+    const browseTab = await wsStore.openTableBrowse('pg-r6-4', 'app_db', 'analytics', 'old_tbl')
+    const otherTab = await wsStore.openDatabaseOverview('pg-r6-4', 'app_db', 'public')
+    expect(otherTab).not.toBeNull()
+    const sidebar = mount(ExplorerSidebar)
+    await flushPromises()
+
+    // 1. 'analytics' disappears -> activate old BrowseTab -> sidebar sync MUST NOT call listTables('analytics')
+    //    or cache an empty loaded object list for vanished 'analytics'!
+    listSchemasSpy.mockResolvedValueOnce(makeSchemaInfos(['public']))
+    await schemaStore.loadSchemas('pg-r6-4', 'app_db', true)
+    await flushPromises()
+
+    listTablesSpy.mockClear()
+    wsStore.setActiveTab(browseTab.id)
+    await flushPromises()
+    const aKey = schemaStore.objKey('pg-r6-4', 'app_db', 'analytics')
+    expect(listTablesSpy.mock.calls.filter(([, , s]) => s === 'analytics')).toHaveLength(0)
+    expect(schemaStore.objectsMap[aKey]).toBeUndefined()
+
+    // 2. Recreate 'analytics' -> loading objects fetches fresh 'recreated_tbl', NOT empty cached list!
+    phase = 'new'
+    listSchemasSpy.mockResolvedValueOnce(makeSchemaInfos(['public', 'analytics']))
+    await schemaStore.loadSchemas('pg-r6-4', 'app_db', true)
+    await flushPromises()
+    const loaded = await schemaStore.loadObjects('pg-r6-4', 'app_db', 'analytics')
+    expect(loaded?.tables.map((t) => t.name)).toEqual(['recreated_tbl'])
+
+    // 3. P2-7: changedSchemaTargets is a refresh cue rather than blind invalidation:
+    //    - When refreshed schema OID is unchanged (e.g. no-op CREATE SCHEMA IF NOT EXISTS / ALTER OWNER),
+    //      existing objects & catalog caches stay intact.
+    //    - When refreshed schema OID actually changes (or schema disappears), caches are invalidated.
+    schemaStore.catalogMap[aKey] = { database: 'app_db', schema: 'analytics', tables: { recreated_tbl: ['id'] } }
+    listSchemasSpy.mockResolvedValueOnce(makeSchemaInfos(['public', 'analytics'], { public: 2200, analytics: 50001 }))
+    await schemaStore.loadSchemas('pg-r6-4', 'app_db', true)
+    await schemaStore.loadObjects('pg-r6-4', 'app_db', 'analytics', true)
+    schemaStore.catalogMap[aKey] = { database: 'app_db', schema: 'analytics', tables: { recreated_tbl: ['id'] } }
+
+    // 3a. Same OID -> preserved!
+    listSchemasSpy.mockResolvedValueOnce(makeSchemaInfos(['public', 'analytics'], { public: 2200, analytics: 50001 }))
+    await schemaStore.applySchemaChanges('pg-r6-4', {
+      changedSchemas: ['app_db'],
+      changedSchemaTargets: [{ database: 'app_db', schema: 'analytics' }],
+    })
+    await flushPromises()
+    expect(schemaStore.objectsMap[aKey]?.tables.map((t) => t.name)).toEqual(['recreated_tbl'])
+    expect(schemaStore.catalogMap[aKey]).toBeDefined()
+
+    // 3b. Changed OID -> invalidated!
+    listSchemasSpy.mockResolvedValueOnce(makeSchemaInfos(['public', 'analytics'], { public: 2200, analytics: 50002 }))
+    await schemaStore.applySchemaChanges('pg-r6-4', {
+      changedSchemas: ['app_db'],
+      changedSchemaTargets: [{ database: 'app_db', schema: 'analytics' }],
+    })
+    await flushPromises()
+    expect(schemaStore.objectsMap[aKey]).toBeUndefined()
+    expect(schemaStore.catalogMap[aKey]).toBeUndefined()
+
+    sidebar.unmount()
+  })
+
+  it('completes background schema confirmation without stealing focus when switching tabs, and wakes up immediately when a newer schema load finishes before a hung old request', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const wsStore = useWorkspaceStore()
+
+    const pgConn = makeConn({ id: 'pg-r6-5', name: 'pg-r6-5', driver: EngineType.EnginePostgres })
+    connStore.connections = [pgConn]
+    connStore.activeMap['pg-r6-5'] = makeConnectResult({
+      connectionId: 'pg-r6-5',
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'app_db',
+    })
+    schemaStore.databasesMap['pg-r6-5'] = [{ name: 'app_db', isSystem: false }]
+    vi.spyOn(api, 'listTables').mockImplementation(async (_c, db, schema) => [
+      { database: db, name: `${schema}_tbl`, engine: '', estimatedRows: 1 },
+    ])
+    vi.spyOn(api, 'listViews').mockResolvedValue([])
+    vi.spyOn(api, 'listSequences').mockResolvedValue([])
+
+    const listSchemasSpy = vi
+      .spyOn(api, 'listSchemaInfos')
+      .mockResolvedValueOnce(makeSchemaInfos(['public', 'analytics']))
+
+    const tabA = (await wsStore.openDatabaseOverview('pg-r6-5', 'app_db', 'public'))!
+    const tabB = makeQueryTab({ id: 'q-other-tab', connectionId: 'pg-r6-5', database: 'app_db', schema: 'public' })
+    wsStore.tabs.push(tabB)
+    wsStore.setActiveTab(tabA.id)
+    await flushPromises()
+
+    // 1. Start a hung slow schema load dHung (never resolves during test!), click sidebar 'analytics' on tabA,
+    //    IMMEDIATELY switch away to tabB, then trigger a newer refresh dFast that completes first:
+    //    - tabA wakes up IMMEDIATELY on dFast without waiting for dHung!
+    //    - tabA confirms 'analytics' in background!
+    //    - tabA MUST NOT steal active focus away from tabB!
+    const dHung = new Promise<ReturnType<typeof makeSchemaInfos>>(() => {})
+    let resolveFast!: (v: ReturnType<typeof makeSchemaInfos>) => void
+    const dFast = new Promise<ReturnType<typeof makeSchemaInfos>>((r) => (resolveFast = r))
+    listSchemasSpy.mockReturnValueOnce(dHung).mockReturnValueOnce(dFast)
+
+    void schemaStore.loadSchemas('pg-r6-5', 'app_db', true)
+    const openAnalyticsP = wsStore.openDatabaseOverview('pg-r6-5', 'app_db', 'analytics')
+    expect(tabA.schema).toBe('')
+    expect(tabA.desiredSchema).toBe('analytics')
+
+    // User immediately switches to another tab!
+    wsStore.setActiveTab(tabB.id)
+    expect(wsStore.activeTab?.id).toBe(tabB.id)
+
+    // Newer schema load completes while dHung is still pending forever!
+    const fastLoadP = schemaStore.loadSchemas('pg-r6-5', 'app_db', true)
+    resolveFast(makeSchemaInfos(['public', 'analytics']))
+    await fastLoadP
+    await openAnalyticsP
+    await flushPromises()
+
+    expect(wsStore.activeTab?.id).toBe(tabB.id)
+    expect(tabA.schema).toBe('analytics')
+    expect(tabA.title).toBe('app_db.analytics')
+    expect(schemaStore.objectsMap[schemaStore.objKey('pg-r6-5', 'app_db', 'analytics')]?.loaded).toBe(true)
+  })
+
+  it('reports object-load failure once without misreporting as schema failure and shows retry UI instead of empty state in overview', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const wsStore = useWorkspaceStore()
+    const uiStore = useUiStore()
+
+    const pgConn = makeConn({ id: 'pg-r6-6', name: 'pg-r6-6', driver: EngineType.EnginePostgres })
+    connStore.connections = [pgConn]
+    connStore.activeMap['pg-r6-6'] = makeConnectResult({
+      connectionId: 'pg-r6-6',
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'app_db',
+    })
+    schemaStore.databasesMap['pg-r6-6'] = [{ name: 'app_db', isSystem: false }]
+
+    vi.spyOn(api, 'listSchemaInfos').mockResolvedValue(makeSchemaInfos(['public']))
+    const listTablesSpy = vi.spyOn(api, 'listTables').mockRejectedValueOnce({
+      code: ErrorCode.ErrInternal,
+      message: 'permission denied for relation pg_class',
+      retrySafe: true,
+    })
+    vi.spyOn(api, 'listViews').mockResolvedValue([])
+    vi.spyOn(api, 'listSequences').mockResolvedValue([])
+
+    const notifySpy = vi.spyOn(uiStore, 'notify')
+    const errorNotices = () =>
+      notifySpy.mock.calls
+        .filter(([kind]) => kind === 'error')
+        .map(([, title, detail]) => `${title}|${detail ?? ''}`)
+
+    // 1. Expand DB chevron in ExplorerSidebar: listSchemaInfos succeeds, listTables fails ->
+    //    EXACTLY ONE '加载对象列表失败' notice (NEVER a second '加载 Schema 列表失败' notice!).
+    const sidebar = mount(ExplorerSidebar)
+    await sidebar.find('[data-testid="explorer-conn-row"]').trigger('click')
+    await nextTick()
+    await sidebar.find('[data-testid="explorer-db-chevron"]').trigger('click')
+    await flushPromises()
+
+    expect(errorNotices()).toEqual([
+      '加载对象列表失败|连接 pg-r6-6 · 库 app_db · Schema public：permission denied for relation pg_class',
+    ])
+
+    // 2. Mount DatabaseOverviewView on that failed object scope -> shows retry error UI, NOT '当前分类暂无对象'!
+    listTablesSpy.mockRejectedValueOnce({
+      code: ErrorCode.ErrInternal,
+      message: 'permission denied for relation pg_class',
+      retrySafe: true,
+    })
+    const tab = (await wsStore.openDatabaseOverview('pg-r6-6', 'app_db', 'public'))!
+    await flushPromises()
+    const view = mount(DatabaseOverviewView, { props: { tab, active: true } })
+    await flushPromises()
+
+    expect(view.find('[data-testid="overview-objects-load-error"]').exists()).toBe(true)
+    expect(view.find('[data-testid="overview-retry-objects-btn"]').exists()).toBe(true)
+    expect(view.text()).not.toContain('当前分类暂无对象')
+
+    // 3. Clicking retry when objects succeed returning [] -> NOW shows '当前分类暂无对象' cleanly!
+    listTablesSpy.mockResolvedValueOnce([])
+    await view.find('[data-testid="overview-retry-objects-btn"]').trigger('click')
+    await flushPromises()
+    expect(view.find('[data-testid="overview-objects-load-error"]').exists()).toBe(false)
+    expect(view.text()).toContain('当前分类暂无对象')
+
+    view.unmount()
+    sidebar.unmount()
+  })
 })
