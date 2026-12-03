@@ -7,12 +7,18 @@ import {
   DDLAtomicity,
   EngineType,
   ErrorCode,
+  ObjectKind,
   type AppError,
   type CleanupPreview,
   type MigrationReport,
 } from '@/api/types'
 import { useConnectionsStore } from '@/stores/connections'
-import type { SchemaRefreshResult } from '@/stores/schema'
+import {
+  useSchemaStore,
+  type CleanupTargetEvaluation,
+  type CleanupTargetRef,
+  type SchemaRefreshResult,
+} from '@/stores/schema'
 import { useUiStore } from '@/stores/ui'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { describeRemoval, hasCascadedRemoval } from '@/utils/cleanupReport'
@@ -22,6 +28,7 @@ import BaseModal from './BaseModal.vue'
 
 const uiStore = useUiStore()
 const connStore = useConnectionsStore()
+const schemaStore = useSchemaStore()
 const wsStore = useWorkspaceStore()
 
 const req = computed(() => uiStore.cleanupModal)
@@ -38,7 +45,10 @@ const preview = ref<CleanupPreview | null>(null)
 const previewLoading = ref(false)
 const previewError = ref<AppError | null>(null)
 const invalidatedNotice = ref('')
+const catalogInvalidatedReason = ref('')
 const execError = ref<AppError | null>(null)
+const initialSchemaInvalidationVer = ref(0)
+const initialTargets = ref<CleanupTargetRef[]>([])
 
 let previewSeq = 0
 
@@ -98,12 +108,32 @@ const isConfirmTextValid = computed(() => {
   return typedConfirm.value === expected
 })
 
+function evaluateCurrentTargets(): CleanupTargetEvaluation {
+  const cur = req.value
+  if (!cur) return { status: 'invalidated' }
+  return schemaStore.evaluateCleanupTargets({
+    connectionId: cur.connectionId,
+    database: cur.database,
+    schema: cur.schema,
+    targets: initialTargets.value,
+    initialSchemaInvalidationVer: initialSchemaInvalidationVer.value,
+  })
+}
+
+const catalogEval = computed<CleanupTargetEvaluation>(() => evaluateCurrentTargets())
+const isCatalogRefreshing = computed(() => catalogEval.value.status === 'refreshing')
+const catalogFailedReason = computed(() =>
+  catalogEval.value.status === 'failed' ? catalogEval.value.reason || '目录加载失败，请重新加载对象列表后再选择。' : '',
+)
+
 const canExecute = computed(() => {
   return Boolean(
     req.value &&
       preview.value &&
       !previewLoading.value &&
       !previewError.value &&
+      !catalogInvalidatedReason.value &&
+      catalogEval.value.status === 'valid' &&
       !uiStore.cleanupExecuting &&
       !hasBlockingTabs.value &&
       isConfirmTextValid.value,
@@ -195,15 +225,49 @@ watch(
     previewError.value = null
     execError.value = null
     invalidatedNotice.value = ''
+    catalogInvalidatedReason.value = ''
     typedConfirm.value = ''
     restartIdentity.value = false
     cascade.value = false
     continueOnError.value = false
     if (next) {
+      const effectiveDb = schemaStore.resolveEffectiveDatabase(next.connectionId, next.database)
+      initialSchemaInvalidationVer.value = schemaStore.getSchemaInvalidationVer(
+        next.connectionId,
+        effectiveDb,
+        next.schema,
+      )
+      const rawRefs: Array<{ kind: ObjectKind; name: string }> =
+        next.action === CleanupAction.CleanupActionTruncate
+          ? (next.tables ?? []).map((name) => ({ kind: ObjectKind.ObjectTable, name }))
+          : (next.objects ?? []).map((o) => ({ kind: o.kind, name: o.name }))
+      initialTargets.value = rawRefs.map((t) => ({
+        kind: t.kind,
+        name: t.name,
+        initialOid: schemaStore.findCatalogObject(next.connectionId, effectiveDb, next.schema, t.kind, t.name).oid,
+      }))
       void loadPreview()
+    } else {
+      initialTargets.value = []
     }
   },
   { immediate: true },
+)
+
+// Subscribe to unified catalog target evaluation so if a background refresh removes, replaces (OID change),
+// or changes the kind of any target while the confirmation modal is open, the stale preview is invalidated.
+watch(
+  catalogEval,
+  (evalRes) => {
+    const cur = req.value
+    if (!cur || uiStore.cleanupExecuting || catalogInvalidatedReason.value) return
+    if (evalRes.status === 'invalidated') {
+      catalogInvalidatedReason.value =
+        evalRes.reason || '目标目录状态已失效，当前清理确认已作废，请关闭后从最新对象列表重新选择。'
+      preview.value = null
+      previewSeq++
+    }
+  },
 )
 
 watch([restartIdentity, cascade, continueOnError], () => {
@@ -229,25 +293,77 @@ async function handleExecute() {
   const currentPreview = preview.value
   if (!currentReq || !currentPreview || !canExecute.value) return
 
-  // Re-verify blocking tabs right before RPC dispatch
-  const latestBlock = wsStore.findBlockingBrowseTabsForCleanup(
-    currentReq.connectionId,
-    currentReq.database,
-    currentReq.schema,
-    explicitTargetNames.value,
-    Boolean(currentPreview.mayAffectOtherTables),
-  )
-  if (latestBlock.submitting.length > 0 || latestBlock.commitUnknown.length > 0) {
+  const capturedConnEpoch = connStore.getConnectionEpoch(currentReq.connectionId)
+  const snapshot = currentPreview.targetSnapshot
+  const userConfirmText = typedConfirm.value
+  const targetsForBlock = [...explicitTargetNames.value]
+  const mayAffectOther = Boolean(currentPreview.mayAffectOtherTables)
+
+  type DispatchCheck =
+    | { ok: true }
+    | { ok: false; kind: 'conn_changed' | 'catalog_invalidated' | 'catalog_not_ready' | 'blocking_tabs'; reason: string }
+
+  const checkDispatchPreconditions = (): DispatchCheck => {
+    if (uiStore.cleanupModal !== currentReq || connStore.getConnectionEpoch(currentReq.connectionId) !== capturedConnEpoch) {
+      return {
+        ok: false,
+        kind: 'conn_changed',
+        reason: '连接状态或配置已变化，已中止执行，请核对最新预览后再确认。',
+      }
+    }
+    if (catalogInvalidatedReason.value) {
+      return {
+        ok: false,
+        kind: 'catalog_invalidated',
+        reason: catalogInvalidatedReason.value,
+      }
+    }
+    const evalRes = evaluateCurrentTargets()
+    if (evalRes.status !== 'valid') {
+      return {
+        ok: false,
+        kind: evalRes.status === 'invalidated' ? 'catalog_invalidated' : 'catalog_not_ready',
+        reason:
+          evalRes.reason ||
+          (evalRes.status === 'invalidated'
+            ? '目标目录已变化，当前清理确认已失效，请关闭后从最新对象列表重新选择。'
+            : '目录状态尚未就绪，暂不能执行清理。'),
+      }
+    }
+    const latestBlock = wsStore.findBlockingBrowseTabsForCleanup(
+      currentReq.connectionId,
+      currentReq.database,
+      currentReq.schema,
+      targetsForBlock,
+      mayAffectOther,
+    )
+    if (latestBlock.submitting.length > 0 || latestBlock.commitUnknown.length > 0) {
+      const names = [...latestBlock.submitting, ...latestBlock.commitUnknown].map((t) => t.title).join('、')
+      return {
+        ok: false,
+        kind: 'blocking_tabs',
+        reason: `等待期间出现正在提交或结果未知的表浏览页 (${names})，已中止本次清理派发，请先核对相关标签页。`,
+      }
+    }
+    return { ok: true }
+  }
+
+  // Re-verify connection epoch, catalog validity, and blocking tabs right before first RPC dispatch.
+  const preDispatch = checkDispatchPreconditions()
+  if (!preDispatch.ok) {
+    if (preDispatch.kind === 'catalog_invalidated') {
+      catalogInvalidatedReason.value = preDispatch.reason
+      preview.value = null
+      previewSeq++
+    } else if (preDispatch.kind === 'blocking_tabs') {
+      execError.value = { code: ErrorCode.ErrPlanInvalidated, message: preDispatch.reason, retrySafe: false }
+    }
     return
   }
 
   const execToken = uiStore.beginCleanupExecution()
   execError.value = null
   invalidatedNotice.value = ''
-
-  const capturedConnEpoch = connStore.getConnectionEpoch(currentReq.connectionId)
-  const snapshot = currentPreview.targetSnapshot
-  const userConfirmText = typedConfirm.value
 
   try {
     const outcome = await runWithSSHChallenges<MigrationReport>({
@@ -282,7 +398,10 @@ async function handleExecute() {
           ? api.dropObjectsWithSSHSecret(payload, secret.secret, secret.saveSecret)
           : api.dropObjects(payload)
       },
-      isStillCurrent: () => Boolean(uiStore.cleanupModal),
+      isStillCurrent: () => uiStore.cleanupModal === currentReq,
+      // Share the exact same dispatch preconditions (connection epoch, catalog target validity, and blocking tabs)
+      // before issuing any SSH challenge retry, while allowing already-dispatched RPCs to receive their real report.
+      canRetry: () => checkDispatchPreconditions().ok,
       onTrustHostKey: (hostPort, algorithm, fingerprint) =>
         api.trustSSHHostKey(hostPort, algorithm, fingerprint),
       onCredentialSaved: () => {
@@ -291,6 +410,23 @@ async function handleExecute() {
     })
 
     if (!outcome.ok) {
+      if (outcome.failedStage === 'target_changed_before_retry') {
+        const retryCheck = checkDispatchPreconditions()
+        if (!retryCheck.ok && retryCheck.kind === 'blocking_tabs') {
+          execError.value = { code: ErrorCode.ErrPlanInvalidated, message: retryCheck.reason, retrySafe: false }
+        } else if (!retryCheck.ok && retryCheck.kind === 'conn_changed') {
+          invalidatedNotice.value = retryCheck.reason
+          typedConfirm.value = ''
+          void loadPreview()
+        } else {
+          catalogInvalidatedReason.value =
+            (!retryCheck.ok ? retryCheck.reason : '') ||
+            'SSH 验证重试前目录状态已变化，已中止执行，请关闭后从最新对象列表重新选择。'
+          preview.value = null
+          previewSeq++
+        }
+        return
+      }
       if (outcome.canceled || outcome.aborted) {
         return
       }
@@ -413,6 +549,32 @@ async function notifyCatalogRefresh(refresh: Promise<SchemaRefreshResult> | null
         >
           {{ atomicityLabel }}
         </span>
+      </div>
+
+      <!-- Catalog Invalidated / Failed / Refreshing Notice -->
+      <div
+        v-if="catalogInvalidatedReason || catalogEval.status === 'invalidated'"
+        data-testid="cleanup-catalog-invalidated-banner"
+        class="rounded-lg border border-danger bg-danger-soft text-danger px-3 py-2 flex items-start gap-2"
+      >
+        <AlertTriangle class="w-4 h-4 shrink-0 mt-0.5" />
+        <span>{{ catalogInvalidatedReason || catalogEval.reason }}</span>
+      </div>
+      <div
+        v-else-if="catalogFailedReason"
+        data-testid="cleanup-catalog-failed-banner"
+        class="rounded-lg border border-danger bg-danger-soft text-danger px-3 py-2 flex items-start gap-2"
+      >
+        <AlertOctagon class="w-4 h-4 shrink-0 mt-0.5" />
+        <span>{{ catalogFailedReason }}</span>
+      </div>
+      <div
+        v-else-if="isCatalogRefreshing"
+        data-testid="cleanup-catalog-refreshing-banner"
+        class="rounded-lg border border-warning bg-warning-soft text-warning px-3 py-2 flex items-center gap-2"
+      >
+        <Loader2 class="w-4 h-4 shrink-0 animate-spin" />
+        <span>目录正在刷新中，已暂缓危险操作，请等待刷新完成后核对目标再执行。</span>
       </div>
 
       <!-- Plan Invalidated Notice -->

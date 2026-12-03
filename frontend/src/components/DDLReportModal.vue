@@ -17,14 +17,16 @@ import {
   CleanupAction,
   CleanupVerifyStatus,
   DDLAtomicity,
+  DropVerifyStatus,
   ObjectKind,
   StepOutcome,
   type CleanupVerifyResult,
   type CleanupVerifyTargetResult,
+  type DropVerifyResult,
+  type DropVerifyTargetResult,
   type MigrationStepResult,
 } from '@/api/types'
 import { useConnectionsStore } from '@/stores/connections'
-import { useSchemaStore } from '@/stores/schema'
 import { useUiStore, type DDLReportModalState } from '@/stores/ui'
 import { describeRemoval, describeStepCompletion } from '@/utils/cleanupReport'
 import { runWithSSHChallenges } from '@/utils/sshChallenge'
@@ -32,7 +34,6 @@ import BaseModal from './BaseModal.vue'
 
 const uiStore = useUiStore()
 const connStore = useConnectionsStore()
-const schemaStore = useSchemaStore()
 
 const state = computed(() => uiStore.ddlReportModal)
 const report = computed(() => state.value?.report ?? null)
@@ -142,17 +143,102 @@ function stepBadge(outcome: StepOutcome) {
   }
 }
 
+// Independent read-only catalog check for a DROP whose outcome is unknown, pinned to this report's snapshot.
+interface DropCheck {
+  for: DDLReportModalState
+  results: DropVerifyTargetResult[]
+  error: string
+  batchWarning: string
+  checkedAt: Date | null
+}
+const dropCheck = shallowRef<DropCheck | null>(null)
+const shownDropCheck = computed(() =>
+  dropCheck.value && dropCheck.value.for === state.value ? dropCheck.value : null,
+)
+
+function collectUnknownVerifyTargets(): string[] {
+  const targets: string[] = []
+  for (const s of unknownSteps.value) {
+    const names = s.verifyTargets && s.verifyTargets.length > 0 ? s.verifyTargets : (s.targets ?? [])
+    for (const t of names) {
+      if (t && !targets.includes(t)) targets.push(t)
+    }
+  }
+  return targets
+}
+
+function dropCheckLabel(r: DropVerifyTargetResult): string {
+  switch (r.status) {
+    case DropVerifyStatus.DropVerifyVisible:
+      return `同名对象当前可见 (${(r.actualKind && kindLabels[r.actualKind]) || '其他类型'})`
+    case DropVerifyStatus.DropVerifyNotFound:
+      return '当前账号目录中未见'
+    case DropVerifyStatus.DropVerifyNoPrivilege:
+      return '无法核对：当前账号无权核对该目标'
+    case DropVerifyStatus.DropVerifyNotChecked:
+      return r.disconnected ? '未核对：连接已断开，本对象未核对' : '未核对：核对已中止，本对象未核对'
+    default:
+      return '无法核对：目录读取失败'
+  }
+}
+
+// Asks the backend to check, on a connection pinned to this report's original TargetSnapshot, whether each
+// unknown-DROP target name (including any guarded cascade candidates reported in verifyTargets) is currently
+// visible in the catalog and its kind. The report stays open with its unknown outcome; even a visible
+// same-named object may have been recreated afterward.
 async function handleVerifyObjectExists() {
   const cur = state.value
   if (!cur || verifyingFor.value === cur || isTargetChanged.value) return
+  const targets = collectUnknownVerifyTargets()
+  const snapshot = cur.targetSnapshot
+  if (targets.length === 0 || !snapshot) {
+    const error =
+      targets.length === 0
+        ? '报告中没有结果未知的目标对象'
+        : '报告缺少原执行目标信息，无法核对，请手动连接原目标核实'
+    dropCheck.value = { for: cur, results: [], error, batchWarning: '', checkedAt: null }
+    return
+  }
   verifyingFor.value = cur
   try {
-    const res = await schemaStore.loadObjects(cur.connectionId, cur.database, cur.schema, true)
-    // Only report back to the report that asked; a closed or replaced report must not get this notice.
-    if (!res || uiStore.ddlReportModal !== cur || isTargetChanged.value) return
-    uiStore.notify('info', '已刷新原目标对象列表', '请核对目标对象是否仍存在于当前数据库')
-  } catch {
-    // schemaStore.loadObjects already notifies on error; keep report open
+    const req = {
+      connectionId: cur.connectionId,
+      database: cur.database,
+      schema: cur.schema,
+      targets,
+      targetSnapshot: snapshot,
+    }
+    const outcome = await runWithSSHChallenges<DropVerifyResult>({
+      run: (secret) =>
+        secret
+          ? api.verifyDropTargetsWithSSHSecret(req, secret.secret, secret.saveSecret)
+          : api.verifyDropTargets(req),
+      isStillCurrent: () => uiStore.ddlReportModal === cur && !isTargetChanged.value,
+      onTrustHostKey: (hostPort, algorithm, fingerprint) => api.trustSSHHostKey(hostPort, algorithm, fingerprint),
+      onCredentialSaved: () => {
+        void connStore.loadConnections()
+      },
+    })
+    // Only the report that asked gets the result: a closed or replaced report gets nothing written back.
+    if (uiStore.ddlReportModal !== cur) return
+    if (!outcome.ok) {
+      if (outcome.canceled || outcome.aborted) return
+      dropCheck.value = {
+        for: cur,
+        results: [],
+        error: outcome.error?.message || '目录核对请求失败，请手动连接原目标核实',
+        batchWarning: '',
+        checkedAt: null,
+      }
+      return
+    }
+    dropCheck.value = {
+      for: cur,
+      results: outcome.value.targets ?? [],
+      error: '',
+      batchWarning: outcome.value.batchWarning ?? '',
+      checkedAt: new Date(),
+    }
   } finally {
     if (verifyingFor.value === cur) verifyingFor.value = null
   }
@@ -163,7 +249,7 @@ interface TableCheck {
   for: DDLReportModalState
   results: CleanupVerifyTargetResult[]
   error: string
-  checkedAt: Date
+  checkedAt: Date | null
 }
 const tableCheck = shallowRef<TableCheck | null>(null)
 const shownTableCheck = computed(() =>
@@ -198,7 +284,7 @@ function tableCheckLabel(r: CleanupVerifyTargetResult): string {
     case CleanupVerifyStatus.VerifyNoPrivilege:
       return '无法核对：当前账号无权核对该目标'
     case CleanupVerifyStatus.VerifyNotChecked:
-      return r.disconnected ? '未核对：连接已断开，本表未核对' : '未核对：前项核对已停止，本表未核对'
+      return r.disconnected ? '未核对：连接已断开，本表未核对' : '未核对：核对已中止，本表未核对'
     default:
       return '无法核对：读取失败'
   }
@@ -215,16 +301,11 @@ function formatCheckTime(d: Date): string {
 async function handleVerifyTableData() {
   const cur = state.value
   if (!cur || verifyingFor.value === cur || isTargetChanged.value) return
-  const targets: string[] = []
-  for (const s of unknownSteps.value) {
-    for (const t of s.targets ?? []) {
-      if (t && !targets.includes(t)) targets.push(t)
-    }
-  }
+  const targets = collectUnknownVerifyTargets()
   const snapshot = cur.targetSnapshot
   if (targets.length === 0 || !snapshot) {
     const error = targets.length === 0 ? '报告中没有结果未知的目标表' : '报告缺少原执行目标信息，无法核对'
-    tableCheck.value = { for: cur, results: [], error, checkedAt: new Date() }
+    tableCheck.value = { for: cur, results: [], error, checkedAt: null }
     return
   }
   verifyingFor.value = cur
@@ -255,7 +336,7 @@ async function handleVerifyTableData() {
         for: cur,
         results: [],
         error: outcome.error?.message || '核对请求失败',
-        checkedAt: new Date(),
+        checkedAt: null,
       }
       return
     }
@@ -325,6 +406,13 @@ async function handleVerifyTableData() {
               原连接配置或状态已变化，已停用自动核对以避免误读其他目标。请手动连接上述原目标核实现状。
             </p>
             <p
+              v-else-if="verifyActionKind === 'verify_object_exists'"
+              data-testid="ddl-verify-drop-note"
+              class="m-0 font-medium"
+            >
+              点击核对后，将按原执行目标快照在只读连接上查询本次待核对对象是否在目录中可见及其类型；即使看见同名对象也可能是事后重建的，原报告仍保留结果未知状态。
+            </p>
+            <p
               v-else-if="verifyActionKind === 'verify_table_data'"
               data-testid="ddl-verify-table-note"
               class="m-0 font-medium"
@@ -345,7 +433,7 @@ async function handleVerifyTableData() {
           >
             <Loader2 v-if="verifying" class="w-3.5 h-3.5 animate-spin" />
             <RefreshCw v-else class="w-3.5 h-3.5" />
-            刷新对象列表核对是否存在
+            核对原目标对象是否存在
           </button>
 
           <button
@@ -363,14 +451,70 @@ async function handleVerifyTableData() {
         </div>
 
         <div
+          v-if="shownDropCheck"
+          data-testid="ddl-verify-drop-results"
+          class="rounded border border-danger/40 bg-surface text-ink p-2.5 space-y-1.5"
+        >
+          <div class="flex flex-wrap items-baseline justify-between gap-2">
+            <span class="font-semibold">只读目录核对结果</span>
+            <span
+              v-if="!shownDropCheck.error && shownDropCheck.checkedAt && shownDropCheck.results.length > 0"
+              data-testid="ddl-verify-drop-time"
+              class="text-[11px] text-ink-muted"
+            >
+              本批核对完成于 {{ formatCheckTime(shownDropCheck.checkedAt) }}，即使同名对象当前可见也可能是事后重建的，不能证明删除是否生效
+            </span>
+          </div>
+          <p
+            v-if="shownDropCheck.error"
+            data-testid="ddl-verify-drop-error"
+            class="m-0 text-danger break-all"
+          >
+            核对未完成：{{ shownDropCheck.error }}
+          </p>
+          <template v-else>
+            <p
+              v-if="shownDropCheck.batchWarning"
+              data-testid="ddl-verify-drop-warning"
+              class="m-0 text-warning break-all"
+            >
+              {{ shownDropCheck.batchWarning }}
+            </p>
+            <ul class="m-0 p-0 list-none space-y-1">
+              <li
+                v-for="r in shownDropCheck.results"
+                :key="r.target"
+                data-testid="ddl-verify-drop-result"
+                :data-target="r.target"
+                :data-status="r.status"
+                class="flex flex-wrap items-baseline gap-x-2 gap-y-0.5"
+              >
+                <span class="font-mono-tabular text-[11px] px-1.5 py-0.5 rounded bg-subtle text-ink-secondary">{{ r.target }}</span>
+                <span>{{ dropCheckLabel(r) }}</span>
+                <span
+                  v-if="r.rawDbError"
+                  class="w-full font-mono-tabular text-[11px] text-danger break-all select-text"
+                >
+                  {{ r.rawDbError }}
+                </span>
+              </li>
+            </ul>
+          </template>
+        </div>
+
+        <div
           v-if="shownTableCheck"
           data-testid="ddl-verify-table-results"
           class="rounded border border-danger/40 bg-surface text-ink p-2.5 space-y-1.5"
         >
           <div class="flex flex-wrap items-baseline justify-between gap-2">
             <span class="font-semibold">只读核对结果</span>
-            <span data-testid="ddl-verify-table-time" class="text-[11px] text-ink-muted">
-              核对于 {{ formatCheckTime(shownTableCheck.checkedAt) }}，仅说明读取当时的现状，不能证明清空是否生效
+            <span
+              v-if="!shownTableCheck.error && shownTableCheck.checkedAt && shownTableCheck.results.length > 0"
+              data-testid="ddl-verify-table-time"
+              class="text-[11px] text-ink-muted"
+            >
+              本批核对完成于 {{ formatCheckTime(shownTableCheck.checkedAt) }}，各表结果仅说明各自读取当时的现状，不能证明清空是否生效
             </span>
           </div>
           <p
