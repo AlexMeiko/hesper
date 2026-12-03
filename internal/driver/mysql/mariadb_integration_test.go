@@ -308,7 +308,7 @@ func TestMariaDB114_Gate1_FullAcceptance(t *testing.T) {
 	retTag := "maria-ret-" + strconv.FormatInt(time.Now().UnixNano()%1000000, 10)
 	retResp, err := querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
 		TabID: tabID, ExecID: "m-returning", ConnectionID: "maria-rw",
-		Database: "sqlm_write_test",
+		Database: "sqlm_demo",
 		SQL:      "USE sqlm_write_test; INSERT INTO write_probe (tag) VALUES ('" + retTag + "') RETURNING id, tag;",
 		PageSize: 10,
 	})
