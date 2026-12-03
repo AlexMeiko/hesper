@@ -5149,3 +5149,2782 @@ func TestRealSQLite_V10_EmptySavepoint_And_NonAsciiCaseSensitivity(t *testing.T)
 		t.Fatalf("outer RELEASE 'ä' must release inner 'Ä' too, commit to alive_idle, and publish DDL once, got state=%s changes=%+v", r.SessionState, r.SchemaChanges)
 	}
 }
+
+func TestRealMySQLAndMariaDB_V13_SpacedUseLiveDatabase_And_BatchConfirmStatements(t *testing.T) {
+	requireRealDBsAndCerts(t)
+
+	for _, target := range realDBTargets() {
+		if target.engine != dto.EngineMySQL && target.engine != dto.EngineMariaDB {
+			continue
+		}
+		target := target
+		t.Run(target.name, func(t *testing.T) {
+			ctx := context.Background()
+			stack := newRealGridStack(t)
+
+			rootDSN := fmt.Sprintf("root:sqlm_root_pw@tcp(%s:%d)/?parseTime=false&multiStatements=false", target.host, target.port)
+			rootDB, err := sql.Open("mysql", rootDSN)
+			if err != nil {
+				t.Fatalf("open root %s: %v", target.name, err)
+			}
+			t.Cleanup(func() { _ = rootDB.Close() })
+
+			suffix := strconv.FormatInt(time.Now().UnixNano(), 36)
+			dbSingleSpace := fmt.Sprintf("ops east %s", suffix)
+			dbDoubleSpace := fmt.Sprintf("ops  east %s", suffix)
+
+			createSpacedDB := func(name string, seed int) {
+				t.Helper()
+				qName := mysqldrv.QuoteIdent(name)
+				if _, err := rootDB.ExecContext(ctx, "CREATE DATABASE "+qName); err != nil {
+					t.Fatalf("CREATE DATABASE %q: %v", name, err)
+				}
+				t.Cleanup(func() {
+					cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 10*time.Second)
+					defer cleanCancel()
+					if _, err := rootDB.ExecContext(cleanCtx, "DROP DATABASE IF EXISTS "+qName); err != nil {
+						t.Errorf("cleanup DROP DATABASE %q: %v", name, err)
+					}
+				})
+				if _, err := rootDB.ExecContext(ctx, fmt.Sprintf("GRANT ALL PRIVILEGES ON %s.* TO '%s'@'%%'", qName, target.rwUser)); err != nil {
+					t.Fatalf("GRANT %q: %v", name, err)
+				}
+				if _, err := rootDB.ExecContext(ctx, fmt.Sprintf("CREATE TABLE %s.items (id INT PRIMARY KEY, v INT NOT NULL)", qName)); err != nil {
+					t.Fatalf("CREATE TABLE %q.items: %v", name, err)
+				}
+				if _, err := rootDB.ExecContext(ctx, fmt.Sprintf("INSERT INTO %s.items (id, v) VALUES (1, %d)", qName, seed)); err != nil {
+					t.Fatalf("INSERT %q.items: %v", name, err)
+				}
+			}
+
+			createSpacedDB(dbSingleSpace, 10)
+			createSpacedDB(dbDoubleSpace, 20)
+
+			conn, err := stack.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+				Name:     fmt.Sprintf("v13-prod-%s-%s", target.name, suffix),
+				Driver:   target.engine,
+				EnvColor: "red",
+				Password: target.rwPass,
+				Params: dto.ConnectionParams{
+					Host:            target.host,
+					Port:            target.port,
+					DefaultDatabase: target.database,
+					Username:        target.rwUser,
+					TLS:             dto.TLSConfig{Mode: "disable"},
+				},
+			})
+			if err != nil {
+				t.Fatalf("SaveConnection: %v", err)
+			}
+
+			tabID := fmt.Sprintf("tab-v13-%s-%s", target.name, suffix)
+			openInfo, err := stack.querySvc.OpenTabSession(ctx, tabID, conn.ID, target.database, "")
+			if err != nil {
+				t.Fatalf("OpenTabSession: %v", err)
+			}
+
+			// 1. Issue a high-risk confirm token BEFORE switching DB (bound to target.database).
+			rBeforeUse, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: target.database,
+				ExpectedContextVersion: openInfo.ContextVersion,
+				SQL:                    "UPDATE items SET v = 77;", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || !rBeforeUse.RequiresConfirm || rBeforeUse.ConfirmToken == "" || rBeforeUse.CurrentDB != target.database {
+				t.Fatalf("expected pre-USE confirm token bound to %s, err=%v resp=%+v", target.database, err, rBeforeUse)
+			}
+			oldTok := rBeforeUse.ConfirmToken
+
+			// 2. Switch to spaced DB via USE `ops east <suffix>` and verify SELECT DATABASE(), tab Info(), and response ALL match!
+			rUse, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: target.database,
+				ExpectedContextVersion: rBeforeUse.ContextVersion,
+				SQL:                    fmt.Sprintf("USE %s;", mysqldrv.QuoteIdent(dbSingleSpace)),
+				RunMode:                "all", PageSize: 50,
+			})
+			if err != nil || rUse.Error != nil {
+				t.Fatalf("USE spaced DB failed: err=%v resp=%+v", err, rUse)
+			}
+			if rUse.CurrentDB != dbSingleSpace || rUse.ContextVersion <= rBeforeUse.ContextVersion {
+				t.Fatalf("expected CurrentDB=%q and bumped ContextVersion after USE, got db=%q ver=%d (prev=%d)",
+					dbSingleSpace, rUse.CurrentDB, rUse.ContextVersion, rBeforeUse.ContextVersion)
+			}
+			ts, ok := stack.sessMgr.GetTabSession(tabID)
+			if !ok || ts.Info().CurrentDB != dbSingleSpace {
+				t.Fatalf("expected TabSession.Info().CurrentDB=%q, got ok=%v info=%+v", dbSingleSpace, ok, ts.Info())
+			}
+
+			// Confirm SELECT DATABASE() on the SAME physical connection equals dbSingleSpace.
+			rSelectDB, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbSingleSpace,
+				ExpectedContextVersion: rUse.ContextVersion,
+				SQL:                    "SELECT DATABASE();", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || rSelectDB.Error != nil || len(rSelectDB.Statements) != 1 || len(rSelectDB.Statements[0].Rows) != 1 {
+				t.Fatalf("SELECT DATABASE() failed: err=%v resp=%+v", err, rSelectDB)
+			}
+			if gotLive := rSelectDB.Statements[0].Rows[0][0].Text; gotLive != dbSingleSpace {
+				t.Fatalf("SELECT DATABASE()=%q, want %q", gotLive, dbSingleSpace)
+			}
+
+			// 3. Replaying oldTok (issued before USE) MUST be rejected!
+			rOldTok, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbSingleSpace,
+				ExpectedContextVersion: rSelectDB.ContextVersion,
+				ConfirmToken:           oldTok,
+				SQL:                    "UPDATE items SET v = 77;", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || rOldTok.Error == nil || rOldTok.Error.Code != dto.ErrPlanInvalidated || rOldTok.RequiresConfirm || rOldTok.ConfirmToken != "" || len(rOldTok.Statements) != 0 {
+				t.Fatalf("expected pre-USE token rejected with ErrPlanInvalidated (no new token), err=%v resp=%+v", err, rOldTok)
+			}
+
+			// 4. Single-statement high-risk confirm after USE `ops east ...` MUST report exact dbSingleSpace & 1 ConfirmStatement!
+			rSingle, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbSingleSpace,
+				ExpectedContextVersion: rSelectDB.ContextVersion,
+				SQL:                    "UPDATE items SET v = 11;", RunMode: "current", CursorOffset: 0, PageSize: 50,
+			})
+			if err != nil || !rSingle.RequiresConfirm || rSingle.ConfirmToken == "" {
+				t.Fatalf("expected single-statement confirm after USE, err=%v resp=%+v", err, rSingle)
+			}
+			if rSingle.CurrentDB != dbSingleSpace || len(rSingle.ConfirmStatements) != 1 || !rSingle.ConfirmStatements[0].HighRisk {
+				t.Fatalf("expected CurrentDB=%q and 1 high-risk ConfirmStatement, got db=%q stmts=%+v", dbSingleSpace, rSingle.CurrentDB, rSingle.ConfirmStatements)
+			}
+
+			// 5. Multi-statement batch: USE `ops  east <suffix>`; UPDATE items SET v = 99;
+			//    Verify BOTH runMode=all and runMode=selection return start-of-batch DB (dbSingleSpace) AND full ordered ConfirmStatements!
+			batchSQL := fmt.Sprintf("USE %s;\nUPDATE items SET v = 99;", mysqldrv.QuoteIdent(dbDoubleSpace))
+			var batchResp *dto.ExecuteSQLResponse
+			for _, mode := range []string{"all", "selection"} {
+				rBatch, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+					TabID: tabID, ConnectionID: conn.ID, Database: dbSingleSpace,
+					ExpectedContextVersion: rSingle.ContextVersion,
+					SQL:                    batchSQL, RunMode: mode, PageSize: 50,
+				})
+				if err != nil || !rBatch.RequiresConfirm || rBatch.ConfirmToken == "" {
+					t.Fatalf("runMode=%s expected batch confirm, err=%v resp=%+v", mode, err, rBatch)
+				}
+				if rBatch.CurrentDB != dbSingleSpace {
+					t.Fatalf("runMode=%s expected start-of-batch CurrentDB=%q, got %q", mode, dbSingleSpace, rBatch.CurrentDB)
+				}
+				if len(rBatch.ConfirmStatements) != 2 ||
+					rBatch.ConfirmStatements[0].HighRisk || !strings.Contains(rBatch.ConfirmStatements[0].SQL, dbDoubleSpace) ||
+					!rBatch.ConfirmStatements[1].HighRisk || !strings.Contains(rBatch.ConfirmStatements[1].SQL, "UPDATE items SET v = 99") {
+					t.Fatalf("runMode=%s expected full ordered ConfirmStatements [USE, UPDATE(highRisk)], got %+v", mode, rBatch.ConfirmStatements)
+				}
+				batchResp = rBatch
+			}
+
+			// runMode=current with cursor on UPDATE MUST still return only the single UPDATE statement!
+			updOffset := strings.Index(batchSQL, "UPDATE items")
+			rCurrentOnly, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbSingleSpace,
+				ExpectedContextVersion: batchResp.ContextVersion,
+				SQL:                    batchSQL, RunMode: "current", CursorOffset: updOffset, PageSize: 50,
+			})
+			if err != nil || !rCurrentOnly.RequiresConfirm || len(rCurrentOnly.ConfirmStatements) != 1 || !rCurrentOnly.ConfirmStatements[0].HighRisk {
+				t.Fatalf("runMode=current expected single-statement preview, err=%v resp=%+v", err, rCurrentOnly)
+			}
+
+			// Confirm the 2-statement batch -> updates ONLY dbDoubleSpace.items (leaving dbSingleSpace.items at 10) and syncs CurrentDB to dbDoubleSpace!
+			rExec, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbSingleSpace,
+				ExpectedContextVersion: batchResp.ContextVersion,
+				ConfirmToken:           batchResp.ConfirmToken,
+				SQL:                    batchSQL, RunMode: "all", PageSize: 50,
+			})
+			if err != nil || rExec.Error != nil || len(rExec.Statements) != 2 {
+				t.Fatalf("confirmed batch exec failed: err=%v resp=%+v", err, rExec)
+			}
+			if rExec.CurrentDB != dbDoubleSpace {
+				t.Fatalf("expected post-batch CurrentDB=%q (exact double spaces), got %q", dbDoubleSpace, rExec.CurrentDB)
+			}
+			readVal := func(dbName string) int {
+				t.Helper()
+				var v int
+				if err := rootDB.QueryRowContext(ctx, fmt.Sprintf("SELECT v FROM %s.items WHERE id = 1", mysqldrv.QuoteIdent(dbName))).Scan(&v); err != nil {
+					t.Fatalf("read %q.items: %v", dbName, err)
+				}
+				return v
+			}
+			if v1, v2 := readVal(dbSingleSpace), readVal(dbDoubleSpace); v1 != 10 || v2 != 99 {
+				t.Fatalf("expected %q.items=10 (untouched) and %q.items=99 (updated), got v1=%d v2=%d", dbSingleSpace, dbDoubleSpace, v1, v2)
+			}
+		})
+	}
+}
+
+func TestRealPG_V13_BatchSetSearchPathConfirmStatements(t *testing.T) {
+	requireRealDBsAndCerts(t)
+	ctx := context.Background()
+
+	var pgTarget realDBTarget
+	for _, tgt := range realDBTargets() {
+		if tgt.engine == dto.EnginePostgres {
+			pgTarget = tgt
+			break
+		}
+	}
+	stack := newRealGridStack(t)
+
+	adminDSN := fmt.Sprintf("postgres://postgres:sqlm_pg_pw@%s:%d/sqlm_demo?sslmode=disable", pgTarget.host, pgTarget.port)
+	adminConn, err := pgx.Connect(ctx, adminDSN)
+	if err != nil {
+		t.Fatalf("connect PG admin: %v", err)
+	}
+	t.Cleanup(func() { _ = adminConn.Close(context.Background()) })
+
+	suffix := time.Now().UnixNano()
+	sA := fmt.Sprintf("v13_sa_%d", suffix)
+	sB := fmt.Sprintf("v13_sb_%d", suffix)
+	for _, s := range []string{sA, sB} {
+		s := s
+		if _, err := adminConn.Exec(ctx, fmt.Sprintf(`CREATE SCHEMA %s`, pgdrv.QuoteIdent(s))); err != nil {
+			t.Fatalf("create schema %s: %v", s, err)
+		}
+		t.Cleanup(func() {
+			cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cleanCancel()
+			if _, err := adminConn.Exec(cleanCtx, fmt.Sprintf(`DROP SCHEMA IF EXISTS %s CASCADE`, pgdrv.QuoteIdent(s))); err != nil {
+				t.Errorf("cleanup DROP SCHEMA %s: %v", s, err)
+			}
+		})
+		if _, err := adminConn.Exec(ctx, fmt.Sprintf(`GRANT USAGE, CREATE ON SCHEMA %s TO sqlm_rw`, pgdrv.QuoteIdent(s))); err != nil {
+			t.Fatalf("grant schema %s: %v", s, err)
+		}
+		if _, err := adminConn.Exec(ctx, fmt.Sprintf(`CREATE TABLE %s.v13_t (id INT PRIMARY KEY); INSERT INTO %s.v13_t VALUES (1); GRANT ALL ON %s.v13_t TO sqlm_rw`,
+			pgdrv.QuoteIdent(s), pgdrv.QuoteIdent(s), pgdrv.QuoteIdent(s))); err != nil {
+			t.Fatalf("seed %s.v13_t: %v", s, err)
+		}
+	}
+
+	conn, err := stack.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+		Name:     fmt.Sprintf("pg-v13-batch-%d", suffix),
+		Driver:   dto.EnginePostgres,
+		EnvColor: "red",
+		Password: pgTarget.rwPass,
+		Params: dto.ConnectionParams{
+			Host:            pgTarget.host,
+			Port:            pgTarget.port,
+			DefaultDatabase: "sqlm_demo",
+			Username:        pgTarget.rwUser,
+			TLS:             dto.TLSConfig{Mode: "disable"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SaveConnection PG: %v", err)
+	}
+
+	tabID := fmt.Sprintf("tab-pg-v13-%d", suffix)
+	infoOpen, err := stack.querySvc.OpenTabSession(ctx, tabID, conn.ID, "sqlm_demo", sA)
+	if err != nil {
+		t.Fatalf("OpenTabSession %s: %v", sA, err)
+	}
+
+	batchSQL := fmt.Sprintf("SET search_path TO %s;\nDELETE FROM v13_t;", pgdrv.QuoteIdent(sB))
+	var batchResp *dto.ExecuteSQLResponse
+	for _, mode := range []string{"all", "selection"} {
+		rBatch, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+			TabID: tabID, ConnectionID: conn.ID, Database: "sqlm_demo", Schema: sA,
+			ExpectedContextVersion: infoOpen.ContextVersion,
+			SQL:                    batchSQL, RunMode: mode, PageSize: 50,
+		})
+		if err != nil || !rBatch.RequiresConfirm || rBatch.ConfirmToken == "" {
+			t.Fatalf("PG runMode=%s expected batch confirm, err=%v resp=%+v", mode, err, rBatch)
+		}
+		if rBatch.CurrentSchema != sA || len(rBatch.EffectiveSearchPath) < 2 || rBatch.EffectiveSearchPath[1] != sA {
+			t.Fatalf("PG runMode=%s expected start-of-batch schema %s, got schema=%q path=%v", mode, sA, rBatch.CurrentSchema, rBatch.EffectiveSearchPath)
+		}
+		if len(rBatch.ConfirmStatements) != 2 ||
+			rBatch.ConfirmStatements[0].HighRisk || !strings.Contains(rBatch.ConfirmStatements[0].SQL, sB) ||
+			!rBatch.ConfirmStatements[1].HighRisk || !strings.Contains(rBatch.ConfirmStatements[1].SQL, "DELETE FROM v13_t") {
+			t.Fatalf("PG runMode=%s expected ordered ConfirmStatements [SET search_path, DELETE(highRisk)], got %+v", mode, rBatch.ConfirmStatements)
+		}
+		batchResp = rBatch
+	}
+
+	delOffset := strings.Index(batchSQL, "DELETE FROM v13_t")
+	rCur, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		TabID: tabID, ConnectionID: conn.ID, Database: "sqlm_demo", Schema: sA,
+		ExpectedContextVersion: batchResp.ContextVersion,
+		SQL:                    batchSQL, RunMode: "current", CursorOffset: delOffset, PageSize: 50,
+	})
+	if err != nil || !rCur.RequiresConfirm || len(rCur.ConfirmStatements) != 1 || !rCur.ConfirmStatements[0].HighRisk {
+		t.Fatalf("PG runMode=current expected single-statement preview, err=%v resp=%+v", err, rCur)
+	}
+
+	rExec, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		TabID: tabID, ConnectionID: conn.ID, Database: "sqlm_demo", Schema: sA,
+		ExpectedContextVersion: batchResp.ContextVersion,
+		ConfirmToken:           batchResp.ConfirmToken,
+		SQL:                    batchSQL, RunMode: "all", PageSize: 50,
+	})
+	if err != nil || rExec.Error != nil || len(rExec.Statements) != 2 {
+		t.Fatalf("PG confirmed batch exec failed: err=%v resp=%+v", err, rExec)
+	}
+	countRows := func(sch string) int {
+		t.Helper()
+		var n int
+		if e := adminConn.QueryRow(ctx, fmt.Sprintf(`SELECT COUNT(*) FROM %s.v13_t`, pgdrv.QuoteIdent(sch))).Scan(&n); e != nil {
+			t.Fatalf("count %s.v13_t: %v", sch, e)
+		}
+		return n
+	}
+	if nA, nB := countRows(sA), countRows(sB); nA != 1 || nB != 0 {
+		t.Fatalf("expected %s.v13_t untouched (1) and %s.v13_t deleted (0), got nA=%d nB=%d", sA, sB, nA, nB)
+	}
+}
+
+// TestRealMySQLAndMariaDB_V14_RowCountPreserved_ConfirmCancelCall_And_SessionTrackFailClosed verifies v14
+// P1-1 and P1-2 end-to-end against BOTH real MySQL 8.4 and real MariaDB 11.4:
+//  1. Comparing directly against a native sql.Open("mysql") single connection across high-risk confirm,
+//     confirm-cancel, and CALL paths, ROW_COUNT() written to a summary table matches native verbatim (2, not -1)
+//     because CLIENT_SESSION_TRACK / SESSION_TRACK_SCHEMA avoids injecting synthetic SELECT DATABASE() queries.
+//  2. Dropping a non-current database preserves CurrentDB and trusted protocol tracking; dropping the current
+//     database (directly or inside a stored procedure returning a result set) clears CurrentDB to "" with
+//     CurrentDBKnown=true and advances ContextVersion.
+//  3. Disabling session_track_schema fails closed (blocks high-risk confirm and post-USE continuation with
+//     ERR_PLAN_INVALIDATED, CurrentDBKnown=false, 0 statements dispatched on stale-DB requests), and toolbar
+//     SwitchTabDatabase recovers both verified DB and protocol tracking.
+//  4. MySQL 8.4 caching_sha2_password cold-cache full auth over TLS (verify-full) works and keeps
+//     CLIENT_SESSION_TRACK active.
+func TestRealMySQLAndMariaDB_V14_RowCountPreserved_ConfirmCancelCall_And_SessionTrackFailClosed(t *testing.T) {
+	certDir := requireRealDBsAndCerts(t)
+
+	targets := []struct {
+		name     string
+		engine   dto.EngineType
+		host     string
+		port     int
+		database string
+		rwUser   string
+		rwPass   string
+		rootPass string
+	}{
+		{"MySQL84", dto.EngineMySQL, "127.0.0.1", 13306, "sqlm_demo", "sqlm_rw", "sqlm_rw_pw", "sqlm_root_pw"},
+		{"MariaDB114", dto.EngineMariaDB, "127.0.0.1", 13307, "sqlm_demo", "sqlm_rw", "sqlm_rw_pw", "sqlm_root_pw"},
+	}
+
+	for _, target := range targets {
+		target := target
+		t.Run(target.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+			defer cancel()
+
+			stack := newRealGridStack(t)
+
+			rootDSN := fmt.Sprintf("root:%s@tcp(%s:%d)/?timeout=5s&multiStatements=false", target.rootPass, target.host, target.port)
+			rootDB, err := sql.Open("mysql", rootDSN)
+			if err != nil {
+				t.Fatalf("open root %s: %v", target.name, err)
+			}
+			t.Cleanup(func() { _ = rootDB.Close() })
+
+			suffix := strconv.FormatInt(time.Now().UnixNano(), 36)
+			dbA := fmt.Sprintf("v14_rc_a_%s", suffix)
+			dbB := fmt.Sprintf("v14_rc_b_%s", suffix)
+			dbOther := fmt.Sprintf("v14_rc_other_%s", suffix)
+			dbDrop1 := fmt.Sprintf("v14_rc_drop1_%s", suffix)
+			dbDrop2 := fmt.Sprintf("v14_rc_drop2_%s", suffix)
+
+			createAndGrant := func(name string) {
+				t.Helper()
+				qn := mysqldrv.QuoteIdent(name)
+				if _, err := rootDB.ExecContext(ctx, "CREATE DATABASE "+qn); err != nil {
+					t.Fatalf("CREATE DATABASE %s: %v", name, err)
+				}
+				t.Cleanup(func() {
+					cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 10*time.Second)
+					defer cleanCancel()
+					if _, err := rootDB.ExecContext(cleanCtx, "DROP DATABASE IF EXISTS "+qn); err != nil {
+						t.Errorf("cleanup DROP DATABASE %s: %v", name, err)
+					}
+				})
+				if _, err := rootDB.ExecContext(ctx, fmt.Sprintf("GRANT ALL PRIVILEGES ON %s.* TO '%s'@'%%'", qn, target.rwUser)); err != nil {
+					t.Fatalf("GRANT %s: %v", name, err)
+				}
+			}
+
+			for _, name := range []string{dbA, dbB, dbOther, dbDrop1, dbDrop2} {
+				createAndGrant(name)
+			}
+
+			qA := mysqldrv.QuoteIdent(dbA)
+			qB := mysqldrv.QuoteIdent(dbB)
+			qOther := mysqldrv.QuoteIdent(dbOther)
+			qDrop1 := mysqldrv.QuoteIdent(dbDrop1)
+			qDrop2 := mysqldrv.QuoteIdent(dbDrop2)
+
+			setupStmts := []string{
+				fmt.Sprintf("CREATE TABLE %s.items (id INT PRIMARY KEY, v INT NOT NULL)", qA),
+				fmt.Sprintf("INSERT INTO %s.items (id, v) VALUES (1, 10), (2, 20)", qA),
+				fmt.Sprintf("CREATE TABLE %s.confirm_summary (id INT PRIMARY KEY, cnt BIGINT NOT NULL)", qA),
+				fmt.Sprintf("INSERT INTO %s.confirm_summary (id, cnt) VALUES (1, -999)", qA),
+				fmt.Sprintf("CREATE TABLE %s.native_confirm_summary (id INT PRIMARY KEY, cnt BIGINT NOT NULL)", qA),
+				fmt.Sprintf("INSERT INTO %s.native_confirm_summary (id, cnt) VALUES (1, -999)", qA),
+				fmt.Sprintf("CREATE TABLE %s.call_summary (tag VARCHAR(32) PRIMARY KEY, cnt BIGINT NOT NULL)", qA),
+				fmt.Sprintf("CREATE PROCEDURE %s.p_upd2() BEGIN UPDATE %s.items SET v = v + 1; END", qA, qA),
+				fmt.Sprintf("CREATE PROCEDURE %s.p_drop_current() BEGIN SELECT 1 AS ok_row; DROP DATABASE %s; END", qDrop2, qDrop2),
+				fmt.Sprintf("CREATE TABLE %s.guard_tbl (id INT PRIMARY KEY, v INT NOT NULL)", qB),
+				fmt.Sprintf("INSERT INTO %s.guard_tbl (id, v) VALUES (1, 100)", qB),
+			}
+			for _, s := range setupStmts {
+				if _, err := rootDB.ExecContext(ctx, s); err != nil {
+					t.Fatalf("setup SQL %q: %v", s, err)
+				}
+			}
+
+			// Open a native single connection on dbA as the authoritative reference oracle.
+			nativeDSN := fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?timeout=5s&clientFoundRows=true", target.rwUser, target.rwPass, target.host, target.port, dbA)
+			nativeDB, err := sql.Open("mysql", nativeDSN)
+			if err != nil {
+				t.Fatalf("open native %s: %v", target.name, err)
+			}
+			t.Cleanup(func() { _ = nativeDB.Close() })
+			nativeConn, err := nativeDB.Conn(ctx)
+			if err != nil {
+				t.Fatalf("acquire native conn: %v", err)
+			}
+			t.Cleanup(func() { _ = nativeConn.Close() })
+
+			// 1. Native baseline: confirm-equivalent UPDATE -> UPDATE ... SET cnt = ROW_COUNT()
+			if _, err := nativeConn.ExecContext(ctx, "UPDATE items SET v = v + 1"); err != nil {
+				t.Fatalf("native update items: %v", err)
+			}
+			if _, err := nativeConn.ExecContext(ctx, "UPDATE native_confirm_summary SET cnt = ROW_COUNT()"); err != nil {
+				t.Fatalf("native update summary: %v", err)
+			}
+			var nativeConfirmCnt int64
+			if err := nativeConn.QueryRowContext(ctx, "SELECT cnt FROM native_confirm_summary WHERE id = 1").Scan(&nativeConfirmCnt); err != nil {
+				t.Fatalf("read native confirm cnt: %v", err)
+			}
+
+			// 2. Native baseline: cancel-equivalent UPDATE -> SELECT ROW_COUNT()
+			if _, err := nativeConn.ExecContext(ctx, "UPDATE items SET v = v + 1"); err != nil {
+				t.Fatalf("native update items (cancel): %v", err)
+			}
+			var nativeCancelCnt int64
+			if err := nativeConn.QueryRowContext(ctx, "SELECT ROW_COUNT()").Scan(&nativeCancelCnt); err != nil {
+				t.Fatalf("read native cancel ROW_COUNT: %v", err)
+			}
+
+			// 3. Native baseline: CALL p_upd2() -> INSERT INTO call_summary VALUES ('native', ROW_COUNT())
+			if _, err := nativeConn.ExecContext(ctx, "CALL p_upd2()"); err != nil {
+				t.Fatalf("native CALL p_upd2: %v", err)
+			}
+			if _, err := nativeConn.ExecContext(ctx, "INSERT INTO call_summary (tag, cnt) VALUES ('native', ROW_COUNT())"); err != nil {
+				t.Fatalf("native insert call_summary: %v", err)
+			}
+			var nativeCallCnt int64
+			if err := nativeConn.QueryRowContext(ctx, "SELECT cnt FROM call_summary WHERE tag = 'native'").Scan(&nativeCallCnt); err != nil {
+				t.Fatalf("read native call cnt: %v", err)
+			}
+			if nativeConfirmCnt != 2 || nativeCancelCnt != 2 || nativeCallCnt != 2 {
+				t.Fatalf("unexpected native baselines: confirm=%d cancel=%d call=%d", nativeConfirmCnt, nativeCancelCnt, nativeCallCnt)
+			}
+
+			// Open Hesper production connection (EnvColor="red") on dbA.
+			conn, err := stack.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+				Name:     fmt.Sprintf("v14-prod-%s-%s", target.name, suffix),
+				Driver:   target.engine,
+				EnvColor: "red",
+				Password: target.rwPass,
+				Params: dto.ConnectionParams{
+					Host:            target.host,
+					Port:            target.port,
+					DefaultDatabase: dbA,
+					Username:        target.rwUser,
+					TLS:             dto.TLSConfig{Mode: "disable"},
+				},
+			})
+			if err != nil {
+				t.Fatalf("SaveConnection: %v", err)
+			}
+			tabID := fmt.Sprintf("tab-v14-%s-%s", target.name, suffix)
+			openInfo, err := stack.querySvc.OpenTabSession(ctx, tabID, conn.ID, dbA, "")
+			if err != nil {
+				t.Fatalf("OpenTabSession: %v", err)
+			}
+			t.Cleanup(func() { stack.querySvc.CloseTab(tabID) })
+			if openInfo.CurrentDB != dbA || !openInfo.CurrentDBKnown {
+				t.Fatalf("expected open DB=%q known=true, got %+v", dbA, openInfo)
+			}
+			curVer := openInfo.ContextVersion
+
+			// --- Path A: Production high-risk confirm MUST NOT clobber ROW_COUNT() ---
+			rUpd1, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbA, ExpectedContextVersion: curVer,
+				SQL: "UPDATE items SET v = v + 1 WHERE id IN (1, 2);", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || rUpd1.Error != nil {
+				t.Fatalf("app update items: err=%v resp=%+v", err, rUpd1)
+			}
+			curVer = rUpd1.ContextVersion
+
+			// Trigger high-risk UPDATE without WHERE writing ROW_COUNT() into confirm_summary.
+			rConfirmReq, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbA, ExpectedContextVersion: curVer,
+				SQL: "UPDATE confirm_summary SET cnt = ROW_COUNT();", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || !rConfirmReq.RequiresConfirm || rConfirmReq.ConfirmToken == "" {
+				t.Fatalf("expected high-risk confirm gate, err=%v resp=%+v", err, rConfirmReq)
+			}
+			if rConfirmReq.CurrentDB != dbA || !rConfirmReq.CurrentDBKnown {
+				t.Fatalf("expected dbA known=true on confirm issue, got %+v", rConfirmReq)
+			}
+			rConfirmExec, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbA, ExpectedContextVersion: rConfirmReq.ContextVersion,
+				ConfirmToken: rConfirmReq.ConfirmToken,
+				SQL:          "UPDATE confirm_summary SET cnt = ROW_COUNT();", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || rConfirmExec.Error != nil {
+				t.Fatalf("confirmed UPDATE confirm_summary failed: err=%v resp=%+v", err, rConfirmExec)
+			}
+			curVer = rConfirmExec.ContextVersion
+			var appConfirmCnt int64
+			if err := rootDB.QueryRowContext(ctx, fmt.Sprintf("SELECT cnt FROM %s.confirm_summary WHERE id = 1", qA)).Scan(&appConfirmCnt); err != nil {
+				t.Fatalf("read app confirm cnt: %v", err)
+			}
+			if appConfirmCnt != nativeConfirmCnt {
+				t.Fatalf("%s confirm path ROW_COUNT() mismatch: app wrote %d, native wrote %d", target.name, appConfirmCnt, nativeConfirmCnt)
+			}
+
+			// --- Path B: Open high-risk confirm then CANCEL -> next SELECT ROW_COUNT() matches native ---
+			rUpd2, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbA, ExpectedContextVersion: curVer,
+				SQL: "UPDATE items SET v = v + 1 WHERE id IN (1, 2);", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || rUpd2.Error != nil {
+				t.Fatalf("app update items (cancel path): err=%v resp=%+v", err, rUpd2)
+			}
+			rCancelReq, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbA, ExpectedContextVersion: rUpd2.ContextVersion,
+				SQL: "DELETE FROM confirm_summary;", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || !rCancelReq.RequiresConfirm || rCancelReq.ConfirmToken == "" {
+				t.Fatalf("expected confirm gate before cancel, err=%v resp=%+v", err, rCancelReq)
+			}
+			// User cancels (does NOT resend with ConfirmToken); immediately inspect ROW_COUNT().
+			rReadRC, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbA, ExpectedContextVersion: rCancelReq.ContextVersion,
+				SQL: "SELECT ROW_COUNT();", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || rReadRC.Error != nil || len(rReadRC.Statements) != 1 || len(rReadRC.Statements[0].Rows) != 1 {
+				t.Fatalf("SELECT ROW_COUNT() after cancel failed: err=%v resp=%+v", err, rReadRC)
+			}
+			appCancelCnt, err := strconv.ParseInt(rReadRC.Statements[0].Rows[0][0].Text, 10, 64)
+			if err != nil || appCancelCnt != nativeCancelCnt {
+				t.Fatalf("%s cancel path ROW_COUNT() mismatch: app got %q (err=%v), native got %d",
+					target.name, rReadRC.Statements[0].Rows[0][0].Text, err, nativeCancelCnt)
+			}
+			curVer = rReadRC.ContextVersion
+
+			// --- Path C: CALL p_upd2() -> INSERT ROW_COUNT() matches native ---
+			rCall, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbA, ExpectedContextVersion: curVer,
+				SQL: "CALL p_upd2();", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || rCall.Error != nil {
+				t.Fatalf("app CALL p_upd2 failed: err=%v resp=%+v", err, rCall)
+			}
+			rCallIns, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbA, ExpectedContextVersion: rCall.ContextVersion,
+				SQL: "INSERT INTO call_summary (tag, cnt) VALUES ('app', ROW_COUNT());", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || rCallIns.Error != nil {
+				t.Fatalf("app insert call_summary failed: err=%v resp=%+v", err, rCallIns)
+			}
+			var appCallCnt int64
+			if err := rootDB.QueryRowContext(ctx, fmt.Sprintf("SELECT cnt FROM %s.call_summary WHERE tag = 'app'", qA)).Scan(&appCallCnt); err != nil {
+				t.Fatalf("read app call cnt: %v", err)
+			}
+			if appCallCnt != nativeCallCnt {
+				t.Fatalf("%s CALL path ROW_COUNT() mismatch: app wrote %d, native wrote %d", target.name, appCallCnt, nativeCallCnt)
+			}
+			curVer = rCallIns.ContextVersion
+
+			// --- Path D: DROP DATABASE non-current DB keeps dbA & trust; DROP current DB (direct & inside CALL) clears DB to "" ---
+			rDropOther, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbA, ExpectedContextVersion: curVer,
+				SQL: "DROP DATABASE " + qOther + ";", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || !rDropOther.RequiresConfirm {
+				t.Fatalf("expected confirm for DROP non-current DB, err=%v resp=%+v", err, rDropOther)
+			}
+			rDropOtherExec, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbA, ExpectedContextVersion: rDropOther.ContextVersion,
+				ConfirmToken: rDropOther.ConfirmToken,
+				SQL:          "DROP DATABASE " + qOther + ";", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || rDropOtherExec.Error != nil || rDropOtherExec.CurrentDB != dbA || !rDropOtherExec.CurrentDBKnown {
+				t.Fatalf("dropping non-current DB must preserve dbA known=true, err=%v resp=%+v", err, rDropOtherExec)
+			}
+			// Verify tracking stayed trusted (next confirm issues cleanly!).
+			rCheckTrust, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbA, ExpectedContextVersion: rDropOtherExec.ContextVersion,
+				SQL: "DELETE FROM confirm_summary;", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || rCheckTrust.Error != nil || !rCheckTrust.RequiresConfirm || rCheckTrust.CurrentDB != dbA {
+				t.Fatalf("tracking must remain trusted after dropping non-current DB, err=%v resp=%+v", err, rCheckTrust)
+			}
+
+			// Switch to dbDrop1 and drop it directly -> CurrentDB becomes "", CurrentDBKnown=true, ContextVersion advances.
+			swDrop1, err := stack.querySvc.SwitchTabDatabase(ctx, tabID, dbDrop1)
+			if err != nil || swDrop1.CurrentDB != dbDrop1 || !swDrop1.CurrentDBKnown {
+				t.Fatalf("SwitchTabDatabase dbDrop1: err=%v info=%+v", err, swDrop1)
+			}
+			rDrop1Req, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbDrop1, ExpectedContextVersion: swDrop1.ContextVersion,
+				SQL: "DROP DATABASE " + qDrop1 + ";", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || !rDrop1Req.RequiresConfirm {
+				t.Fatalf("expected confirm for DROP dbDrop1, err=%v resp=%+v", err, rDrop1Req)
+			}
+			rDrop1Exec, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbDrop1, ExpectedContextVersion: rDrop1Req.ContextVersion,
+				ConfirmToken: rDrop1Req.ConfirmToken,
+				SQL:          "DROP DATABASE " + qDrop1 + ";", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || rDrop1Exec.Error != nil || rDrop1Exec.CurrentDB != "" || !rDrop1Exec.CurrentDBKnown || rDrop1Exec.ContextVersion <= swDrop1.ContextVersion {
+				t.Fatalf("expected CurrentDB='' known=true + bumped version after DROP current DB, err=%v resp=%+v", err, rDrop1Exec)
+			}
+
+			// Switch to dbDrop2 and call p_drop_current() (resultset + DROP DATABASE current DB) -> CurrentDB becomes "".
+			swDrop2, err := stack.querySvc.SwitchTabDatabase(ctx, tabID, dbDrop2)
+			if err != nil || swDrop2.CurrentDB != dbDrop2 || !swDrop2.CurrentDBKnown {
+				t.Fatalf("SwitchTabDatabase dbDrop2: err=%v info=%+v", err, swDrop2)
+			}
+			rDrop2Call, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbDrop2, ExpectedContextVersion: swDrop2.ContextVersion,
+				SQL: "CALL p_drop_current();", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || rDrop2Call.Error != nil || rDrop2Call.CurrentDB != "" || !rDrop2Call.CurrentDBKnown || rDrop2Call.ContextVersion <= swDrop2.ContextVersion {
+				t.Fatalf("expected CurrentDB='' known=true + bumped version after CALL dropping current DB, err=%v resp=%+v", err, rDrop2Call)
+			}
+
+			// --- Path E: SET SESSION session_track_schema = OFF immediately invalidates DB context & blocks plain/same-batch/high-risk SQL ---
+			swBack, err := stack.querySvc.SwitchTabDatabase(ctx, tabID, dbA)
+			if err != nil || swBack.CurrentDB != dbA || !swBack.CurrentDBKnown {
+				t.Fatalf("SwitchTabDatabase back to dbA: err=%v info=%+v", err, swBack)
+			}
+			rOff, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbA, ExpectedContextVersion: swBack.ContextVersion,
+				SQL: "SET SESSION session_track_schema = OFF;", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || rOff.Error != nil || len(rOff.Statements) != 1 || rOff.Statements[0].Error != nil {
+				t.Fatalf("SET SESSION session_track_schema=OFF should preserve own success: err=%v resp=%+v", err, rOff)
+			}
+			if rOff.CurrentDB != "" || rOff.CurrentDBKnown || rOff.ContextVersion <= swBack.ContextVersion {
+				t.Fatalf("SET SESSION session_track_schema=OFF MUST immediately clear DB, set CurrentDBKnown=false, and bump ContextVersion, got %+v (prevVer=%d)", rOff, swBack.ContextVersion)
+			}
+			// 1. Plain SELECT 42 arriving FIRST (before any high-risk SQL!) MUST be blocked pre-dispatch.
+			rPlainOldVer, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbA, ExpectedContextVersion: swBack.ContextVersion,
+				SQL: "SELECT 42;", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || rPlainOldVer.Error == nil || rPlainOldVer.Error.Code != dto.ErrPlanInvalidated || len(rPlainOldVer.Statements) != 0 {
+				t.Fatalf("expected plain SELECT 42 (old version) blocked after session_track_schema=OFF, err=%v resp=%+v", err, rPlainOldVer)
+			}
+			rPlainNewVer, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: "", ExpectedContextVersion: rOff.ContextVersion,
+				SQL: "SELECT 42;", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || rPlainNewVer.Error == nil || rPlainNewVer.Error.Code != dto.ErrPlanInvalidated || len(rPlainNewVer.Statements) != 0 {
+				t.Fatalf("expected plain SELECT 42 (new version) blocked while CurrentDBKnown=false, err=%v resp=%+v", err, rPlainNewVer)
+			}
+			// 2. High-risk confirm MUST also fail closed (ERR_PLAN_INVALIDATED, CurrentDBKnown=false, 0 statements run).
+			rBlockedHR, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbA, ExpectedContextVersion: rOff.ContextVersion,
+				SQL: "DELETE FROM confirm_summary;", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || rBlockedHR.Error == nil || rBlockedHR.Error.Code != dto.ErrPlanInvalidated || rBlockedHR.RequiresConfirm || rBlockedHR.CurrentDBKnown || rBlockedHR.CurrentDB != "" || len(rBlockedHR.Statements) != 0 {
+				t.Fatalf("expected high-risk fail-closed when session_track_schema=OFF, err=%v resp=%+v", err, rBlockedHR)
+			}
+			// 3. Recover via toolbar SwitchTabDatabase(dbA) -> restores both CurrentDBKnown=true AND protocol tracking!
+			swRec, err := stack.querySvc.SwitchTabDatabase(ctx, tabID, dbA)
+			if err != nil || swRec.CurrentDB != dbA || !swRec.CurrentDBKnown {
+				t.Fatalf("SwitchTabDatabase recovery failed: err=%v info=%+v", err, swRec)
+			}
+			rPlainOK, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbA, ExpectedContextVersion: swRec.ContextVersion,
+				SQL: "SELECT 42;", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || rPlainOK.Error != nil || len(rPlainOK.Statements) != 1 || rPlainOK.Statements[0].Rows[0][0].Text != "42" {
+				t.Fatalf("expected SELECT 42 to succeed after toolbar recovery, err=%v resp=%+v", err, rPlainOK)
+			}
+			// 4. Same-batch: SET SESSION session_track_schema = OFF; SELECT 42; -> first succeeds, second blocked before dispatch!
+			rBatchOff, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbA, ExpectedContextVersion: rPlainOK.ContextVersion,
+				SQL: "SET SESSION session_track_schema = OFF;\nSELECT 42;", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || rBatchOff.Error == nil || rBatchOff.Error.Code != dto.ErrPlanInvalidated {
+				t.Fatalf("expected same-batch SELECT 42 blocked with ErrPlanInvalidated, err=%v resp=%+v", err, rBatchOff)
+			}
+			if len(rBatchOff.Statements) != 2 || rBatchOff.Statements[0].Error != nil ||
+				rBatchOff.Statements[1].Error == nil || rBatchOff.Statements[1].Error.Code != dto.ErrPlanInvalidated || len(rBatchOff.Statements[1].Rows) != 0 {
+				t.Fatalf("expected stmt[0] success and stmt[1] blocked pre-dispatch, got %+v", rBatchOff.Statements)
+			}
+			if rBatchOff.CurrentDB != "" || rBatchOff.CurrentDBKnown || rBatchOff.ContextVersion <= rPlainOK.ContextVersion {
+				t.Fatalf("expected batch invalidation state, got %+v", rBatchOff)
+			}
+			// Follow-up USE + UPDATE must remain blocked and leave guard_tbl untouched.
+			rUseBlocked, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbA, ExpectedContextVersion: rBatchOff.ContextVersion,
+				SQL: "USE " + qB + ";\nUPDATE guard_tbl SET v = 777 WHERE id = 1;", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || rUseBlocked.Error == nil || rUseBlocked.Error.Code != dto.ErrPlanInvalidated || len(rUseBlocked.Statements) != 0 {
+				t.Fatalf("expected follow-up USE/UPDATE blocked while CurrentDBKnown=false, err=%v resp=%+v", err, rUseBlocked)
+			}
+			var guardVal int
+			if err := rootDB.QueryRowContext(ctx, fmt.Sprintf("SELECT v FROM %s.guard_tbl WHERE id = 1", qB)).Scan(&guardVal); err != nil {
+				t.Fatalf("read guard_tbl: %v", err)
+			}
+			if guardVal != 100 {
+				t.Fatalf("guard_tbl in %s was modified despite unverified DB state! got v=%d, want 100", dbB, guardVal)
+			}
+			// Recover back to dbA and confirm physical SELECT DATABASE() matches tab DB.
+			swRec2, err := stack.querySvc.SwitchTabDatabase(ctx, tabID, dbA)
+			if err != nil || swRec2.CurrentDB != dbA || !swRec2.CurrentDBKnown {
+				t.Fatalf("2nd SwitchTabDatabase recovery failed: err=%v info=%+v", err, swRec2)
+			}
+			rPhysDB, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbA, ExpectedContextVersion: swRec2.ContextVersion,
+				SQL: "SELECT DATABASE();", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || rPhysDB.Error != nil || len(rPhysDB.Statements) != 1 || rPhysDB.Statements[0].Rows[0][0].Text != dbA {
+				t.Fatalf("expected recovered physical DATABASE()=%q, err=%v resp=%+v", dbA, err, rPhysDB)
+			}
+
+			// --- Path F (MySQL 8.4): caching_sha2_password cold-cache full auth over TLS verify-full ---
+			if target.engine == dto.EngineMySQL {
+				if _, err := rootDB.ExecContext(ctx, "FLUSH PRIVILEGES"); err != nil {
+					t.Fatalf("FLUSH PRIVILEGES: %v", err)
+				}
+				tlsConn, err := mysqldrv.NewOpener(dto.EngineMySQL).Open(ctx, driver.ResolvedConfig{
+					Engine:   dto.EngineMySQL,
+					Host:     "localhost",
+					Port:     target.port,
+					Database: dbA,
+					Username: target.rwUser,
+					Password: target.rwPass,
+					TLS: dto.TLSConfig{
+						Mode:       "verify-full",
+						CACertPath: filepath.Join(certDir, "ca.crt"),
+					},
+				})
+				if err != nil {
+					t.Fatalf("MySQL 8.4 cold-cache caching_sha2_password over TLS failed: %v", err)
+				}
+				defer func() { _ = tlsConn.Close() }()
+				pdt, ok := tlsConn.(driver.ProtocolDatabaseTracker)
+				if !ok {
+					t.Fatalf("expected MySQL TLS conn to implement ProtocolDatabaseTracker")
+				}
+				st := pdt.ProtocolDatabaseState()
+				if !st.Trusted || !st.Known || st.Database != dbA {
+					t.Fatalf("expected trusted protocol tracking over TLS after cold-cache auth, got %+v", st)
+				}
+			}
+		})
+	}
+}
+
+// TestRealMySQLAndMariaDB_V15_FailedCallProtocolDBReconciliation verifies v15 P1-1 against BOTH
+// real MySQL 8.4 and real MariaDB 11.4 across all three failed CALL shapes:
+//  1. ResultSet -> DROP DATABASE <current> -> SIGNAL error: preserves SQL error (1644), marks DB
+//     unknown (CurrentDB="", CurrentDBKnown=false, ContextVersion bumped), blocks subsequent SQL
+//     until toolbar SwitchTabDatabase recovers.
+//  2. DROP DATABASE <current> -> ResultSet (emits SESSION_TRACK_SCHEMA("")) -> SIGNAL error:
+//     preserves SQL error (1644), reports confirmed empty DB (CurrentDB="", CurrentDBKnown=true,
+//     ContextVersion bumped), rejects stale-DB requests while allowing empty-DB queries.
+//  3. DROP DATABASE <current> -> SIGNAL error (no resultset): preserves SQL error (1644), marks DB
+//     unknown, blocks subsequent SQL, and recovers via toolbar SwitchTabDatabase.
+func TestRealMySQLAndMariaDB_V15_FailedCallProtocolDBReconciliation(t *testing.T) {
+	requireRealDBsAndCerts(t)
+
+	targets := []struct {
+		name     string
+		engine   dto.EngineType
+		host     string
+		port     int
+		rwUser   string
+		rwPass   string
+		rootPass string
+	}{
+		{"MySQL84", dto.EngineMySQL, "127.0.0.1", 13306, "sqlm_rw", "sqlm_rw_pw", "sqlm_root_pw"},
+		{"MariaDB114", dto.EngineMariaDB, "127.0.0.1", 13307, "sqlm_rw", "sqlm_rw_pw", "sqlm_root_pw"},
+	}
+
+	for _, target := range targets {
+		target := target
+		t.Run(target.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+			defer cancel()
+
+			stack := newRealGridStack(t)
+			rootDSN := fmt.Sprintf("root:%s@tcp(%s:%d)/?timeout=5s&multiStatements=false", target.rootPass, target.host, target.port)
+			rootDB, err := sql.Open("mysql", rootDSN)
+			if err != nil {
+				t.Fatalf("open root %s: %v", target.name, err)
+			}
+			t.Cleanup(func() { _ = rootDB.Close() })
+
+			suffix := strconv.FormatInt(time.Now().UnixNano(), 36)
+			dbSafe := fmt.Sprintf("v15_safe_%s", suffix)
+			dbRSFirst := fmt.Sprintf("v15_rs_drop_%s", suffix)
+			dbDropFirst := fmt.Sprintf("v15_drop_rs_%s", suffix)
+			dbNoRS := fmt.Sprintf("v15_nors_drop_%s", suffix)
+
+			for _, name := range []string{dbSafe, dbRSFirst, dbDropFirst, dbNoRS} {
+				qn := mysqldrv.QuoteIdent(name)
+				if _, err := rootDB.ExecContext(ctx, "CREATE DATABASE "+qn); err != nil {
+					t.Fatalf("CREATE DATABASE %s: %v", name, err)
+				}
+				nameCopy, qnCopy := name, qn
+				t.Cleanup(func() {
+					cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 10*time.Second)
+					defer cleanCancel()
+					if _, err := rootDB.ExecContext(cleanCtx, "DROP DATABASE IF EXISTS "+qnCopy); err != nil {
+						t.Errorf("cleanup DROP DATABASE %s: %v", nameCopy, err)
+					}
+				})
+				if _, err := rootDB.ExecContext(ctx, fmt.Sprintf("GRANT ALL PRIVILEGES ON %s.* TO '%s'@'%%'", qn, target.rwUser)); err != nil {
+					t.Fatalf("GRANT %s: %v", name, err)
+				}
+			}
+
+			procs := []string{
+				fmt.Sprintf("CREATE PROCEDURE %s.p_rs_drop_fail() BEGIN SELECT 1 AS ok_row; DROP DATABASE %s; SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'v15_boom_rs_drop'; END",
+					mysqldrv.QuoteIdent(dbRSFirst), mysqldrv.QuoteIdent(dbRSFirst)),
+				fmt.Sprintf("CREATE PROCEDURE %s.p_drop_rs_fail() BEGIN DROP DATABASE %s; SELECT 1 AS ok_row; SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'v15_boom_drop_rs'; END",
+					mysqldrv.QuoteIdent(dbDropFirst), mysqldrv.QuoteIdent(dbDropFirst)),
+				fmt.Sprintf("CREATE PROCEDURE %s.p_drop_nors_fail() BEGIN DROP DATABASE %s; SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'v15_boom_nors'; END",
+					mysqldrv.QuoteIdent(dbNoRS), mysqldrv.QuoteIdent(dbNoRS)),
+			}
+			for _, p := range procs {
+				if _, err := rootDB.ExecContext(ctx, p); err != nil {
+					t.Fatalf("create procedure %q: %v", p, err)
+				}
+			}
+
+			conn, err := stack.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+				Name:     fmt.Sprintf("v15-call-%s-%s", target.name, suffix),
+				Driver:   target.engine,
+				EnvColor: "red",
+				Password: target.rwPass,
+				Params: dto.ConnectionParams{
+					Host:            target.host,
+					Port:            target.port,
+					DefaultDatabase: dbRSFirst,
+					Username:        target.rwUser,
+					TLS:             dto.TLSConfig{Mode: "disable"},
+				},
+			})
+			if err != nil {
+				t.Fatalf("SaveConnection: %v", err)
+			}
+			tabID := fmt.Sprintf("tab-v15-call-%s-%s", target.name, suffix)
+			openInfo, err := stack.querySvc.OpenTabSession(ctx, tabID, conn.ID, dbRSFirst, "")
+			if err != nil {
+				t.Fatalf("OpenTabSession: %v", err)
+			}
+			t.Cleanup(func() { stack.querySvc.CloseTab(tabID) })
+
+			// 1. ResultSet -> DROP DATABASE current -> SIGNAL error (stream.Close() returns ERR 1644 without SESSION_TRACK_SCHEMA).
+			r1, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbRSFirst, ExpectedContextVersion: openInfo.ContextVersion,
+				SQL: "CALL p_rs_drop_fail();", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || r1.Error == nil || !strings.Contains(r1.Error.Message+r1.Error.Detail, "v15_boom_rs_drop") {
+				t.Fatalf("%s case 1 must preserve original SQL error 'v15_boom_rs_drop', err=%v resp=%+v", target.name, err, r1)
+			}
+			if r1.CurrentDB != "" || r1.CurrentDBKnown || r1.ContextVersion <= openInfo.ContextVersion {
+				t.Fatalf("%s case 1 must mark DB unknown (db='', known=false, ver>%d), got db=%q known=%v ver=%d",
+					target.name, openInfo.ContextVersion, r1.CurrentDB, r1.CurrentDBKnown, r1.ContextVersion)
+			}
+			// Next request (both old DB/version and new version) MUST be refused pre-dispatch!
+			r1NextOld, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbRSFirst, ExpectedContextVersion: openInfo.ContextVersion,
+				SQL: "SELECT DATABASE();", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || r1NextOld.Error == nil || r1NextOld.Error.Code != dto.ErrPlanInvalidated || len(r1NextOld.Statements) != 0 {
+				t.Fatalf("%s case 1 stale follow-up must be blocked pre-dispatch, err=%v resp=%+v", target.name, err, r1NextOld)
+			}
+			r1NextNew, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: "", ExpectedContextVersion: r1.ContextVersion,
+				SQL: "SELECT 42;", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || r1NextNew.Error == nil || r1NextNew.Error.Code != dto.ErrPlanInvalidated || len(r1NextNew.Statements) != 0 {
+				t.Fatalf("%s case 1 paused follow-up must be blocked pre-dispatch, err=%v resp=%+v", target.name, err, r1NextNew)
+			}
+
+			// Recover via toolbar switch to dbDropFirst.
+			sw2, err := stack.querySvc.SwitchTabDatabase(ctx, tabID, dbDropFirst)
+			if err != nil || sw2.CurrentDB != dbDropFirst || !sw2.CurrentDBKnown {
+				t.Fatalf("%s switch to dbDropFirst failed: err=%v info=%+v", target.name, err, sw2)
+			}
+
+			// 2. Same-DB DROP DATABASE current -> ResultSet -> SIGNAL error:
+			// Because cross-DB routines emit the exact same intermediate RS_EOF_OK SESSION_TRACK_SCHEMA("")
+			// before restoring the caller's DB on error exit, ANY failed CALL ending with ERR cannot prove
+			// post-exit DB state -> preserve original SQL error, mark DB unknown, bump version, pause SQL!
+			r2, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbDropFirst, ExpectedContextVersion: sw2.ContextVersion,
+				SQL: "CALL p_drop_rs_fail();", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || r2.Error == nil || !strings.Contains(r2.Error.Message+r2.Error.Detail, "v15_boom_drop_rs") {
+				t.Fatalf("%s case 2 must preserve original SQL error 'v15_boom_drop_rs', err=%v resp=%+v", target.name, err, r2)
+			}
+			if r2.CurrentDB != "" || r2.CurrentDBKnown || r2.ContextVersion <= sw2.ContextVersion {
+				t.Fatalf("%s case 2 must mark DB unknown (db='', known=false, ver>%d), got db=%q known=%v ver=%d",
+					target.name, sw2.ContextVersion, r2.CurrentDB, r2.CurrentDBKnown, r2.ContextVersion)
+			}
+			// Stale old-DB request AND empty-DB request MUST both be blocked pre-dispatch until re-verified!
+			r2Stale, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbDropFirst, ExpectedContextVersion: 0,
+				SQL: "SELECT 1;", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || r2Stale.Error == nil || r2Stale.Error.Code != dto.ErrPlanInvalidated || len(r2Stale.Statements) != 0 {
+				t.Fatalf("%s case 2 stale old-DB request must be rejected, err=%v resp=%+v", target.name, err, r2Stale)
+			}
+			r2Paused, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: "", ExpectedContextVersion: r2.ContextVersion,
+				SQL: "SELECT DATABASE();", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || r2Paused.Error == nil || r2Paused.Error.Code != dto.ErrPlanInvalidated || len(r2Paused.Statements) != 0 {
+				t.Fatalf("%s case 2 follow-up must be blocked pre-dispatch while DB unknown, err=%v resp=%+v", target.name, err, r2Paused)
+			}
+
+			// 3. DROP DATABASE current -> SIGNAL error (no resultset).
+			sw3, err := stack.querySvc.SwitchTabDatabase(ctx, tabID, dbNoRS)
+			if err != nil || sw3.CurrentDB != dbNoRS || !sw3.CurrentDBKnown {
+				t.Fatalf("%s switch to dbNoRS failed: err=%v info=%+v", target.name, err, sw3)
+			}
+			r3, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbNoRS, ExpectedContextVersion: sw3.ContextVersion,
+				SQL: "CALL p_drop_nors_fail();", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || r3.Error == nil || !strings.Contains(r3.Error.Message+r3.Error.Detail, "v15_boom_nors") {
+				t.Fatalf("%s case 3 must preserve original SQL error 'v15_boom_nors', err=%v resp=%+v", target.name, err, r3)
+			}
+			if r3.CurrentDB != "" || r3.CurrentDBKnown || r3.ContextVersion <= sw3.ContextVersion {
+				t.Fatalf("%s case 3 must mark DB unknown (db='', known=false, ver>%d), got db=%q known=%v ver=%d",
+					target.name, sw3.ContextVersion, r3.CurrentDB, r3.CurrentDBKnown, r3.ContextVersion)
+			}
+			r3Blocked, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: "", ExpectedContextVersion: r3.ContextVersion,
+				SQL: "SELECT 42;", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || r3Blocked.Error == nil || r3Blocked.Error.Code != dto.ErrPlanInvalidated || len(r3Blocked.Statements) != 0 {
+				t.Fatalf("%s case 3 follow-up must be blocked pre-dispatch, err=%v resp=%+v", target.name, err, r3Blocked)
+			}
+			// Final recovery via toolbar switch to dbSafe succeeds and executes SELECT 42.
+			swSafe, err := stack.querySvc.SwitchTabDatabase(ctx, tabID, dbSafe)
+			if err != nil || swSafe.CurrentDB != dbSafe || !swSafe.CurrentDBKnown {
+				t.Fatalf("%s recovery switch to dbSafe failed: err=%v info=%+v", target.name, err, swSafe)
+			}
+			rSafeOK, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbSafe, ExpectedContextVersion: swSafe.ContextVersion,
+				SQL: "SELECT DATABASE(), 42;", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || rSafeOK.Error != nil || len(rSafeOK.Statements) != 1 ||
+				rSafeOK.Statements[0].Rows[0][0].Text != dbSafe || rSafeOK.Statements[0].Rows[0][1].Text != "42" {
+				t.Fatalf("%s recovered SELECT DATABASE(), 42 failed: err=%v resp=%+v", target.name, err, rSafeOK)
+			}
+		})
+	}
+}
+
+// TestRealMySQL84_V15_TLSCachingSHA2LongPasswordsAndWrongPassword verifies v15 P2-3 on real MySQL 8.4:
+// caching_sha2_password + cold cache (FLUSH PRIVILEGES) + TLS verify-full succeeds on BOTH initial login
+// and reconnect for 213-, 214-, and 220-byte passwords (no RSA key-size limit), while wrong passwords
+// (both short and 220-byte) still return server Error 1045 (ErrAuthFailed).
+func TestRealMySQL84_V15_TLSCachingSHA2LongPasswordsAndWrongPassword(t *testing.T) {
+	certDir := requireRealDBsAndCerts(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	stack := newRealGridStack(t)
+	rootDB, err := sql.Open("mysql", "root:sqlm_root_pw@tcp(127.0.0.1:13306)/?timeout=5s&multiStatements=false")
+	if err != nil {
+		t.Fatalf("open root MySQL 8.4: %v", err)
+	}
+	t.Cleanup(func() { _ = rootDB.Close() })
+
+	caPath := filepath.Join(certDir, "ca.crt")
+	suffix := strconv.FormatInt(time.Now().UnixNano(), 36)
+
+	for _, pwLen := range []int{213, 214, 220} {
+		pwLen := pwLen
+		t.Run(fmt.Sprintf("len_%d", pwLen), func(t *testing.T) {
+			user := fmt.Sprintf("v15p%d_%s", pwLen, suffix)
+			pw := strings.Repeat("a", pwLen-4) + "Z9!#"
+			if len(pw) != pwLen {
+				t.Fatalf("expected password length %d, got %d", pwLen, len(pw))
+			}
+
+			if _, err := rootDB.ExecContext(ctx, fmt.Sprintf("CREATE USER '%s'@'%%' IDENTIFIED WITH caching_sha2_password BY '%s'", user, pw)); err != nil {
+				t.Fatalf("CREATE USER %s: %v", user, err)
+			}
+			t.Cleanup(func() {
+				cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cleanCancel()
+				if _, err := rootDB.ExecContext(cleanCtx, fmt.Sprintf("DROP USER IF EXISTS '%s'@'%%'", user)); err != nil {
+					t.Errorf("cleanup DROP USER %s: %v", user, err)
+				}
+			})
+			if _, err := rootDB.ExecContext(ctx, fmt.Sprintf("GRANT SELECT ON sqlm_demo.* TO '%s'@'%%'", user)); err != nil {
+				t.Fatalf("GRANT SELECT to %s: %v", user, err)
+			}
+
+			// 1. Initial login on cold cache (FLUSH PRIVILEGES) via Hesper QueryService + TLS verify-full.
+			if _, err := rootDB.ExecContext(ctx, "FLUSH PRIVILEGES"); err != nil {
+				t.Fatalf("FLUSH PRIVILEGES before open: %v", err)
+			}
+			conn, err := stack.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+				Name:     fmt.Sprintf("v15-tls-len-%d-%s", pwLen, suffix),
+				Driver:   dto.EngineMySQL,
+				EnvColor: "green",
+				Password: pw,
+				Params: dto.ConnectionParams{
+					Host:            "localhost",
+					Port:            13306,
+					DefaultDatabase: "sqlm_demo",
+					Username:        user,
+					TLS: dto.TLSConfig{
+						Mode:       "verify-full",
+						CACertPath: caPath,
+					},
+				},
+			})
+			if err != nil {
+				t.Fatalf("SaveConnection len=%d: %v", pwLen, err)
+			}
+			tabID := fmt.Sprintf("tab-v15-pw-%d-%s", pwLen, suffix)
+			openInfo, err := stack.querySvc.OpenTabSession(ctx, tabID, conn.ID, "sqlm_demo", "")
+			if err != nil {
+				t.Fatalf("initial TLS verify-full login failed for %d-byte password: %v", pwLen, err)
+			}
+			t.Cleanup(func() { stack.querySvc.CloseTab(tabID) })
+			if openInfo.CurrentDB != "sqlm_demo" || !openInfo.CurrentDBKnown {
+				t.Fatalf("expected sqlm_demo known=true after initial login len=%d, got %+v", pwLen, openInfo)
+			}
+			r1, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: "sqlm_demo", ExpectedContextVersion: openInfo.ContextVersion,
+				SQL: "SELECT 1;", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || r1.Error != nil || len(r1.Statements) != 1 || r1.Statements[0].Rows[0][0].Text != "1" {
+				t.Fatalf("SELECT 1 after initial login len=%d failed: err=%v resp=%+v", pwLen, err, r1)
+			}
+
+			// 2. Reconnect on cold cache (FLUSH PRIVILEGES) after forcing session loss.
+			stack.querySvc.ForceAbortSession(tabID)
+			if _, err := rootDB.ExecContext(ctx, "FLUSH PRIVILEGES"); err != nil {
+				t.Fatalf("FLUSH PRIVILEGES before reconnect: %v", err)
+			}
+			recInfo, err := stack.querySvc.ReconnectTabSession(ctx, tabID, "sqlm_demo", "")
+			if err != nil {
+				t.Fatalf("TLS verify-full reconnect failed for %d-byte password: %v", pwLen, err)
+			}
+			if recInfo.CurrentDB != "sqlm_demo" || !recInfo.CurrentDBKnown {
+				t.Fatalf("expected sqlm_demo known=true after reconnect len=%d, got %+v", pwLen, recInfo)
+			}
+			r2, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: "sqlm_demo", ExpectedContextVersion: recInfo.ContextVersion,
+				SQL: "SELECT 2;", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || r2.Error != nil || len(r2.Statements) != 1 || r2.Statements[0].Rows[0][0].Text != "2" {
+				t.Fatalf("SELECT 2 after reconnect len=%d failed: err=%v resp=%+v", pwLen, err, r2)
+			}
+
+			// 3. Wrong password on cold cache MUST still return server authentication error (1045 / ErrAuthFailed).
+			if pwLen == 220 {
+				if _, err := rootDB.ExecContext(ctx, "FLUSH PRIVILEGES"); err != nil {
+					t.Fatalf("FLUSH PRIVILEGES before wrong password check: %v", err)
+				}
+				wrongPW := strings.Repeat("b", 220)
+				_, werr := mysqldrv.NewOpener(dto.EngineMySQL).Open(ctx, driver.ResolvedConfig{
+					Engine:   dto.EngineMySQL,
+					Host:     "localhost",
+					Port:     13306,
+					Database: "sqlm_demo",
+					Username: user,
+					Password: wrongPW,
+					TLS: dto.TLSConfig{
+						Mode:       "verify-full",
+						CACertPath: caPath,
+					},
+				})
+				var appErr *dto.AppError
+				if !errors.As(werr, &appErr) || appErr.Code != dto.ErrAuthFailed || !strings.Contains(strings.ToLower(appErr.Detail), "access denied") {
+					t.Fatalf("expected server auth error (ErrAuthFailed / Access denied) for 220-byte wrong password, got: %v", werr)
+				}
+			}
+		})
+	}
+}
+
+// TestRealMySQLAndMariaDB_V16_CrossDBCallAndResetTrackSysVars verifies v16 P1-1 and P1-2 on BOTH
+// real MySQL 8.4 and real MariaDB 11.4:
+//  1. Cross-DB CALL success (drops its own DB, returns RS, exits OK) restores caller's DB (sqlm_demo)
+//     and keeps CurrentDBKnown=true; same-DB CALL success (drops current DB, returns RS, exits OK)
+//     clears CurrentDB="" with CurrentDBKnown=true and next SELECT DATABASE() sees NULL.
+//  2. Cross-DB CALL failure (drops its own DB, returns RS with transient SESSION_TRACK_SCHEMA(""),
+//     then SIGNAL 45000) NEVER publishes CurrentDB="" + CurrentDBKnown=true (neither at driver layer
+//     nor at QueryService layer): preserves original SQL error, marks DB unknown, bumps version,
+//     blocks next SELECT DATABASE() pre-dispatch, and recovers cleanly via toolbar SwitchTabDatabase.
+//  3. Resetting session_track_system_variables to DEFAULT / ” / 'autocommit' (which suppresses the
+//     server SYSVAR packet on both engines) immediately revokes driver Trusted=false and QueryService
+//     CurrentDBKnown=false with bumped ContextVersion, blocks same-batch and independent next queries,
+//     and restores guard variables and query execution on toolbar SwitchTabDatabase.
+func TestRealMySQLAndMariaDB_V16_CrossDBCallAndResetTrackSysVars(t *testing.T) {
+	requireRealDBsAndCerts(t)
+
+	targets := []struct {
+		name     string
+		engine   dto.EngineType
+		host     string
+		port     int
+		rwUser   string
+		rwPass   string
+		rootPass string
+	}{
+		{"MySQL84", dto.EngineMySQL, "127.0.0.1", 13306, "sqlm_rw", "sqlm_rw_pw", "sqlm_root_pw"},
+		{"MariaDB114", dto.EngineMariaDB, "127.0.0.1", 13307, "sqlm_rw", "sqlm_rw_pw", "sqlm_root_pw"},
+	}
+
+	for _, target := range targets {
+		target := target
+		t.Run(target.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+			defer cancel()
+
+			stack := newRealGridStack(t)
+			rootDSN := fmt.Sprintf("root:%s@tcp(%s:%d)/?timeout=5s&multiStatements=false", target.rootPass, target.host, target.port)
+			rootDB, err := sql.Open("mysql", rootDSN)
+			if err != nil {
+				t.Fatalf("open root %s: %v", target.name, err)
+			}
+			t.Cleanup(func() { _ = rootDB.Close() })
+
+			suffix := strconv.FormatInt(time.Now().UnixNano(), 36)
+			dbCaller := fmt.Sprintf("v16_caller_%s", suffix)
+			dbCrossOK := fmt.Sprintf("v16_xok_%s", suffix)
+			dbCrossFail := fmt.Sprintf("v16_xfail_%s", suffix)
+			dbCrossDrv := fmt.Sprintf("v16_xdrv_%s", suffix)
+			dbSameOK := fmt.Sprintf("v16_sameok_%s", suffix)
+
+			for _, name := range []string{dbCaller, dbCrossOK, dbCrossFail, dbCrossDrv, dbSameOK} {
+				qn := mysqldrv.QuoteIdent(name)
+				if _, err := rootDB.ExecContext(ctx, "CREATE DATABASE "+qn); err != nil {
+					t.Fatalf("CREATE DATABASE %s: %v", name, err)
+				}
+				nCopy, qCopy := name, qn
+				t.Cleanup(func() {
+					cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 10*time.Second)
+					defer cleanCancel()
+					if _, err := rootDB.ExecContext(cleanCtx, "DROP DATABASE IF EXISTS "+qCopy); err != nil {
+						t.Errorf("cleanup DROP DATABASE %s: %v", nCopy, err)
+					}
+				})
+				if _, err := rootDB.ExecContext(ctx, fmt.Sprintf("GRANT ALL PRIVILEGES ON %s.* TO '%s'@'%%'", qn, target.rwUser)); err != nil {
+					t.Fatalf("GRANT %s: %v", name, err)
+				}
+			}
+
+			procs := []string{
+				fmt.Sprintf("CREATE PROCEDURE %s.p_ok() BEGIN DROP DATABASE %s; SELECT 1 AS ok_row; END",
+					mysqldrv.QuoteIdent(dbCrossOK), mysqldrv.QuoteIdent(dbCrossOK)),
+				fmt.Sprintf("CREATE PROCEDURE %s.p_fail() BEGIN DROP DATABASE %s; SELECT 1 AS ok_row; SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'v16_cross_boom'; END",
+					mysqldrv.QuoteIdent(dbCrossFail), mysqldrv.QuoteIdent(dbCrossFail)),
+				fmt.Sprintf("CREATE PROCEDURE %s.p_fail() BEGIN DROP DATABASE %s; SELECT 1 AS ok_row; SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'v16_drv_boom'; END",
+					mysqldrv.QuoteIdent(dbCrossDrv), mysqldrv.QuoteIdent(dbCrossDrv)),
+				fmt.Sprintf("CREATE PROCEDURE %s.p_ok() BEGIN DROP DATABASE %s; SELECT 1 AS ok_row; END",
+					mysqldrv.QuoteIdent(dbSameOK), mysqldrv.QuoteIdent(dbSameOK)),
+			}
+			for _, p := range procs {
+				if _, err := rootDB.ExecContext(ctx, p); err != nil {
+					t.Fatalf("create proc %q: %v", p, err)
+				}
+			}
+
+			// --- A. Driver-layer direct verification for BOTH cross-DB failed CALL AND sysvar DEFAULT reset ---
+			drvConn, err := mysqldrv.NewOpener(target.engine).Open(ctx, driver.ResolvedConfig{
+				Engine:   target.engine,
+				Host:     target.host,
+				Port:     target.port,
+				Database: dbCaller,
+				Username: target.rwUser,
+				Password: target.rwPass,
+				TLS:      dto.TLSConfig{Mode: "disable"},
+			})
+			if err != nil {
+				t.Fatalf("%s open driver conn: %v", target.name, err)
+			}
+			defer func() { _ = drvConn.Close() }()
+			pdt := drvConn.(driver.ProtocolDatabaseTracker)
+			qe := drvConn.(driver.QueryExecutor)
+
+			// A1: Cross-DB failed CALL at driver layer MUST set Known=false (never Known=true with "").
+			rs, err := qe.Query(ctx, driver.BoundStatement{SQL: fmt.Sprintf("CALL %s.p_fail()", mysqldrv.QuoteIdent(dbCrossDrv))})
+			if err != nil {
+				t.Fatalf("%s driver cross-DB CALL initial Query failed unexpectedly: %v", target.name, err)
+			}
+			for {
+				_, ok, nerr := rs.Next(nil)
+				if nerr != nil || !ok {
+					break
+				}
+			}
+			closeErr := rs.Close()
+			if closeErr == nil || !strings.Contains(closeErr.Error(), "v16_drv_boom") {
+				t.Fatalf("%s driver cross-DB CALL Close must return v16_drv_boom, got: %v", target.name, closeErr)
+			}
+			stAfterCrossFail := pdt.ProtocolDatabaseState()
+			if stAfterCrossFail.Known {
+				t.Fatalf("%s driver MUST NOT report Known=true after failed cross-DB CALL, got %+v", target.name, stAfterCrossFail)
+			}
+
+			// A2: Resetting session_track_system_variables = DEFAULT at driver layer MUST revoke Trusted=false immediately.
+			if err := drvConn.(driver.DatabaseSwitcher).SwitchDatabase(ctx, dbCaller); err != nil {
+				t.Fatalf("%s driver SwitchDatabase recover: %v", target.name, err)
+			}
+			if st := pdt.ProtocolDatabaseState(); !st.Trusted || !st.Known || st.Database != dbCaller {
+				t.Fatalf("%s driver expected recovered trusted state, got %+v", target.name, st)
+			}
+			if _, err := qe.Exec(ctx, driver.BoundStatement{SQL: "SET SESSION session_track_system_variables = DEFAULT"}); err != nil {
+				t.Fatalf("%s driver SET session_track_system_variables = DEFAULT: %v", target.name, err)
+			}
+			if st := pdt.ProtocolDatabaseState(); st.Trusted {
+				t.Fatalf("%s driver MUST immediately revoke Trusted=false after SET session_track_system_variables = DEFAULT, got %+v", target.name, st)
+			}
+			// Verify server really dropped guard vars from @@session_track_system_variables.
+			rsVar, err := qe.Query(ctx, driver.BoundStatement{SQL: "SELECT @@session_track_system_variables"})
+			if err != nil {
+				t.Fatalf("%s read @@session_track_system_variables: %v", target.name, err)
+			}
+			rowVar, hasRow, err := rsVar.Next(nil)
+			_ = rsVar.Close()
+			if err != nil || !hasRow || strings.Contains(rowVar[0].Text, "session_track_schema") {
+				t.Fatalf("%s expected default @@session_track_system_variables without session_track_schema, got row=%+v err=%v", target.name, rowVar, err)
+			}
+
+			// --- B. QueryService end-to-end verification ---
+			conn, err := stack.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+				Name:     fmt.Sprintf("v16-svc-%s-%s", target.name, suffix),
+				Driver:   target.engine,
+				EnvColor: "red",
+				Password: target.rwPass,
+				Params: dto.ConnectionParams{
+					Host:            target.host,
+					Port:            target.port,
+					DefaultDatabase: dbCaller,
+					Username:        target.rwUser,
+					TLS:             dto.TLSConfig{Mode: "disable"},
+				},
+			})
+			if err != nil {
+				t.Fatalf("SaveConnection: %v", err)
+			}
+			tabID := fmt.Sprintf("tab-v16-%s-%s", target.name, suffix)
+			openInfo, err := stack.querySvc.OpenTabSession(ctx, tabID, conn.ID, dbCaller, "")
+			if err != nil {
+				t.Fatalf("OpenTabSession: %v", err)
+			}
+			t.Cleanup(func() { stack.querySvc.CloseTab(tabID) })
+
+			// B1: Cross-DB succeeding CALL emits both SCHEMA(dbCaller) and STATE_CHANGE. For unprivileged
+			// sqlm_rw (no performance_schema access), the CALL preserves its own resultset (ok_row=1) while
+			// marking continuous tracking unverified (CurrentDBKnown=false) until toolbar recovery confirms dbCaller.
+			rXOK, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbCaller, ExpectedContextVersion: openInfo.ContextVersion,
+				SQL: fmt.Sprintf("CALL %s.p_ok();", mysqldrv.QuoteIdent(dbCrossOK)), RunMode: "all", PageSize: 50,
+			})
+			if err != nil || rXOK.Error != nil || len(rXOK.Statements) != 1 || len(rXOK.Statements[0].Rows) != 1 || rXOK.Statements[0].Rows[0][0].Text != "1" {
+				t.Fatalf("%s cross-DB succeeding CALL must preserve own resultset, err=%v resp=%+v", target.name, err, rXOK)
+			}
+			if rXOK.CurrentDBKnown || rXOK.CurrentDB != "" || rXOK.ContextVersion <= openInfo.ContextVersion {
+				t.Fatalf("%s unprivileged cross-DB CALL emitting STATE_CHANGE must mark continuous tracking unverified, got db=%q known=%v ver=%d",
+					target.name, rXOK.CurrentDB, rXOK.CurrentDBKnown, rXOK.ContextVersion)
+			}
+			swXOKRec, err := stack.querySvc.SwitchTabDatabase(ctx, tabID, dbCaller)
+			if err != nil || !swXOKRec.CurrentDBKnown || swXOKRec.CurrentDB != dbCaller {
+				t.Fatalf("%s toolbar recovery after cross-DB CALL failed: err=%v info=%+v", target.name, err, swXOKRec)
+			}
+			rXOKCheck, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbCaller, ExpectedContextVersion: swXOKRec.ContextVersion,
+				SQL: "SELECT DATABASE();", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || rXOKCheck.Error != nil || rXOKCheck.Statements[0].Rows[0][0].Text != dbCaller {
+				t.Fatalf("%s expected live DATABASE()=%q after cross-DB succeeding CALL recovery, err=%v resp=%+v", target.name, dbCaller, err, rXOKCheck)
+			}
+
+			// B2: Cross-DB failing CALL preserves original SQL error, marks DB unknown (NEVER ""+Known=true!),
+			// bumps version, blocks next SELECT DATABASE() pre-dispatch, and recovers via toolbar SwitchTabDatabase.
+			rXFail, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbCaller, ExpectedContextVersion: rXOKCheck.ContextVersion,
+				SQL: fmt.Sprintf("CALL %s.p_fail();", mysqldrv.QuoteIdent(dbCrossFail)), RunMode: "all", PageSize: 50,
+			})
+			if err != nil || rXFail.Error == nil || !strings.Contains(rXFail.Error.Message+rXFail.Error.Detail, "v16_cross_boom") {
+				t.Fatalf("%s cross-DB failing CALL must preserve v16_cross_boom, err=%v resp=%+v", target.name, err, rXFail)
+			}
+			if rXFail.CurrentDB != "" || rXFail.CurrentDBKnown || rXFail.ContextVersion <= rXOKCheck.ContextVersion {
+				t.Fatalf("%s cross-DB failing CALL must mark DB unknown (db='', known=false, ver>%d), got db=%q known=%v ver=%d",
+					target.name, rXOKCheck.ContextVersion, rXFail.CurrentDB, rXFail.CurrentDBKnown, rXFail.ContextVersion)
+			}
+			rXFailBlocked, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: "", ExpectedContextVersion: rXFail.ContextVersion,
+				SQL: "SELECT DATABASE();", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || rXFailBlocked.Error == nil || rXFailBlocked.Error.Code != dto.ErrPlanInvalidated || len(rXFailBlocked.Statements) != 0 {
+				t.Fatalf("%s next SELECT DATABASE() after cross-DB failing CALL must be blocked pre-dispatch, err=%v resp=%+v", target.name, err, rXFailBlocked)
+			}
+
+			// Recover via toolbar switch to dbSameOK -> B3: Same-DB succeeding CALL confirms empty DB ("", Known=true)
+			// and next SELECT DATABASE() sees NULL.
+			swSame, err := stack.querySvc.SwitchTabDatabase(ctx, tabID, dbSameOK)
+			if err != nil || swSame.CurrentDB != dbSameOK || !swSame.CurrentDBKnown {
+				t.Fatalf("%s switch to dbSameOK failed: err=%v info=%+v", target.name, err, swSame)
+			}
+			rSameOK, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbSameOK, ExpectedContextVersion: swSame.ContextVersion,
+				SQL: "CALL p_ok();", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || rSameOK.Error != nil || rSameOK.CurrentDB != "" || !rSameOK.CurrentDBKnown || rSameOK.ContextVersion <= swSame.ContextVersion {
+				t.Fatalf("%s same-DB succeeding CALL must confirm empty DB known=true + bumped ver, err=%v resp=%+v", target.name, err, rSameOK)
+			}
+			rSameOKCheck, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: "", ExpectedContextVersion: rSameOK.ContextVersion,
+				SQL: "SELECT DATABASE();", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || rSameOKCheck.Error != nil || rSameOKCheck.Statements[0].Rows[0][0].Kind != dto.KindNull {
+				t.Fatalf("%s expected live DATABASE() NULL after same-DB succeeding CALL, err=%v resp=%+v", target.name, err, rSameOKCheck)
+			}
+
+			// B4: SET SESSION session_track_system_variables = DEFAULT / '' / 'autocommit' (and same-batch!)
+			// immediately invalidates DB context & bumps ContextVersion, blocks next queries, and recovers via toolbar.
+			for _, resetSQL := range []string{
+				"SET SESSION session_track_system_variables = DEFAULT;",
+				"SET SESSION session_track_system_variables = '';",
+				"SET SESSION session_track_system_variables = 'autocommit';",
+			} {
+				swReady, err := stack.querySvc.SwitchTabDatabase(ctx, tabID, dbCaller)
+				if err != nil || swReady.CurrentDB != dbCaller || !swReady.CurrentDBKnown {
+					t.Fatalf("%s switch to dbCaller before %q: err=%v info=%+v", target.name, resetSQL, err, swReady)
+				}
+				rReset, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+					TabID: tabID, ConnectionID: conn.ID, Database: dbCaller, ExpectedContextVersion: swReady.ContextVersion,
+					SQL: resetSQL, RunMode: "all", PageSize: 50,
+				})
+				if err != nil || rReset.Error != nil || len(rReset.Statements) != 1 || rReset.Statements[0].Error != nil {
+					t.Fatalf("%s %q must succeed itself, err=%v resp=%+v", target.name, resetSQL, err, rReset)
+				}
+				if rReset.CurrentDB != "" || rReset.CurrentDBKnown || rReset.ContextVersion <= swReady.ContextVersion {
+					t.Fatalf("%s %q must immediately invalidate DB & bump version (prev=%d), got db=%q known=%v ver=%d",
+						target.name, resetSQL, swReady.ContextVersion, rReset.CurrentDB, rReset.CurrentDBKnown, rReset.ContextVersion)
+				}
+				rNextBlocked, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+					TabID: tabID, ConnectionID: conn.ID, Database: "", ExpectedContextVersion: rReset.ContextVersion,
+					SQL: "SELECT 42;", RunMode: "all", PageSize: 50,
+				})
+				if err != nil || rNextBlocked.Error == nil || rNextBlocked.Error.Code != dto.ErrPlanInvalidated || len(rNextBlocked.Statements) != 0 {
+					t.Fatalf("%s next independent SELECT 42 after %q must be blocked pre-dispatch, err=%v resp=%+v", target.name, resetSQL, err, rNextBlocked)
+				}
+			}
+
+			// Same-batch check: SET SESSION session_track_system_variables = DEFAULT; SELECT 42;
+			swBatch, err := stack.querySvc.SwitchTabDatabase(ctx, tabID, dbCaller)
+			if err != nil || swBatch.CurrentDB != dbCaller || !swBatch.CurrentDBKnown {
+				t.Fatalf("%s switch to dbCaller before batch: err=%v info=%+v", target.name, err, swBatch)
+			}
+			rBatch, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbCaller, ExpectedContextVersion: swBatch.ContextVersion,
+				SQL: "SET SESSION session_track_system_variables = DEFAULT;\nSELECT 42;", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || rBatch.Error == nil || rBatch.Error.Code != dto.ErrPlanInvalidated ||
+				len(rBatch.Statements) != 2 || rBatch.Statements[0].Error != nil ||
+				rBatch.Statements[1].Error == nil || rBatch.Statements[1].Error.Code != dto.ErrPlanInvalidated || len(rBatch.Statements[1].Rows) != 0 {
+				t.Fatalf("%s same-batch SELECT 42 after DEFAULT reset must be blocked pre-dispatch, err=%v resp=%+v", target.name, err, rBatch)
+			}
+			// Toolbar recovery restores execution AND guard watch list!
+			swRec, err := stack.querySvc.SwitchTabDatabase(ctx, tabID, dbCaller)
+			if err != nil || swRec.CurrentDB != dbCaller || !swRec.CurrentDBKnown {
+				t.Fatalf("%s toolbar recovery after DEFAULT reset failed: err=%v info=%+v", target.name, err, swRec)
+			}
+			rRecCheck, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbCaller, ExpectedContextVersion: swRec.ContextVersion,
+				SQL: "SELECT 42, @@session_track_system_variables;", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || rRecCheck.Error != nil || len(rRecCheck.Statements) != 1 ||
+				rRecCheck.Statements[0].Rows[0][0].Text != "42" ||
+				!strings.Contains(rRecCheck.Statements[0].Rows[0][1].Text, "session_track_schema") ||
+				!strings.Contains(rRecCheck.Statements[0].Rows[0][1].Text, "session_track_system_variables") {
+				t.Fatalf("%s recovered query/sysvars check failed: err=%v resp=%+v", target.name, err, rRecCheck)
+			}
+
+			// Positive control: SET SESSION session_track_system_variables = '*' keeps tracking trusted!
+			rStar, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbCaller, ExpectedContextVersion: rRecCheck.ContextVersion,
+				SQL: "SET SESSION session_track_system_variables = '*';\nSELECT 42;", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || rStar.Error != nil || !rStar.CurrentDBKnown || rStar.CurrentDB != dbCaller ||
+				len(rStar.Statements) != 2 || rStar.Statements[1].Rows[0][0].Text != "42" {
+				t.Fatalf("%s SET session_track_system_variables='*' must remain trusted, err=%v resp=%+v", target.name, err, rStar)
+			}
+		})
+	}
+}
+
+// TestRealPG16_V16_CancelDropOtherDatabaseKeepsTabAndSamePID verifies v16 P2 on real PostgreSQL 16:
+// canceling DROP DATABASE <other_db> (via statement_timeout -> SQLSTATE 57014) preserves the original
+// cancel error, keeps CurrentDB="sqlm_demo" and CurrentDBKnown=true, and lets the next query execute
+// on the exact same PG backend PID.
+func TestRealPG16_V16_CancelDropOtherDatabaseKeepsTabAndSamePID(t *testing.T) {
+	requireRealDBsAndCerts(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	stack := newRealGridStack(t)
+	adminConn, err := pgx.Connect(ctx, "postgres://postgres:sqlm_pg_pw@127.0.0.1:15432/sqlm_demo?sslmode=disable")
+	if err != nil {
+		t.Fatalf("connect PG admin: %v", err)
+	}
+	t.Cleanup(func() { _ = adminConn.Close(context.Background()) })
+
+	suffix := strconv.FormatInt(time.Now().UnixNano(), 36)
+	otherDB := fmt.Sprintf("v16_pg_busy_%s", suffix)
+	if _, err := adminConn.Exec(ctx, "CREATE DATABASE "+pgdrv.QuoteIdent(otherDB)); err != nil {
+		t.Fatalf("CREATE DATABASE %s: %v", otherDB, err)
+	}
+	t.Cleanup(func() {
+		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cleanCancel()
+		_, _ = adminConn.Exec(cleanCtx, "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()", otherDB)
+		if _, err := adminConn.Exec(cleanCtx, "DROP DATABASE IF EXISTS "+pgdrv.QuoteIdent(otherDB)); err != nil {
+			t.Errorf("cleanup DROP DATABASE %s: %v", otherDB, err)
+		}
+	})
+
+	// Hold an active connection to otherDB so DROP DATABASE otherDB waits and hits statement_timeout (57014).
+	holderConn, err := pgx.Connect(ctx, fmt.Sprintf("postgres://postgres:sqlm_pg_pw@127.0.0.1:15432/%s?sslmode=disable", otherDB))
+	if err != nil {
+		t.Fatalf("connect holder to %s: %v", otherDB, err)
+	}
+	t.Cleanup(func() { _ = holderConn.Close(context.Background()) })
+
+	conn, err := stack.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+		Name:     fmt.Sprintf("v16-pg-drop-cancel-%s", suffix),
+		Driver:   dto.EnginePostgres,
+		EnvColor: "green",
+		Password: "sqlm_pg_pw",
+		Params: dto.ConnectionParams{
+			Host:            "127.0.0.1",
+			Port:            15432,
+			DefaultDatabase: "sqlm_demo",
+			Username:        "postgres",
+			TLS:             dto.TLSConfig{Mode: "disable"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SaveConnection PG: %v", err)
+	}
+	tabID := fmt.Sprintf("tab-v16-pg-%s", suffix)
+	openInfo, err := stack.querySvc.OpenTabSession(ctx, tabID, conn.ID, "sqlm_demo", "")
+	if err != nil {
+		t.Fatalf("OpenTabSession PG: %v", err)
+	}
+	t.Cleanup(func() { stack.querySvc.CloseTab(tabID) })
+
+	// Record initial DB and backend PID.
+	rInit, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		TabID: tabID, ConnectionID: conn.ID, Database: "sqlm_demo", ExpectedContextVersion: openInfo.ContextVersion,
+		SQL: "SELECT current_database(), pg_backend_pid();", RunMode: "all", PageSize: 50,
+	})
+	if err != nil || rInit.Error != nil || len(rInit.Statements) != 1 || rInit.Statements[0].Rows[0][0].Text != "sqlm_demo" {
+		t.Fatalf("initial PG query failed: err=%v resp=%+v", err, rInit)
+	}
+	pidBefore := rInit.Statements[0].Rows[0][1].Text
+
+	// Set short statement_timeout so DROP DATABASE <otherDB> cancels with SQLSTATE 57014.
+	rTimeout, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		TabID: tabID, ConnectionID: conn.ID, Database: "sqlm_demo", ExpectedContextVersion: rInit.ContextVersion,
+		SQL: "SET statement_timeout = '300ms';", RunMode: "all", PageSize: 50,
+	})
+	if err != nil || rTimeout.Error != nil {
+		t.Fatalf("SET statement_timeout failed: err=%v resp=%+v", err, rTimeout)
+	}
+
+	rDropCancel, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		TabID: tabID, ConnectionID: conn.ID, Database: "sqlm_demo", ExpectedContextVersion: rTimeout.ContextVersion,
+		SQL: "DROP DATABASE " + pgdrv.QuoteIdent(otherDB) + ";", RunMode: "all", PageSize: 50,
+	})
+	if err != nil || rDropCancel.Error == nil || rDropCancel.Error.Code != dto.ErrStatementCanceled || rDropCancel.Error.SQLState != "57014" {
+		t.Fatalf("expected PG DROP DATABASE canceled with ErrStatementCanceled (57014), err=%v resp=%+v", err, rDropCancel)
+	}
+	if rDropCancel.SessionState != dto.SessionAliveIdle || rDropCancel.CurrentDB != "sqlm_demo" || !rDropCancel.CurrentDBKnown {
+		t.Fatalf("PG canceled DROP DATABASE otherDB must keep alive_idle + sqlm_demo known=true, got state=%s db=%q known=%v",
+			rDropCancel.SessionState, rDropCancel.CurrentDB, rDropCancel.CurrentDBKnown)
+	}
+
+	// Next normal query MUST execute cleanly on the exact same PG backend PID (NOT ERR_PLAN_INVALIDATED!).
+	rAfter, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		TabID: tabID, ConnectionID: conn.ID, Database: "sqlm_demo", ExpectedContextVersion: rDropCancel.ContextVersion,
+		SQL: "SET statement_timeout = 0;\nSELECT current_database(), pg_backend_pid();", RunMode: "all", PageSize: 50,
+	})
+	if err != nil || rAfter.Error != nil || len(rAfter.Statements) != 2 {
+		t.Fatalf("follow-up query after PG canceled DROP DATABASE must succeed, err=%v resp=%+v", err, rAfter)
+	}
+	dbAfter := rAfter.Statements[1].Rows[0][0].Text
+	pidAfter := rAfter.Statements[1].Rows[0][1].Text
+	if dbAfter != "sqlm_demo" || pidAfter != pidBefore {
+		t.Fatalf("expected same PG connection sqlm_demo pid=%s, got db=%q pid=%s", pidBefore, dbAfter, pidAfter)
+	}
+}
+
+// TestRealMySQLAndMariaDB_V17_LegitSetPreparedIsolationAndIndirectTrack verifies v17 fixes on BOTH
+// real MySQL 8.4 and real MariaDB 11.4:
+//  1. All four legitimate SET forms (RHS sysvar read, string literal, comment, and valid watch list
+//     retaining session_track_schema + session_track_system_variables, plus idempotent valid SETs)
+//     preserve CurrentDB, CurrentDBKnown=true, Trusted=true, and ContextVersion, allowing SELECT 1.
+//  2. Multi-assignment and executable-comment SET weakening still succeed themselves and immediately
+//     invalidate DB context to block subsequent batches until toolbar SwitchTabDatabase recovers.
+//  3. Parameterized driver API (Query/Exec with Args) isolates binary prepared statement flags by
+//     statement ID across SELECT ? -> SET '*' -> SELECT ? -> SET weakening -> recovery -> SELECT ?.
+//  4. SQL-level PREPARE / EXECUTE (both static string literal and dynamic @var) and stored-procedure
+//     CALL turning off session_track_schema maintain strict tracking trust consistency.
+func TestRealMySQLAndMariaDB_V17_LegitSetPreparedIsolationAndIndirectTrack(t *testing.T) {
+	requireRealDBsAndCerts(t)
+
+	targets := []struct {
+		name     string
+		engine   dto.EngineType
+		host     string
+		port     int
+		rwUser   string
+		rwPass   string
+		rootPass string
+	}{
+		{"MySQL84", dto.EngineMySQL, "127.0.0.1", 13306, "sqlm_rw", "sqlm_rw_pw", "sqlm_root_pw"},
+		{"MariaDB114", dto.EngineMariaDB, "127.0.0.1", 13307, "sqlm_rw", "sqlm_rw_pw", "sqlm_root_pw"},
+	}
+
+	for _, target := range targets {
+		target := target
+		t.Run(target.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+			defer cancel()
+
+			stack := newRealGridStack(t)
+			rootDSN := fmt.Sprintf("root:%s@tcp(%s:%d)/?timeout=5s&multiStatements=false", target.rootPass, target.host, target.port)
+			rootDB, err := sql.Open("mysql", rootDSN)
+			if err != nil {
+				t.Fatalf("open root %s: %v", target.name, err)
+			}
+			t.Cleanup(func() { _ = rootDB.Close() })
+
+			suffix := strconv.FormatInt(time.Now().UnixNano(), 36)
+			dbA := fmt.Sprintf("v17_track_%s", suffix)
+			qA := mysqldrv.QuoteIdent(dbA)
+			if _, err := rootDB.ExecContext(ctx, "CREATE DATABASE "+qA); err != nil {
+				t.Fatalf("CREATE DATABASE %s: %v", dbA, err)
+			}
+			t.Cleanup(func() {
+				cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cleanCancel()
+				if _, err := rootDB.ExecContext(cleanCtx, "DROP DATABASE IF EXISTS "+qA); err != nil {
+					t.Errorf("cleanup DROP DATABASE %s: %v", dbA, err)
+				}
+			})
+			if _, err := rootDB.ExecContext(ctx, fmt.Sprintf("GRANT ALL PRIVILEGES ON %s.* TO '%s'@'%%'", qA, target.rwUser)); err != nil {
+				t.Fatalf("GRANT %s: %v", dbA, err)
+			}
+			if _, err := rootDB.ExecContext(ctx, fmt.Sprintf("CREATE PROCEDURE %s.p_disable_schema() BEGIN SET SESSION session_track_schema = OFF; END", qA)); err != nil {
+				t.Fatalf("CREATE PROCEDURE p_disable_schema: %v", err)
+			}
+
+			// --- Part A: Public QueryService tests for all 4 legitimate SET forms + weakening controls ---
+			conn, err := stack.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+				Name:     fmt.Sprintf("v17-svc-%s-%s", target.name, suffix),
+				Driver:   target.engine,
+				EnvColor: "red",
+				Password: target.rwPass,
+				Params: dto.ConnectionParams{
+					Host:            target.host,
+					Port:            target.port,
+					DefaultDatabase: dbA,
+					Username:        target.rwUser,
+					TLS:             dto.TLSConfig{Mode: "disable"},
+				},
+			})
+			if err != nil {
+				t.Fatalf("SaveConnection: %v", err)
+			}
+			tabID := fmt.Sprintf("tab-v17-%s-%s", target.name, suffix)
+			openInfo, err := stack.querySvc.OpenTabSession(ctx, tabID, conn.ID, dbA, "")
+			if err != nil {
+				t.Fatalf("OpenTabSession: %v", err)
+			}
+			t.Cleanup(func() { stack.querySvc.CloseTab(tabID) })
+
+			curVer := openInfo.ContextVersion
+			legitSets := []struct {
+				name string
+				sql  string
+			}{
+				{"rhs_sysvar_read", "SET @v_rhs = @@SESSION.session_track_schema;"},
+				{"string_literal", "SET @v_str = 'session_track_system_variables,session_track_schema';"},
+				{"block_comment", "SET /* session_track_schema session_track_system_variables */ @v_cmt = 1;"},
+				{"valid_watch_list", "SET SESSION session_track_system_variables = 'autocommit,session_track_schema,session_track_system_variables';"},
+				{"idempotent_watch_list", "SET SESSION session_track_system_variables = 'autocommit,session_track_schema,session_track_system_variables';"},
+				{"idempotent_track_schema_on", "SET SESSION session_track_schema = ON;"},
+			}
+			for _, tc := range legitSets {
+				rSet, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+					TabID: tabID, ConnectionID: conn.ID, Database: dbA, ExpectedContextVersion: curVer,
+					SQL: tc.sql, RunMode: "all", PageSize: 50,
+				})
+				if err != nil || rSet.Error != nil || len(rSet.Statements) != 1 || rSet.Statements[0].Error != nil {
+					t.Fatalf("%s legit SET %s (%q) failed: err=%v resp=%+v", target.name, tc.name, tc.sql, err, rSet)
+				}
+				if !rSet.CurrentDBKnown || rSet.CurrentDB != dbA || rSet.ContextVersion != curVer {
+					t.Fatalf("%s legit SET %s must keep db=%q known=true ver=%d, got db=%q known=%v ver=%d",
+						target.name, tc.name, dbA, curVer, rSet.CurrentDB, rSet.CurrentDBKnown, rSet.ContextVersion)
+				}
+				rSel, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+					TabID: tabID, ConnectionID: conn.ID, Database: dbA, ExpectedContextVersion: curVer,
+					SQL: "SELECT 1;", RunMode: "all", PageSize: 50,
+				})
+				if err != nil || rSel.Error != nil || len(rSel.Statements) != 1 || rSel.Statements[0].Rows[0][0].Text != "1" {
+					t.Fatalf("%s SELECT 1 after legit SET %s must succeed, err=%v resp=%+v", target.name, tc.name, err, rSel)
+				}
+				if !rSel.CurrentDBKnown || rSel.CurrentDB != dbA || rSel.ContextVersion != curVer {
+					t.Fatalf("%s SELECT 1 after legit SET %s altered context: got db=%q known=%v ver=%d (want %d)",
+						target.name, tc.name, rSel.CurrentDB, rSel.CurrentDBKnown, rSel.ContextVersion, curVer)
+				}
+			}
+
+			// Negative controls: multi-assignment and executable comment weakening MUST pause dispatch.
+			weakSQLs := []string{
+				"SET @ok = 1, SESSION session_track_system_variables = DEFAULT;",
+				"SET /*! SESSION session_track_system_variables = 'autocommit' */;",
+			}
+			if target.engine == dto.EngineMySQL {
+				weakSQLs = append(weakSQLs, "SET /*!50706 SESSION session_track_system_variables = 'autocommit' */;")
+			} else {
+				weakSQLs = append(weakSQLs, "SET /*M! SESSION session_track_system_variables = 'autocommit' */;")
+			}
+			for _, weakSQL := range weakSQLs {
+				rWeak, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+					TabID: tabID, ConnectionID: conn.ID, Database: dbA, ExpectedContextVersion: curVer,
+					SQL: weakSQL, RunMode: "all", PageSize: 50,
+				})
+				if err != nil || rWeak.Error != nil || len(rWeak.Statements) != 1 || rWeak.Statements[0].Error != nil {
+					t.Fatalf("%s weakening SET %q must succeed itself, err=%v resp=%+v", target.name, weakSQL, err, rWeak)
+				}
+				if rWeak.CurrentDBKnown || rWeak.CurrentDB != "" || rWeak.ContextVersion <= curVer {
+					t.Fatalf("%s weakening SET %q must invalidate DB & bump version, got %+v", target.name, weakSQL, rWeak)
+				}
+				rBlk, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+					TabID: tabID, ConnectionID: conn.ID, Database: "", ExpectedContextVersion: rWeak.ContextVersion,
+					SQL: "SELECT 1;", RunMode: "all", PageSize: 50,
+				})
+				if err != nil || rBlk.Error == nil || rBlk.Error.Code != dto.ErrPlanInvalidated || len(rBlk.Statements) != 0 {
+					t.Fatalf("%s next SELECT 1 after %q must be blocked pre-dispatch, err=%v resp=%+v", target.name, weakSQL, err, rBlk)
+				}
+				swRec, err := stack.querySvc.SwitchTabDatabase(ctx, tabID, dbA)
+				if err != nil || !swRec.CurrentDBKnown || swRec.CurrentDB != dbA {
+					t.Fatalf("%s toolbar recovery after %q failed: err=%v info=%+v", target.name, weakSQL, err, swRec)
+				}
+				curVer = swRec.ContextVersion
+			}
+
+			// --- Part B: SQL-level PREPARE / EXECUTE and stored procedure CALL indirect tracking changes ---
+			// B1: Harmless static SQL PREPARE / EXECUTE keeps tab healthy and trusted.
+			rPrepOK, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbA, ExpectedContextVersion: curVer,
+				SQL: "PREPARE v17_ok FROM 'SET @v17_exec_ok = 7';\nEXECUTE v17_ok;\nDEALLOCATE PREPARE v17_ok;\nSELECT @v17_exec_ok;", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || rPrepOK.Error != nil || len(rPrepOK.Statements) != 4 ||
+				len(rPrepOK.Statements[3].Rows) != 1 || rPrepOK.Statements[3].Rows[0][0].Text != "7" ||
+				!rPrepOK.CurrentDBKnown || rPrepOK.CurrentDB != dbA {
+				t.Fatalf("%s harmless SQL PREPARE/EXECUTE must stay healthy, err=%v resp=%+v", target.name, err, rPrepOK)
+			}
+			curVer = rPrepOK.ContextVersion
+
+			// B2: Static & dynamic SQL PREPARE/EXECUTE resetting session_track_system_variables MUST pause dispatch.
+			for _, execBatch := range []struct {
+				name string
+				sql  string
+			}{
+				{"static_prepare_reset", "PREPARE v17_rst FROM 'SET SESSION session_track_system_variables = DEFAULT';\nEXECUTE v17_rst;"},
+				{"dynamic_prepare_reset", "SET @v17_dyn = 'SET SESSION session_track_system_variables = DEFAULT';\nPREPARE v17_drst FROM @v17_dyn;\nEXECUTE v17_drst;"},
+			} {
+				rExecRst, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+					TabID: tabID, ConnectionID: conn.ID, Database: dbA, ExpectedContextVersion: curVer,
+					SQL: execBatch.sql, RunMode: "all", PageSize: 50,
+				})
+				if err != nil || rExecRst.Error != nil {
+					t.Fatalf("%s %s must finish itself cleanly, err=%v resp=%+v", target.name, execBatch.name, err, rExecRst)
+				}
+				if rExecRst.CurrentDBKnown || rExecRst.CurrentDB != "" || rExecRst.ContextVersion <= curVer {
+					t.Fatalf("%s %s must revoke tracking and mark DB unknown, got %+v", target.name, execBatch.name, rExecRst)
+				}
+				rExecBlk, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+					TabID: tabID, ConnectionID: conn.ID, Database: "", ExpectedContextVersion: rExecRst.ContextVersion,
+					SQL: "SELECT 1;", RunMode: "all", PageSize: 50,
+				})
+				if err != nil || rExecBlk.Error == nil || rExecBlk.Error.Code != dto.ErrPlanInvalidated || len(rExecBlk.Statements) != 0 {
+					t.Fatalf("%s next SELECT 1 after %s must be blocked pre-dispatch, err=%v resp=%+v", target.name, execBatch.name, err, rExecBlk)
+				}
+				swRec, err := stack.querySvc.SwitchTabDatabase(ctx, tabID, dbA)
+				if err != nil || !swRec.CurrentDBKnown || swRec.CurrentDB != dbA {
+					t.Fatalf("%s toolbar recovery after %s failed: err=%v info=%+v", target.name, execBatch.name, err, swRec)
+				}
+				curVer = swRec.ContextVersion
+			}
+
+			// B3: Stored procedure turning off session_track_schema preserves own success and immediately pauses dispatch.
+			rProcOff, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbA, ExpectedContextVersion: curVer,
+				SQL: "CALL p_disable_schema();", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || rProcOff.Error != nil ||
+				rProcOff.CurrentDBKnown || rProcOff.CurrentDB != "" || rProcOff.ContextVersion <= curVer {
+				t.Fatalf("%s CALL p_disable_schema() must preserve own success and invalidate DB context, err=%v resp=%+v", target.name, err, rProcOff)
+			}
+			rProcBlk, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: "", ExpectedContextVersion: rProcOff.ContextVersion,
+				SQL: "SELECT 1;", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || rProcBlk.Error == nil || rProcBlk.Error.Code != dto.ErrPlanInvalidated || len(rProcBlk.Statements) != 0 {
+				t.Fatalf("%s next SELECT 1 after CALL p_disable_schema() must be blocked pre-dispatch, err=%v resp=%+v", target.name, err, rProcBlk)
+			}
+			swProcRec, err := stack.querySvc.SwitchTabDatabase(ctx, tabID, dbA)
+			if err != nil || !swProcRec.CurrentDBKnown || swProcRec.CurrentDB != dbA {
+				t.Fatalf("%s toolbar recovery after CALL p_disable_schema failed: err=%v info=%+v", target.name, err, swProcRec)
+			}
+
+			// --- Part C: Driver parameterized API (Query/Exec with Args) binary prepared statement isolation ---
+			drvConn, err := mysqldrv.NewOpener(target.engine).Open(ctx, driver.ResolvedConfig{
+				Engine:   target.engine,
+				Host:     target.host,
+				Port:     target.port,
+				Database: dbA,
+				Username: target.rwUser,
+				Password: target.rwPass,
+				TLS:      dto.TLSConfig{Mode: "disable"},
+			})
+			if err != nil {
+				t.Fatalf("%s open driver conn: %v", target.name, err)
+			}
+			defer func() { _ = drvConn.Close() }()
+			pdt := drvConn.(driver.ProtocolDatabaseTracker)
+			qe := drvConn.(driver.QueryExecutor)
+			sw := drvConn.(driver.DatabaseSwitcher)
+
+			runParamSelect := func(arg int) {
+				t.Helper()
+				rs, err := qe.Query(ctx, driver.BoundStatement{SQL: "SELECT ?", Args: []any{arg}})
+				if err != nil {
+					t.Fatalf("%s param SELECT %d: %v", target.name, arg, err)
+				}
+				row, ok, err := rs.Next(nil)
+				_ = rs.Close()
+				if err != nil || !ok || len(row) != 1 || row[0].Text != strconv.Itoa(arg) {
+					t.Fatalf("%s param SELECT %d unexpected row=%+v ok=%v err=%v", target.name, arg, row, ok, err)
+				}
+				if st := pdt.ProtocolDatabaseState(); !st.Trusted || !st.Known || st.Database != dbA {
+					t.Fatalf("%s param SELECT %d must preserve Trusted=true db=%q, got %+v", target.name, arg, dbA, st)
+				}
+			}
+
+			runParamSelect(11)
+			if _, err := qe.Exec(ctx, driver.BoundStatement{
+				SQL:  "SET SESSION session_track_system_variables = ?",
+				Args: []any{"*"},
+			}); err != nil {
+				t.Fatalf("%s param SET '*': %v", target.name, err)
+			}
+			if st := pdt.ProtocolDatabaseState(); !st.Trusted || !st.Known {
+				t.Fatalf("%s param SET '*' must stay Trusted=true, got %+v", target.name, st)
+			}
+			// Independent parameterized SELECT ? after parameterized SET '*' MUST stay Trusted=true!
+			runParamSelect(22)
+
+			if _, err := qe.Exec(ctx, driver.BoundStatement{
+				SQL:  "SET SESSION session_track_system_variables = ?",
+				Args: []any{"autocommit,session_track_schema,session_track_system_variables"},
+			}); err != nil {
+				t.Fatalf("%s param SET valid list: %v", target.name, err)
+			}
+			if st := pdt.ProtocolDatabaseState(); !st.Trusted || !st.Known {
+				t.Fatalf("%s param SET valid list must stay Trusted=true, got %+v", target.name, st)
+			}
+			runParamSelect(33)
+
+			// Parameterized weakening MUST revoke Trusted=false, and post-recovery SELECT ? MUST stay Trusted=true!
+			if _, err := qe.Exec(ctx, driver.BoundStatement{
+				SQL:  "SET SESSION session_track_system_variables = ?",
+				Args: []any{"autocommit"},
+			}); err != nil {
+				t.Fatalf("%s param SET 'autocommit': %v", target.name, err)
+			}
+			if st := pdt.ProtocolDatabaseState(); st.Trusted {
+				t.Fatalf("%s param SET 'autocommit' must revoke Trusted=false, got %+v", target.name, st)
+			}
+			if err := sw.SwitchDatabase(ctx, dbA); err != nil {
+				t.Fatalf("%s driver SwitchDatabase recover: %v", target.name, err)
+			}
+			runParamSelect(44)
+		})
+	}
+}
+
+// TestRealMySQLAndMariaDB_V18_CallStateChangePrep513LongSetAndVersionComments verifies ALL v18 fixes
+// on BOTH real MySQL 8.4 and real MariaDB 11.4:
+//  1. P1: Healthy CALLs (UPDATE/INSERT/warnings) keep Trusted=true and match native ROW_COUNT(),
+//     LAST_INSERT_ID(), and SHOW WARNINGS verbatim; CALLs that silently alter session_track_system_variables
+//     (with or without session_track_state_change=OFF in any order or across resultsets) immediately
+//     invalidate continuous tracking and block subsequent SQL until recovery; privileged MySQL 8.4
+//     control-connection verification (performance_schema.variables_by_thread) restores intact cross-DB/
+//     user-var CALLs with zero SQL on the user connection while catching weakened cross-DB CALLs.
+//  2. P2-1: Double-quoted PREPARE r FROM "SELECT 7", charset-introducer _utf8mb4'SELECT 7', dynamic
+//     read-only PREPARE r FROM @q, and MariaDB EXECUTE IMMEDIATE 'SELECT 7' keep DB/version intact and
+//     allow next SELECT 1, while dynamic/immediate weakening pauses dispatch.
+//  3. P2-2: Preparing 513 SQL-level statements preserves old handle classification across 512/513 boundary,
+//     same-name replacement, DEALLOCATE PREPARE, and recreate.
+//  4. P2-3: 70,000-byte pure user-var SET and version-inapplicable conditional comments keep DB/version
+//     intact, while trailing weakening after 70KB and applicable conditional comments still pause dispatch.
+func TestRealMySQLAndMariaDB_V18_CallStateChangePrep513LongSetAndVersionComments(t *testing.T) {
+	requireRealDBsAndCerts(t)
+
+	targets := []struct {
+		name     string
+		engine   dto.EngineType
+		host     string
+		port     int
+		rwUser   string
+		rwPass   string
+		rootPass string
+	}{
+		{"MySQL84", dto.EngineMySQL, "127.0.0.1", 13306, "sqlm_rw", "sqlm_rw_pw", "sqlm_root_pw"},
+		{"MariaDB114", dto.EngineMariaDB, "127.0.0.1", 13307, "sqlm_rw", "sqlm_rw_pw", "sqlm_root_pw"},
+	}
+
+	for _, target := range targets {
+		target := target
+		t.Run(target.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+
+			stack := newRealGridStack(t)
+			rootDSN := fmt.Sprintf("root:%s@tcp(%s:%d)/?timeout=5s&multiStatements=false", target.rootPass, target.host, target.port)
+			rootDB, err := sql.Open("mysql", rootDSN)
+			if err != nil {
+				t.Fatalf("open root %s: %v", target.name, err)
+			}
+			t.Cleanup(func() { _ = rootDB.Close() })
+
+			suffix := strconv.FormatInt(time.Now().UnixNano(), 36)
+			dbA := fmt.Sprintf("v18_main_%s", suffix)
+			dbCross := fmt.Sprintf("v18_cross_%s", suffix)
+			qA := mysqldrv.QuoteIdent(dbA)
+			qCross := mysqldrv.QuoteIdent(dbCross)
+			for _, pair := range [][2]string{{dbA, qA}, {dbCross, qCross}} {
+				name, q := pair[0], pair[1]
+				if _, err := rootDB.ExecContext(ctx, "CREATE DATABASE "+q); err != nil {
+					t.Fatalf("CREATE DATABASE %s: %v", name, err)
+				}
+				nCopy, qCopy := name, q
+				t.Cleanup(func() {
+					cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 10*time.Second)
+					defer cleanCancel()
+					if _, err := rootDB.ExecContext(cleanCtx, "DROP DATABASE IF EXISTS "+qCopy); err != nil {
+						t.Errorf("cleanup DROP DATABASE %s: %v", nCopy, err)
+					}
+				})
+				if _, err := rootDB.ExecContext(ctx, fmt.Sprintf("GRANT ALL PRIVILEGES ON %s.* TO '%s'@'%%'", q, target.rwUser)); err != nil {
+					t.Fatalf("GRANT %s: %v", name, err)
+				}
+			}
+
+			setupSQLs := []string{
+				fmt.Sprintf("CREATE TABLE %s.items (id INT AUTO_INCREMENT PRIMARY KEY, v INT)", qA),
+				fmt.Sprintf("INSERT INTO %s.items (v) VALUES (10), (20)", qA),
+				fmt.Sprintf("CREATE TABLE %s.obs (tag VARCHAR(32), rc BIGINT, lid BIGINT, wcnt INT)", qA),
+				fmt.Sprintf("CREATE PROCEDURE %s.p_upd_rows() BEGIN UPDATE tmp_diag_upd SET v = v + 1; END", qA),
+				fmt.Sprintf("CREATE PROCEDURE %s.p_ins_one() BEGIN INSERT INTO tmp_diag_ins (v) VALUES (99); END", qA),
+				fmt.Sprintf("CREATE PROCEDURE %s.p_warn() BEGIN SELECT 1/0 AS div0; END", qA),
+				fmt.Sprintf("CREATE PROCEDURE %s.p_uservar_ins() BEGIN SET @v18_u = 1; INSERT INTO %s.items (v) VALUES (77); END", qA, qA),
+				fmt.Sprintf("CREATE PROCEDURE %s.p_reset_sysvars() BEGIN SET SESSION session_track_system_variables = DEFAULT; END", qA),
+				fmt.Sprintf("CREATE PROCEDURE %s.p_reset_then_off_sc() BEGIN SET SESSION session_track_system_variables = DEFAULT; SET SESSION session_track_state_change = OFF; END", qA),
+				fmt.Sprintf("CREATE PROCEDURE %s.p_off_sc_then_reset() BEGIN SET SESSION session_track_state_change = OFF; SET SESSION session_track_system_variables = DEFAULT; END", qA),
+				fmt.Sprintf("CREATE PROCEDURE %s.p_sneaky_mid() BEGIN SET SESSION session_track_state_change = OFF; SELECT 1; SET SESSION session_track_system_variables = DEFAULT; END", qA),
+				fmt.Sprintf("CREATE PROCEDURE %s.p_cross_ok() BEGIN SELECT 1 AS ok_row; END", qCross),
+				fmt.Sprintf("CREATE PROCEDURE %s.p_cross_evil() BEGIN SET SESSION session_track_system_variables = DEFAULT; SELECT 1 AS ok_row; END", qCross),
+			}
+			for _, s := range setupSQLs {
+				if _, err := rootDB.ExecContext(ctx, s); err != nil {
+					t.Fatalf("%s setup %q: %v", target.name, s, err)
+				}
+			}
+
+			// --- Native baseline for ROW_COUNT(), LAST_INSERT_ID(), and SHOW WARNINGS after healthy CALLs ---
+			nativeDSN := fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?timeout=5s&multiStatements=false",
+				target.rwUser, target.rwPass, target.host, target.port, dbA)
+			nativeDB, err := sql.Open("mysql", nativeDSN)
+			if err != nil {
+				t.Fatalf("open native %s: %v", target.name, err)
+			}
+			defer func() { _ = nativeDB.Close() }()
+			nativeConn, err := nativeDB.Conn(ctx)
+			if err != nil {
+				t.Fatalf("native conn: %v", err)
+			}
+			defer func() { _ = nativeConn.Close() }()
+
+			// Seed identical per-session temporary tables on nativeConn for exact equal-initial-state comparison.
+			for _, initSQL := range []string{
+				"CREATE TEMPORARY TABLE tmp_diag_upd (id INT PRIMARY KEY, v INT)",
+				"INSERT INTO tmp_diag_upd VALUES (1, 10), (2, 20)",
+				"CREATE TEMPORARY TABLE tmp_diag_ins (id INT AUTO_INCREMENT PRIMARY KEY, v INT) AUTO_INCREMENT = 101",
+			} {
+				if _, err := nativeConn.ExecContext(ctx, initSQL); err != nil {
+					t.Fatalf("native temp setup %q: %v", initSQL, err)
+				}
+			}
+
+			var nativeRC, nativeLID int64
+			var nativeWarnCnt int
+			if _, err := nativeConn.ExecContext(ctx, "CALL p_upd_rows()"); err != nil {
+				t.Fatalf("native p_upd_rows: %v", err)
+			}
+			if err := nativeConn.QueryRowContext(ctx, "SELECT ROW_COUNT()").Scan(&nativeRC); err != nil {
+				t.Fatalf("native ROW_COUNT: %v", err)
+			}
+			if _, err := nativeConn.ExecContext(ctx, "CALL p_ins_one()"); err != nil {
+				t.Fatalf("native p_ins_one: %v", err)
+			}
+			if err := nativeConn.QueryRowContext(ctx, "SELECT LAST_INSERT_ID()").Scan(&nativeLID); err != nil {
+				t.Fatalf("native LAST_INSERT_ID: %v", err)
+			}
+			rowsW, err := nativeConn.QueryContext(ctx, "CALL p_warn()")
+			if err != nil {
+				t.Fatalf("native p_warn: %v", err)
+			}
+			for {
+				for rowsW.Next() {
+				}
+				if !rowsW.NextResultSet() {
+					break
+				}
+			}
+			_ = rowsW.Close()
+			var nativeWarnLevel, nativeWarnMsg string
+			var nativeWarnCode int
+			if err := nativeConn.QueryRowContext(ctx, "SHOW WARNINGS").Scan(&nativeWarnLevel, &nativeWarnCode, &nativeWarnMsg); err != nil {
+				t.Fatalf("native SHOW WARNINGS: %v", err)
+			}
+			// Re-run p_warn to capture @@warning_count cleanly without SHOW WARNINGS side effects.
+			rowsW2, err := nativeConn.QueryContext(ctx, "CALL p_warn()")
+			if err != nil {
+				t.Fatalf("native p_warn 2: %v", err)
+			}
+			for {
+				for rowsW2.Next() {
+				}
+				if !rowsW2.NextResultSet() {
+					break
+				}
+			}
+			_ = rowsW2.Close()
+			if err := nativeConn.QueryRowContext(ctx, "SELECT @@warning_count").Scan(&nativeWarnCnt); err != nil {
+				t.Fatalf("native warning_count: %v", err)
+			}
+			if nativeRC != 2 || nativeLID != 101 || nativeWarnCnt != 1 || nativeWarnLevel != "Warning" || nativeWarnCode != 1365 || nativeWarnMsg != "Division by 0" {
+				t.Fatalf("%s unexpected native baseline: rc=%d lid=%d warnCnt=%d warn=[%q,%d,%q]",
+					target.name, nativeRC, nativeLID, nativeWarnCnt, nativeWarnLevel, nativeWarnCode, nativeWarnMsg)
+			}
+
+			// --- App QueryService connection as sqlm_rw ---
+			conn, err := stack.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+				Name:     fmt.Sprintf("v18-rw-%s-%s", target.name, suffix),
+				Driver:   target.engine,
+				EnvColor: "red",
+				Password: target.rwPass,
+				Params: dto.ConnectionParams{
+					Host:            target.host,
+					Port:            target.port,
+					DefaultDatabase: dbA,
+					Username:        target.rwUser,
+					TLS:             dto.TLSConfig{Mode: "disable"},
+				},
+			})
+			if err != nil {
+				t.Fatalf("SaveConnection rw: %v", err)
+			}
+			tabID := fmt.Sprintf("tab-v18-%s-%s", target.name, suffix)
+			openInfo, err := stack.querySvc.OpenTabSession(ctx, tabID, conn.ID, dbA, "")
+			if err != nil {
+				t.Fatalf("OpenTabSession: %v", err)
+			}
+			t.Cleanup(func() { stack.querySvc.CloseTab(tabID) })
+			curVer := openInfo.ContextVersion
+
+			// Seed identical per-session temporary tables on app tab for exact equal-initial-state parity.
+			rSeedTmp, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbA, ExpectedContextVersion: curVer,
+				SQL: "CREATE TEMPORARY TABLE tmp_diag_upd (id INT PRIMARY KEY, v INT);\n" +
+					"INSERT INTO tmp_diag_upd VALUES (1, 10), (2, 20);\n" +
+					"CREATE TEMPORARY TABLE tmp_diag_ins (id INT AUTO_INCREMENT PRIMARY KEY, v INT) AUTO_INCREMENT = 101;",
+				RunMode: "all", PageSize: 50,
+			})
+			if err != nil || rSeedTmp.Error != nil || len(rSeedTmp.Statements) != 3 || !rSeedTmp.CurrentDBKnown || rSeedTmp.CurrentDB != dbA {
+				t.Fatalf("%s app temp setup failed: err=%v resp=%+v", target.name, err, rSeedTmp)
+			}
+			curVer = rSeedTmp.ContextVersion
+
+			// --- Part A1: Healthy CALLs match native ROW_COUNT()=2, LAST_INSERT_ID()=101, and exact SHOW WARNINGS row ---
+			rUpd, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbA, ExpectedContextVersion: curVer,
+				SQL: "CALL p_upd_rows();\nSELECT ROW_COUNT();", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || rUpd.Error != nil || len(rUpd.Statements) != 2 || !rUpd.CurrentDBKnown || rUpd.CurrentDB != dbA || rUpd.ContextVersion != curVer {
+				t.Fatalf("%s healthy CALL p_upd_rows failed: err=%v resp=%+v", target.name, err, rUpd)
+			}
+			if gotRC, _ := strconv.ParseInt(rUpd.Statements[1].Rows[0][0].Text, 10, 64); gotRC != nativeRC {
+				t.Fatalf("%s healthy CALL ROW_COUNT mismatch: app=%d native=%d", target.name, gotRC, nativeRC)
+			}
+
+			rIns, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbA, ExpectedContextVersion: curVer,
+				SQL: "CALL p_ins_one();\nSELECT LAST_INSERT_ID();", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || rIns.Error != nil || len(rIns.Statements) != 2 || !rIns.CurrentDBKnown || rIns.CurrentDB != dbA || rIns.ContextVersion != curVer {
+				t.Fatalf("%s healthy CALL p_ins_one failed: err=%v resp=%+v", target.name, err, rIns)
+			}
+			if gotLID, _ := strconv.ParseInt(rIns.Statements[1].Rows[0][0].Text, 10, 64); gotLID != nativeLID {
+				t.Fatalf("%s healthy CALL LAST_INSERT_ID mismatch: app=%d native=%d", target.name, gotLID, nativeLID)
+			}
+
+			rWarnShow, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbA, ExpectedContextVersion: curVer,
+				SQL: "CALL p_warn();\nSHOW WARNINGS;", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || rWarnShow.Error != nil || len(rWarnShow.Statements) != 2 || len(rWarnShow.Statements[1].Rows) != 1 ||
+				!rWarnShow.CurrentDBKnown || rWarnShow.CurrentDB != dbA || rWarnShow.ContextVersion != curVer {
+				t.Fatalf("%s healthy CALL p_warn SHOW WARNINGS failed: err=%v resp=%+v", target.name, err, rWarnShow)
+			}
+			gotWarnRow := rWarnShow.Statements[1].Rows[0]
+			if len(gotWarnRow) != 3 || gotWarnRow[0].Text != nativeWarnLevel || gotWarnRow[1].Text != strconv.Itoa(nativeWarnCode) || gotWarnRow[2].Text != nativeWarnMsg {
+				t.Fatalf("%s healthy CALL SHOW WARNINGS full row mismatch: app=%+v native=[%q,%d,%q]",
+					target.name, gotWarnRow, nativeWarnLevel, nativeWarnCode, nativeWarnMsg)
+			}
+
+			rWarn, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbA, ExpectedContextVersion: curVer,
+				SQL: "CALL p_warn();\nSELECT @@warning_count;", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || rWarn.Error != nil || len(rWarn.Statements) != 2 || !rWarn.CurrentDBKnown || rWarn.CurrentDB != dbA || rWarn.ContextVersion != curVer {
+				t.Fatalf("%s healthy CALL p_warn failed: err=%v resp=%+v", target.name, err, rWarn)
+			}
+			if gotWarnCnt, _ := strconv.Atoi(rWarn.Statements[1].Rows[0][0].Text); gotWarnCnt != nativeWarnCnt {
+				t.Fatalf("%s healthy CALL warning_count mismatch: app=%d native=%d", target.name, gotWarnCnt, nativeWarnCnt)
+			}
+
+			// --- Part A2: ALL 4 silent-watch-list-reset CALL variants MUST immediately revoke trust & pause dispatch ---
+			for _, procName := range []string{"p_reset_sysvars", "p_reset_then_off_sc", "p_off_sc_then_reset", "p_sneaky_mid"} {
+				rBad, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+					TabID: tabID, ConnectionID: conn.ID, Database: dbA, ExpectedContextVersion: curVer,
+					SQL: fmt.Sprintf("CALL %s();", procName), RunMode: "all", PageSize: 50,
+				})
+				if err != nil || rBad.Error != nil {
+					t.Fatalf("%s CALL %s() must succeed itself, err=%v resp=%+v", target.name, procName, err, rBad)
+				}
+				if rBad.CurrentDBKnown || rBad.CurrentDB != "" || rBad.ContextVersion <= curVer {
+					t.Fatalf("%s CALL %s() MUST immediately mark DB unverified & bump version, got db=%q known=%v ver=%d (prev=%d)",
+						target.name, procName, rBad.CurrentDB, rBad.CurrentDBKnown, rBad.ContextVersion, curVer)
+				}
+				rBlk, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+					TabID: tabID, ConnectionID: conn.ID, Database: "", ExpectedContextVersion: rBad.ContextVersion,
+					SQL: "SELECT 1;", RunMode: "all", PageSize: 50,
+				})
+				if err != nil || rBlk.Error == nil || rBlk.Error.Code != dto.ErrPlanInvalidated || len(rBlk.Statements) != 0 {
+					t.Fatalf("%s next SELECT 1 after CALL %s() MUST be blocked pre-dispatch, err=%v resp=%+v", target.name, procName, err, rBlk)
+				}
+				swRec, err := stack.querySvc.SwitchTabDatabase(ctx, tabID, dbA)
+				if err != nil || !swRec.CurrentDBKnown || swRec.CurrentDB != dbA {
+					t.Fatalf("%s toolbar recovery after CALL %s() failed: err=%v info=%+v", target.name, procName, err, swRec)
+				}
+				curVer = swRec.ContextVersion
+			}
+
+			// --- Part A3 (MySQL 8.4 privileged bypass verification via performance_schema.variables_by_thread) ---
+			if target.engine == dto.EngineMySQL {
+				rootConn, err := stack.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+					Name:     fmt.Sprintf("v18-root-%s-%s", target.name, suffix),
+					Driver:   target.engine,
+					EnvColor: "red",
+					Password: target.rootPass,
+					Params: dto.ConnectionParams{
+						Host:            target.host,
+						Port:            target.port,
+						DefaultDatabase: dbA,
+						Username:        "root",
+						TLS:             dto.TLSConfig{Mode: "disable"},
+					},
+				})
+				if err != nil {
+					t.Fatalf("SaveConnection root: %v", err)
+				}
+				rootTab := fmt.Sprintf("tab-v18-root-%s", suffix)
+				rootOpen, err := stack.querySvc.OpenTabSession(ctx, rootTab, rootConn.ID, dbA, "")
+				if err != nil {
+					t.Fatalf("OpenTabSession root: %v", err)
+				}
+				t.Cleanup(func() { stack.querySvc.CloseTab(rootTab) })
+
+				// Healthy CALL with user-var STATE_CHANGE + INSERT: verified via control conn WITHOUT disturbing LAST_INSERT_ID()!
+				rRootU, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+					TabID: rootTab, ConnectionID: rootConn.ID, Database: dbA, ExpectedContextVersion: rootOpen.ContextVersion,
+					SQL: "CALL p_uservar_ins();\nSELECT LAST_INSERT_ID();", RunMode: "all", PageSize: 50,
+				})
+				if err != nil || rRootU.Error != nil || len(rRootU.Statements) != 2 || !rRootU.CurrentDBKnown || rRootU.CurrentDB != dbA {
+					t.Fatalf("MySQL84 root bypass verify failed on p_uservar_ins: err=%v resp=%+v", err, rRootU)
+				}
+				if gotLID, _ := strconv.ParseInt(rRootU.Statements[1].Rows[0][0].Text, 10, 64); gotLID <= 0 {
+					t.Fatalf("MySQL84 root bypass verify clobbered LAST_INSERT_ID(): got %d", gotLID)
+				}
+
+				// Intact cross-DB CALL stays known & trusted via bypass control verification.
+				rRootCrossOK, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+					TabID: rootTab, ConnectionID: rootConn.ID, Database: dbA, ExpectedContextVersion: rRootU.ContextVersion,
+					SQL: fmt.Sprintf("CALL %s.p_cross_ok();\nSELECT DATABASE();", qCross), RunMode: "all", PageSize: 50,
+				})
+				if err != nil || rRootCrossOK.Error != nil || len(rRootCrossOK.Statements) != 2 ||
+					!rRootCrossOK.CurrentDBKnown || rRootCrossOK.CurrentDB != dbA ||
+					rRootCrossOK.Statements[1].Rows[0][0].Text != dbA {
+					t.Fatalf("MySQL84 root intact cross-DB CALL must stay verified on %q, err=%v resp=%+v", dbA, err, rRootCrossOK)
+				}
+
+				// Weakening cross-DB CALL MUST STILL be caught by bypass control verification!
+				rRootCrossEvil, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+					TabID: rootTab, ConnectionID: rootConn.ID, Database: dbA, ExpectedContextVersion: rRootCrossOK.ContextVersion,
+					SQL: fmt.Sprintf("CALL %s.p_cross_evil();", qCross), RunMode: "all", PageSize: 50,
+				})
+				if err != nil || rRootCrossEvil.Error != nil || rRootCrossEvil.CurrentDBKnown || rRootCrossEvil.CurrentDB != "" {
+					t.Fatalf("MySQL84 root weakening cross-DB CALL must still invalidate tracking, err=%v resp=%+v", err, rRootCrossEvil)
+				}
+				rRootBlk, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+					TabID: rootTab, ConnectionID: rootConn.ID, Database: "", ExpectedContextVersion: rRootCrossEvil.ContextVersion,
+					SQL: "SELECT 1;", RunMode: "all", PageSize: 50,
+				})
+				if err != nil || rRootBlk.Error == nil || rRootBlk.Error.Code != dto.ErrPlanInvalidated || len(rRootBlk.Statements) != 0 {
+					t.Fatalf("MySQL84 root next SELECT 1 after p_cross_evil must be blocked, err=%v resp=%+v", err, rRootBlk)
+				}
+			}
+
+			// --- Part B (P2-1): SQL-level PREPARE / EXECUTE (double quotes, charset introducer, dynamic RO, EXECUTE IMMEDIATE) ---
+			prepOKBatches := []struct {
+				name string
+				sql  string
+			}{
+				{"double_quoted_select", "PREPARE r_dq FROM \"SELECT 7\";\nEXECUTE r_dq;\nDEALLOCATE PREPARE r_dq;\nSELECT 1;"},
+				{"double_quoted_set_uservar", "PREPARE r_dqs FROM \"SET @v18_dq = 7\";\nEXECUTE r_dqs;\nDEALLOCATE PREPARE r_dqs;\nSELECT @v18_dq;"},
+				{"dynamic_readonly_select", "SET @v18_ro = 'SELECT 7';\nPREPARE r_dro FROM @v18_ro;\nEXECUTE r_dro;\nDEALLOCATE PREPARE r_dro;\nSELECT 1;"},
+			}
+			if target.engine == dto.EngineMariaDB {
+				prepOKBatches = append(prepOKBatches,
+					struct{ name, sql string }{"maria_charset_introducer_select", "PREPARE r_cs FROM _utf8mb4'SELECT 7';\nEXECUTE r_cs;\nDEALLOCATE PREPARE r_cs;\nSELECT 1;"},
+					struct{ name, sql string }{"maria_charset_introducer_set", "PREPARE r_css FROM _utf8mb4'SET @v18_cs = 7';\nEXECUTE r_css;\nDEALLOCATE PREPARE r_css;\nSELECT @v18_cs;"},
+					struct{ name, sql string }{"maria_exec_imm_sq", "EXECUTE IMMEDIATE 'SELECT 7';\nSELECT 1;"},
+					struct{ name, sql string }{"maria_exec_imm_cs_dq", "EXECUTE IMMEDIATE _utf8mb4\"SELECT 7\";\nSELECT 1;"},
+				)
+			}
+			for _, tc := range prepOKBatches {
+				r, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+					TabID: tabID, ConnectionID: conn.ID, Database: dbA, ExpectedContextVersion: curVer,
+					SQL: tc.sql, RunMode: "all", PageSize: 50,
+				})
+				if err != nil || r.Error != nil || !r.CurrentDBKnown || r.CurrentDB != dbA || r.ContextVersion != curVer {
+					t.Fatalf("%s legit PREPARE/EXECUTE %s failed: err=%v resp=%+v (want ver=%d)", target.name, tc.name, err, r, curVer)
+				}
+			}
+			if target.engine == dto.EngineMariaDB {
+				rImmBad, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+					TabID: tabID, ConnectionID: conn.ID, Database: dbA, ExpectedContextVersion: curVer,
+					SQL: "EXECUTE IMMEDIATE 'SET SESSION session_track_system_variables = DEFAULT';", RunMode: "all", PageSize: 50,
+				})
+				if err != nil || rImmBad.Error != nil || rImmBad.CurrentDBKnown || rImmBad.ContextVersion <= curVer {
+					t.Fatalf("MariaDB114 EXECUTE IMMEDIATE weakening must invalidate tracking, err=%v resp=%+v", err, rImmBad)
+				}
+				rImmBlk, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+					TabID: tabID, ConnectionID: conn.ID, Database: "", ExpectedContextVersion: rImmBad.ContextVersion,
+					SQL: "SELECT 1;", RunMode: "all", PageSize: 50,
+				})
+				if err != nil || rImmBlk.Error == nil || rImmBlk.Error.Code != dto.ErrPlanInvalidated || len(rImmBlk.Statements) != 0 {
+					t.Fatalf("MariaDB114 next SELECT 1 after EXECUTE IMMEDIATE weakening must be blocked, err=%v resp=%+v", err, rImmBlk)
+				}
+				swRec, err := stack.querySvc.SwitchTabDatabase(ctx, tabID, dbA)
+				if err != nil || !swRec.CurrentDBKnown || swRec.CurrentDB != dbA {
+					t.Fatalf("MariaDB114 recovery after EXECUTE IMMEDIATE failed: err=%v info=%+v", err, swRec)
+				}
+				curVer = swRec.ContextVersion
+			}
+
+			// --- Part C (P2-2): 512th & 513th SQL-level prepared statements + replacement + deallocate + recreate ---
+			var prep512 strings.Builder
+			prep512.WriteString("PREPARE s_001 FROM 'SELECT 1';\n")
+			prep512.WriteString("PREPARE s_002 FROM 'SET @v18_u513 = 2';\n")
+			for i := 3; i <= 512; i++ {
+				fmt.Fprintf(&prep512, "PREPARE s_%03d FROM 'SELECT %d';\n", i, i)
+			}
+			r512, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbA, ExpectedContextVersion: curVer,
+				SQL: prep512.String() + "EXECUTE s_001;\nEXECUTE s_002;\nEXECUTE s_512;\nSELECT @v18_u513;", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || r512.Error != nil || !r512.CurrentDBKnown || r512.CurrentDB != dbA || r512.ContextVersion != curVer {
+				t.Fatalf("%s 512 prepared statements failed: err=%v resp=%+v", target.name, err, r512)
+			}
+			// Prepare 513th handle -> old handles s_001 (SELECT) and s_002 (SET @u) MUST BOTH remain healthy!
+			r513, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbA, ExpectedContextVersion: curVer,
+				SQL: "PREPARE s_513 FROM 'SELECT 513';\nEXECUTE s_001;\nEXECUTE s_002;\nEXECUTE s_512;\nEXECUTE s_513;\nSELECT 1;", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || r513.Error != nil || !r513.CurrentDBKnown || r513.CurrentDB != dbA || r513.ContextVersion != curVer {
+				t.Fatalf("%s 513th prepared statement MUST NOT evict old handles s_001/s_002, err=%v resp=%+v", target.name, err, r513)
+			}
+			// Same-name replacement s_001 -> weakening -> caught; recover -> DEALLOCATE & recreate as SELECT -> healthy!
+			rRepBad, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbA, ExpectedContextVersion: curVer,
+				SQL: "PREPARE s_001 FROM 'SET SESSION session_track_system_variables = DEFAULT';\nEXECUTE s_001;", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || rRepBad.Error != nil || rRepBad.CurrentDBKnown || rRepBad.ContextVersion <= curVer {
+				t.Fatalf("%s replaced s_001 weakening must invalidate tracking, err=%v resp=%+v", target.name, err, rRepBad)
+			}
+			swRepRec, err := stack.querySvc.SwitchTabDatabase(ctx, tabID, dbA)
+			if err != nil || !swRepRec.CurrentDBKnown || swRepRec.CurrentDB != dbA {
+				t.Fatalf("%s recovery after s_001 replacement failed: err=%v info=%+v", target.name, err, swRepRec)
+			}
+			curVer = swRepRec.ContextVersion
+			rRecreate, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbA, ExpectedContextVersion: curVer,
+				SQL: "DEALLOCATE PREPARE s_001;\nPREPARE s_001 FROM 'SELECT 9';\nEXECUTE s_001;\nSELECT 1;", RunMode: "all", PageSize: 50,
+			})
+			if err != nil || rRecreate.Error != nil || !rRecreate.CurrentDBKnown || rRecreate.CurrentDB != dbA || rRecreate.ContextVersion != curVer {
+				t.Fatalf("%s DEALLOCATE + recreate s_001 failed: err=%v resp=%+v", target.name, err, rRecreate)
+			}
+
+			// --- Part D (P2-3): 70,000-byte SET & applicable vs inapplicable conditional comments ---
+			longVal := strings.Repeat("x", 70000)
+			rLongOK, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbA, ExpectedContextVersion: curVer,
+				SQL: fmt.Sprintf("SET @v18_long = '%s';\nSELECT LENGTH(@v18_long);", longVal), RunMode: "all", PageSize: 50,
+			})
+			if err != nil || rLongOK.Error != nil || !rLongOK.CurrentDBKnown || rLongOK.CurrentDB != dbA || rLongOK.ContextVersion != curVer ||
+				len(rLongOK.Statements) != 2 || rLongOK.Statements[1].Rows[0][0].Text != "70000" {
+				t.Fatalf("%s 70,000-byte pure user-var SET must keep tab healthy, err=%v resp=%+v", target.name, err, rLongOK)
+			}
+			rLongBad, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID: tabID, ConnectionID: conn.ID, Database: dbA, ExpectedContextVersion: curVer,
+				SQL: fmt.Sprintf("SET @v18_long = '%s', SESSION session_track_system_variables = DEFAULT;", longVal), RunMode: "all", PageSize: 50,
+			})
+			if err != nil || rLongBad.Error != nil || rLongBad.CurrentDBKnown || rLongBad.ContextVersion <= curVer {
+				t.Fatalf("%s 70,000-byte SET with trailing tracking reset MUST invalidate tracking, err=%v resp=%+v", target.name, err, rLongBad)
+			}
+			swLongRec, err := stack.querySvc.SwitchTabDatabase(ctx, tabID, dbA)
+			if err != nil || !swLongRec.CurrentDBKnown || swLongRec.CurrentDB != dbA {
+				t.Fatalf("%s recovery after 70KB weakening failed: err=%v info=%+v", target.name, err, swLongRec)
+			}
+			curVer = swLongRec.ContextVersion
+
+			var inappComments, appComments []string
+			if target.engine == dto.EngineMySQL {
+				inappComments = []string{
+					"SET @v18_c1 = 1 /*!99999 , SESSION session_track_system_variables = DEFAULT */;",
+					"SET @v18_c2 = 1 /*M! , SESSION session_track_system_variables = DEFAULT */;",
+				}
+				appComments = []string{
+					"SET @v18_c3 = 1 /*!80400 , SESSION session_track_system_variables = DEFAULT */;",
+				}
+			} else {
+				inappComments = []string{
+					"SET @v18_c1 = 1 /*!50706 , SESSION session_track_system_variables = DEFAULT */;",
+					"SET @v18_c2 = 1 /*!999999 , SESSION session_track_system_variables = DEFAULT */;",
+					"SET @v18_c3 = 1 /*M!999999 , SESSION session_track_system_variables = DEFAULT */;",
+				}
+				appComments = []string{
+					"SET @v18_c4 = 1 /*M!110400 , SESSION session_track_system_variables = DEFAULT */;",
+					"SET @v18_c5 = 1 /*!110400 , SESSION session_track_system_variables = DEFAULT */;",
+				}
+			}
+			for _, sqlText := range inappComments {
+				rInapp, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+					TabID: tabID, ConnectionID: conn.ID, Database: dbA, ExpectedContextVersion: curVer,
+					SQL: sqlText + "\nSELECT 1;", RunMode: "all", PageSize: 50,
+				})
+				if err != nil || rInapp.Error != nil || !rInapp.CurrentDBKnown || rInapp.CurrentDB != dbA || rInapp.ContextVersion != curVer ||
+					len(rInapp.Statements) != 2 || rInapp.Statements[1].Rows[0][0].Text != "1" {
+					t.Fatalf("%s inapplicable conditional comment %q must keep tab healthy, err=%v resp=%+v", target.name, sqlText, err, rInapp)
+				}
+			}
+			for _, sqlText := range appComments {
+				rApp, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+					TabID: tabID, ConnectionID: conn.ID, Database: dbA, ExpectedContextVersion: curVer,
+					SQL: sqlText, RunMode: "all", PageSize: 50,
+				})
+				if err != nil || rApp.Error != nil || rApp.CurrentDBKnown || rApp.ContextVersion <= curVer {
+					t.Fatalf("%s applicable conditional comment %q must invalidate tracking, err=%v resp=%+v", target.name, sqlText, err, rApp)
+				}
+				rAppBlk, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+					TabID: tabID, ConnectionID: conn.ID, Database: "", ExpectedContextVersion: rApp.ContextVersion,
+					SQL: "SELECT 1;", RunMode: "all", PageSize: 50,
+				})
+				if err != nil || rAppBlk.Error == nil || rAppBlk.Error.Code != dto.ErrPlanInvalidated || len(rAppBlk.Statements) != 0 {
+					t.Fatalf("%s next SELECT 1 after applicable conditional comment %q must be blocked, err=%v resp=%+v", target.name, sqlText, err, rAppBlk)
+				}
+				swAppRec, err := stack.querySvc.SwitchTabDatabase(ctx, tabID, dbA)
+				if err != nil || !swAppRec.CurrentDBKnown || swAppRec.CurrentDB != dbA {
+					t.Fatalf("%s recovery after applicable conditional comment failed: err=%v info=%+v", target.name, err, swAppRec)
+				}
+				curVer = swAppRec.ContextVersion
+			}
+		})
+	}
+}
+
+// Real MySQL 8.4 + MariaDB 11.4 regression test for review4 v19:
+//  1. P2: Ordinary account (sqlm_rw) restores session_track_state_change switch and watch list across
+//     all 4 restoration orders (+ wildcard '*' + combined SET) on both MySQL 8.4 and MariaDB 11.4,
+//     confirming read-only CALL returns 7, DB stays known, ContextVersion stays unchanged, and next
+//     SELECT 1 succeeds, while negative controls (switch still OFF, still unwatched, adversarial
+//     user-var+OFF+readd, stored-function OFF during observability gap) still fail closed.
+//  2. P1: Real MySQL 8.4 privileged bypass verification binds @@server_uuid, PROCESSLIST_ID,
+//     PS_CURRENT_THREAD_ID(), hesper_sid connect attribute, and live PROCESSLIST_DB (including NULL DB),
+//     preserving exact native ROW_COUNT()=2, LAST_INSERT_ID()=101, and SHOW WARNINGS on user conn.
+func TestRealMySQLAndMariaDB_V19_StateChangeRecoveryAndControlIdentity(t *testing.T) {
+	requireRealDBsAndCerts(t)
+
+	targets := []struct {
+		name     string
+		engine   dto.EngineType
+		host     string
+		port     int
+		rwUser   string
+		rwPass   string
+		rootPass string
+	}{
+		{"MySQL84", dto.EngineMySQL, "127.0.0.1", 13306, "sqlm_rw", "sqlm_rw_pw", "sqlm_root_pw"},
+		{"MariaDB114", dto.EngineMariaDB, "127.0.0.1", 13307, "sqlm_rw", "sqlm_rw_pw", "sqlm_root_pw"},
+	}
+
+	const (
+		fullList    = "session_track_schema,session_track_state_change,session_track_system_variables,sql_mode"
+		droppedList = "session_track_schema,session_track_system_variables,sql_mode"
+	)
+
+	for _, target := range targets {
+		target := target
+		t.Run(target.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+
+			stack := newRealGridStack(t)
+			rootDSN := fmt.Sprintf("root:%s@tcp(%s:%d)/?timeout=5s&multiStatements=false", target.rootPass, target.host, target.port)
+			rootDB, err := sql.Open("mysql", rootDSN)
+			if err != nil {
+				t.Fatalf("open root %s: %v", target.name, err)
+			}
+			t.Cleanup(func() { _ = rootDB.Close() })
+
+			suffix := strconv.FormatInt(time.Now().UnixNano(), 36)
+			dbA := fmt.Sprintf("v19_main_%s", suffix)
+			qA := mysqldrv.QuoteIdent(dbA)
+			if _, err := rootDB.ExecContext(ctx, "CREATE DATABASE "+qA); err != nil {
+				t.Fatalf("CREATE DATABASE %s: %v", dbA, err)
+			}
+			t.Cleanup(func() {
+				cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cleanCancel()
+				if _, err := rootDB.ExecContext(cleanCtx, "DROP DATABASE IF EXISTS "+qA); err != nil {
+					t.Errorf("cleanup DROP DATABASE %s: %v", dbA, err)
+				}
+			})
+			if _, err := rootDB.ExecContext(ctx, fmt.Sprintf("GRANT ALL PRIVILEGES ON %s.* TO '%s'@'%%'", qA, target.rwUser)); err != nil {
+				t.Fatalf("GRANT %s: %v", dbA, err)
+			}
+
+			for _, ddl := range []string{
+				fmt.Sprintf("CREATE PROCEDURE %s.p_ret_7() BEGIN SELECT 7 AS marker; END", qA),
+				fmt.Sprintf("CREATE FUNCTION %s.f_off_sc() RETURNS INT DETERMINISTIC BEGIN SET SESSION session_track_state_change = OFF; RETURN 1; END", qA),
+				fmt.Sprintf("CREATE PROCEDURE %s.p_uservar_upd() BEGIN SET @v19_u = 1; UPDATE tmp_v19_upd SET v = v + 1; END", qA),
+				fmt.Sprintf("CREATE PROCEDURE %s.p_uservar_ins() BEGIN SET @v19_u = 2; INSERT INTO tmp_v19_ins (v) VALUES (88); END", qA),
+				fmt.Sprintf("CREATE PROCEDURE %s.p_uservar_warn() BEGIN SET @v19_u = 3; SELECT 1/0 AS div0; END", qA),
+				fmt.Sprintf("CREATE PROCEDURE %s.p_uservar_only() BEGIN SET @v19_u = 4; SELECT 7 AS marker; END", qA),
+			} {
+				if _, err := rootDB.ExecContext(ctx, ddl); err != nil {
+					t.Fatalf("%s setup %q: %v", target.name, ddl, err)
+				}
+			}
+
+			rwConn, err := stack.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+				Name:     fmt.Sprintf("v19-rw-%s-%s", target.name, suffix),
+				Driver:   target.engine,
+				EnvColor: "red",
+				Password: target.rwPass,
+				Params: dto.ConnectionParams{
+					Host:            target.host,
+					Port:            target.port,
+					DefaultDatabase: dbA,
+					Username:        target.rwUser,
+					TLS:             dto.TLSConfig{Mode: "disable"},
+				},
+			})
+			if err != nil {
+				t.Fatalf("SaveConnection rw: %v", err)
+			}
+			tabID := fmt.Sprintf("tab-v19-rw-%s-%s", target.name, suffix)
+			openInfo, err := stack.querySvc.OpenTabSession(ctx, tabID, rwConn.ID, dbA, "")
+			if err != nil {
+				t.Fatalf("OpenTabSession rw: %v", err)
+			}
+			t.Cleanup(func() { stack.querySvc.CloseTab(tabID) })
+			curVer := openInfo.ContextVersion
+
+			execStep := func(sqlText string) *dto.ExecuteSQLResponse {
+				t.Helper()
+				resp, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+					TabID: tabID, ConnectionID: rwConn.ID, Database: dbA, ExpectedContextVersion: curVer,
+					SQL: sqlText, RunMode: "all", PageSize: 50,
+				})
+				if err != nil || resp.Error != nil {
+					t.Fatalf("%s step %q failed: err=%v resp=%+v", target.name, sqlText, err, resp)
+				}
+				curVer = resp.ContextVersion
+				return resp
+			}
+
+			// --- P2: All 4 restoration orders + wildcard '*' + combined SET on ordinary account sqlm_rw ---
+			restoreOrders := []struct {
+				name  string
+				steps []string
+			}{
+				{
+					name: "order1_switch_off_then_on_watch_intact",
+					steps: []string{
+						"SET SESSION session_track_state_change = OFF;",
+						"SET SESSION session_track_state_change = ON;",
+					},
+				},
+				{
+					name: "order2_watch_drop_then_readd_switch_intact",
+					steps: []string{
+						"SET SESSION session_track_system_variables = '" + droppedList + "';",
+						"SET SESSION session_track_system_variables = '" + fullList + "';",
+					},
+				},
+				{
+					name: "order3_restore_switch_then_watch",
+					steps: []string{
+						"SET SESSION session_track_state_change = OFF;",
+						"SET SESSION session_track_system_variables = '" + droppedList + "';",
+						"SET SESSION session_track_state_change = ON;",
+						"SET SESSION session_track_system_variables = '" + fullList + "';",
+					},
+				},
+				{
+					name: "order4_restore_watch_then_switch",
+					steps: []string{
+						"SET SESSION session_track_state_change = OFF;",
+						"SET SESSION session_track_system_variables = '" + droppedList + "';",
+						"SET SESSION session_track_system_variables = '" + fullList + "';",
+						"SET SESSION session_track_state_change = ON;",
+					},
+				},
+				{
+					name: "order2_wildcard_star",
+					steps: []string{
+						"SET SESSION session_track_system_variables = '" + droppedList + "';",
+						"SET SESSION session_track_system_variables = '*';",
+						"SET SESSION session_track_system_variables = '" + fullList + "';",
+					},
+				},
+				{
+					name: "combined_set_switch_then_watch",
+					steps: []string{
+						"SET SESSION session_track_state_change = OFF, SESSION session_track_system_variables = '" + droppedList + "';",
+						"SET SESSION session_track_state_change = ON, SESSION session_track_system_variables = '" + fullList + "';",
+					},
+				},
+				{
+					name: "combined_set_watch_then_switch",
+					steps: []string{
+						"SET SESSION session_track_state_change = OFF, SESSION session_track_system_variables = '" + droppedList + "';",
+						"SET SESSION session_track_system_variables = '" + fullList + "', SESSION session_track_state_change = ON;",
+					},
+				},
+			}
+
+			for _, ord := range restoreOrders {
+				t.Run(ord.name, func(t *testing.T) {
+					for _, stSQL := range ord.steps {
+						r := execStep(stSQL)
+						if !r.CurrentDBKnown || r.CurrentDB != dbA {
+							t.Fatalf("%s %s step %q unexpectedly cleared DB: %+v", target.name, ord.name, stSQL, r)
+						}
+					}
+					verBeforeCall := curVer
+					rCall := execStep("CALL p_ret_7();")
+					if len(rCall.Statements) != 1 || len(rCall.Statements[0].Rows) != 1 || rCall.Statements[0].Rows[0][0].Text != "7" {
+						t.Fatalf("%s %s CALL p_ret_7 expected row 7, got %+v", target.name, ord.name, rCall)
+					}
+					if !rCall.CurrentDBKnown || rCall.CurrentDB != dbA || rCall.ContextVersion != verBeforeCall {
+						t.Fatalf("%s %s CALL p_ret_7 MUST keep DB known & ContextVersion unchanged (before=%d after=%d db=%q known=%v)",
+							target.name, ord.name, verBeforeCall, rCall.ContextVersion, rCall.CurrentDB, rCall.CurrentDBKnown)
+					}
+					rNext := execStep("SELECT 1;")
+					if len(rNext.Statements) != 1 || rNext.Statements[0].Rows[0][0].Text != "1" || !rNext.CurrentDBKnown || rNext.CurrentDB != dbA {
+						t.Fatalf("%s %s next SELECT 1 after CALL failed: %+v", target.name, ord.name, rNext)
+					}
+				})
+			}
+
+			// --- P2 Negative controls: incomplete or forged restoration MUST still pause dispatch on CALL ---
+			negControls := []struct {
+				name  string
+				steps []string
+			}{
+				{
+					name: "neg_watch_restored_but_switch_still_off",
+					steps: []string{
+						"SET SESSION session_track_state_change = OFF;",
+						"SET SESSION session_track_system_variables = '" + droppedList + "';",
+						"SET SESSION session_track_system_variables = '" + fullList + "';",
+					},
+				},
+				{
+					name: "neg_switch_on_but_still_unwatched",
+					steps: []string{
+						"SET SESSION session_track_system_variables = '" + droppedList + "';",
+						"SET SESSION session_track_state_change = ON;",
+					},
+				},
+				{
+					name: "neg_adversarial_uservar_off_readd",
+					steps: []string{
+						"SET SESSION session_track_system_variables = '" + droppedList + "';",
+						"SET @v19_trick = 1, SESSION session_track_state_change = OFF, SESSION session_track_system_variables = '" + fullList + "';",
+					},
+				},
+				{
+					name: "neg_stored_func_off_during_observability_gap",
+					steps: []string{
+						"SET SESSION session_track_system_variables = '" + droppedList + "';",
+						"SELECT f_off_sc();",
+						"SET SESSION session_track_system_variables = '" + fullList + "';",
+					},
+				},
+			}
+
+			for _, nc := range negControls {
+				t.Run(nc.name, func(t *testing.T) {
+					for _, stSQL := range nc.steps {
+						execStep(stSQL)
+					}
+					verBeforeCall := curVer
+					rCall, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+						TabID: tabID, ConnectionID: rwConn.ID, Database: dbA, ExpectedContextVersion: verBeforeCall,
+						SQL: "CALL p_ret_7();", RunMode: "all", PageSize: 50,
+					})
+					if err != nil || rCall.Error != nil || len(rCall.Statements) != 1 || rCall.Statements[0].Rows[0][0].Text != "7" {
+						t.Fatalf("%s %s CALL itself must still return 7: err=%v resp=%+v", target.name, nc.name, err, rCall)
+					}
+					if rCall.CurrentDBKnown || rCall.CurrentDB != "" || rCall.ContextVersion <= verBeforeCall {
+						t.Fatalf("%s %s MUST revoke DB trust and bump version, got db=%q known=%v ver=%d (prev=%d)",
+							target.name, nc.name, rCall.CurrentDB, rCall.CurrentDBKnown, rCall.ContextVersion, verBeforeCall)
+					}
+					rBlk, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+						TabID: tabID, ConnectionID: rwConn.ID, Database: "", ExpectedContextVersion: rCall.ContextVersion,
+						SQL: "SELECT 1;", RunMode: "all", PageSize: 50,
+					})
+					if err != nil || rBlk.Error == nil || rBlk.Error.Code != dto.ErrPlanInvalidated || len(rBlk.Statements) != 0 {
+						t.Fatalf("%s %s next SELECT 1 MUST be blocked with ERR_PLAN_INVALIDATED (0 dispatches), err=%v resp=%+v",
+							target.name, nc.name, err, rBlk)
+					}
+					// Recover cleanly via toolbar switch for next subtest.
+					swRec, err := stack.querySvc.SwitchTabDatabase(ctx, tabID, dbA)
+					if err != nil || !swRec.CurrentDBKnown || swRec.CurrentDB != dbA {
+						t.Fatalf("%s %s recovery failed: err=%v info=%+v", target.name, nc.name, err, swRec)
+					}
+					curVer = swRec.ContextVersion
+				})
+			}
+
+			// --- P1: Real MySQL 8.4 privileged bypass verification with exact equal-initial-state diagnostics + NULL DB ---
+			if target.engine == dto.EngineMySQL {
+				t.Run("mysql84_privileged_bypass_diagnostics_and_null_db", func(t *testing.T) {
+					// Native baseline on root with isolated temp tables
+					natDSN := fmt.Sprintf("root:%s@tcp(%s:%d)/%s?timeout=5s&multiStatements=false", target.rootPass, target.host, target.port, dbA)
+					natDB, err := sql.Open("mysql", natDSN)
+					if err != nil {
+						t.Fatalf("open native root: %v", err)
+					}
+					defer func() { _ = natDB.Close() }()
+					natConn, err := natDB.Conn(ctx)
+					if err != nil {
+						t.Fatalf("native root conn: %v", err)
+					}
+					defer func() { _ = natConn.Close() }()
+					for _, initSQL := range []string{
+						"CREATE TEMPORARY TABLE tmp_v19_upd (id INT PRIMARY KEY, v INT)",
+						"INSERT INTO tmp_v19_upd VALUES (1, 10), (2, 20)",
+						"CREATE TEMPORARY TABLE tmp_v19_ins (id INT AUTO_INCREMENT PRIMARY KEY, v INT) AUTO_INCREMENT = 101",
+					} {
+						if _, err := natConn.ExecContext(ctx, initSQL); err != nil {
+							t.Fatalf("native root temp setup: %v", err)
+						}
+					}
+					var natRC, natLID int64
+					if _, err := natConn.ExecContext(ctx, "CALL p_uservar_upd()"); err != nil {
+						t.Fatalf("native p_uservar_upd: %v", err)
+					}
+					_ = natConn.QueryRowContext(ctx, "SELECT ROW_COUNT()").Scan(&natRC)
+					if _, err := natConn.ExecContext(ctx, "CALL p_uservar_ins()"); err != nil {
+						t.Fatalf("native p_uservar_ins: %v", err)
+					}
+					_ = natConn.QueryRowContext(ctx, "SELECT LAST_INSERT_ID()").Scan(&natLID)
+					rowsW, err := natConn.QueryContext(ctx, "CALL p_uservar_warn()")
+					if err != nil {
+						t.Fatalf("native p_uservar_warn: %v", err)
+					}
+					for {
+						for rowsW.Next() {
+						}
+						if !rowsW.NextResultSet() {
+							break
+						}
+					}
+					_ = rowsW.Close()
+					var natWLvl, natWMsg string
+					var natWCode int
+					if err := natConn.QueryRowContext(ctx, "SHOW WARNINGS").Scan(&natWLvl, &natWCode, &natWMsg); err != nil {
+						t.Fatalf("native root SHOW WARNINGS: %v", err)
+					}
+					if natRC != 2 || natLID != 101 || natWLvl != "Warning" || natWCode != 1365 || natWMsg != "Division by 0" {
+						t.Fatalf("unexpected native root baseline: rc=%d lid=%d warn=[%q,%d,%q]", natRC, natLID, natWLvl, natWCode, natWMsg)
+					}
+
+					rootConnCfg, err := stack.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+						Name:     fmt.Sprintf("v19-root-%s", suffix),
+						Driver:   dto.EngineMySQL,
+						EnvColor: "red",
+						Password: target.rootPass,
+						Params: dto.ConnectionParams{
+							Host:            target.host,
+							Port:            target.port,
+							DefaultDatabase: dbA,
+							Username:        "root",
+							TLS:             dto.TLSConfig{Mode: "disable"},
+						},
+					})
+					if err != nil {
+						t.Fatalf("SaveConnection root: %v", err)
+					}
+					rTab := fmt.Sprintf("tab-v19-root-%s", suffix)
+					rOpen, err := stack.querySvc.OpenTabSession(ctx, rTab, rootConnCfg.ID, dbA, "")
+					if err != nil {
+						t.Fatalf("OpenTabSession root: %v", err)
+					}
+					t.Cleanup(func() { stack.querySvc.CloseTab(rTab) })
+					rVer := rOpen.ContextVersion
+
+					rSeed, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+						TabID: rTab, ConnectionID: rootConnCfg.ID, Database: dbA, ExpectedContextVersion: rVer,
+						SQL: "CREATE TEMPORARY TABLE tmp_v19_upd (id INT PRIMARY KEY, v INT);\n" +
+							"INSERT INTO tmp_v19_upd VALUES (1, 10), (2, 20);\n" +
+							"CREATE TEMPORARY TABLE tmp_v19_ins (id INT AUTO_INCREMENT PRIMARY KEY, v INT) AUTO_INCREMENT = 101;",
+						RunMode: "all", PageSize: 50,
+					})
+					if err != nil || rSeed.Error != nil {
+						t.Fatalf("root temp setup: err=%v resp=%+v", err, rSeed)
+					}
+					rVer = rSeed.ContextVersion
+
+					// Each CALL sets a user variable (triggering STATE_CHANGE -> bypass control verify with
+					// @@server_uuid + PROCESSLIST_ID + THREAD_ID + hesper_sid + PROCESSLIST_DB) while keeping
+					// user-connection diagnostics identical to native driver!
+					rUpd, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+						TabID: rTab, ConnectionID: rootConnCfg.ID, Database: dbA, ExpectedContextVersion: rVer,
+						SQL: "CALL p_uservar_upd();\nSELECT ROW_COUNT();", RunMode: "all", PageSize: 50,
+					})
+					if err != nil || rUpd.Error != nil || len(rUpd.Statements) != 2 || !rUpd.CurrentDBKnown || rUpd.CurrentDB != dbA || rUpd.ContextVersion != rVer {
+						t.Fatalf("root bypass p_uservar_upd failed: err=%v resp=%+v", err, rUpd)
+					}
+					if gotRC, _ := strconv.ParseInt(rUpd.Statements[1].Rows[0][0].Text, 10, 64); gotRC != natRC {
+						t.Fatalf("root bypass ROW_COUNT mismatch: app=%d native=%d", gotRC, natRC)
+					}
+
+					rIns, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+						TabID: rTab, ConnectionID: rootConnCfg.ID, Database: dbA, ExpectedContextVersion: rVer,
+						SQL: "CALL p_uservar_ins();\nSELECT LAST_INSERT_ID();", RunMode: "all", PageSize: 50,
+					})
+					if err != nil || rIns.Error != nil || len(rIns.Statements) != 2 || !rIns.CurrentDBKnown || rIns.CurrentDB != dbA || rIns.ContextVersion != rVer {
+						t.Fatalf("root bypass p_uservar_ins failed: err=%v resp=%+v", err, rIns)
+					}
+					if gotLID, _ := strconv.ParseInt(rIns.Statements[1].Rows[0][0].Text, 10, 64); gotLID != natLID {
+						t.Fatalf("root bypass LAST_INSERT_ID mismatch: app=%d native=%d", gotLID, natLID)
+					}
+
+					rWarn, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+						TabID: rTab, ConnectionID: rootConnCfg.ID, Database: dbA, ExpectedContextVersion: rVer,
+						SQL: "CALL p_uservar_warn();\nSHOW WARNINGS;", RunMode: "all", PageSize: 50,
+					})
+					if err != nil || rWarn.Error != nil || len(rWarn.Statements) != 2 || len(rWarn.Statements[1].Rows) != 1 ||
+						!rWarn.CurrentDBKnown || rWarn.CurrentDB != dbA || rWarn.ContextVersion != rVer {
+						t.Fatalf("root bypass p_uservar_warn failed: err=%v resp=%+v", err, rWarn)
+					}
+					wRow := rWarn.Statements[1].Rows[0]
+					if len(wRow) != 3 || wRow[0].Text != natWLvl || wRow[1].Text != strconv.Itoa(natWCode) || wRow[2].Text != natWMsg {
+						t.Fatalf("root bypass SHOW WARNINGS mismatch: app=%+v native=[%q,%d,%q]", wRow, natWLvl, natWCode, natWMsg)
+					}
+
+					// Root tab with NO default DB (PROCESSLIST_DB IS NULL): bypass verify must distinguish
+					// existing thread with NULL DB from missing thread and allow subsequent SELECT 1!
+					rootNoDBCfg, err := stack.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+						Name:     fmt.Sprintf("v19-root-nodb-%s", suffix),
+						Driver:   dto.EngineMySQL,
+						EnvColor: "red",
+						Password: target.rootPass,
+						Params: dto.ConnectionParams{
+							Host:            target.host,
+							Port:            target.port,
+							DefaultDatabase: "",
+							Username:        "root",
+							TLS:             dto.TLSConfig{Mode: "disable"},
+						},
+					})
+					if err != nil {
+						t.Fatalf("SaveConnection root nodb: %v", err)
+					}
+					nTab := fmt.Sprintf("tab-v19-root-nodb-%s", suffix)
+					nOpen, err := stack.querySvc.OpenTabSession(ctx, nTab, rootNoDBCfg.ID, "", "")
+					if err != nil {
+						t.Fatalf("OpenTabSession root nodb: %v", err)
+					}
+					t.Cleanup(func() { stack.querySvc.CloseTab(nTab) })
+					if !nOpen.CurrentDBKnown || nOpen.CurrentDB != "" {
+						t.Fatalf("expected known empty DB on open, got %+v", nOpen)
+					}
+					rNullCall, err := stack.querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+						TabID: nTab, ConnectionID: rootNoDBCfg.ID, Database: "", ExpectedContextVersion: nOpen.ContextVersion,
+						SQL: fmt.Sprintf("CALL %s.p_uservar_only();\nSELECT 1;", qA), RunMode: "all", PageSize: 50,
+					})
+					if err != nil || rNullCall.Error != nil || len(rNullCall.Statements) != 2 ||
+						rNullCall.Statements[0].Rows[0][0].Text != "7" || rNullCall.Statements[1].Rows[0][0].Text != "1" ||
+						!rNullCall.CurrentDBKnown || rNullCall.CurrentDB != "" || rNullCall.ContextVersion != nOpen.ContextVersion {
+						t.Fatalf("root bypass with NULL PROCESSLIST_DB failed: err=%v resp=%+v", err, rNullCall)
+					}
+				})
+			}
+		})
+	}
+}
