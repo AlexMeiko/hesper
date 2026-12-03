@@ -8201,17 +8201,21 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
       await nextTick()
       expect((modal.find('[data-testid="cleanup-confirm-btn"]').element as HTMLButtonElement).disabled).toBe(false)
 
-      // Case #12: explicit pre-dispatch rejection keeps preview; generic/transport rejection invalidates preview!
-      truncSpy.mockRejectedValueOnce({
-        code: ErrorCode.ErrReadOnlyDenied,
-        message: '只读模式拒绝执行',
-        retrySafe: false,
-      })
-      await modal.find('[data-testid="cleanup-confirm-btn"]').trigger('click')
-      await flushPromises()
-      await nextTick()
-      expect(modal.find('[data-testid="cleanup-exec-uncertain-banner"]').exists()).toBe(false)
-      expect((modal.find('[data-testid="cleanup-confirm-btn"]').element as HTMLButtonElement).disabled).toBe(false)
+      // Case #12: explicit pre-dispatch rejections (including dial/tunnel failures before step 0)
+      // keep preview intact for direct retry; generic/transport ErrInternal invalidates preview!
+      for (const preDispatchErr of [
+        { code: ErrorCode.ErrReadOnlyDenied, message: '只读模式拒绝执行', retrySafe: false },
+        { code: ErrorCode.ErrConnectionFailed, message: '建立清理执行连接失败', retrySafe: false },
+        { code: ErrorCode.ErrTunnelFailed, message: 'SSH 隧道建连失败', retrySafe: false },
+      ]) {
+        truncSpy.mockRejectedValueOnce(preDispatchErr)
+        await modal.find('[data-testid="cleanup-confirm-btn"]').trigger('click')
+        await flushPromises()
+        await nextTick()
+        expect(modal.find('[data-testid="cleanup-exec-uncertain-banner"]').exists()).toBe(false)
+        expect(modal.find('[data-testid="cleanup-exec-error"]').text()).toContain(preDispatchErr.message)
+        expect((modal.find('[data-testid="cleanup-confirm-btn"]').element as HTMLButtonElement).disabled).toBe(false)
+      }
 
       truncSpy.mockRejectedValueOnce({
         code: ErrorCode.ErrInternal,

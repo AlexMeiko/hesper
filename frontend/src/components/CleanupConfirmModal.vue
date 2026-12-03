@@ -52,11 +52,16 @@ const initialSchemaInvalidationVer = ref(0)
 const initialTargets = ref<CleanupTargetRef[]>([])
 
 // Structured backend error codes guaranteed to be rejected BEFORE any cleanup SQL is dispatched.
+// After step 0 begins executing, executeCleanupInternal always returns a MigrationReport rather than
+// an RPC error, and unstructured IPC/transport rejections map to ErrInternal via parseAppError.
 const PRE_DISPATCH_ERROR_CODES = new Set<ErrorCode>([
   ErrorCode.ErrInvalidArgument,
   ErrorCode.ErrReadOnlyDenied,
   ErrorCode.ErrUnsupported,
+  ErrorCode.ErrNotFound,
   ErrorCode.ErrAuthFailed,
+  ErrorCode.ErrConnectionFailed,
+  ErrorCode.ErrTunnelFailed,
   ErrorCode.ErrSchemaChanged,
   ErrorCode.ErrPlanInvalidated,
 ])
@@ -460,7 +465,7 @@ async function handleExecute() {
       }
       const parsedErr = appErr ?? parseAppError(new Error('执行清理操作失败'))
       execError.value = parsedErr
-      if (!PRE_DISPATCH_ERROR_CODES.has(parsedErr.code)) {
+      if (outcome.failedStage !== 'trust_host_key' && !PRE_DISPATCH_ERROR_CODES.has(parsedErr.code)) {
         // Generic / transport / unknown RPC rejection may occur after backend already began dispatching.
         // Invalidate the preview and require refreshing & verifying target objects rather than allowing blind replay.
         execUncertainReason.value =
