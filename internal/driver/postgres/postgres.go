@@ -111,10 +111,12 @@ func (o *Opener) Open(ctx context.Context, cfg driver.ResolvedConfig) (driver.Co
 		return nil, classifyPGError(err, "", cfg.ErrorCharset)
 	}
 
-	var serverVer, currentDB, currentSchema string
+	var serverVer, currentDB, currentSchema, resolvedJSON, rawSearchPath string
 	var pid int32
-	if err := conn.QueryRow(ctx, "SELECT current_setting('server_version'), current_database(), pg_backend_pid(), COALESCE(current_schema(), '')").
-		Scan(&serverVer, &currentDB, &pid, &currentSchema); err != nil {
+	if err := conn.QueryRow(
+		ctx,
+		"SELECT current_setting('server_version'), current_database(), pg_backend_pid(), COALESCE(pg_catalog.current_schema(), ''), COALESCE(pg_catalog.array_to_json(pg_catalog.current_schemas(true))::text, '[]'), COALESCE(pg_catalog.current_setting('search_path'), '')",
+	).Scan(&serverVer, &currentDB, &pid, &currentSchema, &resolvedJSON, &rawSearchPath); err != nil {
 		reported, fallback := pgErrorCharsets(conn, cfg.ErrorCharset)
 		appErr := classifyPGError(err, reported, fallback)
 		_ = conn.Close(ctx)
@@ -124,16 +126,17 @@ func (o *Opener) Open(ctx context.Context, cfg driver.ResolvedConfig) (driver.Co
 	connCtx, connCancel := context.WithCancel(context.Background())
 
 	return &Conn{
-		conn:          conn,
-		tracked:       tracked.Load(),
-		connCtx:       connCtx,
-		connCancel:    connCancel,
-		version:       serverVer,
-		currentDB:     currentDB,
-		currentSchema: currentSchema,
-		backendPID:    pid,
-		readOnly:      cfg.ReadOnly,
-		errorCharset:  cfg.ErrorCharset,
+		conn:              conn,
+		tracked:           tracked.Load(),
+		connCtx:           connCtx,
+		connCancel:        connCancel,
+		version:           serverVer,
+		currentDB:         currentDB,
+		currentSchema:     currentSchema,
+		currentSearchPath: formatPGSearchPathSig(resolvedJSON, rawSearchPath),
+		backendPID:        pid,
+		readOnly:          cfg.ReadOnly,
+		errorCharset:      cfg.ErrorCharset,
 	}, nil
 }
 
@@ -166,18 +169,19 @@ func configureTLS(pgCfg *pgx.ConnConfig, tlsCfg dto.TLSConfig, host string, port
 //     driver.DropEvidenceInspector, driver.GuardedDropExecutor, driver.LockCappedExecutor,
 //     driver.ViewDependencyInspector and driver.TableRowChecker.
 type Conn struct {
-	mu            sync.Mutex
-	conn          *pgx.Conn
-	tracked       *driver.TrackedConn
-	connCtx       context.Context
-	connCancel    context.CancelFunc
-	version       string
-	currentDB     string
-	currentSchema string
-	backendPID    int32
-	readOnly      bool
-	errorCharset  string
-	closed        bool
+	mu                sync.Mutex
+	conn              *pgx.Conn
+	tracked           *driver.TrackedConn
+	connCtx           context.Context
+	connCancel        context.CancelFunc
+	version           string
+	currentDB         string
+	currentSchema     string
+	currentSearchPath string
+	backendPID        int32
+	readOnly          bool
+	errorCharset      string
+	closed            bool
 }
 
 func (c *Conn) Ping(ctx context.Context) error {
@@ -207,11 +211,12 @@ func (c *Conn) ServerFact(_ context.Context) (driver.ServerFact, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return driver.ServerFact{
-		DetectedType:  dto.EnginePostgres,
-		ServerVersion: c.version,
-		CurrentDB:     c.currentDB,
-		CurrentSchema: c.currentSchema,
-		ServerConnID:  strconv.Itoa(int(c.backendPID)),
+		DetectedType:      dto.EnginePostgres,
+		ServerVersion:     c.version,
+		CurrentDB:         c.currentDB,
+		CurrentSchema:     c.currentSchema,
+		CurrentSearchPath: c.currentSearchPath,
+		ServerConnID:      strconv.Itoa(int(c.backendPID)),
 	}, nil
 }
 
@@ -259,20 +264,187 @@ func (c *Conn) ClassifyError(err error, _ bool) *dto.AppError {
 	return c.classifyError(err)
 }
 
+func formatPGSearchPathSig(resolvedJSON, rawSearchPath string) string {
+	return fmt.Sprintf("schemas=%s|raw=%d:%s", resolvedJSON, len(rawSearchPath), rawSearchPath)
+}
+
+func (c *Conn) readLiveSearchPath(ctx context.Context) (currentSchema, pathSig, rawSearchPath string, err error) {
+	var resolvedJSON string
+	if err := c.conn.QueryRow(
+		ctx,
+		"SELECT COALESCE(pg_catalog.current_schema(), ''), COALESCE(pg_catalog.array_to_json(pg_catalog.current_schemas(true))::text, '[]'), COALESCE(pg_catalog.current_setting('search_path'), '')",
+	).Scan(&currentSchema, &resolvedJSON, &rawSearchPath); err != nil {
+		return "", "", "", err
+	}
+	return currentSchema, formatPGSearchPathSig(resolvedJSON, rawSearchPath), rawSearchPath, nil
+}
+
 // SwitchSchema implements optional driver.SchemaSwitcher for PG search_path.
+// PostgreSQL silently ignores non-existent schemas or schemas lacking USAGE privilege in SET search_path,
+// falling back to later entries such as public. We therefore read pg_catalog.current_schema() and the full
+// effective current_schemas(true) path on the same physical connection after SET and only report success
+// when the resolved schema matches the requested one.
+// Inside an active transaction we wrap the attempt in a SAVEPOINT so rollback restores BOTH the prior value
+// and whether it had SET LOCAL (transaction-local) vs session scope; outside a transaction we restore via
+// session-level set_config and double-verify both search_path and current_schema().
 func (c *Conn) SwitchSchema(ctx context.Context, schema string) error {
 	if schema == "" {
 		return nil
 	}
-	q := fmt.Sprintf("SET search_path TO %s, public", QuoteIdent(schema))
-	_, err := c.conn.Exec(ctx, q)
+	if c.conn.PgConn().TxStatus() == 'T' {
+		if _, err := c.conn.Exec(ctx, "SAVEPOINT hesper_switch_schema"); err != nil {
+			return c.classifyError(err)
+		}
+		q := fmt.Sprintf("SET search_path TO %s, public", QuoteIdent(schema))
+		_, setErr := c.conn.Exec(ctx, q)
+		var actualSchema, actualPathSig string
+		var readErr error
+		if setErr == nil {
+			actualSchema, actualPathSig, _, readErr = c.readLiveSearchPath(ctx)
+		}
+		if setErr != nil || readErr != nil || actualSchema != schema {
+			_, rbErr := c.conn.Exec(ctx, "ROLLBACK TO SAVEPOINT hesper_switch_schema")
+			var relErr error
+			if rbErr == nil {
+				_, relErr = c.conn.Exec(ctx, "RELEASE SAVEPOINT hesper_switch_schema")
+			}
+			var restoredSchema, restoredPathSig string
+			var verifyErr error
+			if rbErr == nil && relErr == nil {
+				restoredSchema, restoredPathSig, _, verifyErr = c.readLiveSearchPath(ctx)
+			}
+			actualLabel := actualSchema
+			if actualLabel == "" {
+				actualLabel = "(空)"
+			}
+			if rbErr != nil || relErr != nil || verifyErr != nil {
+				return &dto.AppError{
+					Code:    dto.ErrSessionLost,
+					Message: fmt.Sprintf("事务内切换至 Schema「%s」失败且回滚保存点恢复原上下文失败，请重新连接", schema),
+					Detail:  fmt.Sprintf("requested=%s actual=%s setErr=%v readErr=%v rbErr=%v relErr=%v verifyErr=%v", schema, actualLabel, setErr, readErr, rbErr, relErr, verifyErr),
+					Session: dto.SessionLost,
+				}
+			}
+			c.mu.Lock()
+			c.currentSchema = restoredSchema
+			c.currentSearchPath = restoredPathSig
+			c.mu.Unlock()
+			if setErr != nil {
+				return c.classifyError(setErr)
+			}
+			if readErr != nil {
+				return c.classifyError(readErr)
+			}
+			return dto.NewAppError(
+				dto.ErrSchemaChanged,
+				fmt.Sprintf("无法切换至 Schema「%s」：该 Schema 不存在或当前账号缺少 USAGE 权限 (会话实际解析为 %s，已通过保存点恢复原事务上下文)", schema, actualLabel),
+				fmt.Sprintf("requested=%s actual=%s restored=%s", schema, actualLabel, restoredSchema),
+			)
+		}
+		if _, err := c.conn.Exec(ctx, "RELEASE SAVEPOINT hesper_switch_schema"); err != nil {
+			appErr := c.classifyError(err)
+			return &dto.AppError{
+				Code:    dto.ErrSessionLost,
+				Message: fmt.Sprintf("切换至 Schema「%s」后释放保存点失败，请重新连接", schema),
+				Detail:  appErr.Detail,
+				Session: dto.SessionLost,
+			}
+		}
+		c.mu.Lock()
+		c.currentSchema = actualSchema
+		c.currentSearchPath = actualPathSig
+		c.mu.Unlock()
+		return nil
+	}
+
+	prevCurrentSchema, _, prevSearchPath, err := c.readLiveSearchPath(ctx)
 	if err != nil {
 		return c.classifyError(err)
 	}
+	q := fmt.Sprintf("SET search_path TO %s, public", QuoteIdent(schema))
+	if _, err := c.conn.Exec(ctx, q); err != nil {
+		return c.classifyError(err)
+	}
+	actualSchema, actualPathSig, _, err := c.readLiveSearchPath(ctx)
+	if err != nil {
+		appErr := c.classifyError(err)
+		return &dto.AppError{
+			Code:    dto.ErrSessionLost,
+			Message: fmt.Sprintf("切换至 Schema「%s」后核实当前会话 Schema 失败，请重新连接", schema),
+			Detail:  appErr.Detail,
+			Session: dto.SessionLost,
+		}
+	}
+	if actualSchema != schema {
+		_, restoreErr := c.conn.Exec(
+			ctx,
+			"SELECT pg_catalog.set_config('search_path', $1, false)",
+			pgx.QueryExecModeExec,
+			prevSearchPath,
+		)
+		var restoredSchema, restoredPathSig, restoredPath string
+		var verifyRestoreErr error
+		if restoreErr == nil {
+			restoredSchema, restoredPathSig, restoredPath, verifyRestoreErr = c.readLiveSearchPath(ctx)
+		}
+		actualLabel := actualSchema
+		if actualLabel == "" {
+			actualLabel = "(空)"
+		}
+		if restoreErr != nil || verifyRestoreErr != nil || restoredPath != prevSearchPath || restoredSchema != prevCurrentSchema {
+			detail := fmt.Sprintf(
+				"requested=%s actual=%s prevPath=%q prevSchema=%q restoredPath=%q restoredSchema=%q",
+				schema, actualLabel, prevSearchPath, prevCurrentSchema, restoredPath, restoredSchema,
+			)
+			if restoreErr != nil {
+				detail += "; restore=" + restoreErr.Error()
+			} else if verifyRestoreErr != nil {
+				detail += "; verifyRestore=" + verifyRestoreErr.Error()
+			}
+			return &dto.AppError{
+				Code:    dto.ErrSessionLost,
+				Message: fmt.Sprintf("无法切换至 Schema「%s」(实际解析为 %s)，且恢复原会话上下文失败，请重新连接", schema, actualLabel),
+				Detail:  detail,
+				Session: dto.SessionLost,
+			}
+		}
+		c.mu.Lock()
+		c.currentSchema = restoredSchema
+		c.currentSearchPath = restoredPathSig
+		c.mu.Unlock()
+		return dto.NewAppError(
+			dto.ErrSchemaChanged,
+			fmt.Sprintf("无法切换至 Schema「%s」：该 Schema 不存在或当前账号缺少 USAGE 权限 (会话实际解析为 %s，已恢复原上下文)", schema, actualLabel),
+			fmt.Sprintf("requested=%s actual=%s restored=%s", schema, actualLabel, restoredSchema),
+		)
+	}
 	c.mu.Lock()
-	c.currentSchema = schema
+	c.currentSchema = actualSchema
+	c.currentSearchPath = actualPathSig
 	c.mu.Unlock()
 	return nil
+}
+
+// CurrentSearchPathLive implements optional driver.LiveSearchPathInspector by reading both
+// pg_catalog.current_schema() and the full effective search_path (array_to_json(current_schemas(true))
+// including implicit pg_temp + current_setting('search_path')) in one round-trip on the physical connection.
+func (c *Conn) CurrentSearchPathLive(ctx context.Context) (string, string, error) {
+	live, pathSig, _, err := c.readLiveSearchPath(ctx)
+	if err != nil {
+		return "", "", c.classifyError(err)
+	}
+	c.mu.Lock()
+	c.currentSchema = live
+	c.currentSearchPath = pathSig
+	c.mu.Unlock()
+	return live, pathSig, nil
+}
+
+// CurrentSchemaLive implements optional driver.LiveSchemaInspector by reading pg_catalog.current_schema()
+// directly from the physical connection and updating c.currentSchema (including empty string when NULL).
+func (c *Conn) CurrentSchemaLive(ctx context.Context) (string, error) {
+	live, _, err := c.CurrentSearchPathLive(ctx)
+	return live, err
 }
 
 // Query executes a row-returning statement using pgx SimpleProtocol so RawValues() yields exact PG text format.
@@ -302,7 +474,7 @@ func (c *Conn) Exec(_ context.Context, stmt driver.BoundStatement) (driver.ExecF
 	if err != nil {
 		return driver.ExecFact{}, err
 	}
-	return driver.ExecFact{AffectedRows: tag.RowsAffected()}, nil
+	return driver.ExecFact{AffectedRows: tag.RowsAffected(), CommandTag: tag.String()}, nil
 }
 
 // ExecWithContext executes a statement bound directly to ctx so dedicated OperationLease operations
@@ -316,7 +488,7 @@ func (c *Conn) ExecWithContext(ctx context.Context, stmt driver.BoundStatement) 
 	if err != nil {
 		return driver.ExecFact{}, err
 	}
-	return driver.ExecFact{AffectedRows: tag.RowsAffected()}, nil
+	return driver.ExecFact{AffectedRows: tag.RowsAffected(), CommandTag: tag.String()}, nil
 }
 
 // CancelInFlight sends PostgreSQL's wire CancelRequest packet.
@@ -359,23 +531,39 @@ func (c *Conn) ListDatabases(ctx context.Context) ([]dto.DatabaseInfo, error) {
 	return out, c.rowsError(rows)
 }
 
-func (c *Conn) ListSchemas(ctx context.Context, _ string) ([]string, error) {
+func (c *Conn) ListSchemas(ctx context.Context, db string) ([]string, error) {
+	infos, err := c.ListSchemaInfos(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, len(infos))
+	for i, info := range infos {
+		out[i] = info.Name
+	}
+	return out, nil
+}
+
+// ListSchemaInfos implements driver.SchemaMetadataInspector, returning user-visible schemas with their
+// pg_namespace.oid. Compares the literal 3-character prefix 'pg_' rather than LIKE 'pg_%' so valid schema
+// names such as 'pgsales' are never filtered out.
+func (c *Conn) ListSchemaInfos(ctx context.Context, _ string) ([]dto.SchemaInfo, error) {
 	rows, err := c.conn.Query(ctx, `
-		SELECT nspname FROM pg_namespace
-		WHERE nspname NOT LIKE 'pg_%' AND nspname <> 'information_schema'
+		SELECT nspname, oid FROM pg_namespace
+		WHERE left(nspname, 3) <> 'pg_' AND nspname <> 'information_schema'
 		ORDER BY nspname`)
 	if err != nil {
 		return nil, c.classifyError(err)
 	}
 	defer rows.Close()
 
-	var out []string
+	var out []dto.SchemaInfo
 	for rows.Next() {
-		var s string
-		if err := rows.Scan(&s); err != nil {
+		var name string
+		var oid uint32
+		if err := rows.Scan(&name, &oid); err != nil {
 			return nil, err
 		}
-		out = append(out, s)
+		out = append(out, dto.SchemaInfo{Name: name, OID: oid})
 	}
 	return out, c.rowsError(rows)
 }
@@ -385,7 +573,7 @@ func (c *Conn) ListTables(ctx context.Context, db, schema string) ([]dto.TableSu
 		schema = "public"
 	}
 	rows, err := c.conn.Query(ctx, `
-		SELECT c.relname, COALESCE(c.reltuples::bigint, 0), COALESCE(obj_description(c.oid, 'pg_class'), '')
+		SELECT c.oid, c.relname, COALESCE(c.reltuples::bigint, 0), COALESCE(obj_description(c.oid, 'pg_class'), '')
 		FROM pg_class c
 		JOIN pg_namespace n ON n.oid = c.relnamespace
 		WHERE n.nspname = $1 AND c.relkind IN ('r', 'p')
@@ -401,7 +589,7 @@ func (c *Conn) ListTables(ctx context.Context, db, schema string) ([]dto.TableSu
 		t.Database = db
 		t.Schema = schema
 		t.Engine = "heap"
-		if err := rows.Scan(&t.Name, &t.EstimatedRows, &t.Comment); err != nil {
+		if err := rows.Scan(&t.OID, &t.Name, &t.EstimatedRows, &t.Comment); err != nil {
 			return nil, err
 		}
 		out = append(out, t)
@@ -414,7 +602,7 @@ func (c *Conn) ListViews(ctx context.Context, db, schema string) ([]dto.ObjectSu
 		schema = "public"
 	}
 	rows, err := c.conn.Query(ctx, `
-		SELECT c.relname, CASE WHEN c.relkind = 'm' THEN 'matview' ELSE 'view' END
+		SELECT c.oid, c.relname, CASE WHEN c.relkind = 'm' THEN 'matview' ELSE 'view' END
 		FROM pg_class c
 		JOIN pg_namespace n ON n.oid = c.relnamespace
 		WHERE n.nspname = $1 AND c.relkind IN ('v', 'm')
@@ -426,11 +614,12 @@ func (c *Conn) ListViews(ctx context.Context, db, schema string) ([]dto.ObjectSu
 
 	var out []dto.ObjectSummary
 	for rows.Next() {
+		var oid uint32
 		var name, kind string
-		if err := rows.Scan(&name, &kind); err != nil {
+		if err := rows.Scan(&oid, &name, &kind); err != nil {
 			return nil, err
 		}
-		out = append(out, dto.ObjectSummary{Database: db, Schema: schema, Name: name, Kind: kind})
+		out = append(out, dto.ObjectSummary{Database: db, Schema: schema, Name: name, OID: oid, Kind: kind})
 	}
 	return out, c.rowsError(rows)
 }
@@ -441,7 +630,7 @@ func (c *Conn) ListSequences(ctx context.Context, db, schema string) ([]dto.Obje
 		schema = "public"
 	}
 	rows, err := c.conn.Query(ctx, `
-		SELECT c.relname
+		SELECT c.oid, c.relname
 		FROM pg_class c
 		JOIN pg_namespace n ON n.oid = c.relnamespace
 		WHERE n.nspname = $1 AND c.relkind = 'S'
@@ -453,11 +642,12 @@ func (c *Conn) ListSequences(ctx context.Context, db, schema string) ([]dto.Obje
 
 	var out []dto.ObjectSummary
 	for rows.Next() {
+		var oid uint32
 		var name string
-		if err := rows.Scan(&name); err != nil {
+		if err := rows.Scan(&oid, &name); err != nil {
 			return nil, err
 		}
-		out = append(out, dto.ObjectSummary{Database: db, Schema: schema, Name: name, Kind: "sequence"})
+		out = append(out, dto.ObjectSummary{Database: db, Schema: schema, Name: name, OID: oid, Kind: "sequence"})
 	}
 	return out, c.rowsError(rows)
 }
@@ -600,7 +790,11 @@ type pgGuardedIdentity struct {
 // guardedIdentities returns, for every relation of schema named in names, its identity and the identity of the
 // schema row it was found in, read by one statement.
 func (c *Conn) guardedIdentities(ctx context.Context, schema string, names []string) (map[string]pgGuardedIdentity, error) {
-	rows, err := c.conn.Query(ctx, `
+	return c.guardedIdentitiesWith(ctx, c.conn, schema, names)
+}
+
+func (c *Conn) guardedIdentitiesWith(ctx context.Context, q pgQuerier, schema string, names []string) (map[string]pgGuardedIdentity, error) {
+	rows, err := q.Query(ctx, `
 		SELECT c.relname::text, c.oid::bigint, c.relkind::text, n.oid::bigint, n.xmin::text
 		FROM pg_catalog.pg_class c
 		JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
@@ -624,7 +818,11 @@ func (c *Conn) guardedIdentities(ctx context.Context, schema string, names []str
 
 // namespaceIdentity returns the identity of the schema named schema; found is false when there is none.
 func (c *Conn) namespaceIdentity(ctx context.Context, schema string) (id pgNamespaceIdentity, found bool, err error) {
-	err = c.conn.QueryRow(ctx, `SELECT n.oid::bigint, n.xmin::text FROM pg_catalog.pg_namespace n WHERE n.nspname = $1`,
+	return c.namespaceIdentityWith(ctx, c.conn, schema)
+}
+
+func (c *Conn) namespaceIdentityWith(ctx context.Context, q pgQuerier, schema string) (id pgNamespaceIdentity, found bool, err error) {
+	err = q.QueryRow(ctx, `SELECT n.oid::bigint, n.xmin::text FROM pg_catalog.pg_namespace n WHERE n.nspname = $1`,
 		pgx.QueryExecModeExec, schema).Scan(&id.oid, &id.xmin)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return pgNamespaceIdentity{}, false, nil
@@ -1051,15 +1249,16 @@ func (c *Conn) rollbackTx() error {
 const checkCursor = "hesper_table_check"
 
 // CheckTableRows implements optional driver.TableRowChecker in a READ ONLY transaction at READ COMMITTED, so each
-// statement sees what other sessions committed. It reads the schema row (OID and xmin) first, then declares a
-// cursor for SELECT 1 FROM schema.table LIMIT 1. Declaring parses and plans the query, which binds the name to
-// one relation and locks it in ACCESS SHARE mode until the transaction ends, so nobody can drop, rename or
-// replace it meanwhile. It fetches no row, although planning may evaluate an immutable function with constant
-// arguments, in a view say. One catalog read then returns the kind of the relation the name resolves to and the
-// schema row it was found in. That row being the one read before the cursor rules out a schema name moved in
-// between, so the relation found is the one the cursor is bound to. Only a table or partitioned table is then
-// fetched from, once, through the cursor, which reads its bound relation and resolves no name again. A 42501 at
-// any point means the account may not check the target. Every statement is bound to ctx.
+// statement sees what other sessions committed. It reads the schema row (OID and xmin) first, then parses (without
+// executing) a SELECT on the named relation to acquire an ACCESS SHARE lock held until the transaction ends, so
+// nobody can drop, rename or replace that relation meanwhile and an unpopulated materialized view is not started by
+// the executor. One catalog read then returns the relation's OID, kind and schema row; comparing that schema row
+// with the pre-lock read rules out a schema name moved in between, and any non-table (including an unpopulated
+// materialized view) returns TableOtherKind without ever declaring a cursor. Only for a confirmed ordinary or
+// partitioned table does it declare cursor hesper_table_check, re-verify the relation OID, kind and schema row
+// against the pre-lock schema row, and fetch at most one constant row through the cursor (which reads its bound
+// relation and resolves no name again). A 42501 at any point means the account may not check the target. Every
+// statement is bound to ctx.
 func (c *Conn) CheckTableRows(ctx context.Context, _, schema, table string) (driver.TableRowCheck, error) {
 	if schema == "" {
 		schema = "public"
@@ -1084,7 +1283,7 @@ func (c *Conn) checkTableRowsInTx(ctx context.Context, schema, table string) (dr
 	var pgErr *pgconn.PgError
 	if err != nil && errors.As(err, &pgErr) && pgErr.Code == "42501" {
 		// Whichever statement it came from: no USAGE on the schema while resolving the name, no SELECT on the
-		// relation when the cursor is declared, or no access to a catalog.
+		// table when the cursor is declared, or no access to a catalog.
 		return driver.TableRowCheck{Finding: driver.TableNoPrivilege, Err: err}, nil
 	}
 	return check, err
@@ -1098,9 +1297,9 @@ func (c *Conn) checkBoundTableRows(ctx context.Context, schema, table string) (d
 	if !found {
 		return driver.TableRowCheck{Finding: driver.TableMissing}, nil
 	}
-	c.ResetWireTracker()
-	declare := "DECLARE " + checkCursor + " NO SCROLL CURSOR FOR SELECT 1 FROM " + QuoteIdent(schema) + "." + QuoteIdent(table) + " LIMIT 1"
-	if _, err := c.conn.Exec(ctx, declare); err != nil {
+	// Lock the relation via protocol Parse without starting the executor, so an unpopulated materialized view
+	// or replacement view is identified by kind before any cursor is declared.
+	if err := c.lockRelationForDrop(ctx, schema, table, false); err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && (pgErr.Code == "42P01" || pgErr.Code == "3F000") {
 			return driver.TableRowCheck{Finding: driver.TableMissing, Err: err}, nil
@@ -1113,12 +1312,33 @@ func (c *Conn) checkBoundTableRows(ctx context.Context, schema, table string) (d
 	}
 	id, ok := ids[table]
 	if !ok || id.namespace != nspBefore {
-		// The cursor's relation is locked, so within its schema the name still leads to it: finding nothing, or
-		// another schema row, means the schema name itself moved, and what the cursor is bound to is unknown.
+		// The locked relation is pinned within its schema: finding nothing, or another schema row, means the
+		// schema name moved while locking, so what was locked is unknown.
 		return driver.TableRowCheck{Finding: driver.TableSchemaChanged}, nil
 	}
 	if id.relation.Kind != dto.ObjectTable {
 		return driver.TableRowCheck{Finding: driver.TableOtherKind, Kind: id.relation.Kind}, nil
+	}
+	c.ResetWireTracker()
+	declare := "DECLARE " + checkCursor + " NO SCROLL CURSOR FOR SELECT 1 FROM " + QuoteIdent(schema) + "." + QuoteIdent(table) + " LIMIT 1"
+	if _, err := c.conn.Exec(ctx, declare); err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && (pgErr.Code == "42P01" || pgErr.Code == "3F000") {
+			// The confirmed table is locked inside nspBefore and cannot disappear there; missing schema or name
+			// at DECLARE means the schema name moved between the kind check and DECLARE.
+			return driver.TableRowCheck{Finding: driver.TableSchemaChanged}, nil
+		}
+		return driver.TableRowCheck{}, err
+	}
+	idsAfter, err := c.guardedIdentities(ctx, schema, []string{table})
+	if err != nil {
+		return driver.TableRowCheck{}, err
+	}
+	idAfter, ok := idsAfter[table]
+	if !ok || idAfter.namespace != nspBefore || idAfter.relation.OID != id.relation.OID || idAfter.relation.Kind != dto.ObjectTable {
+		// The schema name moved between locking and declaring the cursor, so the cursor may not be bound to the
+		// confirmed table; do not fetch from it.
+		return driver.TableRowCheck{Finding: driver.TableSchemaChanged}, nil
 	}
 	c.ResetWireTracker()
 	rows, err := c.conn.Query(ctx, "FETCH 1 FROM "+checkCursor)
@@ -1134,6 +1354,49 @@ func (c *Conn) checkBoundTableRows(ctx context.Context, schema, table string) (d
 		return driver.TableRowCheck{Finding: driver.TableHasRows}, nil
 	}
 	return driver.TableRowCheck{Finding: driver.TableNoRows}, nil
+}
+
+// CheckCatalogObjects implements optional driver.CatalogObjectChecker by reading pg_class in one catalog query
+// for the requested names in schema, without touching table data or executing views.
+func (c *Conn) CheckCatalogObjects(ctx context.Context, _, schema string, names []string) driver.CatalogObjectBatchResult {
+	if schema == "" {
+		schema = "public"
+	}
+	if err := ctx.Err(); err != nil {
+		return driver.CatalogObjectBatchResult{FailedIndex: -1, Err: err}
+	}
+	out := make(map[string]driver.CatalogObjectCheck, len(names))
+	for _, name := range names {
+		out[name] = driver.CatalogObjectCheck{Finding: driver.CatalogObjectNotFound}
+	}
+	if len(names) == 0 {
+		return driver.CatalogObjectBatchResult{Checked: out, FailedIndex: -1}
+	}
+	c.ResetWireTracker()
+	rows, err := c.conn.Query(ctx, `
+		SELECT c.relname::text, c.relkind::text
+		FROM pg_catalog.pg_class c
+		JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = $1 AND c.relname::text = ANY($2::text[])`,
+		pgx.QueryExecModeExec, schema, names)
+	if err != nil {
+		return driver.CatalogObjectBatchResult{FailedIndex: -1, Err: err}
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name, relkind string
+		if err := rows.Scan(&name, &relkind); err != nil {
+			return driver.CatalogObjectBatchResult{FailedIndex: -1, Err: err}
+		}
+		out[name] = driver.CatalogObjectCheck{
+			Finding: driver.CatalogObjectVisible,
+			Kind:    pgRelationKind(relkind),
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return driver.CatalogObjectBatchResult{FailedIndex: -1, Err: err}
+	}
+	return driver.CatalogObjectBatchResult{Checked: out, FailedIndex: -1}
 }
 
 // ExistingRelations implements optional driver.DropEvidenceInspector.
@@ -1330,7 +1593,8 @@ func (c *Conn) InspectTableEditability(ctx context.Context, db, schema, table st
 
 func (c *Conn) FetchCompletionCatalog(ctx context.Context, db, schema string) (*dto.CompletionCatalog, error) {
 	if schema == "" {
-		schema = "public"
+		// Never fall back to "public" when PostgreSQL has confirmed no active schema (or schema is unknown).
+		return &dto.CompletionCatalog{Database: db, Schema: "", Tables: map[string][]string{}}, nil
 	}
 	rows, err := c.conn.Query(ctx, `
 		SELECT c.relname, a.attname
@@ -1356,6 +1620,17 @@ func (c *Conn) FetchCompletionCatalog(ctx context.Context, db, schema string) (*
 }
 
 func (c *Conn) BrowseTable(ctx context.Context, req dto.BrowseTableRequest, edit dto.TableEditability) (*dto.BrowseTableResponse, error) {
+	clientRO := slices.Contains(edit.Reasons, "read_only_connection")
+	return c.BrowseTableAtomic(ctx, req, clientRO)
+}
+
+// BrowseTableAtomic reads editability, physical TableIdentity (DatabaseOID, SchemaOID, RelationOID),
+// and the requested data page inside one short READ COMMITTED READ ONLY transaction so writable
+// editability, rows, and identity are guaranteed to come from the exact same confirmed relation.
+// Even for empty (0-row) tables, RowDescription FieldDescriptions verify the relation OID; if rows
+// were read but physical identity could not be confirmed, the rows remain viewable while CanWrite
+// is forced false with a reload prompt so stale/unverified snapshots can never build a write plan.
+func (c *Conn) BrowseTableAtomic(ctx context.Context, req dto.BrowseTableRequest, clientReadOnly bool) (*dto.BrowseTableResponse, error) {
 	schema := req.Schema
 	if schema == "" {
 		schema = "public"
@@ -1370,6 +1645,66 @@ func (c *Conn) BrowseTable(ctx context.Context, req dto.BrowseTableRequest, edit
 	}
 	if pageSize > 5000 {
 		pageSize = 5000
+	}
+
+	tx, err := c.conn.BeginTx(ctx, pgx.TxOptions{
+		IsoLevel:   pgx.ReadCommitted,
+		AccessMode: pgx.ReadOnly,
+	})
+	if err != nil {
+		return nil, c.classifyError(err)
+	}
+	defer func() {
+		rbCtx, rbCancel := context.WithTimeout(context.Background(), pgRollbackCleanupTimeout)
+		_ = tx.Rollback(rbCtx)
+		rbCancel()
+	}()
+
+	var (
+		nspBefore    pgNamespaceIdentity
+		lockedRelOID int64
+		ws           driver.WriteSchema
+		edit         dto.TableEditability
+		identityOK   bool
+	)
+
+	if _, spErr := tx.Exec(ctx, "SAVEPOINT hesper_browse_meta"); spErr == nil {
+		nsp, nspFound, nspErr := c.namespaceIdentityWith(ctx, tx, schema)
+		if nspErr == nil && nspFound {
+			nspBefore = nsp
+			if lockErr := c.lockTableForWrite(ctx, tx, schema, req.Table); lockErr != nil {
+				var pgErr *pgconn.PgError
+				if errors.As(lockErr, &pgErr) && (pgErr.Code == "42P01" || pgErr.Code == "3F000" || pgErr.Code == "42501") {
+					return nil, c.classifyError(lockErr)
+				}
+			} else if ids, idErr := c.guardedIdentitiesWith(ctx, tx, schema, []string{req.Table}); idErr == nil {
+				if id, ok := ids[req.Table]; ok && id.namespace == nspBefore {
+					lockedRelOID = id.relation.OID
+					if inspected, wsErr := c.inspectWriteSchema(ctx, tx, driver.WriteTarget{
+						Database: req.Database,
+						Schema:   schema,
+						Table:    req.Table,
+					}, clientReadOnly, uint32(lockedRelOID)); wsErr == nil {
+						ws = inspected
+						edit = inspected.Editability
+						if ws.Identity != nil &&
+							ws.Identity.DatabaseOID != 0 &&
+							ws.Identity.SchemaOID != 0 &&
+							ws.Identity.RelationOID != 0 &&
+							int64(ws.Identity.RelationOID) == lockedRelOID {
+							identityOK = true
+						}
+					} else {
+						_, _ = tx.Exec(ctx, "ROLLBACK TO SAVEPOINT hesper_browse_meta")
+					}
+				}
+			} else {
+				_, _ = tx.Exec(ctx, "ROLLBACK TO SAVEPOINT hesper_browse_meta")
+			}
+		} else if nspErr != nil {
+			_, _ = tx.Exec(ctx, "ROLLBACK TO SAVEPOINT hesper_browse_meta")
+		}
+		_, _ = tx.Exec(ctx, "RELEASE SAVEPOINT hesper_browse_meta")
 	}
 
 	pkSet := map[string]bool{}
@@ -1409,13 +1744,24 @@ func (c *Conn) BrowseTable(ctx context.Context, req dto.BrowseTableRequest, edit
 	querySQL := b.String()
 
 	start := time.Now()
-	rows, err := c.conn.Query(ctx, querySQL)
+	rows, err := tx.Query(ctx, querySQL)
 	if err != nil {
 		return nil, c.classifyError(err)
 	}
 	fds := rows.FieldDescriptions()
+	var (
+		sawMatchingTableOID bool
+		mismatchedTableOID  bool
+	)
 	cols := make([]dto.ColumnMeta, len(fds))
 	for i, fd := range fds {
+		if fd.TableOID != 0 {
+			if lockedRelOID != 0 && int64(fd.TableOID) == lockedRelOID {
+				sawMatchingTableOID = true
+			} else if lockedRelOID != 0 {
+				mismatchedTableOID = true
+			}
+		}
 		typeName, kind := pgOIDTypeInfo(fd.DataTypeOID)
 		cols[i] = dto.ColumnMeta{
 			Name:         fd.Name,
@@ -1446,15 +1792,64 @@ func (c *Conn) BrowseTable(ctx context.Context, req dto.BrowseTableRequest, edit
 	}
 	rows.Close()
 
+	// Verify that the SELECT * read the exact confirmed relation and schema row (even when 0 rows returned).
+	var tableIdentity *dto.TableIdentity
+	if failHook := currentGridWriteHooks().FailBrowseIdentity; failHook != nil && failHook(schema, req.Table) {
+		identityOK = false
+	}
+	if identityOK && mismatchedTableOID {
+		identityOK = false
+	}
+	if identityOK && edit.CanWrite && len(fds) > 0 && !sawMatchingTableOID {
+		identityOK = false
+	}
+	if identityOK {
+		idsAfter, idAfterErr := c.guardedIdentitiesWith(ctx, tx, schema, []string{req.Table})
+		if idAfterErr != nil {
+			identityOK = false
+		} else if idAfter, ok := idsAfter[req.Table]; !ok || idAfter.relation.OID != lockedRelOID || idAfter.namespace != nspBefore {
+			identityOK = false
+		}
+	}
+	if identityOK {
+		cp := *ws.Identity
+		tableIdentity = &cp
+	} else {
+		// Allow viewing already-read rows, but refuse writable editing without a verified physical identity.
+		if edit.CanWrite || len(edit.Reasons) == 0 {
+			edit.CanWrite = false
+			edit.Reasons = append(edit.Reasons, "请重新读取表数据 (未能核实表物理对象标识)")
+		}
+		tableIdentity = nil
+	}
+
 	var totalRows int64
 	totalKnown := false
-	var cntSQL strings.Builder
-	fmt.Fprintf(&cntSQL, "SELECT COUNT(*) FROM %s.%s", QuoteIdent(schema), QuoteIdent(req.Table))
-	if filter := strings.TrimSpace(req.FilterWhere); filter != "" {
-		fmt.Fprintf(&cntSQL, " WHERE (%s)", filter)
-	}
-	if err := c.conn.QueryRow(ctx, cntSQL.String()).Scan(&totalRows); err == nil {
-		totalKnown = true
+	if identityOK && lockedRelOID != 0 {
+		if h := currentGridWriteHooks().BeforeCount; h != nil {
+			h(ctx)
+		}
+		var cntSQL strings.Builder
+		fmt.Fprintf(&cntSQL, "SELECT COUNT(*) FROM %s.%s", QuoteIdent(schema), QuoteIdent(req.Table))
+		if filter := strings.TrimSpace(req.FilterWhere); filter != "" {
+			fmt.Fprintf(&cntSQL, " WHERE (%s)", filter)
+		}
+		if _, spErr := tx.Exec(ctx, "SAVEPOINT hesper_browse_count"); spErr == nil {
+			var counted int64
+			if err := tx.QueryRow(ctx, cntSQL.String()).Scan(&counted); err == nil {
+				// Re-verify that (schema, table) still resolves to the exact locked relation and never-renamed
+				// pg_namespace (oid, xmin) after COUNT(*) so concurrent schema swaps cannot attach a foreign total.
+				if idsPost, postErr := c.guardedIdentitiesWith(ctx, tx, schema, []string{req.Table}); postErr == nil {
+					if idPost, ok := idsPost[req.Table]; ok && idPost.relation.OID == lockedRelOID && idPost.namespace == nspBefore {
+						totalRows = counted
+						totalKnown = true
+					}
+				}
+			} else {
+				_, _ = tx.Exec(ctx, "ROLLBACK TO SAVEPOINT hesper_browse_count")
+			}
+			_, _ = tx.Exec(ctx, "RELEASE SAVEPOINT hesper_browse_count")
+		}
 	}
 
 	return &dto.BrowseTableResponse{
@@ -1470,6 +1865,7 @@ func (c *Conn) BrowseTable(ctx context.Context, req dto.BrowseTableRequest, edit
 		StableOrderUsed: len(edit.KeyColumns) > 0,
 		OrderColumns:    orderCols,
 		Editability:     edit,
+		TableIdentity:   tableIdentity,
 	}, nil
 }
 
