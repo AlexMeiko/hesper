@@ -428,14 +428,19 @@ func (s *ConnectionService) SaveConnection(ctx context.Context, req dto.SaveConn
 	if s.tunnelMgr != nil {
 		s.tunnelMgr.InvalidateConfig(id, newVer)
 	}
+	var invalidatedLife uint64
+	if existing != nil && s.sessMgr != nil {
+		// Advance connection lifecycle BEFORE unlocking cfgMu so no concurrent batch dispatch on an
+		// older writable physical session can slip through after the new config is persisted.
+		invalidatedLife = s.sessMgr.AdvanceConnectionLifecycle(id)
+	}
 	dtoOut := s.entityToConnectionDTO(ent)
 	s.cfgMu.Unlock()
 
-	// If editing an already-open connection, close stale pools/connections and transition open query
-	// tabs to SessionLost with a new positive epoch (preserving SessionCommitUnknown) so the UI shows
-	// a reconnect banner, rejects SQL without auto-replay, and allows manual reconnect with new settings.
+	// Tear down stale pools/connections/dials predating invalidatedLife and emit positive-epoch
+	// SessionLost (preserving SessionCommitUnknown) without disrupting any new-config reconnect.
 	if existing != nil && s.sessMgr != nil {
-		s.sessMgr.InvalidateConnectionForConfigChange(id)
+		s.sessMgr.TeardownConnectionForLifecycle(id, invalidatedLife)
 	}
 	return dtoOut, nil
 }

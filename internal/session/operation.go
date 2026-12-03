@@ -307,9 +307,18 @@ func mismatchResolvedTarget(expected driver.ResolvedTarget, actual driver.Resolv
 
 // detachOpsForConnectionLocked collects and detaches all inFlightOps for connID (caller holds m.mu).
 func (m *Manager) detachOpsForConnectionLocked(connID string) []abortedOpHandle {
+	return m.detachOpsForConnectionBeforeLocked(connID, 0)
+}
+
+// detachOpsForConnectionBeforeLocked collects and detaches inFlightOps for connID started strictly
+// before minLifecycle (or all for connID when minLifecycle == 0). Caller holds m.mu.
+func (m *Manager) detachOpsForConnectionBeforeLocked(connID string, minLifecycle uint64) []abortedOpHandle {
 	var handles []abortedOpHandle
 	for id, op := range m.inFlightOps {
 		if op.connID != connID {
+			continue
+		}
+		if minLifecycle > 0 && op.lifecycleEpoch >= minLifecycle {
 			continue
 		}
 		op.aborted = true

@@ -263,18 +263,26 @@ func (m *Manager) MarkConnectionLost(connID string, lostGen uint64) {
 	}
 }
 
-// InvalidateConnectionForConfigChange tears down Track A metadata pools and active short-lived
-// operations for connID and increments connLifecycle, while KEEPING Track B TabSessions in m.tabs
-// in SessionLost (preserving SessionCommitUnknown if a write/commit was in flight) with a newly
-// bumped positive SessionEpoch and emitting SessionStateEvent for each tab. Open query tabs
-// immediately receive a usable reconnect banner and reject subsequent SQL with a positive epoch
-// (never epoch 0) until the user manually reconnects using the updated connection settings.
-func (m *Manager) InvalidateConnectionForConfigChange(connID string) {
+// AdvanceConnectionLifecycle atomically increments the lifecycle epoch for connID and returns
+// the new epoch. Callers updating persisted connection config (e.g. SaveConnection while holding
+// cfgMu) invoke this BEFORE releasing their config lock so every in-flight or subsequent batch
+// dispatch immediately observes the epoch bump with zero visibility gap.
+func (m *Manager) AdvanceConnectionLifecycle(connID string) uint64 {
 	m.mu.Lock()
 	m.connLifecycle[connID]++
+	next := m.connLifecycle[connID]
+	m.mu.Unlock()
+	return next
+}
+
+// TeardownConnectionForLifecycle closes Track A metadata pools, active short-lived operations,
+// and Track B connections/dials belonging to connID that predate minLifecycle, while preserving
+// any fresh Track B reconnect or operation already started at lifecycle >= minLifecycle.
+func (m *Manager) TeardownConnectionForLifecycle(connID string, minLifecycle uint64) {
+	m.mu.Lock()
 	var pools []*metaPool
 	for k, p := range m.metaPools {
-		if p.connID == connID {
+		if p.connID == connID && (minLifecycle == 0 || p.lifecycle < minLifecycle) {
 			pools = append(pools, p)
 			delete(m.metaPools, k)
 		}
@@ -285,7 +293,7 @@ func (m *Manager) InvalidateConnectionForConfigChange(connID string) {
 			tabs = append(tabs, ts)
 		}
 	}
-	opHandles := m.detachOpsForConnectionLocked(connID)
+	opHandles := m.detachOpsForConnectionBeforeLocked(connID, minLifecycle)
 	m.mu.Unlock()
 
 	abortOpHandles(opHandles)
@@ -294,8 +302,17 @@ func (m *Manager) InvalidateConnectionForConfigChange(connID string) {
 		p.closeAll()
 	}
 	for _, ts := range tabs {
-		ts.markLostByConfigChange()
+		ts.markLostByConfigChange(minLifecycle)
 	}
+}
+
+// InvalidateConnectionForConfigChange advances connLifecycle and tears down stale pools,
+// operations, and Track B sessions for connID while KEEPING Track B TabSessions in m.tabs
+// in SessionLost (preserving SessionCommitUnknown if a write/commit was in flight) with a newly
+// bumped positive SessionEpoch and emitting SessionStateEvent for each affected tab.
+func (m *Manager) InvalidateConnectionForConfigChange(connID string) {
+	life := m.AdvanceConnectionLifecycle(connID)
+	m.TeardownConnectionForLifecycle(connID, life)
 }
 
 // CloseConnection closes every Track A metadata pool, Track B tab session, and active short-lived
@@ -437,25 +454,36 @@ func matchDBName(engine dto.EngineType, a, b string) bool {
 func (m *Manager) getOrCreateMetaPool(_ context.Context, connID, db string) (*metaPool, error) {
 	key := connID + "\x00" + db
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	lifecycle := m.connLifecycle[connID]
+	var stale *metaPool
 	if p, ok := m.metaPools[key]; ok {
-		return p, nil
+		if p.lifecycle == lifecycle {
+			m.mu.Unlock()
+			return p, nil
+		}
+		stale = p
+		delete(m.metaPools, key)
 	}
 	maxIdle := m.metaMaxIdle
 	if maxIdle < 0 {
 		maxIdle = 0
 	}
 	p := &metaPool{
-		mgr:     m,
-		connID:  connID,
-		db:      db,
-		sem:     make(chan struct{}, defaultMetaPoolConcurrency),
-		maxIdle: maxIdle,
-		idleTTL: m.metaIdleTTL,
-		idle:    make([]pooledMetaConn, 0, maxIdle),
-		inUse:   make(map[driver.Conn]uint64),
+		mgr:       m,
+		connID:    connID,
+		db:        db,
+		lifecycle: lifecycle,
+		sem:       make(chan struct{}, defaultMetaPoolConcurrency),
+		maxIdle:   maxIdle,
+		idleTTL:   m.metaIdleTTL,
+		idle:      make([]pooledMetaConn, 0, maxIdle),
+		inUse:     make(map[driver.Conn]uint64),
 	}
 	m.metaPools[key] = p
+	m.mu.Unlock()
+	if stale != nil {
+		stale.closeAll()
+	}
 	return p, nil
 }
 
@@ -468,12 +496,13 @@ type pooledMetaConn struct {
 }
 
 type metaPool struct {
-	mgr     *Manager
-	connID  string
-	db      string
-	sem     chan struct{}
-	maxIdle int
-	idleTTL time.Duration
+	mgr       *Manager
+	connID    string
+	db        string
+	lifecycle uint64
+	sem       chan struct{}
+	maxIdle   int
+	idleTTL   time.Duration
 
 	mu        sync.Mutex
 	engine    dto.EngineType
@@ -500,17 +529,24 @@ func (p *metaPool) matchesDatabase(targetDB string) bool {
 }
 
 func (p *metaPool) acquire(ctx context.Context) (driver.Conn, uint64, error) {
+	if !p.lifecycleCurrent() {
+		return nil, 0, dto.NewAppError(dto.ErrSessionLost, "连接配置已更新，元数据连接池已失效", "")
+	}
 	select {
 	case p.sem <- struct{}{}:
 	case <-ctx.Done():
 		return nil, 0, ctx.Err()
 	}
+	if !p.lifecycleCurrent() {
+		<-p.sem
+		return nil, 0, dto.NewAppError(dto.ErrSessionLost, "连接配置已更新，元数据连接池已失效", "")
+	}
 
 	p.mu.Lock()
-	if p.closed {
+	if p.closed || !p.lifecycleCurrent() {
 		p.mu.Unlock()
 		<-p.sem
-		return nil, 0, dto.NewAppError(dto.ErrSessionLost, "连接池已关闭", "")
+		return nil, 0, dto.NewAppError(dto.ErrSessionLost, "连接配置已更新，元数据连接池已失效", "")
 	}
 	for len(p.idle) > 0 {
 		pc := p.idle[len(p.idle)-1]
@@ -521,10 +557,10 @@ func (p *metaPool) acquire(ctx context.Context) (driver.Conn, uint64, error) {
 		if expired || p.mgr.isTunnelGenLost(p.connID, pc.tunnelGen) {
 			_ = pc.conn.Close()
 			p.mu.Lock()
-			if p.closed {
+			if p.closed || !p.lifecycleCurrent() {
 				p.mu.Unlock()
 				<-p.sem
-				return nil, 0, dto.NewAppError(dto.ErrSessionLost, "连接池已关闭", "")
+				return nil, 0, dto.NewAppError(dto.ErrSessionLost, "连接配置已更新，元数据连接池已失效", "")
 			}
 			continue
 		}
@@ -532,7 +568,7 @@ func (p *metaPool) acquire(ctx context.Context) (driver.Conn, uint64, error) {
 		if err := pc.conn.Ping(ctx); err == nil {
 			// Re-verify pool & tunnel generation state before handing out to caller.
 			p.mu.Lock()
-			if p.closed || p.mgr.isTunnelGenLost(p.connID, pc.tunnelGen) {
+			if p.closed || !p.lifecycleCurrent() || p.mgr.isTunnelGenLost(p.connID, pc.tunnelGen) {
 				p.mu.Unlock()
 				_ = pc.conn.Close()
 				<-p.sem
@@ -544,10 +580,10 @@ func (p *metaPool) acquire(ctx context.Context) (driver.Conn, uint64, error) {
 		}
 		_ = pc.conn.Close()
 		p.mu.Lock()
-		if p.closed {
+		if p.closed || !p.lifecycleCurrent() {
 			p.mu.Unlock()
 			<-p.sem
-			return nil, 0, dto.NewAppError(dto.ErrSessionLost, "连接池已关闭", "")
+			return nil, 0, dto.NewAppError(dto.ErrSessionLost, "连接配置已更新，元数据连接池已失效", "")
 		}
 	}
 	p.mu.Unlock()
@@ -570,7 +606,7 @@ func (p *metaPool) acquire(ctx context.Context) (driver.Conn, uint64, error) {
 
 	// Re-verify pool & tunnel generation state after OpenTransient before handing out.
 	p.mu.Lock()
-	if p.closed || p.mgr.isTunnelGenLost(p.connID, cfg.TunnelGen) {
+	if p.closed || !p.lifecycleCurrent() || p.mgr.isTunnelGenLost(p.connID, cfg.TunnelGen) {
 		p.mu.Unlock()
 		_ = c.Close()
 		<-p.sem
@@ -583,6 +619,10 @@ func (p *metaPool) acquire(ctx context.Context) (driver.Conn, uint64, error) {
 	p.inUse[c] = cfg.TunnelGen
 	p.mu.Unlock()
 	return c, cfg.TunnelGen, nil
+}
+
+func (p *metaPool) lifecycleCurrent() bool {
+	return p.lifecycle == p.mgr.CurrentLifecycleEpoch(p.connID)
 }
 
 func (p *metaPool) release(c driver.Conn, gen uint64, broken bool) {
@@ -749,6 +789,9 @@ type TabSession struct {
 	cancelConfirmed      bool
 	cancelFailed         bool
 	closed               bool
+	connLifecycle        uint64
+	dialLifecycle        uint64
+	invalidatedLifecycle uint64
 	dialSeq              uint64
 	dialCancel           context.CancelFunc
 }
@@ -931,6 +974,7 @@ func (ts *TabSession) transitionToLostLocked(inFlightCommit bool) (driver.Conn, 
 		nextState = dto.SessionCommitUnknown
 	}
 	ts.conn = nil
+	ts.connLifecycle = 0
 	ts.tunnelGen = 0
 	ts.activeExecID = ""
 	ts.pendingTxFrames = nil
@@ -976,15 +1020,41 @@ func (ts *TabSession) markLostByTunnel(lostGen uint64) {
 	})
 }
 
-func (ts *TabSession) markLostByConfigChange() {
+func (ts *TabSession) markLostByConfigChange(minLifecycle uint64) {
 	ts.stateMu.Lock()
 	if ts.closed {
 		ts.stateMu.Unlock()
 		return
 	}
-	cancelDial := ts.dialCancel
-	ts.dialCancel = nil
+	var cancelDial context.CancelFunc
+	if ts.dialCancel != nil && (minLifecycle == 0 || ts.dialLifecycle < minLifecycle) {
+		cancelDial = ts.dialCancel
+		ts.dialCancel = nil
+	}
+	// Preserve a live physical connection opened on the new config (lifecycle >= minLifecycle).
+	if minLifecycle > 0 && ts.conn != nil && ts.connLifecycle >= minLifecycle {
+		ts.stateMu.Unlock()
+		if cancelDial != nil {
+			cancelDial()
+		}
+		return
+	}
+	// Preserve an in-flight reconnect that already started dialing the new config (lifecycle >= minLifecycle).
+	if minLifecycle > 0 && ts.conn == nil && ts.dialCancel != nil && ts.dialLifecycle >= minLifecycle {
+		ts.stateMu.Unlock()
+		return
+	}
+	// Avoid emitting a duplicate SessionLost if an earlier fast-path check already tore down ts for >= minLifecycle.
+	if minLifecycle > 0 && ts.conn == nil && cancelDial == nil &&
+		(ts.state == dto.SessionLost || ts.state == dto.SessionCommitUnknown) &&
+		ts.invalidatedLifecycle >= minLifecycle {
+		ts.stateMu.Unlock()
+		return
+	}
 	old, st, ep := ts.transitionToLostLocked(ts.inFlightMayCommit)
+	if minLifecycle > ts.invalidatedLifecycle {
+		ts.invalidatedLifecycle = minLifecycle
+	}
 	ts.stateMu.Unlock()
 
 	if cancelDial != nil {
@@ -999,6 +1069,51 @@ func (ts *TabSession) markLostByConfigChange() {
 		SessionState: st,
 		SessionEpoch: ep,
 	})
+}
+
+// invalidateIfLifecycleStale checks whether ts currently holds a physical connection opened under
+// an older connection lifecycle epoch than Manager.CurrentLifecycleEpoch(ts.connID).
+// Caller MUST hold ts.stateMu; when stale, this helper releases ts.stateMu, closes the stale conn,
+// emits SessionStateEvent, and returns (true, info, appErr). When not stale, ts.stateMu remains HELD.
+func (ts *TabSession) invalidateIfLifecycleStaleLocked() (bool, dto.TabSessionInfo, *dto.AppError) {
+	if ts.closed || ts.conn == nil {
+		return false, dto.TabSessionInfo{}, nil
+	}
+	curLife := ts.mgr.CurrentLifecycleEpoch(ts.connID)
+	if ts.connLifecycle == curLife {
+		return false, dto.TabSessionInfo{}, nil
+	}
+	old, st, ep := ts.transitionToLostLocked(ts.inFlightMayCommit)
+	if curLife > ts.invalidatedLifecycle {
+		ts.invalidatedLifecycle = curLife
+	}
+	info := ts.infoLocked()
+	ts.stateMu.Unlock()
+
+	if old != nil {
+		_ = old.Close()
+	}
+	ts.mgr.emitStateChanged(dto.SessionStateEvent{
+		TabID:        ts.tabID,
+		ConnectionID: ts.connID,
+		SessionState: st,
+		SessionEpoch: ep,
+	})
+	if st == dto.SessionCommitUnknown {
+		return true, info, &dto.AppError{
+			Code:         dto.ErrCommitOutcomeUnknown,
+			Message:      "上次写入或提交结果未知，请先核对数据库数据并显式重新连接后再执行",
+			RetrySafe:    false,
+			Session:      dto.SessionCommitUnknown,
+			SessionEpoch: ep,
+		}
+	}
+	return true, info, &dto.AppError{
+		Code:         dto.ErrSessionLost,
+		Message:      "连接配置已更新，原会话已结束，请点击重新连接建立新会话",
+		Session:      dto.SessionLost,
+		SessionEpoch: ep,
+	}
 }
 
 func (ts *TabSession) ConnectionID() string {
@@ -1033,6 +1148,9 @@ func (ts *TabSession) Capabilities() dto.Capabilities {
 // CRITICAL: Never silently reconnects if SessionLost or CommitOutcomeUnknown — caller/user must explicitly reconnect!
 func (ts *TabSession) EnsureConnected(ctx context.Context, targetDB, targetSchema string) error {
 	ts.stateMu.Lock()
+	if stale, _, staleErr := ts.invalidateIfLifecycleStaleLocked(); stale {
+		return staleErr
+	}
 	st := ts.state
 	ep := ts.sessionEpoch
 	conn := ts.conn
@@ -1106,6 +1224,10 @@ func verifyProtocolDatabase(conn driver.Conn, fallbackDB, expectedPhysDB string,
 func (ts *TabSession) AcquireBatch(expectedDB, expectedSchema string, expectedCtxVer int64) (func(), dto.TabSessionInfo, *dto.AppError) {
 	ts.opMu.Lock()
 	ts.stateMu.Lock()
+	if stale, staleInfo, staleErr := ts.invalidateIfLifecycleStaleLocked(); stale {
+		ts.opMu.Unlock()
+		return nil, staleInfo, staleErr
+	}
 	info := ts.infoLocked()
 	closed := ts.closed
 	conn := ts.conn
@@ -1532,6 +1654,9 @@ func (ts *TabSession) abortConnectLocked(c driver.Conn, msg string) error {
 		ep = ts.sessionEpoch
 	} else if ts.conn != nil || (ts.state != dto.SessionLost && ts.state != dto.SessionCommitUnknown) {
 		old, st, ep = ts.transitionToLostLocked(false)
+		if curLife := ts.mgr.CurrentLifecycleEpoch(ts.connID); curLife > ts.invalidatedLifecycle {
+			ts.invalidatedLifecycle = curLife
+		}
 		emitEvt = true
 	} else {
 		st = ts.state
@@ -1579,6 +1704,7 @@ func (ts *TabSession) connectFresh(ctx context.Context, db, schema string) error
 	startLifecycle := ts.mgr.CurrentLifecycleEpoch(ts.connID)
 	ts.dialSeq++
 	myDialSeq := ts.dialSeq
+	ts.dialLifecycle = startLifecycle
 	ts.dialCancel = dialCancel
 	ts.stateMu.Unlock()
 
@@ -1678,6 +1804,7 @@ func (ts *TabSession) connectFresh(ctx context.Context, db, schema string) error
 
 	old := ts.conn
 	ts.conn = c
+	ts.connLifecycle = startLifecycle
 	ts.tunnelGen = cfg.TunnelGen
 	ts.state = dto.SessionAliveIdle
 	ts.sessionEpoch = ts.mgr.nextSessionEpoch()
@@ -1730,6 +1857,9 @@ func (ts *TabSession) SwitchDatabase(ctx context.Context, targetDB string) error
 	defer ts.execMu.Unlock()
 
 	ts.stateMu.Lock()
+	if stale, _, staleErr := ts.invalidateIfLifecycleStaleLocked(); stale {
+		return staleErr
+	}
 	conn := ts.conn
 	st := ts.state
 	ep := ts.sessionEpoch
@@ -1889,6 +2019,9 @@ func (ts *TabSession) SwitchSchema(ctx context.Context, targetSchema string) err
 	defer ts.execMu.Unlock()
 
 	ts.stateMu.Lock()
+	if stale, _, staleErr := ts.invalidateIfLifecycleStaleLocked(); stale {
+		return staleErr
+	}
 	conn := ts.conn
 	st := ts.state
 	ep := ts.sessionEpoch
@@ -2216,8 +2349,15 @@ func (ts *TabSession) ExecuteStatement(
 	}
 
 	// Check current session state BEFORE touching the connection (may have become SessionLost
-	// if a previous query's cancel could not be confirmed!).
+	// if a previous query's cancel could not be confirmed or connection config changed!).
 	ts.stateMu.Lock()
+	if stale, staleInfo, staleErr := ts.invalidateIfLifecycleStaleLocked(); stale {
+		return StatementOutcome{
+			SessionState: staleInfo.SessionState,
+			SessionEpoch: staleInfo.SessionEpoch,
+			Error:        staleErr,
+		}
+	}
 	if ts.closed || ts.conn == nil || ts.state == dto.SessionLost {
 		ep := ts.sessionEpoch
 		ts.stateMu.Unlock()

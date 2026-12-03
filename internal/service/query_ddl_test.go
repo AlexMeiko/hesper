@@ -1065,3 +1065,191 @@ func TestSaveConnectionEditCancelsAndClosesConcurrentReconnectRace(t *testing.T)
 		t.Fatalf("unexpected dial port sequence: %v", gotPorts)
 	}
 }
+
+func TestLifecycleFenceRejectsStaleBatchAndPreservesNewConfigReconnect(t *testing.T) {
+	ctx := context.Background()
+
+	// Part 1 (Item #1 Major): Once AdvanceConnectionLifecycle runs (as SaveConnection does under cfgMu),
+	// AcquireBatch MUST immediately reject SQL on an older writable physical session even BEFORE
+	// TeardownConnectionForLifecycle visits the tab, and subsequent teardown MUST NOT emit a duplicate event.
+	t.Run("stale_writable_session_rejected_before_teardown", func(t *testing.T) {
+		st := newCleanupTestStack(t, fake.FaultBehavior{DetectedType: dto.EnginePostgres}, withPGTypedFake)
+		var evMu sync.Mutex
+		var lostEvents int
+		st.sessMgr.SetOnStateChanged(func(evt dto.SessionStateEvent) {
+			if evt.TabID == "tab-stale-batch" && evt.SessionState == dto.SessionLost {
+				evMu.Lock()
+				lostEvents++
+				evMu.Unlock()
+			}
+		})
+		qSvc := service.NewQueryService(st.sessMgr, resultbuf.NewManager(resultbuf.Options{}), st.repo)
+		conn, err := st.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+			Name:   "stale-batch-conn",
+			Driver: dto.EngineFake,
+			Params: dto.ConnectionParams{Host: "127.0.0.1", Port: 5432, DefaultDatabase: "app_db", Username: "u1"},
+		})
+		if err != nil {
+			t.Fatalf("SaveConnection create: %v", err)
+		}
+		openInfo, err := qSvc.OpenTabSession(ctx, "tab-stale-batch", conn.ID, "app_db", "public")
+		if err != nil {
+			t.Fatalf("OpenTabSession: %v", err)
+		}
+
+		// Simulate the exact window right after SaveConnection advances lifecycle under cfgMu
+		// and before TeardownConnectionForLifecycle runs markLostByConfigChange on this tab.
+		newLife := st.sessMgr.AdvanceConnectionLifecycle(conn.ID)
+		beforeExecs := len(st.fakeOpener.ExecutedStatements())
+		resp, err := qSvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+			TabID:                  "tab-stale-batch",
+			ExecID:                 "exec-during-save-window",
+			ConnectionID:           conn.ID,
+			Database:               "app_db",
+			Schema:                 "public",
+			ExpectedContextVersion: openInfo.ContextVersion,
+			SQL:                    "DELETE FROM orders;",
+			RunMode:                "all",
+		})
+		if err != nil {
+			t.Fatalf("ExecuteSQL unexpected transport err: %v", err)
+		}
+		if resp.Error == nil || resp.Error.Code != dto.ErrSessionLost || resp.SessionState != dto.SessionLost {
+			t.Fatalf("expected AcquireBatch to reject stale session with ErrSessionLost, got %+v", resp)
+		}
+		if len(st.fakeOpener.ExecutedStatements()) != beforeExecs {
+			t.Fatalf("stale writable session MUST NOT dispatch SQL after lifecycle advance")
+		}
+
+		// Completing TeardownConnectionForLifecycle afterwards must not emit a duplicate SessionLost event.
+		st.sessMgr.TeardownConnectionForLifecycle(conn.ID, newLife)
+		evMu.Lock()
+		gotLost := lostEvents
+		evMu.Unlock()
+		if gotLost != 1 {
+			t.Fatalf("expected exactly 1 SessionLost event (no duplicate on teardown), got %d", gotLost)
+		}
+	})
+
+	// Part 2 (Item #2 Minor): If a disconnected tab starts a fresh reconnect AFTER lifecycle advances
+	// (reading the new config), a lagging TeardownConnectionForLifecycle(connID, newLife) MUST NOT cancel
+	// its in-flight dial or close its newly installed connection.
+	t.Run("teardown_preserves_new_lifecycle_reconnect_inflight_and_installed", func(t *testing.T) {
+		dialStarted := make(chan struct{})
+		releaseDial := make(chan struct{})
+		var dialCtxCanceled atomic.Bool
+		var newConnClosed atomic.Bool
+
+		gated := &newLifeOpener{
+			gateCall:        2,
+			dialStarted:     dialStarted,
+			releaseDial:     releaseDial,
+			dialCtxCanceled: &dialCtxCanceled,
+			newConnClosed:   &newConnClosed,
+		}
+		st := newCleanupTestStack(t, fake.FaultBehavior{DetectedType: dto.EnginePostgres}, func(base *fake.Opener) driver.Opener {
+			gated.inner = base
+			return gated
+		})
+		qSvc := service.NewQueryService(st.sessMgr, resultbuf.NewManager(resultbuf.Options{}), st.repo)
+		conn, err := st.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+			Name:   "preserve-new-reconn",
+			Driver: dto.EngineFake,
+			Params: dto.ConnectionParams{Host: "127.0.0.1", Port: 5432, DefaultDatabase: "app_db", Username: "u1"},
+		})
+		if err != nil {
+			t.Fatalf("SaveConnection create: %v", err)
+		}
+		if _, err := qSvc.OpenTabSession(ctx, "tab-new-life", conn.ID, "app_db", "public"); err != nil {
+			t.Fatalf("OpenTabSession: %v", err)
+		}
+		if info := qSvc.ForceAbortSession("tab-new-life"); info.SessionState != dto.SessionLost {
+			t.Fatalf("ForceAbortSession expected SessionLost, got %+v", info)
+		}
+
+		// Lifecycle advances to newLife (=1), then user starts Reconnect at lifecycle 1 BEFORE teardown runs.
+		newLife := st.sessMgr.AdvanceConnectionLifecycle(conn.ID)
+		type recOut struct {
+			info dto.TabSessionInfo
+			err  error
+		}
+		recCh := make(chan recOut, 1)
+		go func() {
+			info, rerr := qSvc.ReconnectTabSession(ctx, "tab-new-life", "app_db", "public")
+			recCh <- recOut{info: info, err: rerr}
+		}()
+
+		select {
+		case <-dialStarted:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for new-lifecycle reconnect dial")
+		}
+
+		// Teardown for newLife runs while the new-lifecycle dial is IN FLIGHT -> MUST NOT cancel it!
+		st.sessMgr.TeardownConnectionForLifecycle(conn.ID, newLife)
+		if dialCtxCanceled.Load() {
+			t.Fatalf("TeardownConnectionForLifecycle(newLife) MUST NOT cancel a dial started at >= newLife")
+		}
+
+		close(releaseDial)
+		var out recOut
+		select {
+		case out = <-recCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for new-lifecycle reconnect completion")
+		}
+		if out.err != nil || out.info.SessionState != dto.SessionAliveIdle {
+			t.Fatalf("expected new-lifecycle reconnect to succeed, got info=%+v err=%v", out.info, out.err)
+		}
+
+		// Teardown for newLife running AFTER the new-lifecycle connection is installed -> MUST NOT close it!
+		st.sessMgr.TeardownConnectionForLifecycle(conn.ID, newLife)
+		if newConnClosed.Load() {
+			t.Fatalf("TeardownConnectionForLifecycle(newLife) MUST NOT close a connection opened at >= newLife")
+		}
+		ts, ok := st.sessMgr.GetTabSession("tab-new-life")
+		if !ok || ts.State() != dto.SessionAliveIdle {
+			t.Fatalf("expected tab to stay SessionAliveIdle, got ok=%v state=%v", ok, ts.State())
+		}
+	})
+}
+
+type newLifeOpener struct {
+	inner           driver.Opener
+	mu              sync.Mutex
+	openCount       int
+	gateCall        int
+	dialStarted     chan struct{}
+	releaseDial     chan struct{}
+	dialCtxCanceled *atomic.Bool
+	newConnClosed   *atomic.Bool
+}
+
+func (o *newLifeOpener) Type() dto.EngineType { return dto.EngineFake }
+
+func (o *newLifeOpener) Open(ctx context.Context, cfg driver.ResolvedConfig) (driver.Conn, error) {
+	o.mu.Lock()
+	o.openCount++
+	call := o.openCount
+	o.mu.Unlock()
+
+	if call == o.gateCall {
+		close(o.dialStarted)
+		select {
+		case <-ctx.Done():
+			o.dialCtxCanceled.Store(true)
+			return nil, ctx.Err()
+		case <-o.releaseDial:
+		}
+		if ctx.Err() != nil {
+			o.dialCtxCanceled.Store(true)
+			return nil, ctx.Err()
+		}
+		c, err := o.inner.Open(ctx, cfg)
+		if err != nil {
+			return nil, err
+		}
+		return &closeTrackingConn{Conn: c, closed: o.newConnClosed}, nil
+	}
+	return o.inner.Open(ctx, cfg)
+}
