@@ -4,11 +4,14 @@ import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { api } from '@/api/client'
 import {
+  CellInputMode,
   CleanupAction,
   CleanupVerifyStatus,
   DDLAtomicity,
+  DropVerifyStatus,
   EngineType,
   ErrorCode,
+  GridApplyOutcome,
   ObjectKind,
   RowIdentityKind,
   SessionState,
@@ -19,14 +22,23 @@ import {
   type CleanupPreview,
   type CleanupVerifyResult,
   type CompletionCatalog,
+  type DropVerifyResult,
+  type TabSessionInfo,
   type MigrationReport,
   type MigrationStepResult,
   type OperationTargetSnapshot,
 } from '@/api/types'
+import ChangePlanModal from '@/components/ChangePlanModal.vue'
 import CleanupConfirmModal from '@/components/CleanupConfirmModal.vue'
+import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import DatabaseOverviewView from '@/components/DatabaseOverviewView.vue'
 import DDLReportModal from '@/components/DDLReportModal.vue'
 import ExplorerSidebar from '@/components/ExplorerSidebar.vue'
+import QueryTabView from '@/components/QueryTabView.vue'
+import SessionBanner from '@/components/SessionBanner.vue'
+import SSHSecretModal from '@/components/SSHSecretModal.vue'
+import TableBrowseView from '@/components/TableBrowseView.vue'
+import TopBar from '@/components/TopBar.vue'
 import { useConnectionsStore } from '@/stores/connections'
 import { useGridEditStore } from '@/stores/gridEdit'
 import { useSchemaStore } from '@/stores/schema'
@@ -37,6 +49,7 @@ import {
   makeConn,
   makeConnectResult,
   makeQueryTab,
+  makeSchemaInfos,
   makeSqliteConn,
   makeSqliteConnectResult,
   mockVirtualViewport,
@@ -61,19 +74,71 @@ function makeSnapshot(overrides: Partial<CleanupPreview['targetSnapshot']> = {})
 
 // Preview of a DROP selection on a PG connection: one RESTRICT step per selected table.
 function mockPerTableDropPreview(connectionId: string) {
-  return vi.spyOn(api, 'previewCleanup').mockImplementation(async (req) => ({
-    action: req.action,
-    engine: EngineType.EnginePostgres,
-    targetSnapshot: makeSnapshot({ connectionId }),
-    planAtomicity: DDLAtomicity.AtomicityNonAtomic,
-    steps: (req.objects ?? []).map((o, index) => ({
-      index,
-      targets: [o.name],
-      title: `删除表 ${o.name}`,
-      sql: `DROP TABLE "public"."${o.name}" RESTRICT`,
+  return vi.spyOn(api, 'previewCleanup').mockImplementation(async (req) => {
+    const schema = req.schema || 'public'
+    return {
+      action: req.action,
+      engine: EngineType.EnginePostgres,
+      targetSnapshot: makeSnapshot({ connectionId, schema }),
+      planAtomicity: DDLAtomicity.AtomicityNonAtomic,
+      steps: (req.objects ?? []).map((o, index) => ({
+        index,
+        targets: [o.name],
+        title: `删除表 ${o.name}`,
+        sql: `DROP TABLE "${schema}"."${o.name}" RESTRICT`,
+      })),
+      confirmTarget: 'app_db',
+    }
+  })
+}
+
+function seedPgCatalogScope(
+  schemaStore: ReturnType<typeof useSchemaStore>,
+  connectionId: string,
+  database: string,
+  schema: string,
+  opts: {
+    tables?: Array<{ name: string; oid?: number }>
+    views?: Array<{ name: string; oid?: number; kind?: ObjectKind }>
+    sequences?: Array<{ name: string; oid?: number }>
+    schemaOid?: number
+    schemas?: string[]
+  } = {},
+) {
+  const dbk = schemaStore.dbKey(connectionId, database)
+  const existingSchemas = schemaStore.schemasMap[dbk] ?? []
+  const merged = Array.from(new Set([...existingSchemas, ...(opts.schemas ?? [schema]), schema]))
+  schemaStore.schemasMap[dbk] = merged
+  const oidMap = schemaStore.schemaOidsMap.get(dbk) ?? new Map<string, number>()
+  oidMap.set(schema, opts.schemaOid ?? 2200)
+  schemaStore.schemaOidsMap.set(dbk, oidMap)
+  const ok = schemaStore.objKey(connectionId, database, schema)
+  schemaStore.objectsMap[ok] = {
+    tables: (opts.tables ?? []).map((t, i) => ({
+      database,
+      schema,
+      name: t.name,
+      oid: t.oid ?? 10000 + i + 1,
+      engine: '',
+      estimatedRows: 0,
     })),
-    confirmTarget: 'app_db',
-  }))
+    views: (opts.views ?? []).map((v, i) => ({
+      database,
+      schema,
+      name: v.name,
+      kind: v.kind ?? ObjectKind.ObjectView,
+      oid: v.oid ?? 20000 + i + 1,
+    })),
+    sequences: (opts.sequences ?? []).map((s, i) => ({
+      database,
+      schema,
+      name: s.name,
+      kind: ObjectKind.ObjectSequence,
+      oid: s.oid ?? 30000 + i + 1,
+    })),
+    loaded: true,
+    loading: false,
+  }
 }
 
 function dropTableStep(index: number, name: string, outcome: StepOutcome): MigrationStepResult {
@@ -157,7 +222,7 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
     connStore.activeMap['sq-1'] = makeSqliteConnectResult('sq-1')
 
     schemaStore.setDatabases('pg-1', [{ name: 'sales', isSystem: false }])
-    vi.spyOn(api, 'listSchemas').mockResolvedValue(['public', 'analytics'])
+    vi.spyOn(api, 'listSchemaInfos').mockResolvedValue(makeSchemaInfos(['public', 'analytics']))
     vi.spyOn(api, 'listTables').mockResolvedValue([{ database: 'sales', name: 'orders', engine: '', estimatedRows: 12 }])
     vi.spyOn(api, 'listViews').mockResolvedValue([])
     vi.spyOn(api, 'listSequences').mockResolvedValue([])
@@ -318,6 +383,9 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
       connectionId: 'pg-prod',
       detectedType: EngineType.EnginePostgres,
       currentDb: 'billing',
+    })
+    seedPgCatalogScope(useSchemaStore(), 'pg-prod', 'billing', 'public', {
+      tables: [{ name: 'child' }, { name: 'parent' }, { name: 'audit_logs' }],
     })
 
     let previewCalls = 0
@@ -586,11 +654,14 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
     const browseSpy = vi.spyOn(api, 'browseTable').mockResolvedValue(makeBrowseResponse('orders'))
     vi.spyOn(api, 'getTableDetail').mockResolvedValue(null)
     const verifySpy = vi.spyOn(api, 'verifyCleanupTargets').mockRejectedValue(new Error('unexpected check'))
+    const verifyDropSpy = vi.spyOn(api, 'verifyDropTargets').mockResolvedValue({
+      targets: [{ target: 't2', status: DropVerifyStatus.DropVerifyVisible, actualKind: ObjectKind.ObjectTable }],
+    })
 
     const connEpoch = connStore.getConnectionEpoch('pg-rep')
     const snap = makeSnapshot({ connectionId: 'pg-rep', database: 'app_db', schema: 'public' })
 
-    // 1. DROP outcome_unknown -> offers verify_object_exists button (refreshes object list), NO retry button
+    // 1. DROP outcome_unknown -> offers snapshot-pinned verify_object_exists check, NO retry button
     const dropReport: MigrationReport = {
       action: CleanupAction.CleanupActionDrop,
       planAtomicity: DDLAtomicity.AtomicityNonAtomic,
@@ -626,8 +697,17 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
 
     await modal.find('[data-testid="ddl-verify-objects-btn"]').trigger('click')
     await flushPromises()
-    expect(listTablesSpy).toHaveBeenCalledWith('pg-rep', 'app_db', 'public')
+    expect(verifyDropSpy).toHaveBeenCalledWith({
+      connectionId: 'pg-rep',
+      database: 'app_db',
+      schema: 'public',
+      targets: ['t2'],
+      targetSnapshot: snap,
+    })
+    expect(listTablesSpy).not.toHaveBeenCalled()
     expect(verifySpy).not.toHaveBeenCalled()
+    expect(modal.find('[data-testid="ddl-verify-drop-results"]').text()).toContain('同名对象当前可见 (表)')
+    expect(modal.find('[data-testid="ddl-verify-drop-time"]').text()).toContain('本批核对完成于')
 
     // 2. TRUNCATE outcome_unknown -> an independent read-only check inside the report, which stays open either way.
     const truncReport: MigrationReport = {
@@ -890,7 +970,9 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
       tabId: 'q-tab-1',
       connectionId: 'pg-ddl-copy',
       currentDb: 'app_db',
+      currentDbKnown: true,
       currentSchema: 'public',
+      currentSchemaKnown: true,
       sessionState: SessionState.SessionAliveIdle,
       sessionEpoch: 1,
       serverConnId: '100',
@@ -1033,17 +1115,14 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
     connStore.connections = [conn]
     connStore.activeMap['pg-verify-obj'] = makeConnectResult({ connectionId: 'pg-verify-obj', currentDb: 'app_db' })
 
-    let releaseTables!: () => void
-    vi.spyOn(api, 'listTables').mockImplementation(
+    let releaseVerify!: () => void
+    const listTablesSpy = vi.spyOn(api, 'listTables').mockResolvedValue([])
+    vi.spyOn(api, 'verifyDropTargets').mockImplementation(
       () =>
-        new Promise((resolve) => {
-          releaseTables = () => resolve([])
+        new Promise<DropVerifyResult>((resolve) => {
+          releaseVerify = () => resolve({ targets: [{ target: 't1', status: DropVerifyStatus.DropVerifyNotFound }] })
         }),
     )
-    vi.spyOn(api, 'listViews').mockResolvedValue([])
-    vi.spyOn(api, 'listSequences').mockResolvedValue([])
-    const notifySpy = vi.spyOn(uiStore, 'notify')
-    const refreshedNotices = () => notifySpy.mock.calls.filter(([, title]) => title === '已刷新原目标对象列表').length
 
     const dropReport: MigrationReport = {
       action: CleanupAction.CleanupActionDrop,
@@ -1078,32 +1157,33 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
 
     const modal = mount(DDLReportModal, { global: { stubs: { teleport: true } } })
 
-    // 1. Report A is replaced by report B while A's object reload is in flight -> B gets no notice.
+    // 1. Report A is replaced by report B while A's drop verify is in flight -> B gets no result from A.
     openReport('report A')
     await nextTick()
     await modal.find('[data-testid="ddl-verify-objects-btn"]').trigger('click')
     await flushPromises()
     openReport('report B')
-    releaseTables()
+    releaseVerify()
     await flushPromises()
-    expect(refreshedNotices()).toBe(0)
+    expect(modal.find('[data-testid="ddl-verify-drop-results"]').exists()).toBe(false)
 
-    // 2. Report B is closed while its own reload is in flight -> no notice either.
+    // 2. Report B is closed while its own drop verify is in flight -> nothing written back.
     await modal.find('[data-testid="ddl-verify-objects-btn"]').trigger('click')
     await flushPromises()
     uiStore.closeDdlReportModal()
-    releaseTables()
+    releaseVerify()
     await flushPromises()
-    expect(refreshedNotices()).toBe(0)
+    expect(modal.find('[data-testid="ddl-verify-drop-results"]').exists()).toBe(false)
 
-    // 3. The report that asked is still open when the reload returns -> the notice is shown.
+    // 3. The report that asked is still open when drop verify returns -> its in-modal result is shown.
     openReport('report C')
     await nextTick()
     await modal.find('[data-testid="ddl-verify-objects-btn"]').trigger('click')
     await flushPromises()
-    releaseTables()
+    releaseVerify()
     await flushPromises()
-    expect(refreshedNotices()).toBe(1)
+    expect(modal.find('[data-testid="ddl-verify-drop-results"]').text()).toContain('当前账号目录中未见')
+    expect(listTablesSpy).not.toHaveBeenCalled()
   })
 
   it('keeps a new report verifiable while an older report is still verifying, and a late old request does not unlock it', async () => {
@@ -1115,16 +1195,12 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
     connStore.activeMap['pg-verify-busy'] = makeConnectResult({ connectionId: 'pg-verify-busy', currentDb: 'app_db' })
 
     const releases: Array<() => void> = []
-    const listTablesSpy = vi.spyOn(api, 'listTables').mockImplementation(
+    const verifyDropSpy = vi.spyOn(api, 'verifyDropTargets').mockImplementation(
       () =>
-        new Promise((resolve) => {
-          releases.push(() => resolve([]))
+        new Promise<DropVerifyResult>((resolve) => {
+          releases.push(() => resolve({ targets: [{ target: 't1', status: DropVerifyStatus.DropVerifyNotFound }] }))
         }),
     )
-    vi.spyOn(api, 'listViews').mockResolvedValue([])
-    vi.spyOn(api, 'listSequences').mockResolvedValue([])
-    const notifySpy = vi.spyOn(uiStore, 'notify')
-    const refreshedNotices = () => notifySpy.mock.calls.filter(([, title]) => title === '已刷新原目标对象列表').length
 
     const openReport = (summary: string) =>
       uiStore.openDdlReportModal({
@@ -1171,19 +1247,19 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
     expect(verifyBtn().attributes('disabled')).toBeUndefined()
     await verifyBtn().trigger('click')
     await flushPromises()
-    expect(listTablesSpy).toHaveBeenCalledTimes(2)
+    expect(verifyDropSpy).toHaveBeenCalledTimes(2)
     expect(verifyBtn().attributes('disabled')).toBeDefined()
 
-    // A returns late: B must stay busy until its own request finishes.
+    // A returns late: B must stay busy until its own request finishes and receive none of A's result.
     releases[0]()
     await flushPromises()
     expect(verifyBtn().attributes('disabled')).toBeDefined()
-    expect(refreshedNotices()).toBe(0)
+    expect(modal.find('[data-testid="ddl-verify-drop-results"]').exists()).toBe(false)
 
     releases[1]()
     await flushPromises()
     expect(verifyBtn().attributes('disabled')).toBeUndefined()
-    expect(refreshedNotices()).toBe(1)
+    expect(modal.find('[data-testid="ddl-verify-drop-results"]').text()).toContain('当前账号目录中未见')
   })
 
   it('discards first loads that were still in flight when database or sibling-schema caches were invalidated', async () => {
@@ -1253,10 +1329,10 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
     schemaStore.schemasMap[schemaStore.dbKey('pg-b', 'db_b')] = ['public']
 
     let releaseSchemasA!: () => void
-    vi.spyOn(api, 'listSchemas').mockImplementation(
+    vi.spyOn(api, 'listSchemaInfos').mockImplementation(
       () =>
         new Promise((resolve) => {
-          releaseSchemasA = () => resolve(['public'])
+          releaseSchemasA = () => resolve(makeSchemaInfos(['public']))
         }),
     )
     vi.spyOn(api, 'listTables').mockResolvedValue([])
@@ -1285,6 +1361,16 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
 
     connStore.connections = [makeConn({ id: 'pg-order', name: 'pg-order', driver: EngineType.EnginePostgres, envColor: 'green' })]
     connStore.activeMap['pg-order'] = makeConnectResult({ connectionId: 'pg-order', currentDb: 'app_db' })
+    const orderSchemaStore = useSchemaStore()
+    seedPgCatalogScope(orderSchemaStore, 'pg-order', 'app_db', 'public', {
+      schemas: ['public', 'archive'],
+      tables: [{ name: 'a1' }, { name: 'a2' }],
+    })
+    seedPgCatalogScope(orderSchemaStore, 'pg-order', 'app_db', 'archive', {
+      schemas: ['public', 'archive'],
+      schemaOid: 2201,
+      tables: [{ name: 'b1', oid: 10101 }],
+    })
     mockPerTableDropPreview('pg-order')
 
     const reportA: MigrationReport = {
@@ -1323,12 +1409,12 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
     const shownReportTarget = () => uiStore.ddlReportModal?.report.stepResults?.[0]?.targets?.[0]
 
     const modal = mount(CleanupConfirmModal, { global: { stubs: { teleport: true } } })
-    const runCleanup = async (names: string[]) => {
+    const runCleanup = async (schema: string, names: string[]) => {
       uiStore.openCleanupModal({
         action: CleanupAction.CleanupActionDrop,
         connectionId: 'pg-order',
         database: 'app_db',
-        schema: 'public',
+        schema,
         objects: names.map((name) => ({ kind: ObjectKind.ObjectTable, name })),
       })
       await flushPromises()
@@ -1337,14 +1423,15 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
     }
 
     // A's report is shown while its catalog refresh is still running, and the lock is already released.
-    await runCleanup(['a1', 'a2'])
+    await runCleanup('public', ['a1', 'a2'])
     expect(listTablesSpy).toHaveBeenCalledTimes(1)
     expect(shownReportTarget()).toBe('a1')
     expect(uiStore.cleanupExecuting).toBe(false)
     expect(uiStore.cleanupModal).toBeNull()
 
-    // B reports an unknown outcome; A's refresh returning afterwards must not bring A's report back.
-    await runCleanup(['b1'])
+    // B runs in another loaded schema ('archive') and reports an unknown outcome; A's refresh returning
+    // afterwards must not bring A's report back.
+    await runCleanup('archive', ['b1'])
     expect(shownReportTarget()).toBe('b1')
     releaseA()
     await flushPromises()
@@ -1358,6 +1445,9 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
 
     connStore.connections = [makeConn({ id: 'pg-ok', name: 'pg-ok', driver: EngineType.EnginePostgres, envColor: 'green' })]
     connStore.activeMap['pg-ok'] = makeConnectResult({ connectionId: 'pg-ok', currentDb: 'app_db' })
+    seedPgCatalogScope(useSchemaStore(), 'pg-ok', 'app_db', 'public', {
+      tables: [{ name: 't1', oid: 11001 }, { name: 't2', oid: 11002 }],
+    })
     mockPerTableDropPreview('pg-ok')
     vi.spyOn(api, 'dropObjects').mockImplementation(async (req) => ({
       action: CleanupAction.CleanupActionDrop,
@@ -1374,7 +1464,8 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
       () =>
         new Promise((resolve, reject) => {
           tableLoads.push({
-            resolve: () => resolve([]),
+            resolve: () =>
+              resolve([{ database: 'app_db', schema: 'public', name: 't2', oid: 11002, engine: '', estimatedRows: 0 }]),
             reject: () => reject({ code: ErrorCode.ErrInternal, message: 'list tables failed', retrySafe: true }),
           })
         }),
@@ -1531,10 +1622,10 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
     // 2. SQL DDL: first loads of the schema list and of the 'reporting' objects and catalog are in flight
     // when the DDL result arrives.
     const pendingSchemas: Array<() => void> = []
-    const schemasSpy = vi.spyOn(api, 'listSchemas').mockImplementation(() => {
+    const schemasSpy = vi.spyOn(api, 'listSchemaInfos').mockImplementation(() => {
       const schemas = generation >= 2 ? ['public', 'reporting', 'staging'] : ['public', 'reporting']
       return new Promise((resolve) => {
-        pendingSchemas.push(() => resolve(schemas))
+        pendingSchemas.push(() => resolve(makeSchemaInfos(schemas)))
       })
     })
     const firstSchemas = schemaStore.loadSchemas('pg-ddl', 'app_db')
@@ -1568,6 +1659,9 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
 
     connStore.connections = [makeConn({ id: 'pg-cat-fail', name: 'pg-cat-fail', driver: EngineType.EnginePostgres, envColor: 'green' })]
     connStore.activeMap['pg-cat-fail'] = makeConnectResult({ connectionId: 'pg-cat-fail', currentDb: 'app_db' })
+    seedPgCatalogScope(schemaStore, 'pg-cat-fail', 'app_db', 'public', {
+      tables: [{ name: 'gone_t', oid: 12001 }],
+    })
     mockPerTableDropPreview('pg-cat-fail')
     vi.spyOn(api, 'dropObjects').mockResolvedValue({
       action: CleanupAction.CleanupActionDrop,
@@ -1641,6 +1735,17 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
 
     connStore.connections = [makeConn({ id: 'pg-race', name: 'pg-race', driver: EngineType.EnginePostgres, envColor: 'green' })]
     connStore.activeMap['pg-race'] = makeConnectResult({ connectionId: 'pg-race', currentDb: 'app_db' })
+    const raceTables = ['a', 'b', 'c', 'd', 'e', 'f'].map((name, idx) => ({
+      database: 'app_db',
+      schema: 'public',
+      name,
+      oid: 13000 + idx + 1,
+      engine: '',
+      estimatedRows: 0,
+    }))
+    seedPgCatalogScope(schemaStore, 'pg-race', 'app_db', 'public', {
+      tables: raceTables.map((t) => ({ name: t.name, oid: t.oid })),
+    })
     mockPerTableDropPreview('pg-race')
     vi.spyOn(api, 'dropObjects').mockImplementation(async (req) => ({
       action: CleanupAction.CleanupActionDrop,
@@ -1658,7 +1763,7 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
     vi.spyOn(api, 'listTables').mockImplementation(
       () =>
         new Promise((resolve, reject) => {
-          tableLoads.push({ resolve: () => resolve([]), reject: () => reject(failure) })
+          tableLoads.push({ resolve: () => resolve(raceTables), reject: () => reject(failure) })
         }),
     )
     vi.spyOn(api, 'listViews').mockResolvedValue([])
@@ -1706,30 +1811,38 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
     expect(notices()).toEqual(['success|删除完成', 'success|删除完成', 'error|加载对象列表失败'])
     expect(notifySpy.mock.calls[2][2]).toBe('连接 pg-race · 库 app_db · Schema public：metadata read failed')
 
-    // 2. C is superseded by D, and D refreshes both caches: only D tells, and nobody warns.
+    // Recover object list so C can run on a valid catalog, then let a superseding refresh take over.
+    seedPgCatalogScope(schemaStore, 'pg-race', 'app_db', 'public', {
+      tables: raceTables.map((t) => ({ name: t.name, oid: t.oid })),
+    })
+
+    // 2. C is superseded by a newer refresh D (e.g. SQL DDL / manual reload) that refreshes both caches:
+    // C neither claims success nor warns when its older reloads return.
     notifySpy.mockClear()
     await runCleanup('c')
-    await runCleanup('d')
+    const supersededD = schemaStore.refreshSchemaAfterDDL('pg-race', 'app_db', 'public')
     tableLoads[3].resolve()
     catalogLoads[4].resolve()
+    await supersededD
     await flushPromises()
     tableLoads[2].resolve()
     catalogLoads[3].resolve()
     await flushPromises()
-    expect(notices()).toEqual(['success|删除完成', 'success|删除完成', 'info|已刷新对象列表'])
+    expect(notices()).toEqual(['success|删除完成'])
 
     // 3. E is superseded by F, whose object list reload fails: the only failure notice is the loader's own,
     // for the scope it names, and E adds nothing when its older reloads return.
     notifySpy.mockClear()
     await runCleanup('e')
-    await runCleanup('f')
+    const supersededF = schemaStore.refreshSchemaAfterDDL('pg-race', 'app_db', 'public')
     tableLoads[5].reject()
     catalogLoads[6].resolve()
+    await supersededF
     await flushPromises()
     tableLoads[4].resolve()
     catalogLoads[5].resolve()
     await flushPromises()
-    expect(notices()).toEqual(['success|删除完成', 'success|删除完成', 'error|加载对象列表失败'])
+    expect(notices()).toEqual(['success|删除完成', 'error|加载对象列表失败'])
   })
 
   it('keeps one shared notice naming the tree when a verification reload fails after its report was closed, and gives a newer report none of the old conclusion', async () => {
@@ -1751,6 +1864,16 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
     )
     vi.spyOn(api, 'listViews').mockResolvedValue([])
     vi.spyOn(api, 'listSequences').mockResolvedValue([])
+    const dropChecks: Array<{ resolve: () => void; reject: () => void }> = []
+    vi.spyOn(api, 'verifyDropTargets').mockImplementation(
+      () =>
+        new Promise<DropVerifyResult>((resolve, reject) => {
+          dropChecks.push({
+            resolve: () => resolve({ targets: [{ target: 't1', status: DropVerifyStatus.DropVerifyNotFound }] }),
+            reject: () => reject({ code: ErrorCode.ErrPlanInvalidated, message: 'target snapshot invalidated', retrySafe: false }),
+          })
+        }),
+    )
     const notifySpy = vi.spyOn(uiStore, 'notify')
     const notices = () => notifySpy.mock.calls.map(([kind, title, detail]) => `${kind}|${title}|${detail ?? ''}`)
 
@@ -1786,8 +1909,8 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
     const modal = mount(DDLReportModal, { global: { stubs: { teleport: true } } })
     const verifyBtn = () => modal.find('[data-testid="ddl-verify-objects-btn"]')
 
-    // 1. Report A (schema public) is closed while its reload runs, and report B (schema reporting) is opened.
-    // A's reload then fails: one shared notice names the tree to reload, and B is told nothing about A.
+    // 1. Report A (schema public) is closed while its drop verify runs, and report B (schema reporting) is opened.
+    // A's failure does not leak into B or emit a stray toast; B's own check renders inside B.
     openReport('public')
     await nextTick()
     await verifyBtn().trigger('click')
@@ -1795,28 +1918,34 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
     uiStore.closeDdlReportModal()
     openReport('reporting')
     await nextTick()
-    tableLoads[0].reject()
+    dropChecks[0].reject()
     await flushPromises()
-    expect(notices()).toEqual(['error|加载对象列表失败|连接 pg-tree · 库 app_db · Schema public：list tables failed'])
+    expect(modal.find('[data-testid="ddl-verify-drop-results"]').exists()).toBe(false)
+    expect(notices()).toEqual([])
 
-    // 2. B's own verification reports back to B.
+    // 2. B's own verification reports back to B inside the modal without touching the shared object tree.
     await verifyBtn().trigger('click')
     await flushPromises()
-    tableLoads[1].resolve()
+    dropChecks[1].resolve()
     await flushPromises()
-    expect(notices()).toHaveLength(2)
-    expect(notices()[1]).toBe('info|已刷新原目标对象列表|请核对目标对象是否仍存在于当前数据库')
+    expect(modal.find('[data-testid="ddl-verify-drop-results"]').text()).toContain('当前账号目录中未见')
+    expect(notices()).toEqual([])
 
-    // 3. A reload superseded by a newer one fails late: it neither clears the newer list nor notifies.
+    // 3. A failed shared tree load reports once with scope, and a superseded load failing late stays silent.
+    const failedTreeLoad = schemaStore.loadObjects('pg-tree', 'app_db', 'public', true).catch(() => null)
+    tableLoads[0].reject()
+    await failedTreeLoad
+    expect(notices()).toEqual(['error|加载对象列表失败|连接 pg-tree · 库 app_db · Schema public：list tables failed'])
+
     const publicKey = schemaStore.objKey('pg-tree', 'app_db', 'public')
     const older = schemaStore.loadObjects('pg-tree', 'app_db', 'public', true)
     const newer = schemaStore.loadObjects('pg-tree', 'app_db', 'public', true)
-    tableLoads[3].resolve()
+    tableLoads[2].resolve()
     await newer
-    tableLoads[2].reject()
+    tableLoads[1].reject()
     expect(await older).toBeNull()
     expect(schemaStore.objectsMap[publicKey]?.loaded).toBe(true)
-    expect(notices()).toHaveLength(2)
+    expect(notices()).toHaveLength(1)
   })
 
   it('keeps a later tab selection active when an overview that was still loading its schemas returns', async () => {
@@ -1827,10 +1956,10 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
     connStore.connections = [makeConn({ id: 'pg-focus', name: 'pg-focus', driver: EngineType.EnginePostgres })]
     connStore.activeMap['pg-focus'] = makeConnectResult({ connectionId: 'pg-focus', currentDb: 'app_db' })
     const schemaLoads: Array<() => void> = []
-    vi.spyOn(api, 'listSchemas').mockImplementation(
+    vi.spyOn(api, 'listSchemaInfos').mockImplementation(
       () =>
         new Promise((resolve) => {
-          schemaLoads.push(() => resolve(['public']))
+          schemaLoads.push(() => resolve(makeSchemaInfos(['public'])))
         }),
     )
     vi.spyOn(api, 'listTables').mockResolvedValue([])
@@ -1878,11 +2007,11 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
     }
     markConnected()
     const schemaLoads: Array<{ resolve: (list: string[]) => void; reject: () => void }> = []
-    const listSchemasSpy = vi.spyOn(api, 'listSchemas').mockImplementation(
+    const listSchemasSpy = vi.spyOn(api, 'listSchemaInfos').mockImplementation(
       () =>
         new Promise((resolve, reject) => {
           schemaLoads.push({
-            resolve,
+            resolve: (names) => resolve(makeSchemaInfos(names)),
             reject: () => reject({ code: ErrorCode.ErrInternal, message: 'list schemas failed', retrySafe: true }),
           })
         }),
@@ -2165,11 +2294,12 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
     expect(rows[6].text()).not.toContain('写入')
     expect(rows[7].text()).toContain('无法核对：读取失败')
     expect(rows[7].text()).toContain('connection lost')
-    // Only a confirmed lost connection is given as the reason; otherwise the run just stopped before the table.
+    // Only a confirmed lost connection is given as the reason; otherwise the run was aborted.
     expect(rows[8].text()).toContain('未核对：连接已断开，本表未核对')
-    expect(rows[9].text()).toContain('未核对：前项核对已停止，本表未核对')
+    expect(rows[9].text()).toContain('未核对：核对已中止，本表未核对')
     expect(rows[9].text()).not.toContain('断开')
-    expect(modal.find('[data-testid="ddl-verify-table-time"]').text()).toContain('仅说明读取当时的现状')
+    expect(modal.find('[data-testid="ddl-verify-table-time"]').text()).toContain('本批核对完成于')
+    expect(modal.find('[data-testid="ddl-verify-table-time"]').text()).toContain('各表结果仅说明各自读取当时的现状')
 
     // The report stays open with its unknown outcome, and the tab keeps page 8, the filter, its rows and draft.
     expect(uiStore.ddlReportModal).not.toBeNull()
@@ -2185,6 +2315,17 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
     expect(gridEdit.hasChanges(opened.id)).toBe(true)
     expect(wsStore.activeTabId).toBe(before.activeTabId)
     expect(wsStore.tabs).toHaveLength(before.tabCount)
+
+    // When the TRUNCATE check request fails before returning results, only the error reason is shown (no timestamp).
+    verifySpy.mockRejectedValueOnce({
+      code: ErrorCode.ErrUnsupported,
+      message: '原内存库仅存在于原会话，无法通过独立连接核实',
+      retrySafe: false,
+    })
+    await modal.find('[data-testid="ddl-verify-table-data-btn"]').trigger('click')
+    await flushPromises()
+    expect(modal.find('[data-testid="ddl-verify-table-error"]').text()).toContain('原内存库仅存在于原会话')
+    expect(modal.find('[data-testid="ddl-verify-table-time"]').exists()).toBe(false)
   })
 
   it('treats a PG DROP of only a partitioned parent as reaching a child partition in another schema: submitting and commit-unknown block, a draft is kept and marked stale', async () => {
@@ -2198,6 +2339,9 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
       makeConn({ id: 'pg-part', name: 'pg-part', driver: EngineType.EnginePostgres, envColor: 'green' }),
     ]
     connStore.activeMap['pg-part'] = makeConnectResult({ connectionId: 'pg-part', currentDb: 'app_db' })
+    seedPgCatalogScope(schemaStore, 'pg-part', 'app_db', 'public', {
+      tables: [{ name: 'events', oid: 14001 }],
+    })
     vi.spyOn(api, 'listTables').mockResolvedValue([])
     vi.spyOn(api, 'listViews').mockResolvedValue([])
     vi.spyOn(api, 'listSequences').mockResolvedValue([])
@@ -2474,9 +2618,17 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
       makeConn({ id: 'pg-attr-ok', name: 'pg-attr-ok', driver: EngineType.EnginePostgres, envColor: 'green' }),
     ]
     connStore.activeMap['pg-attr-ok'] = makeConnectResult({ connectionId: 'pg-attr-ok', currentDb: 'app_db' })
-    vi.spyOn(api, 'listTables').mockResolvedValue([])
+    seedPgCatalogScope(useSchemaStore(), 'pg-attr-ok', 'app_db', 'public', {
+      tables: [{ name: 'orders', oid: 15001 }],
+      sequences: [{ name: 'orders_id_seq', oid: 15002 }],
+    })
+    vi.spyOn(api, 'listTables').mockResolvedValue([
+      { database: 'app_db', schema: 'public', name: 'orders', oid: 15001, engine: '', estimatedRows: 0 },
+    ])
     vi.spyOn(api, 'listViews').mockResolvedValue([])
-    vi.spyOn(api, 'listSequences').mockResolvedValue([])
+    vi.spyOn(api, 'listSequences').mockResolvedValue([
+      { database: 'app_db', schema: 'public', name: 'orders_id_seq', kind: ObjectKind.ObjectSequence, oid: 15002 },
+    ])
     vi.spyOn(api, 'previewCleanup').mockImplementation(async (req) => ({
       action: req.action,
       engine: EngineType.EnginePostgres,

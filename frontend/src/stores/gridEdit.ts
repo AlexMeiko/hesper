@@ -13,6 +13,7 @@ import {
   type PreviewGridChangesRequest,
   type TableDetail,
   type TableEditability,
+  type TableIdentity,
 } from '@/api/types'
 import {
   buildColumnDetailMap,
@@ -43,6 +44,7 @@ export interface CommitUnknownContext {
   database: string
   schema: string
   table: string
+  tableIdentity?: TableIdentity
   deleteCount: number
   updateCount: number
   insertCount: number
@@ -150,6 +152,7 @@ export interface BuildPreviewParams {
   rows: (CellValue[] | null)[]
   editability: TableEditability | null | undefined
   tableDetail: TableDetail | null | undefined
+  tableIdentity?: TableIdentity | null
 }
 
 const MAX_UNDO_HISTORY = 100
@@ -791,6 +794,7 @@ export const useGridEditStore = defineStore('gridEdit', () => {
         database: params.database,
         schema: params.schema,
         table: params.table,
+        tableIdentity: params.tableIdentity ?? undefined,
         deletes,
         updates,
         inserts,
@@ -871,6 +875,7 @@ export const useGridEditStore = defineStore('gridEdit', () => {
       database: params.database,
       schema: params.schema,
       table: params.table,
+      tableIdentity: params.tableIdentity ?? undefined,
       deletes,
       updates,
       inserts,

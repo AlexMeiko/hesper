@@ -3,6 +3,7 @@ import { computed, markRaw, reactive, ref } from 'vue'
 import { api, parseAppError } from '@/api/client'
 import {
   CleanupAction,
+  EngineType,
   ErrorCode,
   SessionState,
   StepOutcome,
@@ -14,14 +15,16 @@ import {
   type SessionStateEvent,
   type StatementResult,
   type TableDetail,
+  type TableIdentity,
   type TabSessionInfo,
 } from '@/api/types'
 import { runWithSSHChallenges } from '@/utils/sshChallenge'
+import { buildQuickSelectSQL } from '@/utils/tableMeta'
 import { useConnectionsStore } from './connections'
 import { useGridEditStore } from './gridEdit'
 import { useSchemaStore, type SchemaRefreshResult } from './schema'
 import { useSettingsStore } from './settings'
-import { useUiStore } from './ui'
+import { useUiStore, type ConfirmBatchStatementItem, type ConfirmContextInfo } from './ui'
 
 export interface BrowseTab {
   id: string
@@ -56,7 +59,10 @@ export interface OverviewTab {
   title: string
   connectionId: string
   database: string
+  /** Latest schema confirmed in a fresh schema list; empty until confirmed (gates object loading and cleanup). */
   schema: string
+  /** The schema the user wanted to view (sidebar click, dropdown choice, or last confirmed schema); preserved across failed refreshes. */
+  desiredSchema?: string
   activeSection: 'tables' | 'views' | 'sequences'
   searchQuery: string
 }
@@ -67,6 +73,8 @@ export interface QueryStatementView extends StatementResult {
   pagingLoading?: boolean
 }
 
+export type QueryTabPendingOp = '' | 'opening' | 'switching_db' | 'switching_schema' | 'reconnecting'
+
 export interface QueryTab {
   id: string
   kind: 'query'
@@ -74,6 +82,14 @@ export interface QueryTab {
   connectionId: string
   database: string
   schema: string
+  /** Explicit user-requested schema preserved across failed initial open / reconnect until physically verified. */
+  desiredSchema?: string
+  /** True when backend confirmed the active schema (including confirmed empty ""); false when unknown (e.g. FailedTx or chained tx). */
+  schemaKnown: boolean
+  /** Backend monotonic DB/Schema context version; guards against executing stale SQL after a concurrent switch. */
+  contextVersion: number
+  /** Active non-query session operation sharing exclusivity with SQL execution on this tab. */
+  pendingOp: QueryTabPendingOp
   sql: string
   /** Baseline SQL (initial template or last executed SQL) used to decide if tab has unsaved edits. */
   cleanSql: string
@@ -134,11 +150,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
    * Once a tab holds a confirmed sessionEpoch > 0, missing, zero, negative, or older epochs
    * NEVER mutate sessionState or overwrite authoritative session-loss banners.
    */
-  function applySessionState(
+  function canAcceptSessionState(
     tab: QueryTab,
     nextState: SessionState | undefined,
     nextEpoch: number | undefined,
-    opts?: { sessionBannerError?: AppError | null; clearBanner?: boolean },
   ): boolean {
     const validEpoch = typeof nextEpoch === 'number' && Number.isInteger(nextEpoch) && nextEpoch > 0
     if (tab.sessionEpoch > 0) {
@@ -154,6 +169,19 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         return false
       }
     }
+    return true
+  }
+
+  function applySessionState(
+    tab: QueryTab,
+    nextState: SessionState | undefined,
+    nextEpoch: number | undefined,
+    opts?: { sessionBannerError?: AppError | null; clearBanner?: boolean },
+  ): boolean {
+    if (!canAcceptSessionState(tab, nextState, nextEpoch)) {
+      return false
+    }
+    const validEpoch = typeof nextEpoch === 'number' && Number.isInteger(nextEpoch) && nextEpoch > 0
     if (nextState) {
       tab.sessionState = nextState
     }
@@ -369,6 +397,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     )
     if (existing) {
       setActiveTab(existing.id)
+      const gridEdit = useGridEditStore()
+      if (isBrowseTabStale(existing) && !gridEdit.hasChanges(existing.id) && !gridEdit.isCommitUnknown(existing.id)) {
+        await loadBrowsePage(existing.id, {}, { force: true, reloadDetail: true })
+      }
       return existing
     }
 
@@ -517,7 +549,6 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
     gridEdit.closeCellEditor(tabId)
     tab.loading = true
-    tab.error = null
 
     try {
       const browsePromise = api.browseTable({
@@ -573,6 +604,36 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         return false
       }
 
+      if (opts?.forUnknownVerify) {
+        const unknownCtx = gridEdit.getDraft(tabId)?.commitUnknown
+        const isPostgres =
+          (connStore.getActive(curTab.connectionId)?.detectedType ??
+            connStore.getConnection(curTab.connectionId)?.driver) === EngineType.EnginePostgres
+        const expectedId = unknownCtx?.tableIdentity
+        const liveId = browseRes.value?.tableIdentity
+        const isCompleteId = (id?: TableIdentity | null) =>
+          Boolean(id && id.databaseOid && id.schemaOid && id.relationOid)
+        const matchesId = (a?: TableIdentity | null, b?: TableIdentity | null) =>
+          Boolean(
+            a &&
+              b &&
+              a.databaseOid === b.databaseOid &&
+              a.schemaOid === b.schemaOid &&
+              a.relationOid === b.relationOid,
+          )
+        if (
+          unknownCtx &&
+          ((isPostgres && (!isCompleteId(expectedId) || !isCompleteId(liveId) || !matchesId(expectedId, liveId))) ||
+            (!isPostgres && expectedId && !matchesId(expectedId, liveId)))
+        ) {
+          const reason =
+            '当前同名表物理对象标识缺失或已与提交前不一致，已拒绝将新表数据标为原目标刷新，请在原目标核对后再决定是否结束这批草稿'
+          gridEdit.invalidateCommitUnknownTarget(tabId, reason)
+          markBrowseTabStale(tabId, reason)
+          return false
+        }
+      }
+
       // Browse succeeded: NEVER carry over old column permissions when GetTableDetail fails!
       if (detailRes.status === 'fulfilled') {
         curTab.tableDetail = detailRes.value ? markRaw(detailRes.value) : null
@@ -593,6 +654,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       }
       curTab.response = browseRes.value ? markRaw(browseRes.value) : null
       curTab.loadedConnEpoch = reqConnEpoch
+      curTab.error = null
       curTab.droppedNotice = ''
       curTab.staleConnectionNotice = ''
 
@@ -684,29 +746,99 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   // --- Dedicated-Connection Query Tab (Track B + Execute-Once Snapshot) ---
 
-  async function syncSchemaIfUnset(tab: QueryTab, hasSchemas: boolean, connEpoch: number) {
+  /**
+   * Unified session-readiness guard shared across Run buttons, keyboard shortcuts, DB/Schema switchers,
+   * and executeQuery so SQL can never be dispatched while open/switch/reconnect is in flight or failed.
+   */
+  function isQueryTabReady(tab: QueryTab): boolean {
+    return Boolean(
+      tab.sessionEstablished &&
+        !tab.running &&
+        !tab.pendingOp &&
+        tab.sessionState !== SessionState.SessionLost &&
+        tab.sessionState !== SessionState.SessionCommitUnknown,
+    )
+  }
+
+  function applyQueryDatabaseFromInfo(
+    tab: QueryTab,
+    hasDatabases: boolean,
+    currentDb: string | undefined,
+    currentDbKnown?: boolean,
+    fallbackDb?: string,
+  ) {
+    if (!hasDatabases) {
+      if (currentDb !== undefined && currentDb !== '') {
+        tab.database = currentDb
+      } else if (fallbackDb !== undefined && !tab.database) {
+        tab.database = fallbackDb
+      }
+      return
+    }
+    if (currentDbKnown === false) {
+      tab.database = ''
+      return
+    }
+    if (currentDb !== undefined) {
+      tab.database = currentDb
+      return
+    }
+    if (fallbackDb !== undefined) {
+      tab.database = fallbackDb
+    }
+  }
+
+  function applyQuerySchemaFromInfo(
+    tab: QueryTab,
+    hasSchemas: boolean,
+    currentSchema: string | undefined,
+    currentSchemaKnown: boolean | undefined,
+    fallbackSchema = '',
+  ) {
+    if (!hasSchemas) {
+      tab.schemaKnown = true
+      if (currentSchema !== undefined && currentSchema !== '') {
+        tab.schema = currentSchema
+      } else if (fallbackSchema) {
+        tab.schema = fallbackSchema
+      }
+      return
+    }
+    if (currentSchemaKnown === true) {
+      tab.schemaKnown = true
+      tab.schema = currentSchema ?? ''
+    } else if (currentSchemaKnown === false) {
+      tab.schemaKnown = false
+      tab.schema = ''
+    } else if (currentSchema !== undefined) {
+      tab.schemaKnown = true
+      tab.schema = currentSchema
+    }
+  }
+
+  function shouldLoadCompletionCatalog(tab: QueryTab, hasDatabases: boolean, hasSchemas: boolean): boolean {
+    if (!tab.database && hasDatabases) return false
+    if (hasSchemas) {
+      return tab.schemaKnown && Boolean(tab.schema)
+    }
+    return true
+  }
+
+  /**
+   * Loads available schema options for the query tab's dropdown independently of the physical session's
+   * search_path. Never issues switchTabSchema and never overwrites a server-returned schema (including "").
+   */
+  async function loadSchemaOptionsForTab(tab: QueryTab, hasSchemas: boolean, connEpoch: number) {
     if (!hasSchemas || !tab.database) return
     const connStore = useConnectionsStore()
     const schemaStore = useSchemaStore()
     try {
-      const schemas = await schemaStore.loadSchemas(tab.connectionId, tab.database)
-      if (!schemas || !connStore.isConnectionCurrent(tab.connectionId, connEpoch) || !findQueryTab(tab.id)) {
+      await schemaStore.loadSchemas(tab.connectionId, tab.database)
+      if (!connStore.isConnectionCurrent(tab.connectionId, connEpoch) || !findQueryTab(tab.id)) {
         return
       }
-      if (!tab.schema && schemas.length > 0) {
-        const chosen = schemaStore.resolveDefaultSchema(schemas)
-        if (chosen) {
-          // Synchronize backend session search_path with UI display — never guess locally!
-          const info = await api.switchTabSchema(tab.id, chosen)
-          if (!connStore.isConnectionCurrent(tab.connectionId, connEpoch) || !findQueryTab(tab.id)) {
-            return
-          }
-          tab.schema = info.currentSchema || chosen
-          applySessionState(tab, info.sessionState, info.sessionEpoch)
-        }
-      }
     } catch {
-      // non-fatal; user can still execute SQL
+      // Non-fatal: dropdown options stay empty/cached while user can still run SQL or refresh manually.
     }
   }
 
@@ -716,6 +848,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     schema = '',
     initialSql = '',
     customTitle = '',
+    opts?: { explicitSchema?: boolean },
   ): Promise<QueryTab | null> {
     const connStore = useConnectionsStore()
     const schemaStore = useSchemaStore()
@@ -737,6 +870,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const targetSchema = schema
 
     const id = makeId('query')
+    const hasSchemasInitial = Boolean(active.capabilities.hasSchemas)
     const tab: QueryTab = reactive({
       id,
       kind: 'query',
@@ -744,6 +878,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       connectionId,
       database: targetDb,
       schema: targetSchema,
+      desiredSchema: hasSchemasInitial && targetSchema ? targetSchema : '',
+      schemaKnown: !hasSchemasInitial || Boolean(targetSchema),
+      contextVersion: 0,
+      pendingOp: 'opening',
       sql: initialSql,
       cleanSql: initialSql,
       sessionState: SessionState.SessionAliveIdle,
@@ -766,9 +904,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     tabs.value.push(tab)
     setActiveTab(tab.id)
 
-    const abortPendingTab = (closeBackend: boolean) => {
+    const abortPendingTab = async (closeBackend: boolean) => {
       if (closeBackend) {
-        void api.closeTab(tab.id).catch(() => {})
+        await api.closeTab(tab.id).catch(() => {})
       }
       const idx = tabs.value.findIndex((t) => t.id === tab.id)
       if (idx >= 0) {
@@ -779,80 +917,156 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       }
     }
 
+    const keepDisconnectedEditedTab = (appErr: AppError) => {
+      tab.sessionEstablished = false
+      tab.desiredSchema = hasSchemasInitial && targetSchema ? targetSchema : ''
+      tab.schemaKnown = !hasSchemasInitial
+      if (hasSchemasInitial) {
+        tab.schema = ''
+      }
+      applySessionState(tab, SessionState.SessionLost, tab.sessionEpoch || undefined, {
+        sessionBannerError: { ...appErr, sessionState: SessionState.SessionLost },
+      })
+    }
+
     // Open dedicated Track B physical connection immediately (supporting SSH TOFU & password prompts
     // even when activeMap already exists after a background tunnel disconnect!).
     let sessionOpened = false
-    const openOutcome = await runWithSSHChallenges<TabSessionInfo>({
-      run: async (secret) => {
-        const info = secret
-          ? await api.openTabSessionWithSSHSecret(
-              tab.id,
-              connectionId,
-              targetDb,
-              targetSchema,
-              secret.secret,
-              secret.saveSecret,
-            )
-          : await api.openTabSession(tab.id, connectionId, targetDb, targetSchema)
-        sessionOpened = true
-        return info
-      },
-      isStillCurrent: () => connStore.isConnectionCurrent(connectionId, connEpoch) && Boolean(findQueryTab(tab.id)),
-      onTrustHostKey: (hostPort, algorithm, fingerprint) =>
-        api.trustSSHHostKey(hostPort, algorithm, fingerprint),
-      onCredentialSaved: () => {
-        void connStore.loadConnections()
-      },
-    })
+    try {
+      const openOutcome = await runWithSSHChallenges<TabSessionInfo>({
+        run: async (secret) => {
+          const info = secret
+            ? await api.openTabSessionWithSSHSecret(
+                tab.id,
+                connectionId,
+                targetDb,
+                targetSchema,
+                secret.secret,
+                secret.saveSecret,
+              )
+            : await api.openTabSession(tab.id, connectionId, targetDb, targetSchema)
+          sessionOpened = true
+          return info
+        },
+        isStillCurrent: () => connStore.isConnectionCurrent(connectionId, connEpoch) && Boolean(findQueryTab(tab.id)),
+        onTrustHostKey: (hostPort, algorithm, fingerprint) =>
+          api.trustSSHHostKey(hostPort, algorithm, fingerprint),
+        onCredentialSaved: () => {
+          void connStore.loadConnections()
+        },
+      })
 
-    if (openOutcome.ok) {
-      const info = openOutcome.value
-      if (!connStore.isConnectionCurrent(connectionId, connEpoch) || !findQueryTab(tab.id)) {
-        abortPendingTab(true)
-        return null
-      }
-      tab.sessionEstablished = true
-      tab.database = info.currentDb || targetDb
-      tab.schema = info.currentSchema || targetSchema
-      applySessionState(tab, info.sessionState, info.sessionEpoch, { clearBanner: true })
-      tab.serverConnId = info.serverConnId || ''
-      tab.readOnly = info.readOnly
-
-      await syncSchemaIfUnset(tab, Boolean(active.capabilities.hasSchemas), connEpoch)
-      if (!connStore.isConnectionCurrent(connectionId, connEpoch)) {
-        abortPendingTab(true)
-        return null
-      }
-      if (!findQueryTab(tab.id)) {
-        return null
-      }
-
-      if (tab.database || !active.capabilities.hasDatabases) {
-        void schemaStore.loadCompletionCatalog(connectionId, tab.database, tab.schema)
-      }
-    } else {
-      if (!connStore.isConnectionCurrent(connectionId, connEpoch) || !findQueryTab(tab.id)) {
-        abortPendingTab(sessionOpened)
-        return null
-      }
-      if (openOutcome.canceled) {
-        applySessionState(tab, SessionState.SessionLost, tab.sessionEpoch || undefined, {
-          sessionBannerError: {
-            code: ErrorCode.ErrSessionLost,
-            message: '已取消 SSH 验证，请点击重新连接建立会话',
+      if (openOutcome.ok) {
+        const info = openOutcome.value
+        if (!connStore.isConnectionCurrent(connectionId, connEpoch) || !findQueryTab(tab.id)) {
+          await abortPendingTab(true)
+          return null
+        }
+        const hasSchemas = Boolean(active.capabilities.hasSchemas)
+        // Record that backend registered this tab session so a subsequent manual reconnect
+        // calls reconnectTabSession (not openTabSession) even if a newer disconnect event already arrived.
+        tab.sessionEstablished = true
+        if (!canAcceptSessionState(tab, info.sessionState, info.sessionEpoch)) {
+          return tab
+        }
+        if (
+          hasSchemas &&
+          opts?.explicitSchema &&
+          targetSchema &&
+          (!info.currentSchemaKnown || info.currentSchema !== targetSchema)
+        ) {
+          await api.closeTab(tab.id).catch(() => {})
+          tab.sessionEstablished = false
+          const mismatchErr: AppError = {
+            code: ErrorCode.ErrSchemaChanged,
+            message: `物理会话实际解析为「${info.currentSchema || '空'}」，目标 Schema「${targetSchema}」可能不存在或缺少 USAGE 权限`,
             retrySafe: false,
             sessionState: SessionState.SessionLost,
-          },
-        })
-      } else if (openOutcome.error) {
-        const appErr = openOutcome.error
-        applySessionState(tab, appErr.sessionState || SessionState.SessionLost, appErr.sessionEpoch, {
-          sessionBannerError: appErr,
-        })
+          }
+          useUiStore().notify('error', `无法在 Schema「${targetSchema}」上新建查询`, mismatchErr.message)
+          if (tab.sql !== tab.cleanSql) {
+            keepDisconnectedEditedTab(mismatchErr)
+            return tab
+          }
+          await abortPendingTab(false)
+          return null
+        }
+        if (!applySessionState(tab, info.sessionState, info.sessionEpoch, { clearBanner: true })) {
+          return tab
+        }
+        tab.desiredSchema = ''
+        applyQueryDatabaseFromInfo(
+          tab,
+          active.capabilities.hasDatabases !== false,
+          info.currentDb,
+          info.currentDbKnown,
+          targetDb,
+        )
+        applyQuerySchemaFromInfo(tab, hasSchemas, info.currentSchema, info.currentSchemaKnown, targetSchema)
+        if (info.contextVersion) {
+          tab.contextVersion = info.contextVersion
+        }
+        tab.serverConnId = info.serverConnId || ''
+        tab.readOnly = info.readOnly
+
+        if (hasSchemas && tab.database) {
+          void loadSchemaOptionsForTab(tab, hasSchemas, connEpoch)
+        }
+        if (!connStore.isConnectionCurrent(connectionId, connEpoch)) {
+          await abortPendingTab(true)
+          return null
+        }
+        if (!findQueryTab(tab.id)) {
+          return null
+        }
+
+        if (shouldLoadCompletionCatalog(tab, active.capabilities.hasDatabases !== false, hasSchemas)) {
+          void schemaStore.loadCompletionCatalog(connectionId, tab.database, tab.schema)
+        }
+      } else {
+        if (!connStore.isConnectionCurrent(connectionId, connEpoch) || !findQueryTab(tab.id)) {
+          await abortPendingTab(sessionOpened)
+          return null
+        }
+        if (openOutcome.error && targetSchema && openOutcome.error.code === ErrorCode.ErrSchemaChanged) {
+          if (sessionOpened) {
+            await api.closeTab(tab.id).catch(() => {})
+          }
+          useUiStore().notify(
+            'error',
+            `无法在 Schema「${targetSchema}」上新建查询`,
+            openOutcome.error.message,
+          )
+          if (tab.sql !== tab.cleanSql) {
+            keepDisconnectedEditedTab(openOutcome.error)
+            return tab
+          }
+          await abortPendingTab(false)
+          return null
+        }
+        if (openOutcome.canceled) {
+          applySessionState(tab, SessionState.SessionLost, tab.sessionEpoch || undefined, {
+            sessionBannerError: {
+              code: ErrorCode.ErrSessionLost,
+              message: '已取消 SSH 验证，请点击重新连接建立会话',
+              retrySafe: false,
+              sessionState: SessionState.SessionLost,
+            },
+          })
+        } else if (openOutcome.error) {
+          const appErr = openOutcome.error
+          applySessionState(tab, appErr.sessionState || SessionState.SessionLost, appErr.sessionEpoch, {
+            sessionBannerError: appErr,
+          })
+        }
+      }
+
+      return tab
+    } finally {
+      if (tab.pendingOp === 'opening') {
+        tab.pendingOp = ''
       }
     }
-
-    return tab
   }
 
   function setQuerySql(tabId: string, sql: string) {
@@ -889,12 +1103,16 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
     const prevDb = tab.database
     const prevSchema = tab.schema
+    const prevSchemaKnown = tab.schemaKnown
+    const active = connStore.getActive(tab.connectionId)
+    const hasSchemas = Boolean(active?.capabilities.hasSchemas)
 
-    // Strictly gate backend-authoritative session state with monotonic sessionEpoch.
+    // Strictly gate backend-authoritative session state and physical DB/Schema/ContextVersion with monotonic sessionEpoch.
     const stateAccepted = applySessionState(tab, resp.sessionState, resp.sessionEpoch)
-    if (resp.currentDb) tab.database = resp.currentDb
-    if (resp.currentSchema !== undefined && resp.currentSchema !== '') {
-      tab.schema = resp.currentSchema
+    if (stateAccepted) {
+      applyQueryDatabaseFromInfo(tab, active?.capabilities.hasDatabases !== false, resp.currentDb, resp.currentDbKnown)
+      if (resp.contextVersion) tab.contextVersion = resp.contextVersion
+      applyQuerySchemaFromInfo(tab, hasSchemas, resp.currentSchema, resp.currentSchemaKnown)
     }
     tab.totalMs = resp.totalMs
     if (executedBufferSql !== undefined && resp.executedAll) {
@@ -953,14 +1171,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       }
     }
 
-    // Refresh autocomplete catalog & schema list when SQL execution switched DB/Schema (e.g. USE other_db)
-    if (tab.database !== prevDb || tab.schema !== prevSchema) {
-      const active = connStore.getActive(tab.connectionId)
+    // Refresh autocomplete catalog & schema list when SQL execution switched DB/Schema (e.g. USE other_db).
+    // Never request completion catalog for PG when schema is confirmed empty or unknown.
+    if (tab.database !== prevDb || tab.schema !== prevSchema || tab.schemaKnown !== prevSchemaKnown) {
       if (!active) return
-      if (tab.database !== prevDb && active.capabilities.hasSchemas && tab.database) {
+      if (tab.database !== prevDb && hasSchemas && tab.database) {
         void schemaStore.loadSchemas(tab.connectionId, tab.database)
       }
-      if (tab.database || active.capabilities.hasDatabases === false) {
+      if (shouldLoadCompletionCatalog(tab, active.capabilities.hasDatabases !== false, hasSchemas)) {
         void schemaStore.loadCompletionCatalog(tab.connectionId, tab.database, tab.schema)
       }
     }
@@ -971,7 +1189,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     opts: { sqlOverride?: string; runMode: 'current' | 'all' | 'selection'; cursorOffset: number },
   ) {
     const tab = findQueryTab(tabId)
-    if (!tab || tab.running) return
+    if (!tab || !isQueryTabReady(tab)) return
 
     const rawSql = opts.sqlOverride ?? tab.sql
     if (!rawSql.trim()) return
@@ -981,7 +1199,16 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const connStore = useConnectionsStore()
     const uiStore = useUiStore()
 
-    const runRequest = async (confirmToken?: string): Promise<ExecuteSQLResponse | null> => {
+    const capturedDb = tab.database
+    const capturedSchema = tab.schemaKnown ? tab.schema : ''
+    const capturedCtxVer = tab.contextVersion
+
+    const runRequest = async (
+      reqDb: string,
+      reqSchema: string,
+      reqCtxVer: number,
+      confirmToken?: string,
+    ): Promise<ExecuteSQLResponse | null> => {
       const execId = makeId('exec')
       tab.running = true
       tab.activeExecId = execId
@@ -997,8 +1224,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
           tabId: tab.id,
           execId,
           connectionId: tab.connectionId,
-          database: tab.database,
-          schema: tab.schema,
+          database: reqDb,
+          schema: reqSchema,
+          ...(reqCtxVer > 0 ? { expectedContextVersion: reqCtxVer } : {}),
           sql: rawSql,
           cursorOffset: opts.cursorOffset,
           runMode: opts.runMode,
@@ -1025,33 +1253,133 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       }
     }
 
-    const resp = await runRequest()
+    const resp = await runRequest(capturedDb, capturedSchema, capturedCtxVer)
     if (!resp) return
 
     // Backend single-source-of-truth high-risk production SQL confirmation gate (docs/03 §4.2)
-    if (resp.requiresConfirm && resp.highRiskStatements && resp.highRiskStatements.length > 0 && resp.confirmToken) {
+    if (!resp.error && resp.requiresConfirm && resp.highRiskStatements && resp.highRiskStatements.length > 0 && resp.confirmToken) {
+      if (!findQueryTab(tabId)) return
+      // Sync backend's epoch-verified DB / Schema / contextVersion onto the tab BEFORE opening the dialog
+      // (e.g. when live PG search_path verification detected an external visibility change before issue and
+      // advanced contextVersion from 10 -> 11) so the user's first confirmation is not falsely canceled.
+      const active = connStore.getActive(tab.connectionId)
+      const hasSchemas = Boolean(active?.capabilities.hasSchemas)
+      const prevDb = tab.database
+      const prevSchema = tab.schema
+      const prevSchemaKnown = tab.schemaKnown
+      const stateAccepted = applySessionState(tab, resp.sessionState, resp.sessionEpoch)
+      if (!stateAccepted) {
+        return
+      }
+      const hasDatabases = active?.capabilities.hasDatabases !== false
+      applyQueryDatabaseFromInfo(tab, hasDatabases, resp.currentDb, resp.currentDbKnown)
+      if (resp.contextVersion) tab.contextVersion = resp.contextVersion
+      applyQuerySchemaFromInfo(tab, hasSchemas, resp.currentSchema, resp.currentSchemaKnown)
+      if (tab.database !== prevDb || tab.schema !== prevSchema || tab.schemaKnown !== prevSchemaKnown) {
+        if (active) {
+          const schemaStore = useSchemaStore()
+          if (tab.database !== prevDb && hasSchemas && tab.database) {
+            void schemaStore.loadSchemas(tab.connectionId, tab.database)
+          }
+          if (shouldLoadCompletionCatalog(tab, hasDatabases, hasSchemas)) {
+            void schemaStore.loadCompletionCatalog(tab.connectionId, tab.database, tab.schema)
+          }
+        }
+      }
+
+      const confirmDb =
+        hasDatabases && resp.currentDbKnown === false
+          ? ''
+          : hasDatabases && resp.currentDb !== undefined
+            ? resp.currentDb
+            : tab.database || capturedDb
+      const confirmSchema = tab.schemaKnown ? tab.schema : ''
+      const confirmSchemaKnown = tab.schemaKnown
+      const confirmCtxVer = tab.contextVersion || capturedCtxVer
+      const confirmEpoch = tab.sessionEpoch
+      const contextChanged = Boolean(
+        resp.confirmContextChanged ||
+          tab.database !== prevDb ||
+          (hasSchemas && (tab.schema !== prevSchema || tab.schemaKnown !== prevSchemaKnown)) ||
+          (capturedCtxVer > 0 &&
+            resp.contextVersion !== undefined &&
+            resp.contextVersion > 0 &&
+            resp.contextVersion !== capturedCtxVer),
+      )
+      const effectiveSearchPath = Array.isArray(resp.effectiveSearchPath)
+        ? resp.effectiveSearchPath
+        : undefined
+      const previousSearchPath =
+        contextChanged && Array.isArray(resp.previousSearchPath) && resp.previousSearchPath.length > 0
+          ? resp.previousSearchPath
+          : undefined
+      const previousDatabase =
+        contextChanged && resp.previousDb && resp.previousDb !== confirmDb
+          ? resp.previousDb
+          : contextChanged && prevDb && prevDb !== confirmDb
+            ? prevDb
+            : undefined
+      const rawBatch = Array.isArray(resp.confirmStatements) ? resp.confirmStatements : []
+      const batchStatements: ConfirmBatchStatementItem[] | undefined =
+        rawBatch.length > 1
+          ? rawBatch.map((s) => ({
+              index: s.index,
+              sql: s.sql,
+              highRisk: Boolean(s.highRisk),
+              riskLabels: s.riskLabels ?? undefined,
+            }))
+          : undefined
+      const isBatch = Boolean(batchStatements && batchStatements.length > 1)
+      const contextInfo: ConfirmContextInfo = {
+        database: confirmDb,
+        ...(previousDatabase ? { previousDatabase } : {}),
+        showSchema: hasSchemas || effectiveSearchPath !== undefined,
+        schema: confirmSchema,
+        schemaKnown: confirmSchemaKnown,
+        ...(effectiveSearchPath !== undefined ? { effectiveSearchPath } : {}),
+        ...(previousSearchPath !== undefined ? { previousSearchPath } : {}),
+        contextChanged,
+        isBatch,
+        ...(isBatch ? { batchTotalCount: batchStatements?.length } : {}),
+      }
       const conn = connStore.getConnection(tab.connectionId)
-      const preview = resp.highRiskStatements
-        .map((r) => r.sql)
-        .join(';\n')
-        .slice(0, 600)
+      const singlePreview = !isBatch
+        ? rawBatch.length === 1
+          ? rawBatch[0].sql
+          : resp.highRiskStatements.map((r) => r.sql).join(';\n')
+        : undefined
       const confirmed = await uiStore.requestConfirm({
         title: '生产环境高危 SQL 执行确认',
         message: `当前连接「${conn?.name ?? tab.connectionId}」已标记为生产环境，检测到以下高危语句，确认仍要继续执行吗？`,
         tone: 'danger',
+        contextInfo,
         bullets: Array.from(new Set(resp.highRiskStatements.map((r) => r.label))),
-        codePreview: preview,
+        ...(singlePreview ? { codePreview: singlePreview } : {}),
+        ...(batchStatements ? { batchStatements } : {}),
         confirmLabel: '确认在生产环境执行',
         cancelLabel: '取消执行',
       })
-      if (!findQueryTab(tabId)) return
+      const liveTab = findQueryTab(tabId)
+      if (!liveTab) return
       if (!confirmed) {
-        tab.noticeMessage = '已取消生产环境高危 SQL 执行'
+        liveTab.noticeMessage = '已取消生产环境高危 SQL 执行'
         return
       }
-      const confirmedResp = await runRequest(resp.confirmToken)
+      // Abort if the tab switched DB/Schema, reconnected, or started another op while the confirm dialog was open.
+      if (
+        !isQueryTabReady(liveTab) ||
+        liveTab.database !== confirmDb ||
+        liveTab.schemaKnown !== confirmSchemaKnown ||
+        (liveTab.schemaKnown ? liveTab.schema : '') !== confirmSchema ||
+        (confirmCtxVer > 0 && liveTab.contextVersion !== confirmCtxVer) ||
+        (confirmEpoch > 0 && liveTab.sessionEpoch !== confirmEpoch)
+      ) {
+        uiStore.notify('warning', '目标上下文已变化', '确认期间当前标签页已切换数据库或 Schema，已取消本次高危 SQL 执行')
+        return
+      }
+      const confirmedResp = await runRequest(confirmDb, confirmSchema, confirmCtxVer, resp.confirmToken)
       if (confirmedResp) {
-        applyExecutionResponse(tab, confirmedResp, executedBufferSql)
+        applyExecutionResponse(liveTab, confirmedResp, executedBufferSql)
       }
       return
     }
@@ -1165,108 +1493,181 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   async function reconnectQueryTab(tabId: string) {
     const tab = findQueryTab(tabId)
-    if (!tab) return
+    if (!tab || tab.running || tab.pendingOp) return
     const connStore = useConnectionsStore()
     const schemaStore = useSchemaStore()
     const uiStore = useUiStore()
     const connEpoch = connStore.getConnectionEpoch(tab.connectionId)
+    const startSessionEpoch = tab.sessionEpoch
     const needsInitialOpen = !tab.sessionEstablished
+    const requestedSchema = tab.desiredSchema || (tab.schemaKnown ? tab.schema : '')
     let openedThisAttempt = false
 
-    const outcome = await runWithSSHChallenges<TabSessionInfo>({
-      run: async (secret) => {
-        if (needsInitialOpen) {
-          const info = secret
-            ? await api.openTabSessionWithSSHSecret(
-                tab.id,
-                tab.connectionId,
-                tab.database,
-                tab.schema,
-                secret.secret,
-                secret.saveSecret,
-              )
-            : await api.openTabSession(tab.id, tab.connectionId, tab.database, tab.schema)
-          openedThisAttempt = true
-          return info
-        }
-        return secret
-          ? api.reconnectTabSessionWithSSHSecret(tab.id, tab.database, tab.schema, secret.secret, secret.saveSecret)
-          : api.reconnectTabSession(tab.id, tab.database, tab.schema)
-      },
-      isStillCurrent: () => Boolean(findQueryTab(tabId)) && connStore.getConnectionEpoch(tab.connectionId) === connEpoch,
-      onTrustHostKey: (hostPort, algorithm, fingerprint) =>
-        api.trustSSHHostKey(hostPort, algorithm, fingerprint),
-      onCredentialSaved: () => {
-        void connStore.loadConnections()
-      },
-    })
+    tab.pendingOp = 'reconnecting'
+    try {
+      const outcome = await runWithSSHChallenges<TabSessionInfo>({
+        run: async (secret) => {
+          if (needsInitialOpen) {
+            const info = secret
+              ? await api.openTabSessionWithSSHSecret(
+                  tab.id,
+                  tab.connectionId,
+                  tab.database,
+                  requestedSchema,
+                  secret.secret,
+                  secret.saveSecret,
+                )
+              : await api.openTabSession(tab.id, tab.connectionId, tab.database, requestedSchema)
+            openedThisAttempt = true
+            return info
+          }
+          return secret
+            ? api.reconnectTabSessionWithSSHSecret(tab.id, tab.database, requestedSchema, secret.secret, secret.saveSecret)
+            : api.reconnectTabSession(tab.id, tab.database, requestedSchema)
+        },
+        isStillCurrent: () => Boolean(findQueryTab(tabId)) && connStore.getConnectionEpoch(tab.connectionId) === connEpoch,
+        onTrustHostKey: (hostPort, algorithm, fingerprint) =>
+          api.trustSSHHostKey(hostPort, algorithm, fingerprint),
+        onCredentialSaved: () => {
+          void connStore.loadConnections()
+        },
+      })
 
-    if (!findQueryTab(tabId) || connStore.getConnectionEpoch(tab.connectionId) !== connEpoch) {
-      if (openedThisAttempt) {
-        void api.closeTab(tab.id).catch(() => {})
+      if (!findQueryTab(tabId) || connStore.getConnectionEpoch(tab.connectionId) !== connEpoch) {
+        if (openedThisAttempt) {
+          await api.closeTab(tab.id).catch(() => {})
+        }
+        return
       }
-      return
-    }
-    if (outcome.ok) {
-      const info = outcome.value
-      tab.sessionEstablished = true
-      tab.database = info.currentDb || tab.database
-      tab.schema = info.currentSchema || tab.schema
-      tab.readOnly = info.readOnly
-      const accepted = applySessionState(tab, info.sessionState, info.sessionEpoch, { clearBanner: true })
-      if (accepted) {
+      if (outcome.ok) {
+        const info = outcome.value
+        const active = connStore.getActive(tab.connectionId)
+        const hasSchemas = Boolean(active?.capabilities.hasSchemas)
+        if (openedThisAttempt) {
+          tab.sessionEstablished = true
+        }
+        if (!canAcceptSessionState(tab, info.sessionState, info.sessionEpoch)) {
+          return
+        }
+        if (hasSchemas && requestedSchema && (!info.currentSchemaKnown || info.currentSchema !== requestedSchema)) {
+          // Wait for backend CloseTab to finish before releasing pendingOp so a subsequent Reconnect
+          // opening a fresh session for tab.id can never race with a late closeTab call!
+          await api.closeTab(tab.id).catch(() => {})
+          tab.sessionEstablished = false
+          tab.desiredSchema = requestedSchema
+          tab.schema = ''
+          tab.schemaKnown = false
+          const mismatchErr: AppError = {
+            code: ErrorCode.ErrSchemaChanged,
+            message: `重连后未能进入 Schema「${requestedSchema}」(会话实际解析为「${info.currentSchema || '空'}」)`,
+            retrySafe: false,
+            sessionState: SessionState.SessionLost,
+          }
+          applySessionState(tab, SessionState.SessionLost, info.sessionEpoch || tab.sessionEpoch || undefined, {
+            sessionBannerError: mismatchErr,
+          })
+          uiStore.notify('error', '重新连接失败', mismatchErr.message)
+          return
+        }
+        if (!applySessionState(tab, info.sessionState, info.sessionEpoch, { clearBanner: true })) {
+          return
+        }
+        tab.sessionEstablished = true
+        tab.desiredSchema = ''
+        applyQueryDatabaseFromInfo(
+          tab,
+          active?.capabilities.hasDatabases !== false,
+          info.currentDb,
+          info.currentDbKnown,
+          tab.database,
+        )
+        applyQuerySchemaFromInfo(tab, hasSchemas, info.currentSchema, info.currentSchemaKnown, requestedSchema)
+        if (info.contextVersion) {
+          tab.contextVersion = info.contextVersion
+        }
+        tab.readOnly = info.readOnly
         tab.serverConnId = info.serverConnId || ''
         tab.noticeMessage = '已建立全新物理会话'
-      }
-      if (needsInitialOpen) {
-        const active = connStore.getActive(tab.connectionId)
-        await syncSchemaIfUnset(tab, Boolean(active?.capabilities.hasSchemas), connEpoch)
-        if (findQueryTab(tabId) && connStore.getConnectionEpoch(tab.connectionId) === connEpoch) {
-          if (tab.database || !active?.capabilities.hasDatabases) {
-            void schemaStore.loadCompletionCatalog(tab.connectionId, tab.database, tab.schema)
+        if (hasSchemas && tab.database) {
+          void loadSchemaOptionsForTab(tab, hasSchemas, connEpoch)
+        }
+        if (needsInitialOpen) {
+          if (findQueryTab(tabId) && connStore.getConnectionEpoch(tab.connectionId) === connEpoch) {
+            if (shouldLoadCompletionCatalog(tab, active?.capabilities.hasDatabases !== false, hasSchemas)) {
+              void schemaStore.loadCompletionCatalog(tab.connectionId, tab.database, tab.schema)
+            }
           }
         }
+        uiStore.notify('success', '已建立新会话', info.serverConnId ? `连接 ID: #${info.serverConnId}` : undefined)
+        return
       }
-      uiStore.notify('success', '已建立新会话', info.serverConnId ? `连接 ID: #${info.serverConnId}` : undefined)
-      return
-    }
-    if (outcome.canceled || outcome.aborted) {
-      return
-    }
-    if (outcome.error) {
-      const appErr = outcome.error
-      if (!isSessionLevelError(appErr) || applySessionState(tab, appErr.sessionState, appErr.sessionEpoch)) {
-        tab.bannerError = appErr
+      if (outcome.canceled || outcome.aborted) {
+        return
       }
-      uiStore.notify('error', '重新连接失败', appErr.message)
+      if (outcome.error) {
+        const appErr = outcome.error
+        const hasFreshEpoch =
+          typeof appErr.sessionEpoch === 'number' &&
+          Number.isInteger(appErr.sessionEpoch) &&
+          appErr.sessionEpoch >= tab.sessionEpoch
+        const supersededByNewerTerminal =
+          tab.sessionEpoch > startSessionEpoch && isTerminalSessionState(tab.sessionState) && !hasFreshEpoch
+        if (!supersededByNewerTerminal) {
+          if (!isSessionLevelError(appErr) || applySessionState(tab, appErr.sessionState, appErr.sessionEpoch)) {
+            tab.bannerError = appErr
+          }
+        }
+        uiStore.notify('error', '重新连接失败', appErr.message)
+      }
+    } finally {
+      if (tab.pendingOp === 'reconnecting') {
+        tab.pendingOp = ''
+      }
     }
   }
 
   async function switchQueryDatabase(tabId: string, targetDb: string) {
     const tab = findQueryTab(tabId)
-    if (!tab || !targetDb) return
+    if (!tab || !targetDb || !isQueryTabReady(tab)) return
     const connStore = useConnectionsStore()
     const schemaStore = useSchemaStore()
     const uiStore = useUiStore()
     const connEpoch = connStore.getConnectionEpoch(tab.connectionId)
+    tab.pendingOp = 'switching_db'
     try {
       const info = await api.switchTabDatabase(tab.id, targetDb)
       if (!connStore.isConnectionCurrent(tab.connectionId, connEpoch) || !findQueryTab(tabId)) {
         return
       }
-      const accepted = applySessionState(tab, info.sessionState, info.sessionEpoch, { clearBanner: true })
-      if (accepted) {
-        tab.database = info.currentDb || targetDb
-        tab.schema = info.currentSchema || ''
-        tab.serverConnId = info.serverConnId || tab.serverConnId
-      }
-
       const active = connStore.getActive(tab.connectionId)
-      await syncSchemaIfUnset(tab, Boolean(active?.capabilities.hasSchemas), connEpoch)
+      const hasSchemas = Boolean(active?.capabilities.hasSchemas)
+      const accepted = applySessionState(tab, info.sessionState, info.sessionEpoch, { clearBanner: true })
+      if (!accepted) {
+        return
+      }
+      tab.desiredSchema = ''
+      applyQueryDatabaseFromInfo(
+        tab,
+        active?.capabilities.hasDatabases !== false,
+        info.currentDb,
+        info.currentDbKnown,
+        targetDb,
+      )
+      applyQuerySchemaFromInfo(tab, hasSchemas, info.currentSchema, info.currentSchemaKnown)
+      if (info.contextVersion) {
+        tab.contextVersion = info.contextVersion
+      }
+      tab.serverConnId = info.serverConnId || tab.serverConnId
+
+      if (hasSchemas && tab.database) {
+        void loadSchemaOptionsForTab(tab, true, connEpoch)
+      }
       if (!connStore.isConnectionCurrent(tab.connectionId, connEpoch) || !findQueryTab(tabId)) {
         return
       }
-      void schemaStore.loadCompletionCatalog(tab.connectionId, tab.database, tab.schema)
+      if (shouldLoadCompletionCatalog(tab, active?.capabilities.hasDatabases !== false, hasSchemas)) {
+        void schemaStore.loadCompletionCatalog(tab.connectionId, tab.database, tab.schema)
+      }
     } catch (err) {
       if (!connStore.isConnectionCurrent(tab.connectionId, connEpoch) || !findQueryTab(tabId)) {
         return
@@ -1279,30 +1680,63 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         : false
       if (!isSessionLevelError(appErr) && !isTerminalSessionState(tab.sessionState)) {
         tab.bannerError = appErr
+        if (appErr.code === ErrorCode.ErrPlanInvalidated) {
+          tab.database = ''
+        }
       } else if (accepted) {
         tab.bannerError = appErr
+        if (appErr.code === ErrorCode.ErrPlanInvalidated) {
+          tab.database = ''
+        }
       }
       uiStore.notify('warning', '切换数据库失败', appErr.message)
+    } finally {
+      if (tab.pendingOp === 'switching_db') {
+        tab.pendingOp = ''
+      }
     }
   }
 
   async function switchQuerySchema(tabId: string, targetSchema: string) {
     const tab = findQueryTab(tabId)
-    if (!tab || !targetSchema) return
+    if (!tab || !targetSchema || !isQueryTabReady(tab)) return
     const connStore = useConnectionsStore()
     const schemaStore = useSchemaStore()
     const uiStore = useUiStore()
     const connEpoch = connStore.getConnectionEpoch(tab.connectionId)
+    tab.pendingOp = 'switching_schema'
     try {
       const info = await api.switchTabSchema(tab.id, targetSchema)
       if (!connStore.isConnectionCurrent(tab.connectionId, connEpoch) || !findQueryTab(tabId)) {
         return
       }
-      const accepted = applySessionState(tab, info.sessionState, info.sessionEpoch, { clearBanner: true })
-      if (accepted) {
-        tab.schema = info.currentSchema || targetSchema
+      const active = connStore.getActive(tab.connectionId)
+      const hasSchemas = Boolean(active?.capabilities.hasSchemas)
+      if (!canAcceptSessionState(tab, info.sessionState, info.sessionEpoch)) {
+        return
       }
-      void schemaStore.loadCompletionCatalog(tab.connectionId, tab.database, tab.schema)
+      if (info.contextVersion) {
+        tab.contextVersion = info.contextVersion
+      }
+      if (hasSchemas && info.currentSchema !== targetSchema) {
+        applyQuerySchemaFromInfo(tab, hasSchemas, info.currentSchema, info.currentSchemaKnown)
+        const mismatchErr: AppError = {
+          code: ErrorCode.ErrSchemaChanged,
+          message: `未能切换至 Schema「${targetSchema}」(会话实际解析为「${info.currentSchema || '空'}」)`,
+          retrySafe: false,
+        }
+        tab.bannerError = mismatchErr
+        uiStore.notify('warning', '切换 Schema 失败', mismatchErr.message)
+        return
+      }
+      if (!applySessionState(tab, info.sessionState, info.sessionEpoch, { clearBanner: true })) {
+        return
+      }
+      tab.desiredSchema = ''
+      applyQuerySchemaFromInfo(tab, hasSchemas, info.currentSchema, info.currentSchemaKnown, targetSchema)
+      if (shouldLoadCompletionCatalog(tab, active?.capabilities.hasDatabases !== false, hasSchemas)) {
+        void schemaStore.loadCompletionCatalog(tab.connectionId, tab.database, tab.schema)
+      }
     } catch (err) {
       if (!connStore.isConnectionCurrent(tab.connectionId, connEpoch) || !findQueryTab(tabId)) {
         return
@@ -1319,6 +1753,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         tab.bannerError = appErr
       }
       uiStore.notify('warning', '切换 Schema 失败', appErr.message)
+    } finally {
+      if (tab.pendingOp === 'switching_schema') {
+        tab.pendingOp = ''
+      }
     }
   }
 
@@ -1395,6 +1833,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     } else if (tab.kind === 'browse') {
       delete browseLoadSeq[tab.id]
       gridEdit.clearTab(tab.id)
+    } else if (tab.kind === 'overview') {
+      delete overviewTabOpSeq[tab.id]
     }
   }
 
@@ -1416,41 +1856,210 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   // How many loads of one schema list an overview open waits for when SQL DDL keeps superseding them.
   const OVERVIEW_SCHEMA_TAKEOVERS = 3
 
+  // Monotonic per-OverviewTab operation sequence shared by refresh, retry, sidebar reuse, and schema dropdown
+  // selection so an older in-flight refresh can never overwrite a newer schema choice or emit duplicate notices.
+  const overviewTabOpSeq: Record<string, number> = {}
+  function nextOverviewOpSeq(tabId: string): number {
+    const next = (overviewTabOpSeq[tabId] ?? 0) + 1
+    overviewTabOpSeq[tabId] = next
+    return next
+  }
+  function isOverviewOpCurrent(tabId: string, seq: number): boolean {
+    return overviewTabOpSeq[tabId] === seq
+  }
+
+  type SettledSchemas = { ok: true; schemas: string[] } | { ok: false } | null
+
+  function resolveConfirmedSchema(
+    schemas: string[],
+    desired: string,
+    schemaStore: ReturnType<typeof useSchemaStore>,
+  ): string {
+    if (desired) {
+      // Never silently switch away from a schema the user explicitly selected or was viewing.
+      return schemas.includes(desired) ? desired : ''
+    }
+    // Only an initial open from a database node with no target schema picks the default schema.
+    return schemaStore.resolveDefaultSchema(schemas)
+  }
+
   /**
-   * Resolves the schema list an overview opens with when it is not simply cached. A forced reload after SQL
-   * DDL supersedes an earlier load, which then returns null: while the open is still wanted, wait for the
-   * latest load of the same list in flight, and only when none is in flight use the cache that load filled.
-   * While a forced reload runs the cache still holds the list from before the DDL, so it is not read first.
-   * Returns null once the open is no longer wanted (another selection, or the connection changed), and []
-   * after a real load failure, which it reports.
+   * Resolves the schema list an overview opens or refreshes with when it is not simply fresh in cache. A forced
+   * reload after SQL DDL supersedes an earlier load, which then returns null: while the caller is still wanted,
+   * wait for the latest load of the same list (its success or failure). Returns null once no longer wanted
+   * (another selection, a newer operation on the same tab, connection changed, or database evicted),
+   * { ok: false } after reporting a real failure once, and { ok: true, schemas } only on a confirmed fresh list.
    */
   async function settleOverviewSchemas(
     connectionId: string,
     db: string,
     stillWanted: () => boolean,
-  ): Promise<string[] | null> {
+  ): Promise<SettledSchemas> {
     const schemaStore = useSchemaStore()
     const dKey = schemaStore.dbKey(connectionId, db)
+    let waitedSeq = 0
+    const reportFailure = (seq: number, err: unknown): { ok: false } => {
+      schemaStore.notifySchemaLoadFailureOnce(connectionId, db, seq, err)
+      return { ok: false }
+    }
     for (let attempt = 0; attempt < OVERVIEW_SCHEMA_TAKEOVERS; attempt++) {
-      let list: string[] | null
+      let list: string[] | null = null
       try {
         const inflight = schemaStore.pendingSchemas(connectionId, db)
-        list = inflight ? await inflight : (schemaStore.schemasMap[dKey] ?? (await schemaStore.loadSchemas(connectionId, db)))
+        let pendingPromise: Promise<string[] | null> | null = null
+        if (inflight) {
+          waitedSeq = schemaStore.getSchemaSeq(connectionId, db)
+          pendingPromise = inflight
+        } else {
+          if (waitedSeq > 0) {
+            const latestErr = schemaStore.getLatestSchemaFailure(connectionId, db, waitedSeq)
+            if (latestErr !== undefined) {
+              return stillWanted() ? reportFailure(latestErr.seq, latestErr.err) : null
+            }
+          }
+          if (schemaStore.hasFreshSchemas(connectionId, db)) {
+            list = schemaStore.schemasMap[dKey]
+          } else {
+            pendingPromise = schemaStore.loadSchemas(connectionId, db, true)
+            waitedSeq = schemaStore.getSchemaSeq(connectionId, db)
+          }
+        }
+        if (pendingPromise) {
+          const race = await schemaStore.awaitSchemaLoad(connectionId, db, pendingPromise, waitedSeq)
+          if (!stillWanted()) return null
+          if (race.kind === 'err') {
+            throw race.err
+          }
+          if (race.kind === 'wakeup') {
+            if (schemaStore.hasFreshSchemas(connectionId, db)) {
+              return { ok: true, schemas: schemaStore.schemasMap[dKey] }
+            }
+            const latestErr = waitedSeq > 0 ? schemaStore.getLatestSchemaFailure(connectionId, db, waitedSeq) : undefined
+            if (latestErr !== undefined) {
+              return reportFailure(latestErr.seq, latestErr.err)
+            }
+            continue
+          }
+          list = race.list
+        }
       } catch (err) {
         if (!stillWanted()) return null
-        useUiStore().notify(
-          'error',
-          '加载 Schema 列表失败',
-          `${schemaStore.describeScope(connectionId, db, '')}：${parseAppError(err).message}`,
-        )
-        return []
+        if (schemaStore.pendingSchemas(connectionId, db)) continue
+        const latestErr = waitedSeq > 0 ? schemaStore.getLatestSchemaFailure(connectionId, db, waitedSeq) : undefined
+        if (latestErr !== undefined) return reportFailure(latestErr.seq, latestErr.err)
+        if (schemaStore.hasFreshSchemas(connectionId, db)) return { ok: true, schemas: schemaStore.schemasMap[dKey] }
+        return reportFailure(waitedSeq, err)
       }
       if (!stillWanted()) return null
-      if (list !== null) return list
-      // That load was superseded by a newer one of the same list: wait for the newer one instead.
+      if (list !== null) return { ok: true, schemas: list }
+      // That load was superseded by a newer one of the same list: follow the newer load's success or failure.
     }
-    // Superseded again and again: open without choosing a schema rather than waiting without end.
-    return []
+    // Superseded again and again without settling: leave schema unconfirmed rather than reading the wrong scope.
+    return { ok: false }
+  }
+
+  /**
+   * Unified handler invoked by schemaStore whenever one or more schemas are confirmed disappeared,
+   * replaced under the same name (PG Schema OID changed), or directly mutated by SQL Schema DDL:
+   * - OverviewTabs on those schemas enter unconfirmed state (preserving desiredSchema);
+   * - BrowseTabs on those schemas are marked stale (canceling in-flight reads, closing cell editors,
+   *   locking edits/preview/submit while preserving drafts);
+   * - Any BrowseTab with an active commit-unknown batch keeps its frozen summary and marks the
+   *   original target invalidated so automatic same-target verification is disabled.
+   */
+  function handleInvalidatedSchemas(connId: string, db: string, invalidatedSchemas: Set<string>, reason: string) {
+    if (invalidatedSchemas.size === 0) return
+    const gridEdit = useGridEditStore()
+    for (const tab of tabs.value) {
+      if (tab.connectionId !== connId || tab.database !== db) continue
+      if (tab.kind === 'overview') {
+        if (tab.schema && invalidatedSchemas.has(tab.schema)) {
+          if (!tab.desiredSchema) {
+            tab.desiredSchema = tab.schema
+          }
+          tab.schema = ''
+          tab.title = computeOverviewTitle(connId, db, '')
+        }
+      } else if (tab.kind === 'browse') {
+        if (tab.schema && invalidatedSchemas.has(tab.schema)) {
+          markBrowseTabStale(tab.id, reason)
+          if (gridEdit.isCommitUnknown(tab.id)) {
+            gridEdit.invalidateCommitUnknownTarget(tab.id, reason)
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Immediately moves any open OverviewTab on (connId, db) whose active schema disappeared from the latest
+   * confirmed schema list into unconfirmed state (preserving desiredSchema so UI prompts the user to re-select),
+   * and marks any open BrowseTab targeting an absent schema stale so old drafts/views cannot submit to it.
+   */
+  function reconcileOverviewTabsForSchemas(connId: string, db: string, validSchemas: string[]) {
+    const validSet = new Set(validSchemas)
+    const gridEdit = useGridEditStore()
+    const absentReason = '目录已确认所属 Schema 不再存在，原页数据与未提交草稿需重新核对后读取'
+    for (const tab of tabs.value) {
+      if (tab.connectionId !== connId || tab.database !== db) continue
+      if (tab.kind === 'overview') {
+        if (tab.schema && !validSet.has(tab.schema)) {
+          if (!tab.desiredSchema) {
+            tab.desiredSchema = tab.schema
+          }
+          tab.schema = ''
+          tab.title = computeOverviewTitle(connId, db, '')
+        }
+      } else if (tab.kind === 'browse') {
+        if (tab.schema && !validSet.has(tab.schema)) {
+          if (!tab.staleConnectionNotice) {
+            markBrowseTabStale(tab.id, absentReason)
+          }
+          if (gridEdit.isCommitUnknown(tab.id)) {
+            gridEdit.invalidateCommitUnknownTarget(tab.id, absentReason)
+          }
+        }
+      }
+    }
+  }
+
+  function isSchemaConfirmedInCatalog(connectionId: string, database: string, schema: string): boolean {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const active = connStore.getActive(connectionId)
+    if (!active?.capabilities.hasSchemas) return true
+    const effectiveDb = schemaStore.resolveEffectiveDatabase(connectionId, database)
+    if (!effectiveDb || !schema) return false
+    if (!schemaStore.hasFreshSchemas(connectionId, effectiveDb)) return false
+    const fresh = schemaStore.schemasMap[schemaStore.dbKey(connectionId, effectiveDb)] ?? []
+    return fresh.includes(schema)
+  }
+
+  /**
+   * Single source of truth for whether an OverviewTab currently has a confirmed query target.
+   * For schema-bearing engines (PostgreSQL), returns null whenever the schema list failed to load,
+   * is not fresh, or no longer contains tab.schema — never silently falling back to 'public'.
+   */
+  function getConfirmedQueryTarget(tab: OverviewTab): { database: string; schema: string } | null {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const active = connStore.getActive(tab.connectionId)
+    const effectiveDb = schemaStore.resolveEffectiveDatabase(tab.connectionId, tab.database)
+    if (!active?.capabilities.hasSchemas) {
+      return { database: effectiveDb, schema: '' }
+    }
+    if (!tab.schema || !isSchemaConfirmedInCatalog(tab.connectionId, effectiveDb, tab.schema)) {
+      return null
+    }
+    return { database: effectiveDb, schema: tab.schema }
+  }
+
+  function notifySchemaReselectRequired(detail?: string) {
+    useUiStore().notify(
+      'warning',
+      '请先重新选择有效的 Schema',
+      detail || '当前库的 Schema 列表尚未确认或原 Schema 已失效，请先重新选择 Schema 后再新建查询',
+    )
   }
 
   async function openDatabaseOverview(
@@ -1472,54 +2081,98 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
     const connEpoch = connStore.getConnectionEpoch(connectionId)
     const targetDb = schemaStore.resolveEffectiveDatabase(connectionId, database)
-    let targetSchema = active.capabilities.hasSchemas ? schema : ''
+    const capturedEvictSeq = schemaStore.getDatabaseEvictSeq(connectionId, targetDb)
 
-    if (active.capabilities.hasSchemas && targetDb) {
-      // Use the cached list directly only while no reload of it is in flight.
-      let schemas: string[] | null | undefined = schemaStore.pendingSchemas(connectionId, targetDb)
-        ? undefined
-        : schemaStore.schemasMap[schemaStore.dbKey(connectionId, targetDb)]
-      if (!schemas) {
-        schemas = await settleOverviewSchemas(
-          connectionId,
-          targetDb,
-          () => isLatestSelection() && connStore.isConnectionCurrent(connectionId, connEpoch),
-        )
-      }
-      if (schemas === null || !connStore.isConnectionCurrent(connectionId, connEpoch) || !isLatestSelection()) {
-        return null
-      }
-      if (!targetSchema && schemas.length > 0) {
-        targetSchema = schemaStore.resolveDefaultSchema(schemas)
+    const findMatchingOverview = () =>
+      tabs.value.find(
+        (t): t is OverviewTab =>
+          t.kind === 'overview' &&
+          t.connectionId === connectionId &&
+          (active && !active.capabilities.hasDatabases ? true : t.database === targetDb),
+      )
+
+    // If an overview tab for this database already exists, immediately record any explicit requested schema and
+    // claim the latest per-tab opSeq BEFORE awaiting loadSchemas. That way an immediate F5 / toolbar refresh /
+    // retry reads the new target instead of reverting to the previous schema, while any older in-flight refresh
+    // is superseded.
+    const existingBefore = findMatchingOverview()
+    const boundTabId = existingBefore?.id ?? null
+    const boundOpSeq = boundTabId ? nextOverviewOpSeq(boundTabId) : 0
+    if (existingBefore && active.capabilities.hasSchemas && schema) {
+      existingBefore.desiredSchema = schema
+      if (existingBefore.schema !== schema) {
+        existingBefore.schema = ''
+        existingBefore.title = computeOverviewTitle(connectionId, existingBefore.database, '')
       }
     }
 
-    if (!connStore.isConnectionCurrent(connectionId, connEpoch) || !isLatestSelection()) {
+    // Separate "should this open still confirm an existing tab's schema in the background?" from
+    // "should this open take focus?". Switching to another tab bumps overviewOpenSeq (blocking focus steal),
+    // but an existing tab whose opSeq is still current MUST still finish confirming its selected schema.
+    const isTabOpStillWanted = () =>
+      connStore.isConnectionCurrent(connectionId, connEpoch) &&
+      schemaStore.getDatabaseEvictSeq(connectionId, targetDb) === capturedEvictSeq &&
+      (boundTabId !== null
+        ? Boolean(findOverviewTab(boundTabId)) && isOverviewOpCurrent(boundTabId, boundOpSeq)
+        : isLatestSelection())
+
+    const hasSchemas = Boolean(active.capabilities.hasSchemas)
+    let settledSchemas: { ok: true; schemas: string[] } | { ok: false } = { ok: true, schemas: [] }
+
+    if (hasSchemas && targetDb) {
+      // Use the cached list directly only while it is fresh and no reload of it is in flight.
+      const settled: SettledSchemas = schemaStore.hasFreshSchemas(connectionId, targetDb)
+        ? { ok: true, schemas: schemaStore.schemasMap[schemaStore.dbKey(connectionId, targetDb)] }
+        : await settleOverviewSchemas(connectionId, targetDb, isTabOpStillWanted)
+      if (settled === null || !isTabOpStillWanted()) {
+        return null
+      }
+      settledSchemas = settled
+    }
+
+    if (!isTabOpStillWanted()) {
       return null
     }
 
-    const existing = tabs.value.find(
-      (t): t is OverviewTab =>
-        t.kind === 'overview' &&
-        t.connectionId === connectionId &&
-        (active && !active.capabilities.hasDatabases ? true : t.database === targetDb),
-    )
+    const existing = boundTabId !== null ? findOverviewTab(boundTabId) : findMatchingOverview()
 
     if (existing) {
-      if (active.capabilities.hasSchemas && schema) {
-        existing.schema = schema
-        existing.title = computeOverviewTitle(connectionId, existing.database, existing.schema)
-      } else if (active.capabilities.hasSchemas && !existing.schema && targetSchema) {
-        existing.schema = targetSchema
-        existing.title = computeOverviewTitle(connectionId, existing.database, existing.schema)
+      if (boundTabId !== existing.id) {
+        nextOverviewOpSeq(existing.id)
       }
-      setActiveTab(existing.id)
-      const oKey = schemaStore.objKey(connectionId, existing.database, existing.schema)
-      if (!schemaStore.objectsMap[oKey]?.loaded) {
-        void schemaStore.loadObjects(connectionId, existing.database, existing.schema).catch(() => {})
+      if (hasSchemas) {
+        const desired = schema || existing.desiredSchema || existing.schema
+        const nextSchema = settledSchemas.ok
+          ? resolveConfirmedSchema(settledSchemas.schemas, desired, schemaStore)
+          : ''
+        existing.desiredSchema = desired || nextSchema
+        existing.schema = nextSchema
+        existing.title = computeOverviewTitle(connectionId, existing.database, nextSchema)
+      }
+      // Only steal focus if the user has not explicitly navigated to another tab while schemas were loading.
+      if (isLatestSelection()) {
+        setActiveTab(existing.id)
+      }
+      // For schema-bearing engines, load objects ONLY when the current schema was confirmed in the latest list.
+      if (!hasSchemas || existing.schema) {
+        const oKey = schemaStore.objKey(connectionId, existing.database, existing.schema)
+        if (!schemaStore.objectsMap[oKey]?.loaded) {
+          void schemaStore.loadObjects(connectionId, existing.database, existing.schema).catch(() => {})
+        }
       }
       return existing
     }
+
+    if (!isLatestSelection()) {
+      return null
+    }
+
+    const desiredSchema = hasSchemas ? schema : ''
+    const targetSchema = hasSchemas
+      ? settledSchemas.ok
+        ? resolveConfirmedSchema(settledSchemas.schemas, desiredSchema, schemaStore)
+        : ''
+      : ''
 
     const tab: OverviewTab = reactive({
       id: makeId('overview'),
@@ -1528,25 +2181,92 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       connectionId,
       database: targetDb,
       schema: targetSchema,
+      desiredSchema: hasSchemas ? (desiredSchema || targetSchema) : '',
       activeSection: 'tables',
       searchQuery: '',
     })
+    nextOverviewOpSeq(tab.id)
     tabs.value.push(tab)
     setActiveTab(tab.id)
 
-    const oKey = schemaStore.objKey(connectionId, tab.database, tab.schema)
-    if (!schemaStore.objectsMap[oKey]?.loaded) {
-      void schemaStore.loadObjects(connectionId, tab.database, tab.schema).catch(() => {})
+    if (!hasSchemas || tab.schema) {
+      const oKey = schemaStore.objKey(connectionId, tab.database, tab.schema)
+      if (!schemaStore.objectsMap[oKey]?.loaded) {
+        void schemaStore.loadObjects(connectionId, tab.database, tab.schema).catch(() => {})
+      }
     }
     return tab
   }
 
+  /**
+   * Refreshes an open database overview using the exact same schema-confirmation rule and per-tab opSeq as
+   * openDatabaseOverview and setOverviewSchema (shared by toolbar refresh, retry button, and F5 shortcut).
+   * Preserves desiredSchema across failed refreshes so retrying restores the user's chosen schema instead of
+   * switching to public, and stops silently whenever a newer refresh or schema switch has taken over the tab.
+   */
+  async function refreshOverviewTab(tabId: string): Promise<boolean> {
+    const tab = findOverviewTab(tabId)
+    if (!tab) return false
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const active = connStore.getActive(tab.connectionId)
+    if (!active) return false
+
+    const connId = tab.connectionId
+    const db = tab.database
+    const connEpoch = connStore.getConnectionEpoch(connId)
+    const capturedEvictSeq = schemaStore.getDatabaseEvictSeq(connId, db)
+    const opSeq = nextOverviewOpSeq(tabId)
+    const isStillValid = () => {
+      const live = findOverviewTab(tabId)
+      return (
+        Boolean(live) &&
+        isOverviewOpCurrent(tabId, opSeq) &&
+        connStore.isConnectionCurrent(connId, connEpoch) &&
+        schemaStore.getDatabaseEvictSeq(connId, db) === capturedEvictSeq
+      )
+    }
+
+    if (active.capabilities.hasSchemas && db) {
+      const desired = tab.desiredSchema || tab.schema
+      void schemaStore.loadSchemas(connId, db, true).catch(() => {})
+      const settled = await settleOverviewSchemas(connId, db, isStillValid)
+      const live = findOverviewTab(tabId)
+      if (!live || settled === null || !isStillValid()) return false
+      if (!settled.ok) {
+        live.desiredSchema = desired
+        live.schema = ''
+        live.title = computeOverviewTitle(connId, db, '')
+        return false
+      }
+      const confirmed = resolveConfirmedSchema(settled.schemas, desired, schemaStore)
+      live.desiredSchema = desired || confirmed
+      live.schema = confirmed
+      live.title = computeOverviewTitle(connId, db, confirmed)
+      if (!confirmed) return false
+      await schemaStore.loadObjects(connId, db, confirmed, true).catch(() => {})
+      return isStillValid()
+    }
+
+    await schemaStore.loadObjects(connId, db, '', true).catch(() => {})
+    return isStillValid()
+  }
+
   function setOverviewSchema(tabId: string, schema: string) {
     const tab = findOverviewTab(tabId)
-    if (!tab || !schema || tab.schema === schema) return
+    if (!tab || !schema) return
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    if (connStore.getActive(tab.connectionId)?.capabilities.hasSchemas) {
+      if (!schemaStore.hasFreshSchemas(tab.connectionId, tab.database)) return
+      const fresh = schemaStore.schemasMap[schemaStore.dbKey(tab.connectionId, tab.database)] ?? []
+      if (!fresh.includes(schema)) return
+    }
+    if (tab.schema === schema && tab.desiredSchema === schema) return
+    nextOverviewOpSeq(tabId)
+    tab.desiredSchema = schema
     tab.schema = schema
     tab.title = computeOverviewTitle(tab.connectionId, tab.database, tab.schema)
-    const schemaStore = useSchemaStore()
     const oKey = schemaStore.objKey(tab.connectionId, tab.database, tab.schema)
     if (!schemaStore.objectsMap[oKey]?.loaded) {
       void schemaStore.loadObjects(tab.connectionId, tab.database, tab.schema).catch(() => {})
@@ -1741,12 +2461,155 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
   }
 
+  async function openOverviewQuery(tabId: string, objectName?: string): Promise<QueryTab | null> {
+    const tab = findOverviewTab(tabId)
+    if (!tab) return null
+    const connStore = useConnectionsStore()
+    let active = connStore.getActive(tab.connectionId)
+    if (!active) {
+      const connected = await connStore.connect(tab.connectionId)
+      if (!connected) return null
+      active = connected
+      const liveTab = findOverviewTab(tabId)
+      if (!liveTab) return null
+      if (active.capabilities.hasSchemas) {
+        const requestedSchema = liveTab.schema || liveTab.desiredSchema
+        if (!requestedSchema) {
+          notifySchemaReselectRequired()
+          return null
+        }
+        const dialect = active.detectedType ?? connStore.getConnection(liveTab.connectionId)?.driver
+        return openSchemaQuery(
+          liveTab.connectionId,
+          liveTab.database,
+          requestedSchema,
+          objectName ? buildQuickSelectSQL(requestedSchema, objectName, dialect) : '',
+          objectName ? `查询 ${objectName}` : '',
+        )
+      }
+    }
+    const target = getConfirmedQueryTarget(tab)
+    if (!target) {
+      notifySchemaReselectRequired()
+      return null
+    }
+    const explicitSchema = Boolean(target.schema)
+    if (objectName) {
+      const dialect = active.detectedType ?? connStore.getConnection(tab.connectionId)?.driver
+      return openQueryTab(
+        tab.connectionId,
+        target.database,
+        target.schema,
+        buildQuickSelectSQL(target.schema, objectName, dialect),
+        `查询 ${objectName}`,
+        { explicitSchema },
+      )
+    }
+    return openQueryTab(tab.connectionId, target.database, target.schema, '', '', { explicitSchema })
+  }
+
+  /**
+   * Opens a query targeting an explicitly named schema (e.g. sidebar Schema node, table context menu,
+   * or BrowseTab). Preserves the explicit schema across temporary disconnect/reconnect by connecting first
+   * and re-confirming the schema in the latest fresh catalog before creating the physical session.
+   */
+  async function openSchemaQuery(
+    connectionId: string,
+    database: string,
+    schema: string,
+    initialSql = '',
+    customTitle = '',
+  ): Promise<QueryTab | null> {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    let active = connStore.getActive(connectionId)
+    if (!active) {
+      const connected = await connStore.connect(connectionId)
+      if (!connected) return null
+      active = connected
+    }
+    const connEpoch = connStore.getConnectionEpoch(connectionId)
+    const effectiveDb = schemaStore.resolveEffectiveDatabase(connectionId, database)
+    if (active.capabilities.hasSchemas) {
+      if (!schema) {
+        notifySchemaReselectRequired()
+        return null
+      }
+      if (!schemaStore.hasFreshSchemas(connectionId, effectiveDb)) {
+        const capturedEvictSeq = schemaStore.getDatabaseEvictSeq(connectionId, effectiveDb)
+        const stillValid = () =>
+          connStore.isConnectionCurrent(connectionId, connEpoch) &&
+          schemaStore.getDatabaseEvictSeq(connectionId, effectiveDb) === capturedEvictSeq
+        const settled = await settleOverviewSchemas(connectionId, effectiveDb, stillValid)
+        if (!settled || !settled.ok || !stillValid()) {
+          return null
+        }
+      }
+      if (!isSchemaConfirmedInCatalog(connectionId, effectiveDb, schema)) {
+        notifySchemaReselectRequired()
+        return null
+      }
+      return openQueryTab(connectionId, effectiveDb, schema, initialSql, customTitle, { explicitSchema: true })
+    }
+    return openQueryTab(connectionId, effectiveDb, '', initialSql, customTitle)
+  }
+
+  /**
+   * Opens a query from a database node. If an OverviewTab for this database already exists, reuses its
+   * confirmed target (blocking when unconfirmed rather than falling back to public). Otherwise opens
+   * using the physical session's own default search_path (e.g. a PG role's default schema) without
+   * forcing 'public'.
+   */
+  async function openDatabaseQuery(connectionId: string, database: string): Promise<QueryTab | null> {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    let active = connStore.getActive(connectionId)
+    if (!active) {
+      const connected = await connStore.connect(connectionId)
+      if (!connected) return null
+      active = connected
+    }
+    const targetDb = schemaStore.resolveEffectiveDatabase(connectionId, database)
+    if (!active.capabilities.hasSchemas) {
+      return openQueryTab(connectionId, targetDb, '')
+    }
+    const existingOverview = tabs.value.find(
+      (t): t is OverviewTab =>
+        t.kind === 'overview' && t.connectionId === connectionId && t.database === targetDb,
+    )
+    if (existingOverview) {
+      const target = getConfirmedQueryTarget(existingOverview)
+      if (!target) {
+        notifySchemaReselectRequired()
+        return null
+      }
+      return openQueryTab(connectionId, target.database, target.schema, '', '', { explicitSchema: true })
+    }
+    // No overview tab exists for this database: honor the physical connection/role default search_path.
+    return openQueryTab(connectionId, targetDb, '')
+  }
+
   function openQuickQuery() {
     const connStore = useConnectionsStore()
     const uiStore = useUiStore()
     const tab = activeTab.value
     if (tab) {
-      void openQueryTab(tab.connectionId, tab.database, tab.schema)
+      if (tab.kind === 'overview') {
+        void openOverviewQuery(tab.id)
+        return
+      }
+      if (tab.schema) {
+        // Always delegate explicit-schema tabs through openSchemaQuery so even when `active` is temporarily
+        // absent, we connect first, re-confirm the catalog, and preserve the explicit target schema.
+        void openSchemaQuery(tab.connectionId, tab.database, tab.schema)
+        return
+      }
+      const active = connStore.getActive(tab.connectionId)
+      if (active?.capabilities.hasSchemas && tab.database && tab.kind === 'browse') {
+        notifySchemaReselectRequired()
+        return
+      }
+      void openQueryTab(tab.connectionId, tab.database, '')
       return
     }
     const firstActive = Object.keys(connStore.activeMap)[0]
@@ -1769,6 +2632,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     findBrowseTab,
     findOverviewTab,
     isQueryTabDirty,
+    isQueryTabReady,
     isBrowseTabDirty,
     hasSubmittingTabs,
     hasCommitUnknownTabs,
@@ -1781,6 +2645,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     applySessionStateEvent,
     openTableBrowse,
     openDatabaseOverview,
+    refreshOverviewTab,
+    handleInvalidatedSchemas,
+    reconcileOverviewTabsForSchemas,
+    isSchemaConfirmedInCatalog,
+    getConfirmedQueryTarget,
+    openOverviewQuery,
+    openSchemaQuery,
+    openDatabaseQuery,
     setOverviewSchema,
     setOverviewSection,
     setOverviewSearch,

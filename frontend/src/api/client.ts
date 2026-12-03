@@ -16,6 +16,8 @@ import {
   type ConnectResult,
   type DatabaseInfo,
   type DropObjectsRequest,
+  type DropVerifyRequest,
+  type DropVerifyResult,
   type ExecuteSQLRequest,
   type ExecuteSQLResponse,
   type FetchResultPageRequest,
@@ -26,6 +28,7 @@ import {
   type PreviewGridChangesResponse,
   type QueryHistoryItem,
   type SaveConnectionRequest,
+  type SchemaInfo,
   type SessionStateEvent,
   type TableDetail,
   type TableSummary,
@@ -196,6 +199,9 @@ export const api = {
   async listSchemas(connID: string, db: string): Promise<string[]> {
     return (await call(async () => (await schemaBinding()).ListSchemas(connID, db))) ?? []
   },
+  async listSchemaInfos(connID: string, db: string): Promise<SchemaInfo[]> {
+    return (await call(async () => (await schemaBinding()).ListSchemaInfos(connID, db))) ?? []
+  },
   async listTables(connID: string, db: string, schema: string): Promise<TableSummary[]> {
     return (await call(async () => (await schemaBinding()).ListTables(connID, db, schema))) ?? []
   },
@@ -246,6 +252,16 @@ export const api = {
     saveSecret: boolean,
   ): Promise<CleanupVerifyResult> {
     return call(async () => (await schemaBinding()).VerifyCleanupTargetsWithSSHSecret(req, sshSecret, saveSecret))
+  },
+  verifyDropTargets(req: DropVerifyRequest): Promise<DropVerifyResult> {
+    return call(async () => (await schemaBinding()).VerifyDropTargets(req))
+  },
+  verifyDropTargetsWithSSHSecret(
+    req: DropVerifyRequest,
+    sshSecret: string,
+    saveSecret: boolean,
+  ): Promise<DropVerifyResult> {
+    return call(async () => (await schemaBinding()).VerifyDropTargetsWithSSHSecret(req, sshSecret, saveSecret))
   },
 
   // --- Query & Live Browse (Track A Browse + Track B Dedicated Query Session) ---

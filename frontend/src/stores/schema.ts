@@ -1,9 +1,37 @@
 import { defineStore } from 'pinia'
-import { markRaw, ref } from 'vue'
+import { markRaw, reactive, ref } from 'vue'
 import { api, parseAppError } from '@/api/client'
-import type { CompletionCatalog, DatabaseInfo, ObjectSummary, SchemaChanges, TableSummary } from '@/api/types'
+import {
+  EngineType,
+  ObjectKind,
+  type CompletionCatalog,
+  type DatabaseInfo,
+  type ObjectSummary,
+  type SchemaChanges,
+  type SchemaInfo,
+  type TableSummary,
+} from '@/api/types'
 import { useConnectionsStore } from './connections'
 import { useUiStore } from './ui'
+import { useWorkspaceStore } from './workspace'
+
+export interface CleanupTargetRef {
+  kind: ObjectKind
+  name: string
+  initialOid?: number
+}
+
+export type CleanupCatalogStatus = 'valid' | 'refreshing' | 'failed' | 'invalidated'
+
+export interface CleanupTargetEvaluation {
+  status: CleanupCatalogStatus
+  reason?: string
+}
+
+export type SchemaLoadRaceResult =
+  | { kind: 'done'; list: string[] | null }
+  | { kind: 'err'; err: unknown }
+  | { kind: 'wakeup' }
 
 export interface SchemaObjects {
   tables: TableSummary[]
@@ -11,6 +39,7 @@ export interface SchemaObjects {
   sequences: ObjectSummary[]
   loaded: boolean
   loading: boolean
+  error?: string
 }
 
 /**
@@ -44,18 +73,324 @@ type LoadOutcome = 'stored' | 'failed' | 'superseded'
  */
 export const useSchemaStore = defineStore('schema', () => {
   const databasesMap = ref<Record<string, DatabaseInfo[]>>({})
-  const schemasMap = ref<Record<string, string[]>>({}) // key: `${connId}::${db}`
-  const objectsMap = ref<Record<string, SchemaObjects>>({}) // key: `${connId}::${db}::${schema}`
-  const catalogMap = ref<Record<string, CompletionCatalog>>({}) // key: `${connId}::${db}::${schema}`
+  const schemasMap = ref<Record<string, string[]>>({}) // key: dbKey(connId, db)
+  // Prototype-free Map<dbKey, Map<schemaName, oid>> so schema names like "__proto__" work identically to any normal name.
+  const schemaOidsMap = new Map<string, Map<string, number>>()
+  const objectsMap = ref<Record<string, SchemaObjects>>({}) // key: objKey(connId, db, schema)
+  const catalogMap = ref<Record<string, CompletionCatalog>>({}) // key: objKey(connId, db, schema)
+  // Per-schema monotonic invalidation version (bumped on disappearance, OID replacement, or known schema DDL)
+  // so modals and context menus can reactively invalidate stale targets via one single source of truth.
+  const schemaInvalidationVer = reactive<Record<string, number>>({})
 
   // Non-reactive in-flight Promise maps and monotonicity guards
   const inflightDatabases = new Map<string, Promise<DatabaseInfo[] | null>>()
   const inflightSchemas = new Map<string, Promise<string[] | null>>()
   const inflightObjects = new Map<string, Promise<SchemaObjects | null>>()
   const inflightCatalog = new Map<string, Promise<CompletionCatalog | null>>()
+  const schemaSettleWaiters = new Map<string, Set<{ afterSeq: number; wake: () => void }>>()
+  const objectsLoadVer = reactive<Record<string, number>>({})
 
   const connEpochs = new Map<string, number>()
   const reqSeqs = new Map<string, number>()
+  const dbEvictSeqs = new Map<string, number>()
+  const schemaStaleAfterSeq = new Map<string, number>()
+  const schemaLatestFailure = new Map<string, { seq: number; epoch: number; err: unknown; notified: boolean }>()
+  const schemaFailureBySeq = new Map<string, { seq: number; epoch: number; err: unknown; notified: boolean }>()
+  // Reactive tick bumped when inflightSchemas or schemaStaleAfterSeq changes so Vue computeds stay in sync.
+  const schemaLoadStateVer = ref(0)
+
+  function notifySchemaWaiters(key: string, settledSeq: number) {
+    const set = schemaSettleWaiters.get(key)
+    if (!set || set.size === 0) return
+    const toWake: Array<{ afterSeq: number; wake: () => void }> = []
+    for (const entry of set) {
+      if (settledSeq === 0 || settledSeq > entry.afterSeq) {
+        toWake.push(entry)
+      }
+    }
+    for (const entry of toWake) {
+      set.delete(entry)
+    }
+    if (set.size === 0) {
+      schemaSettleWaiters.delete(key)
+    }
+    for (const entry of toWake) {
+      entry.wake()
+    }
+  }
+
+  /**
+   * Resolves as soon as a NEWER loadSchemas (seq > afterSeq) settles (succeeds or fails) or the database
+   * cache is evicted/cleared, without racing against the exact same request (afterSeq) that the caller is
+   * already awaiting. Returns a cancel callback so callers clean up their registration once settled.
+   */
+  function waitForSchemaSettle(connId: string, db: string, afterSeq: number): { promise: Promise<void>; cancel: () => void } {
+    const key = dbKey(connId, db)
+    let entry: { afterSeq: number; wake: () => void } | null = null
+    const promise = new Promise<void>((resolve) => {
+      entry = { afterSeq, wake: resolve }
+      let set = schemaSettleWaiters.get(key)
+      if (!set) {
+        set = new Set()
+        schemaSettleWaiters.set(key, set)
+      }
+      set.add(entry)
+    })
+    const cancel = () => {
+      if (!entry) return
+      const set = schemaSettleWaiters.get(key)
+      if (set) {
+        set.delete(entry)
+        if (set.size === 0) schemaSettleWaiters.delete(key)
+      }
+      entry = null
+    }
+    return { promise, cancel }
+  }
+
+  /**
+   * Shared wakeup-aware awaiter used by both schema-load initiators and joiners (OverviewTab and
+   * ExplorerSidebar browse sync) so a newer refresh finishing or failing wakes up callers immediately
+   * even if an earlier slow loadSchemas request never resolves.
+   */
+  async function awaitSchemaLoad(
+    connId: string,
+    db: string,
+    promise: Promise<string[] | null>,
+    waitedSeq: number,
+  ): Promise<SchemaLoadRaceResult> {
+    const waiter = waitForSchemaSettle(connId, db, waitedSeq)
+    try {
+      return await Promise.race<SchemaLoadRaceResult>([
+        promise.then(
+          (list) => ({ kind: 'done', list }),
+          (err) => ({ kind: 'err', err }),
+        ),
+        waiter.promise.then(() => ({ kind: 'wakeup' })),
+      ])
+    } finally {
+      waiter.cancel()
+    }
+  }
+
+  function getSchemaInvalidationVer(connId: string, db: string, schema: string): number {
+    return schemaInvalidationVer[objKey(connId, db, schema)] ?? 0
+  }
+
+  function getObjectsLoadVer(connId: string, db: string, schema: string): number {
+    const effectiveDb = resolveEffectiveDatabase(connId, db)
+    return objectsLoadVer[objKey(connId, effectiveDb, schema)] ?? 0
+  }
+
+  function isObjectsLoading(connId: string, db: string, schema: string): boolean {
+    const effectiveDb = resolveEffectiveDatabase(connId, db)
+    return Boolean(objectsMap.value[objKey(connId, effectiveDb, schema)]?.loading)
+  }
+
+  /**
+   * Looks up one object strictly by its exact ObjectKind in the cached object list for (connId, db, schema)
+   * without mixing tables, views, materialized views, and sequences.
+   */
+  function findCatalogObject(
+    connId: string,
+    db: string,
+    schema: string,
+    kind: ObjectKind,
+    name: string,
+  ): { loaded: boolean; exists: boolean; oid?: number } {
+    const effectiveDb = resolveEffectiveDatabase(connId, db)
+    const entry = objectsMap.value[objKey(connId, effectiveDb, schema)]
+    if (!entry || !entry.loaded) {
+      return { loaded: false, exists: false }
+    }
+    switch (kind) {
+      case ObjectKind.ObjectTable: {
+        const match = entry.tables.find((t) => t.name === name)
+        return { loaded: true, exists: Boolean(match), oid: match?.oid }
+      }
+      case ObjectKind.ObjectView: {
+        const match = entry.views.find((v) => v.name === name && v.kind !== 'matview')
+        return { loaded: true, exists: Boolean(match), oid: match?.oid }
+      }
+      case ObjectKind.ObjectMatView: {
+        const match = entry.views.find((v) => v.name === name && v.kind === 'matview')
+        return { loaded: true, exists: Boolean(match), oid: match?.oid }
+      }
+      case ObjectKind.ObjectSequence: {
+        const match = entry.sequences.find((s) => s.name === name)
+        return { loaded: true, exists: Boolean(match), oid: match?.oid }
+      }
+      default:
+        return { loaded: true, exists: false }
+    }
+  }
+
+  function hasCurrentSchemaFailure(connId: string, db: string): boolean {
+    void schemaLoadStateVer.value
+    const key = dbKey(connId, db)
+    const f = schemaLatestFailure.get(key)
+    return Boolean(f && f.epoch === getEpoch(connId) && f.seq === reqSeqs.get(`sch::${key}`))
+  }
+
+  /**
+   * Single shared cleanup target validator used by both ExplorerSidebar context menu and CleanupConfirmModal
+   * (before first dispatch and before every SSH challenge retry). Strictly distinguishes refreshing, failed,
+   * invalidated, and valid states, matches objects strictly by ObjectKind, and verifies PostgreSQL relation OIDs.
+   */
+  function evaluateCleanupTargets(params: {
+    connectionId: string
+    database: string
+    schema: string
+    targets: CleanupTargetRef[]
+    initialSchemaInvalidationVer?: number
+  }): CleanupTargetEvaluation {
+    void schemaLoadStateVer.value
+    const connStore = useConnectionsStore()
+    const conn = connStore.getConnection(params.connectionId)
+    const active = connStore.getActive(params.connectionId)
+    if (!active) {
+      return { status: 'invalidated', reason: '连接已断开，请重新连接并刷新对象列表后再选择。' }
+    }
+    const effectiveDb = resolveEffectiveDatabase(params.connectionId, params.database)
+    const hasSchemas = Boolean(active.capabilities.hasSchemas)
+    const isPostgres = (active.detectedType ?? conn?.driver) === EngineType.EnginePostgres
+    const oKey = objKey(params.connectionId, effectiveDb, params.schema)
+    const objEntry = objectsMap.value[oKey]
+    void objectsLoadVer[oKey]
+
+    if (
+      (hasSchemas && effectiveDb && isSchemasLoading(params.connectionId, effectiveDb)) ||
+      Boolean(objEntry?.loading)
+    ) {
+      return {
+        status: 'refreshing',
+        reason: '对象或 Schema 目录正在刷新中，请等待刷新完成后再执行清理操作。',
+      }
+    }
+
+    if (hasSchemas && effectiveDb && params.schema) {
+      const curVer = getSchemaInvalidationVer(params.connectionId, effectiveDb, params.schema)
+      if (
+        params.initialSchemaInvalidationVer !== undefined &&
+        curVer !== params.initialSchemaInvalidationVer
+      ) {
+        return {
+          status: 'invalidated',
+          reason: `Schema「${params.schema}」已从目录中消失或已被重建，当前清理确认已失效，请关闭后从最新对象列表重新选择。`,
+        }
+      }
+      if (hasFreshSchemas(params.connectionId, effectiveDb)) {
+        const fresh = schemasMap.value[dbKey(params.connectionId, effectiveDb)] ?? []
+        if (!fresh.includes(params.schema)) {
+          return {
+            status: 'invalidated',
+            reason: `Schema「${params.schema}」已不存在于最新目录中，当前清理确认已失效，请关闭后从最新对象列表重新选择。`,
+          }
+        }
+      } else if (hasCurrentSchemaFailure(params.connectionId, effectiveDb)) {
+        return {
+          status: 'failed',
+          reason: 'Schema 列表最近一次刷新失败，无法确认目标对象仍有效，请重新加载目录后再选择。',
+        }
+      } else {
+        return {
+          status: 'invalidated',
+          reason: 'Schema 列表尚未确认或已失效，请关闭后刷新目录重新选择。',
+        }
+      }
+    }
+
+    if (objEntry?.error) {
+      return {
+        status: 'failed',
+        reason: `对象列表刷新失败 (${objEntry.error})，无法确认目标对象仍有效，请重新加载对象列表后再选择。`,
+      }
+    }
+    if (!objEntry || !objEntry.loaded) {
+      return {
+        status: 'invalidated',
+        reason: '当前范围的对象列表尚未加载或已失效，请先刷新对象列表后重新选择。',
+      }
+    }
+
+    for (const target of params.targets) {
+      const found = findCatalogObject(params.connectionId, effectiveDb, params.schema, target.kind, target.name)
+      if (!found.exists) {
+        return {
+          status: 'invalidated',
+          reason: `目标对象「${target.name}」已从最新目录中移除或对象种类已变化，当前清理确认已失效，请关闭后重新选择。`,
+        }
+      }
+      if (isPostgres) {
+        if (!found.oid || !target.initialOid || found.oid !== target.initialOid) {
+          return {
+            status: 'invalidated',
+            reason: `无法确认 PostgreSQL 对象「${target.name}」仍是选择时的原对象 (物理 OID 缺失或已变更)，请关闭后从最新对象列表重新选择。`,
+          }
+        }
+      }
+    }
+
+    return { status: 'valid' }
+  }
+
+  function getDatabaseEvictSeq(connId: string, db: string): number {
+    return dbEvictSeqs.get(dbKey(connId, db)) ?? 0
+  }
+
+  function getSchemaSeq(connId: string, db: string): number {
+    return reqSeqs.get(`sch::${dbKey(connId, db)}`) ?? 0
+  }
+
+  function isSchemasLoading(connId: string, db: string): boolean {
+    void schemaLoadStateVer.value
+    return inflightSchemas.has(dbKey(connId, db))
+  }
+
+  function hasFreshSchemas(connId: string, db: string): boolean {
+    void schemaLoadStateVer.value
+    const key = dbKey(connId, db)
+    return schemasMap.value[key] !== undefined && !schemaStaleAfterSeq.has(key) && !inflightSchemas.has(key)
+  }
+
+  function clearSchemaFailureHistory(key: string) {
+    schemaLatestFailure.delete(key)
+    const prefix = `${key}::`
+    for (const k of schemaFailureBySeq.keys()) {
+      if (k.startsWith(prefix)) schemaFailureBySeq.delete(k)
+    }
+  }
+
+  function getLatestSchemaFailure(connId: string, db: string, afterSeq: number): { seq: number; err: unknown } | undefined {
+    const key = dbKey(connId, db)
+    const f = schemaLatestFailure.get(key)
+    if (!f) return undefined
+    if (f.epoch !== getEpoch(connId) || f.seq !== reqSeqs.get(`sch::${key}`) || f.seq <= afterSeq) {
+      return undefined
+    }
+    return { seq: f.seq, err: f.err }
+  }
+
+  /**
+   * Claims the single error toast slot for one failed loadSchemas request (identified by seq).
+   * Only the first active observer emits a scoped error notice; any other observer waiting on the same
+   * failed request returns false without duplicating the toast. Callers whose tab was closed or superseded
+   * must NOT invoke this helper so late failures stay silent.
+   */
+  function notifySchemaLoadFailureOnce(connId: string, db: string, seq: number, err: unknown): boolean {
+    const key = dbKey(connId, db)
+    const failure = seq > 0 ? schemaFailureBySeq.get(`${key}::${seq}`) : schemaLatestFailure.get(key)
+    if (failure) {
+      if (failure.notified) return false
+      failure.notified = true
+    }
+    useUiStore().notify(
+      'error',
+      '加载 Schema 列表失败',
+      `${describeScope(connId, db, '')}：${parseAppError(err).message}`,
+    )
+    return true
+  }
 
   function getEpoch(connId: string): number {
     return connEpochs.get(connId) ?? 0
@@ -82,7 +417,7 @@ export const useSchemaStore = defineStore('schema', () => {
     seqPrefix: string
     force: boolean
     inflight: Map<string, Promise<T>>
-    run: (checkCurrent: () => boolean) => Promise<T>
+    run: (checkCurrent: () => boolean, seq: number, epoch: number) => Promise<T>
   }): Promise<T> {
     if (!opts.force && opts.inflight.has(opts.key)) {
       return opts.inflight.get(opts.key)!
@@ -94,13 +429,19 @@ export const useSchemaStore = defineStore('schema', () => {
     const checkCurrent = () => isCurrent(opts.connId, epoch, seqKey, seq)
 
     let promise!: Promise<T>
-    promise = opts.run(checkCurrent).finally(() => {
+    promise = opts.run(checkCurrent, seq, epoch).finally(() => {
       if (opts.inflight.get(opts.key) === promise) {
         opts.inflight.delete(opts.key)
+        if (opts.inflight === (inflightSchemas as unknown)) {
+          schemaLoadStateVer.value++
+        }
       }
     })
 
     opts.inflight.set(opts.key, promise)
+    if (opts.inflight === (inflightSchemas as unknown)) {
+      schemaLoadStateVer.value++
+    }
     return promise
   }
 
@@ -209,9 +550,111 @@ export const useSchemaStore = defineStore('schema', () => {
     return inflightSchemas.get(dbKey(connId, db))
   }
 
+  /**
+   * Purges cached objects, cached completion catalogs, and in-flight object/catalog loads for a specific set of
+   * invalidated schemas (disappeared, OID-replaced under the same name, or directly mutated by known Schema DDL),
+   * bumps reactive per-schema invalidation counters, and notifies the workspace store so OverviewTab, BrowseTab,
+   * drafts, commit-unknown contexts, and open preview/cleanup modals are invalidated uniformly.
+   */
+  function invalidateSchemas(connId: string, db: string, schemas: Iterable<string>, reason: string) {
+    if (!connId || !db) return
+    const targetSet = new Set<string>()
+    for (const s of schemas) {
+      if (s) targetSet.add(s)
+    }
+    if (targetSet.size === 0) return
+
+    const matchesTarget = (k: string): boolean => {
+      const parsed = parseObjKey(k)
+      return parsed !== null && parsed[0] === connId && parsed[1] === db && targetSet.has(parsed[2])
+    }
+
+    for (const k of Object.keys(objectsMap.value)) {
+      if (matchesTarget(k)) {
+        delete objectsMap.value[k]
+        nextSeq(`obj::${k}`)
+      }
+    }
+    for (const k of Object.keys(catalogMap.value)) {
+      if (matchesTarget(k)) {
+        delete catalogMap.value[k]
+        nextSeq(`cat::${k}`)
+      }
+    }
+    for (const k of inflightObjects.keys()) {
+      if (matchesTarget(k)) {
+        nextSeq(`obj::${k}`)
+        inflightObjects.delete(k)
+      }
+    }
+    for (const k of inflightCatalog.keys()) {
+      if (matchesTarget(k)) {
+        nextSeq(`cat::${k}`)
+        inflightCatalog.delete(k)
+      }
+    }
+    for (const s of targetSet) {
+      const k = objKey(connId, db, s)
+      nextSeq(`obj::${k}`)
+      nextSeq(`cat::${k}`)
+      schemaInvalidationVer[k] = (schemaInvalidationVer[k] ?? 0) + 1
+    }
+
+    useWorkspaceStore().handleInvalidatedSchemas(connId, db, targetSet, reason)
+  }
+
+  /**
+   * Collects every schema name that vanished from currentSchemas OR changed its PG pg_namespace.oid between
+   * refreshes (detecting external drop-and-recreate even when two consecutive lists contain the same name).
+   */
+  function collectInvalidatedSchemas(
+    connId: string,
+    db: string,
+    oldSchemas: string[] | undefined,
+    oldOids: Map<string, number> | undefined,
+    currentInfos: SchemaInfo[],
+  ): { disappeared: Set<string>; oidReplaced: Set<string> } {
+    const validSet = new Set(currentInfos.map((s) => s.name))
+    const disappeared = new Set<string>()
+    const oidReplaced = new Set<string>()
+
+    for (const s of oldSchemas ?? []) {
+      if (s && !validSet.has(s)) disappeared.add(s)
+    }
+    if (oldOids) {
+      for (const s of oldOids.keys()) {
+        if (s && !validSet.has(s)) disappeared.add(s)
+      }
+    }
+
+    const scanMissing = (keys: Iterable<string>) => {
+      for (const k of keys) {
+        const parsed = parseObjKey(k)
+        if (!parsed || parsed[0] !== connId || parsed[1] !== db) continue
+        if (parsed[2] !== '' && !validSet.has(parsed[2])) {
+          disappeared.add(parsed[2])
+        }
+      }
+    }
+    scanMissing(Object.keys(objectsMap.value))
+    scanMissing(Object.keys(catalogMap.value))
+    scanMissing(inflightObjects.keys())
+    scanMissing(inflightCatalog.keys())
+
+    if (oldOids) {
+      for (const info of currentInfos) {
+        const prevOid = oldOids.get(info.name)
+        if (prevOid && info.oid && prevOid !== info.oid) {
+          oidReplaced.add(info.name)
+        }
+      }
+    }
+    return { disappeared, oidReplaced }
+  }
+
   async function loadSchemas(connId: string, db: string, force = false): Promise<string[] | null> {
     const key = dbKey(connId, db)
-    if (!force && schemasMap.value[key]) {
+    if (!force && schemasMap.value[key] && !schemaStaleAfterSeq.has(key)) {
       return schemasMap.value[key]
     }
     return runDeduped({
@@ -220,11 +663,64 @@ export const useSchemaStore = defineStore('schema', () => {
       seqPrefix: 'sch',
       force,
       inflight: inflightSchemas,
-      run: async (checkCurrent) => {
-        const list = await api.listSchemas(connId, db)
-        if (!checkCurrent()) return null
-        schemasMap.value[key] = list
-        return list
+      run: async (checkCurrent, seq, epoch) => {
+        // A forced reload marks any pre-existing cached schema list stale immediately using this request's
+        // sequence number so waiting callers cannot fall back to a pre-DDL list if this reload fails.
+        schemaLatestFailure.delete(key)
+        if (force && schemasMap.value[key] !== undefined) {
+          schemaStaleAfterSeq.set(key, seq)
+          schemaLoadStateVer.value++
+        }
+        try {
+          const infos = await api.listSchemaInfos(connId, db)
+          if (!checkCurrent()) return null
+          const list = infos.map((s) => s.name)
+          const nextOids = new Map<string, number>()
+          for (const info of infos) {
+            if (info.oid) nextOids.set(info.name, info.oid)
+          }
+          const oldSchemas = schemasMap.value[key]
+          const oldOids = schemaOidsMap.get(key)
+          const { disappeared, oidReplaced } = collectInvalidatedSchemas(connId, db, oldSchemas, oldOids, infos)
+
+          schemasMap.value[key] = list
+          schemaOidsMap.set(key, nextOids)
+          schemaStaleAfterSeq.delete(key)
+          clearSchemaFailureHistory(key)
+
+          if (disappeared.size > 0) {
+            invalidateSchemas(
+              connId,
+              db,
+              disappeared,
+              '目录已确认所属 Schema 不再存在，原页数据与未提交草稿需重新核对后读取',
+            )
+          }
+          if (oidReplaced.size > 0) {
+            invalidateSchemas(
+              connId,
+              db,
+              oidReplaced,
+              '目录检测到同名 Schema 已被重建，原页数据与未提交草稿已锁定，请重新读取表数据',
+            )
+          }
+          useWorkspaceStore().reconcileOverviewTabsForSchemas(connId, db, list)
+          schemaLoadStateVer.value++
+          notifySchemaWaiters(key, seq)
+          return list
+        } catch (err) {
+          if (!checkCurrent()) return null
+          if (schemaStaleAfterSeq.has(key)) {
+            delete schemasMap.value[key]
+            schemaStaleAfterSeq.delete(key)
+          }
+          const failure = { seq, epoch, err, notified: false }
+          schemaLatestFailure.set(key, failure)
+          schemaFailureBySeq.set(`${key}::${seq}`, failure)
+          schemaLoadStateVer.value++
+          notifySchemaWaiters(key, seq)
+          throw err
+        }
       },
     })
   }
@@ -254,6 +750,7 @@ export const useSchemaStore = defineStore('schema', () => {
           sequences: existing?.sequences ?? [],
           loaded: existing?.loaded ?? false,
           loading: true,
+          error: undefined,
         }
         try {
           const [tables, views, sequences] = await Promise.all([
@@ -268,20 +765,23 @@ export const useSchemaStore = defineStore('schema', () => {
             sequences: markRaw(sequences),
             loaded: true,
             loading: false,
+            error: undefined,
           }
           objectsMap.value[key] = result
+          objectsLoadVer[key] = (objectsLoadVer[key] ?? 0) + 1
           return result
         } catch (err) {
           if (!checkCurrent()) return null
+          const e = parseAppError(err)
           objectsMap.value[key] = {
             tables: [],
             views: [],
             sequences: [],
             loaded: false,
             loading: false,
+            error: e.message || '加载对象列表失败',
           }
           // The one notice for a real failure of this shared tree, whoever started the load.
-          const e = parseAppError(err)
           uiStore.notify('error', '加载对象列表失败', `${describeScope(connId, effectiveDb, schema)}：${e.message}`)
           throw e
         }
@@ -352,8 +852,14 @@ export const useSchemaStore = defineStore('schema', () => {
   function evictDatabaseCache(connId: string, db: string) {
     if (!connId || !db) return
     const dKey = dbKey(connId, db)
+    dbEvictSeqs.set(dKey, (dbEvictSeqs.get(dKey) ?? 0) + 1)
     delete schemasMap.value[dKey]
+    schemaOidsMap.delete(dKey)
+    schemaStaleAfterSeq.delete(dKey)
+    clearSchemaFailureHistory(dKey)
     inflightSchemas.delete(dKey)
+    schemaLoadStateVer.value++
+    notifySchemaWaiters(dKey, 0)
     nextSeq(`sch::${dKey}`)
 
     const matchesDbObjKey = (k: string): boolean => {
@@ -519,21 +1025,85 @@ export const useSchemaStore = defineStore('schema', () => {
     }
 
     if (active.capabilities.hasSchemas) {
+      // Treat changedSchemas and changedSchemaTargets strictly as refresh cues — NEVER blindly invalidate
+      // drafts or commit-unknown batches on no-op Schema DDL (e.g. CREATE SCHEMA IF NOT EXISTS / ALTER OWNER).
+      // loadSchemas compares the post-DDL catalog (actual disappearance or PG pg_namespace.oid change) and
+      // invalidates only schemas whose real catalog identity disappeared or changed.
+      const wsStore = useWorkspaceStore()
+      const refreshDbs = new Set<string>()
       for (const db of changes.changedSchemas ?? []) {
-        if (!db || droppedSet.has(db)) continue
+        if (db && !droppedSet.has(db)) refreshDbs.add(db)
+      }
+      for (const scope of changes.changedSchemaTargets ?? []) {
+        const targetDb = resolveEffectiveDatabase(connId, scope.database)
+        if (targetDb && !droppedSet.has(targetDb)) refreshDbs.add(targetDb)
+      }
+      for (const db of refreshDbs) {
         const dKey = dbKey(connId, db)
-        // Same rule as refreshSchemaAfterDDL: a first load still in flight predates the DDL too.
-        if (schemasMap.value[dKey] !== undefined || inflightSchemas.has(dKey)) {
+        const hasOpenTabOnDb = wsStore.tabs.some(
+          (t) => (t.kind === 'overview' || t.kind === 'browse') && t.connectionId === connId && t.database === db,
+        )
+        // Same rule as refreshSchemaAfterDDL: a first load still in flight predates the DDL too, and any open
+        // overview/browse tab on this DB also needs the latest catalog to detect real drops or OID replacements.
+        if (schemasMap.value[dKey] !== undefined || inflightSchemas.has(dKey) || hasOpenTabOnDb) {
           tasks.push(loadSchemas(connId, db, true).catch(() => {}))
         }
       }
     }
 
+    const refreshedObjTargets = new Set<string>()
+    const enqueueObjectRefresh = (effectiveDb: string, effectiveSchema: string) => {
+      const dedupKey = objKey(connId, effectiveDb, effectiveSchema)
+      if (refreshedObjTargets.has(dedupKey)) return
+      refreshedObjTargets.add(dedupKey)
+      tasks.push(
+        refreshSchemaAfterDDL(connId, effectiveDb, effectiveSchema).then((res) => {
+          if (res.current().catalog === 'failed') {
+            useUiStore().notify(
+              'warning',
+              'SQL 补全目录未能自动刷新',
+              `${describeScope(connId, effectiveDb, effectiveSchema)} 的补全目录会在下次使用时重新加载`,
+            )
+          }
+        }),
+      )
+    }
+
+    const wsStoreForObjs = useWorkspaceStore()
     for (const scope of changes.changedObjects ?? []) {
       const effectiveDb = resolveEffectiveDatabase(connId, scope.database)
       if (effectiveDb && droppedSet.has(effectiveDb)) continue
+      if (active.capabilities.hasSchemas && !scope.schema) {
+        // Object DDL executed while PG schema attribution was unknown (e.g. SET LOCAL search_path before
+        // first snapshot): refresh every already-loaded, in-flight, or open-tab schema of this database so
+        // the real target schema (e.g. analytics) is never left stale while only public refreshes.
+        const candidateSchemas = new Set<string>()
+        const collectFromKey = (k: string) => {
+          const parsed = parseObjKey(k)
+          if (parsed && parsed[0] === connId && parsed[1] === effectiveDb && parsed[2]) {
+            candidateSchemas.add(parsed[2])
+          }
+        }
+        for (const k of Object.keys(objectsMap.value)) {
+          if (objectsMap.value[k]?.loaded) collectFromKey(k)
+        }
+        for (const k of inflightObjects.keys()) collectFromKey(k)
+        for (const k of Object.keys(catalogMap.value)) collectFromKey(k)
+        for (const k of inflightCatalog.keys()) collectFromKey(k)
+        for (const t of wsStoreForObjs.tabs) {
+          if (t.connectionId === connId && t.database === effectiveDb && t.schema) {
+            if (t.kind === 'overview' || t.kind === 'browse' || (t.kind === 'query' && t.schemaKnown)) {
+              candidateSchemas.add(t.schema)
+            }
+          }
+        }
+        for (const sch of candidateSchemas) {
+          enqueueObjectRefresh(effectiveDb, sch)
+        }
+        continue
+      }
       const effectiveSchema = active.capabilities.hasSchemas ? (scope.schema ?? '') : ''
-      tasks.push(refreshSchemaAfterDDL(connId, effectiveDb, effectiveSchema))
+      enqueueObjectRefresh(effectiveDb, effectiveSchema)
     }
 
     if (tasks.length > 0) {
@@ -553,15 +1123,41 @@ export const useSchemaStore = defineStore('schema', () => {
     for (const k of Object.keys(schemasMap.value)) {
       if (matchesConnDb(k)) delete schemasMap.value[k]
     }
+    for (const k of schemaOidsMap.keys()) {
+      if (matchesConnDb(k)) schemaOidsMap.delete(k)
+    }
+    for (const k of Object.keys(schemaInvalidationVer)) {
+      if (matchesConnObj(k)) delete schemaInvalidationVer[k]
+    }
+    for (const k of schemaStaleAfterSeq.keys()) {
+      if (matchesConnDb(k)) schemaStaleAfterSeq.delete(k)
+    }
+    for (const k of schemaLatestFailure.keys()) {
+      if (matchesConnDb(k)) clearSchemaFailureHistory(k)
+    }
+    for (const k of schemaFailureBySeq.keys()) {
+      const idx = k.lastIndexOf('::')
+      if (idx > 0 && matchesConnDb(k.slice(0, idx))) schemaFailureBySeq.delete(k)
+    }
     for (const k of Object.keys(objectsMap.value)) {
       if (matchesConnObj(k)) delete objectsMap.value[k]
     }
     for (const k of Object.keys(catalogMap.value)) {
       if (matchesConnObj(k)) delete catalogMap.value[k]
     }
-    for (const k of inflightSchemas.keys()) {
-      if (matchesConnDb(k)) inflightSchemas.delete(k)
+    for (const k of Object.keys(objectsLoadVer)) {
+      if (matchesConnObj(k)) delete objectsLoadVer[k]
     }
+    for (const k of inflightSchemas.keys()) {
+      if (matchesConnDb(k)) {
+        inflightSchemas.delete(k)
+        notifySchemaWaiters(k, 0)
+      }
+    }
+    for (const k of schemaSettleWaiters.keys()) {
+      if (matchesConnDb(k)) notifySchemaWaiters(k, 0)
+    }
+    schemaLoadStateVer.value++
     for (const k of inflightObjects.keys()) {
       if (matchesConnObj(k)) inflightObjects.delete(k)
     }
@@ -573,6 +1169,8 @@ export const useSchemaStore = defineStore('schema', () => {
   return {
     databasesMap,
     schemasMap,
+    schemaOidsMap,
+    schemaInvalidationVer,
     objectsMap,
     catalogMap,
     dbKey,
@@ -585,6 +1183,21 @@ export const useSchemaStore = defineStore('schema', () => {
     setDatabases,
     loadDatabases,
     pendingSchemas,
+    waitForSchemaSettle,
+    awaitSchemaLoad,
+    getDatabaseEvictSeq,
+    getSchemaSeq,
+    getSchemaInvalidationVer,
+    getObjectsLoadVer,
+    objectsLoadVer,
+    isSchemasLoading,
+    isObjectsLoading,
+    findCatalogObject,
+    evaluateCleanupTargets,
+    hasFreshSchemas,
+    getLatestSchemaFailure,
+    notifySchemaLoadFailureOnce,
+    invalidateSchemas,
     loadSchemas,
     loadObjects,
     loadCompletionCatalog,

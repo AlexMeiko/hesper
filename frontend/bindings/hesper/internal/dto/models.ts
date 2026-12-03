@@ -90,6 +90,7 @@ export interface BrowseTableResponse {
     "stableOrderUsed": boolean;
     "orderColumns"?: string[] | null;
     "editability": TableEditability;
+    "tableIdentity"?: TableIdentity | null;
 }
 
 /**
@@ -351,8 +352,9 @@ export interface CleanupVerifyTargetResult {
 
     /**
      * Disconnected reports, on a target that was not checked, that the run stopped because the connection is
-     * confirmed gone: the operation was disconnected, or the session was lost. False means an earlier check
-     * stopped the run for another reason (a canceled statement, a transaction whose end is not confirmed, ...).
+     * confirmed gone: the operation was disconnected (lifecycle or tunnel abort), or the session was lost.
+     * False means the check stopped for another reason (caller cancellation or deadline, a canceled statement,
+     * a transaction whose end is not confirmed, ...).
      */
     "disconnected"?: boolean;
 }
@@ -409,6 +411,17 @@ export interface CompletionCatalog {
      * tableName -> column names
      */
     "tables": { [_ in string]?: string[] | null } | null;
+}
+
+/**
+ * ConfirmBatchStatement describes one statement in the exact ordered batch selected by the backend
+ * for execution once the user confirms a production high-risk SQL prompt.
+ */
+export interface ConfirmBatchStatement {
+    "index": number;
+    "sql": string;
+    "highRisk"?: boolean;
+    "riskLabels"?: string[] | null;
 }
 
 /**
@@ -506,6 +519,85 @@ export interface DropObjectsRequest {
 }
 
 /**
+ * DropVerifyRequest asks, after a DROP whose outcome is unknown, whether each target object name is currently
+ * visible in the catalog on the report's original physical target. It is pinned to the report's TargetSnapshot
+ * via AcquireOperation and returns results only for the requested targets.
+ */
+export interface DropVerifyRequest {
+    "connectionId": string;
+    "database": string;
+    "schema"?: string;
+    "targets": string[] | null;
+    "targetSnapshot": OperationTargetSnapshot;
+}
+
+/**
+ * DropVerifyResult lists the catalog check of every requested DROP target, in request order.
+ */
+export interface DropVerifyResult {
+    "targets": DropVerifyTargetResult[] | null;
+
+    /**
+     * BatchWarning reports a batch teardown error (such as failing to end a read-only transaction after all
+     * target lookups already completed) alongside the preserved per-target observations.
+     */
+    "batchWarning"?: string;
+    "credentialSaved"?: boolean;
+    "saveWarning"?: string;
+}
+
+/**
+ * DropVerifyStatus is what checking one DROP target in the catalog found at the time of the check. Even a
+ * visible same-named object may have been recreated afterward, so none of these statuses proves the DROP outcome.
+ */
+export enum DropVerifyStatus {
+    /**
+     * The Go zero value for the underlying type of the enum.
+     */
+    $zero = "",
+
+    /**
+     * DropVerifyVisible: an object with the target name is currently visible in the catalog (ActualKind tells
+     * its kind, or "" for a kind outside cleanup's supported object kinds).
+     */
+    DropVerifyVisible = "visible",
+
+    /**
+     * DropVerifyNotFound: no object with the target name is visible in the catalog to the current account.
+     */
+    DropVerifyNotFound = "not_found",
+
+    /**
+     * DropVerifyNoPrivilege: the current account may not inspect the catalog for the target; RawDBError keeps
+     * the server's own text.
+     */
+    DropVerifyNoPrivilege = "no_privilege",
+
+    /**
+     * DropVerifyFailed: the catalog check failed for another reason; ErrorCode and RawDBError tell which.
+     */
+    DropVerifyFailed = "failed",
+
+    /**
+     * DropVerifyNotChecked: the catalog check did not complete or never started; Disconnected tells whether a
+     * lost connection is the confirmed reason.
+     */
+    DropVerifyNotChecked = "not_checked",
+};
+
+/**
+ * DropVerifyTargetResult is the catalog check of one target object after an unknown DROP.
+ */
+export interface DropVerifyTargetResult {
+    "target": string;
+    "status": DropVerifyStatus;
+    "actualKind"?: ObjectKind;
+    "errorCode"?: ErrorCode;
+    "rawDbError"?: string;
+    "disconnected"?: boolean;
+}
+
+/**
  * EngineType identifies a supported database engine.
  */
 export enum EngineType {
@@ -568,6 +660,7 @@ export interface ExecuteSQLRequest {
     "connectionId": string;
     "database"?: string;
     "schema"?: string;
+    "expectedContextVersion"?: number;
     "sql": string;
 
     /**
@@ -598,7 +691,14 @@ export interface ExecuteSQLResponse {
     "tabId": string;
     "execId": string;
     "currentDb": string;
+    "currentDbKnown": boolean;
+    "previousDb"?: string;
     "currentSchema"?: string;
+    "currentSchemaKnown": boolean;
+    "effectiveSearchPath"?: string[] | null;
+    "previousSearchPath"?: string[] | null;
+    "confirmContextChanged"?: boolean;
+    "contextVersion"?: number;
     "sessionState": SessionState;
     "sessionEpoch"?: number;
     "statements": StatementResult[] | null;
@@ -607,6 +707,7 @@ export interface ExecuteSQLResponse {
     "requiresConfirm"?: boolean;
     "confirmToken"?: string;
     "highRiskStatements"?: HighRiskStatement[] | null;
+    "confirmStatements"?: ConfirmBatchStatement[] | null;
     "schemaChanges"?: SchemaChanges | null;
     "error"?: AppError | null;
 }
@@ -777,6 +878,15 @@ export interface MigrationStepResult {
      * listed, even when the step fails with ErrSchemaChanged.
      */
     "changedTargets"?: string[] | null;
+
+    /**
+     * VerifyTargets lists the target names that post-check should verify when this step's outcome is unknown,
+     * combining this step's explicit Targets with any selected cascade candidates that were guarded in the same
+     * transaction (for example a column-owned sequence or partition on a PostgreSQL DROP whose COMMIT answer was
+     * lost). Targets continues to express only the explicit SQL targets; when VerifyTargets is empty, callers
+     * fall back to Targets.
+     */
+    "verifyTargets"?: string[] | null;
 }
 
 /**
@@ -817,6 +927,7 @@ export interface ObjectSummary {
     "database": string;
     "schema"?: string;
     "name": string;
+    "oid"?: number;
 
     /**
      * view | matview | sequence | function | procedure
@@ -870,6 +981,7 @@ export interface PreviewGridChangesRequest {
     "database": string;
     "schema"?: string;
     "table": string;
+    "tableIdentity"?: TableIdentity | null;
     "deletes"?: GridRowDelete[] | null;
     "updates"?: GridRowUpdate[] | null;
     "inserts"?: GridRowInsert[] | null;
@@ -1025,7 +1137,17 @@ export interface SchemaChanges {
     "databasesChanged"?: boolean;
     "droppedDatabases"?: string[] | null;
     "changedSchemas"?: string[] | null;
+    "changedSchemaTargets"?: SchemaObjectScope[] | null;
     "changedObjects"?: SchemaObjectScope[] | null;
+}
+
+/**
+ * SchemaInfo represents a schema entry in the explorer tree with optional engine-level OID
+ * (e.g. PostgreSQL pg_namespace.oid) so external drop-and-recreate under the same name is detected.
+ */
+export interface SchemaInfo {
+    "name": string;
+    "oid"?: number;
 }
 
 /**
@@ -1143,7 +1265,10 @@ export interface TabSessionInfo {
     "tabId": string;
     "connectionId": string;
     "currentDb": string;
+    "currentDbKnown": boolean;
     "currentSchema"?: string;
+    "currentSchemaKnown": boolean;
+    "contextVersion"?: number;
     "sessionState": SessionState;
     "sessionEpoch"?: number;
     "serverConnId"?: string;
@@ -1179,12 +1304,24 @@ export interface TableEditability {
 }
 
 /**
+ * TableIdentity binds a browsed or previewed table to its engine-level physical object identity
+ * (e.g. PostgreSQL database, schema, and relation OIDs) so drafts cannot be applied to a recreated
+ * same-name, same-structure table.
+ */
+export interface TableIdentity {
+    "databaseOid"?: number;
+    "schemaOid"?: number;
+    "relationOid"?: number;
+}
+
+/**
  * TableSummary represents a table entry in the explorer tree.
  */
 export interface TableSummary {
     "database": string;
     "schema"?: string;
     "name": string;
+    "oid"?: number;
     "engine"?: string;
     "estimatedRows": number;
     "comment"?: string;

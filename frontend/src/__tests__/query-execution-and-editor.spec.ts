@@ -8,6 +8,7 @@ import { EngineType, ErrorCode, SessionState } from '@/api/types'
 import App from '@/App.vue'
 import SqlEditor from '@/components/SqlEditor.vue'
 import { useConnectionsStore } from '@/stores/connections'
+import { useSchemaStore } from '@/stores/schema'
 import { useUiStore } from '@/stores/ui'
 import { useWorkspaceStore, type QueryTab } from '@/stores/workspace'
 import { makeConn, makeConnectResult, makeQueryTab } from './testHelpers'
@@ -36,6 +37,8 @@ describe('Query execution safeguards, editor UTF-8 offset & tab lifecycle', () =
           execId: req.execId,
           sessionState: SessionState.SessionAliveIdle,
           currentDb: 'app_db',
+          currentDbKnown: true,
+          currentSchemaKnown: true,
           totalMs: 2,
           statements: [],
           executedAll: false,
@@ -47,6 +50,8 @@ describe('Query execution safeguards, editor UTF-8 offset & tab lifecycle', () =
           execId: req.execId,
           sessionState: SessionState.SessionAliveIdle,
           currentDb: 'app_db',
+          currentDbKnown: true,
+          currentSchemaKnown: true,
           totalMs: 0,
           statements: [],
           requiresConfirm: true,
@@ -61,6 +66,8 @@ describe('Query execution safeguards, editor UTF-8 offset & tab lifecycle', () =
         execId: req.execId,
         sessionState: SessionState.SessionAliveIdle,
         currentDb: 'app_db',
+        currentDbKnown: true,
+        currentSchemaKnown: true,
         totalMs: 6,
         statements: [],
         executedAll: true,
@@ -120,6 +127,8 @@ describe('Query execution safeguards, editor UTF-8 offset & tab lifecycle', () =
       execId: 'exec-1',
       sessionState: SessionState.SessionAliveIdle,
       currentDb: 'db_b',
+      currentDbKnown: true,
+      currentSchemaKnown: true,
       totalMs: 3,
       statements: [],
       executedAll: true,
@@ -187,8 +196,9 @@ describe('Query execution safeguards, editor UTF-8 offset & tab lifecycle', () =
     }
   })
 
-  it('syncs fallback schema with backend switchTabSchema instead of guessing locally when openTabSession returns empty schema', async () => {
+  it('preserves empty currentSchema from openTabSession while loading dropdown schema options without switching physical session', async () => {
     const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
     const wsStore = useWorkspaceStore()
 
     connStore.connections = [makeConn({ id: 'pg-1' })]
@@ -198,27 +208,22 @@ describe('Query execution safeguards, editor UTF-8 offset & tab lifecycle', () =
       tabId: 't1',
       connectionId: 'pg-1',
       currentDb: 'app_db',
+      currentDbKnown: true,
       currentSchema: '',
+      currentSchemaKnown: true,
       sessionState: SessionState.SessionAliveIdle,
       serverConnId: '12',
       readOnly: false,
     })
-    vi.spyOn(api, 'listSchemas').mockResolvedValue(['analytics', 'public'])
-    const switchSchemaSpy = vi.spyOn(api, 'switchTabSchema').mockResolvedValue({
-      tabId: 't1',
-      connectionId: 'pg-1',
-      currentDb: 'app_db',
-      currentSchema: 'public',
-      sessionState: SessionState.SessionAliveIdle,
-      serverConnId: '12',
-      readOnly: false,
-    })
+    const listSchemasSpy = vi.spyOn(api, 'listSchemaInfos').mockResolvedValue([{ name: 'analytics' }, { name: 'public' }])
+    const switchSchemaSpy = vi.spyOn(api, 'switchTabSchema')
     vi.spyOn(api, 'fetchCompletionCatalog').mockResolvedValue({ database: 'app_db', schema: 'public', tables: {} })
 
     const tab = await wsStore.openQueryTab('pg-1', 'app_db')
-    expect(tab?.schema).toBe('public')
-    expect(switchSchemaSpy).toHaveBeenCalledTimes(1)
-    expect(switchSchemaSpy).toHaveBeenCalledWith(tab!.id, 'public')
+    expect(tab?.schema).toBe('')
+    expect(switchSchemaSpy).not.toHaveBeenCalled()
+    expect(listSchemasSpy).toHaveBeenCalledWith('pg-1', 'app_db')
+    expect(schemaStore.schemasMap[schemaStore.dbKey('pg-1', 'app_db')]).toEqual(['analytics', 'public'])
   })
 
   it('handles forceAbortQuery rejection cleanly without leaving cancelPending stuck', async () => {

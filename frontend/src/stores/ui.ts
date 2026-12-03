@@ -46,12 +46,35 @@ export interface DdlTarget {
   table: string
 }
 
+export interface ConfirmBatchStatementItem {
+  index: number
+  sql: string
+  highRisk: boolean
+  riskLabels?: string[]
+}
+
+export interface ConfirmContextInfo {
+  database?: string
+  previousDatabase?: string
+  showSchema?: boolean
+  schema?: string
+  schemaKnown?: boolean
+  effectiveSearchPath?: string[]
+  previousSearchPath?: string[]
+  contextChanged?: boolean
+  contextChangedNotice?: string
+  isBatch?: boolean
+  batchTotalCount?: number
+}
+
 export interface ConfirmOptions {
   title: string
   message: string
   tone?: 'danger' | 'warning' | 'default'
+  contextInfo?: ConfirmContextInfo
   bullets?: string[]
   codePreview?: string
+  batchStatements?: ConfirmBatchStatementItem[]
   confirmLabel?: string
   cancelLabel?: string
 }

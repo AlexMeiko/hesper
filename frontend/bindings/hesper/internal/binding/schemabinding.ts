@@ -38,6 +38,10 @@ export function ListDatabases(connID: string): $CancellablePromise<dto$0.Databas
     return $Call.ByID(4163787710, connID);
 }
 
+export function ListSchemaInfos(connID: string, db: string): $CancellablePromise<dto$0.SchemaInfo[] | null> {
+    return $Call.ByID(252950376, connID, db);
+}
+
 export function ListSchemas(connID: string, db: string): $CancellablePromise<string[] | null> {
     return $Call.ByID(72656612, connID, db);
 }
@@ -72,4 +76,12 @@ export function VerifyCleanupTargets(req: dto$0.CleanupVerifyRequest): $Cancella
 
 export function VerifyCleanupTargetsWithSSHSecret(req: dto$0.CleanupVerifyRequest, sshSecret: string, saveSecret: boolean): $CancellablePromise<dto$0.CleanupVerifyResult> {
     return $Call.ByID(1839855411, req, sshSecret, saveSecret);
+}
+
+export function VerifyDropTargets(req: dto$0.DropVerifyRequest): $CancellablePromise<dto$0.DropVerifyResult> {
+    return $Call.ByID(2393346134, req);
+}
+
+export function VerifyDropTargetsWithSSHSecret(req: dto$0.DropVerifyRequest, sshSecret: string, saveSecret: boolean): $CancellablePromise<dto$0.DropVerifyResult> {
+    return $Call.ByID(201878308, req, sshSecret, saveSecret);
 }

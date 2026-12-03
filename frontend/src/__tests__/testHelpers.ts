@@ -1,5 +1,9 @@
-import { EngineType, SessionState, type ConnectionDTO, type ConnectResult } from '@/api/types'
+import { EngineType, SessionState, type ConnectionDTO, type ConnectResult, type SchemaInfo } from '@/api/types'
 import type { QueryTab } from '@/stores/workspace'
+
+export function makeSchemaInfos(names: string[], oids?: Record<string, number>): SchemaInfo[] {
+  return names.map((name) => (oids?.[name] !== undefined ? { name, oid: oids[name] } : { name }))
+}
 
 export function makeQueryTab(overrides: Partial<QueryTab> = {}): QueryTab {
   const sql = overrides.sql ?? ''
@@ -10,6 +14,9 @@ export function makeQueryTab(overrides: Partial<QueryTab> = {}): QueryTab {
     connectionId: 'conn-1',
     database: 'app_db',
     schema: 'public',
+    schemaKnown: true,
+    contextVersion: 0,
+    pendingOp: '',
     sql,
     cleanSql: overrides.cleanSql ?? sql,
     sessionState: SessionState.SessionAliveIdle,
