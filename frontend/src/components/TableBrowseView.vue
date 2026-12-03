@@ -205,8 +205,10 @@ async function discardAllDrafts() {
 
 async function discardAndRefreshFromConflict() {
   if (isSubmitting.value || unknownCtx.value) return
-  gridEdit.discardDrafts(props.tab.id)
-  await wsStore.refreshBrowseTab(props.tab.id, { force: true, reloadDetail: true })
+  await wsStore.refreshBrowseTab(props.tab.id, {
+    reloadDetail: true,
+    actionLabel: '放弃未提交草稿并重新读取表数据',
+  })
 }
 
 async function locateConflictRow() {
@@ -271,7 +273,7 @@ async function reloadAfterPostCommitFailure() {
 }
 
 async function reloadStaleTable() {
-  await wsStore.refreshBrowseTab(props.tab.id, { force: true, reloadDetail: true })
+  await wsStore.refreshBrowseTab(props.tab.id, { reloadDetail: true, actionLabel: '重新读取表数据' })
 }
 
 function openDdl() {
@@ -284,7 +286,7 @@ function openDdl() {
 }
 
 function openNewQueryFromTable() {
-  void wsStore.openQueryTab(
+  void wsStore.openSchemaQuery(
     props.tab.connectionId,
     props.tab.database,
     props.tab.schema,
@@ -595,7 +597,7 @@ function onGridCopied(notice: GridCopyNotice) {
           type="button"
           class="btn btn-xs shrink-0"
           :disabled="tab.loading"
-          @click="wsStore.refreshBrowseTab(tab.id, { force: true, reloadDetail: true })"
+          @click="wsStore.refreshBrowseTab(tab.id, { reloadDetail: true })"
         >
           重试刷新
         </button>

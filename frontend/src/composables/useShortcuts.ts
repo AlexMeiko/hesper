@@ -128,13 +128,7 @@ export function useShortcuts() {
         ) {
           void wsStore.refreshBrowseTab(browseTab.id)
         } else if (overviewTab && !uiStore.hasOpenModal && !isEditableTarget(ev.target)) {
-          const schemaStore = useSchemaStore()
-          const connStore = useConnectionsStore()
-          const active = connStore.getActive(overviewTab.connectionId)
-          if (active?.capabilities.hasSchemas && overviewTab.database) {
-            void schemaStore.loadSchemas(overviewTab.connectionId, overviewTab.database, true).catch(() => {})
-          }
-          void schemaStore.loadObjects(overviewTab.connectionId, overviewTab.database, overviewTab.schema, true).catch(() => {})
+          void wsStore.refreshOverviewTab(overviewTab.id)
         }
         return
       }

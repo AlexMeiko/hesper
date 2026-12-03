@@ -279,22 +279,39 @@ async function syncExplorerToActiveBrowseTab(target: NonNullable<typeof activeBr
     expandedDbs.value[dKey] = true
 
     if (active.capabilities.hasSchemas) {
-      if (!schemaStore.schemasMap[dKey]) {
-        const schemas = await schemaStore.loadSchemas(target.connId, target.db)
-        if (seq !== browseSyncSeq || !schemas) return
+      const capturedConnEpoch = connStore.getConnectionEpoch(target.connId)
+      const capturedEvictSeq = schemaStore.getDatabaseEvictSeq(target.connId, target.db)
+      const isSyncStillValid = () =>
+        seq === browseSyncSeq &&
+        connStore.getConnectionEpoch(target.connId) === capturedConnEpoch &&
+        schemaStore.getDatabaseEvictSeq(target.connId, target.db) === capturedEvictSeq
+
+      for (let attempt = 0; attempt < 8 && !schemaStore.hasFreshSchemas(target.connId, target.db); attempt++) {
+        if (!isSyncStillValid()) return
+        const pending = schemaStore.pendingSchemas(target.connId, target.db)
+        const p = pending ?? schemaStore.loadSchemas(target.connId, target.db)
+        const waitedSeq = schemaStore.getSchemaSeq(target.connId, target.db)
+        const race = await schemaStore.awaitSchemaLoad(target.connId, target.db, p, waitedSeq)
+        if (!isSyncStillValid()) return
+        if (race.kind === 'err') return
+        if (race.kind === 'done' && race.list !== null) break
+        if (race.kind === 'wakeup' && schemaStore.hasFreshSchemas(target.connId, target.db)) break
+        if (race.kind === 'wakeup' && schemaStore.getLatestSchemaFailure(target.connId, target.db, waitedSeq)) return
       }
-      if (target.schema) {
+      if (!isSyncStillValid()) return
+      const freshSchemas = schemaStore.schemasMap[dKey] ?? []
+      if (target.schema && schemaStore.hasFreshSchemas(target.connId, target.db) && freshSchemas.includes(target.schema)) {
         const sKey = schemaStore.objKey(target.connId, target.db, target.schema)
         expandedSchemas.value[sKey] = true
         if (!schemaStore.objectsMap[sKey]?.loaded) {
-          await schemaStore.loadObjects(target.connId, target.db, target.schema)
-          if (seq !== browseSyncSeq) return
+          await schemaStore.loadObjects(target.connId, target.db, target.schema).catch(() => {})
+          if (!isSyncStillValid()) return
         }
       }
     } else {
       const oKey = schemaStore.objKey(target.connId, target.db, '')
       if (!schemaStore.objectsMap[oKey]?.loaded) {
-        await schemaStore.loadObjects(target.connId, target.db, '')
+        await schemaStore.loadObjects(target.connId, target.db, '').catch(() => {})
         if (seq !== browseSyncSeq) return
       }
     }
@@ -302,7 +319,7 @@ async function syncExplorerToActiveBrowseTab(target: NonNullable<typeof activeBr
     const db = schemaStore.resolveEffectiveDatabase(target.connId)
     const oKey = schemaStore.objKey(target.connId, db, '')
     if (!schemaStore.objectsMap[oKey]?.loaded) {
-      await schemaStore.loadObjects(target.connId, db, '')
+      await schemaStore.loadObjects(target.connId, db, '').catch(() => {})
       if (seq !== browseSyncSeq) return
     }
   }
@@ -375,16 +392,24 @@ async function expandDatabase(connId: string, dbName: string) {
   expandedDbs.value[key] = true
   const active = connStore.getActive(connId)
   if (active?.capabilities.hasSchemas) {
-    const schemas = await schemaStore.loadSchemas(connId, dbName)
+    let schemas: string[] | null = null
+    const p = schemaStore.loadSchemas(connId, dbName)
+    const reqSeq = schemaStore.getSchemaSeq(connId, dbName)
+    try {
+      schemas = await p
+    } catch (err) {
+      schemaStore.notifySchemaLoadFailureOnce(connId, dbName, reqSeq, err)
+      return
+    }
     if (!schemas) return
     const defaultSchema = schemaStore.resolveDefaultSchema(schemas)
     if (defaultSchema) {
       const sKey = schemaStore.objKey(connId, dbName, defaultSchema)
       expandedSchemas.value[sKey] = true
-      await schemaStore.loadObjects(connId, dbName, defaultSchema)
+      await schemaStore.loadObjects(connId, dbName, defaultSchema).catch(() => {})
     }
   } else {
-    await schemaStore.loadObjects(connId, dbName, '')
+    await schemaStore.loadObjects(connId, dbName, '').catch(() => {})
   }
 }
 
@@ -399,13 +424,18 @@ async function toggleDatabase(connId: string, dbName: string) {
 
 async function openDatabaseNode(connId: string, dbName: string) {
   const key = schemaStore.dbKey(connId, dbName)
-  if (!expandedDbs.value[key]) {
-    void expandDatabase(connId, dbName).catch((err) => {
-      const e = parseAppError(err)
-      uiStore.notify('error', '展开数据库失败', e.message)
-    })
+  const shouldExpand = !expandedDbs.value[key]
+  if (shouldExpand) {
+    expandedDbs.value[key] = true
   }
-  await wsStore.openDatabaseOverview(connId, dbName)
+  const active = connStore.getActive(connId)
+  // openDatabaseOverview owns the single schema-list / object-list load and any failure notification so
+  // clicking a collapsed database node never notifies twice for the same failed request.
+  const tab = await wsStore.openDatabaseOverview(connId, dbName)
+  if (shouldExpand && active?.capabilities.hasSchemas && tab?.schema) {
+    const sKey = schemaStore.objKey(connId, dbName, tab.schema)
+    expandedSchemas.value[sKey] = true
+  }
 }
 
 async function toggleSchema(connId: string, dbName: string, schemaName: string) {
@@ -415,15 +445,15 @@ async function toggleSchema(connId: string, dbName: string, schemaName: string) 
     return
   }
   expandedSchemas.value[key] = true
-  await schemaStore.loadObjects(connId, dbName, schemaName)
+  await schemaStore.loadObjects(connId, dbName, schemaName).catch(() => {})
 }
 
 async function openSchemaNode(connId: string, dbName: string, schemaName: string) {
-  const key = schemaStore.objKey(connId, dbName, schemaName)
-  if (!expandedSchemas.value[key]) {
+  const tab = await wsStore.openDatabaseOverview(connId, dbName, schemaName)
+  if (tab?.schema === schemaName) {
+    const key = schemaStore.objKey(connId, dbName, schemaName)
     expandedSchemas.value[key] = true
   }
-  await wsStore.openDatabaseOverview(connId, dbName, schemaName)
 }
 
 function refreshConnectionDatabases(connId: string) {
@@ -436,31 +466,32 @@ function refreshConnectionDatabases(connId: string) {
 async function refreshDatabase(connId: string, dbName: string) {
   const active = connStore.getActive(connId)
   if (active?.capabilities.hasSchemas) {
+    const p = schemaStore.loadSchemas(connId, dbName, true)
+    const reqSeq = schemaStore.getSchemaSeq(connId, dbName)
     try {
-      const schemas = await schemaStore.loadSchemas(connId, dbName, true)
+      const schemas = await p
       if (!schemas) return
       for (const sch of schemas) {
         const sKey = schemaStore.objKey(connId, dbName, sch)
         if (expandedSchemas.value[sKey]) {
-          void schemaStore.loadObjects(connId, dbName, sch, true)
+          void schemaStore.loadObjects(connId, dbName, sch, true).catch(() => {})
         }
       }
     } catch (err) {
-      const e = parseAppError(err)
-      uiStore.notify('error', '刷新 Schema 列表失败', e.message)
+      schemaStore.notifySchemaLoadFailureOnce(connId, dbName, reqSeq, err)
     }
   } else {
-    void schemaStore.loadObjects(connId, dbName, '', true)
+    void schemaStore.loadObjects(connId, dbName, '', true).catch(() => {})
   }
 }
 
 function refreshSchema(connId: string, dbName: string, schemaName: string) {
-  void schemaStore.loadObjects(connId, dbName, schemaName, true)
+  void schemaStore.loadObjects(connId, dbName, schemaName, true).catch(() => {})
 }
 
 function refreshSingleFileObjects(connId: string) {
   const db = schemaStore.resolveEffectiveDatabase(connId)
-  void schemaStore.loadObjects(connId, db, '', true)
+  void schemaStore.loadObjects(connId, db, '', true).catch(() => {})
 }
 
 // Prune stale expanded states whenever databases are dropped/removed from a connection's database list.
@@ -480,6 +511,28 @@ watch(
         const parsed = schemaStore.parseObjKey(key)
         if (!parsed || parsed[0] !== connId) continue
         if (!valid.has(parsed[1])) {
+          delete expandedSchemas.value[key]
+        }
+      }
+    }
+  },
+  { deep: true },
+)
+
+// Prune stale expanded schema states whenever a confirmed schema list removes a schema.
+watch(
+  () => schemaStore.schemasMap,
+  (map) => {
+    for (const [dKey, list] of Object.entries(map)) {
+      if (!Array.isArray(list)) continue
+      const parsedDb = schemaStore.parseDbKey(dKey)
+      if (!parsedDb) continue
+      const [connId, db] = parsedDb
+      const valid = new Set(list)
+      for (const key of Object.keys(expandedSchemas.value)) {
+        const parsed = schemaStore.parseObjKey(key)
+        if (!parsed || parsed[0] !== connId || parsed[1] !== db) continue
+        if (!valid.has(parsed[2])) {
           delete expandedSchemas.value[key]
         }
       }
@@ -539,9 +592,14 @@ async function onDelete(conn: ConnectionDTO) {
 }
 
 const ctxMenuRef = ref<HTMLElement | null>(null)
+let ctxMenuSchemaInvalidationVer = 0
+let ctxMenuTableOid: number | undefined
 
 function openTableContextMenu(ev: MouseEvent, connId: string, db: string, schema: string, table: string) {
   ev.preventDefault()
+  const effectiveDb = schemaStore.resolveEffectiveDatabase(connId, db)
+  ctxMenuSchemaInvalidationVer = schemaStore.getSchemaInvalidationVer(connId, effectiveDb, schema)
+  ctxMenuTableOid = schemaStore.findCatalogObject(connId, effectiveDb, schema, ObjectKind.ObjectTable, table).oid
   ctxMenu.value = { x: ev.clientX, y: ev.clientY, connId, db, schema, table }
   void nextTick(() => {
     const el = ctxMenuRef.value
@@ -558,13 +616,14 @@ function openTableContextMenu(ev: MouseEvent, connId: string, db: string, schema
 
 function closeContextMenu() {
   ctxMenu.value = null
+  ctxMenuTableOid = undefined
 }
 
 function openQuickQueryFromMenu() {
   if (!ctxMenu.value) return
   const { connId, db, schema, table } = ctxMenu.value
   const dialect = connStore.getActive(connId)?.detectedType ?? connStore.getConnection(connId)?.driver
-  void wsStore.openQueryTab(connId, db, schema, buildQuickSelectSQL(schema, table, dialect), `查询 ${table}`)
+  void wsStore.openSchemaQuery(connId, db, schema, buildQuickSelectSQL(schema, table, dialect), `查询 ${table}`)
   closeContextMenu()
 }
 
@@ -580,9 +639,32 @@ const ctxMenuReadOnly = computed(() =>
   ctxMenu.value ? Boolean(connStore.getConnection(ctxMenu.value.connId)?.readOnly) : false,
 )
 
+function evaluateContextMenuTarget(target: NonNullable<typeof ctxMenu.value>) {
+  return schemaStore.evaluateCleanupTargets({
+    connectionId: target.connId,
+    database: target.db,
+    schema: target.schema,
+    targets: [{ kind: ObjectKind.ObjectTable, name: target.table, initialOid: ctxMenuTableOid }],
+    initialSchemaInvalidationVer: ctxMenuSchemaInvalidationVer,
+  })
+}
+
 function openCleanupFromMenu(action: CleanupAction) {
   if (!ctxMenu.value || ctxMenuReadOnly.value) return
-  const { connId, db, schema, table } = ctxMenu.value
+  const target = ctxMenu.value
+  const evalRes = evaluateContextMenuTarget(target)
+  if (evalRes.status !== 'valid') {
+    const title =
+      evalRes.status === 'refreshing'
+        ? '目录正在刷新中'
+        : evalRes.status === 'failed'
+          ? '目录加载失败'
+          : '目标对象已失效'
+    uiStore.notify('warning', title, evalRes.reason || '请等待或刷新最新对象列表后重新选择')
+    closeContextMenu()
+    return
+  }
+  const { connId, db, schema, table } = target
   uiStore.openCleanupModal(
     action === CleanupAction.CleanupActionTruncate
       ? { action, connectionId: connId, database: db, schema, tables: [table] }
@@ -590,6 +672,17 @@ function openCleanupFromMenu(action: CleanupAction) {
   )
   closeContextMenu()
 }
+
+// Automatically dismiss an open table context menu as soon as the unified catalog evaluation confirms
+// its schema/table vanished, changed kind/OID, or failed to load.
+watch(
+  () => (ctxMenu.value ? evaluateContextMenuTarget(ctxMenu.value).status : null),
+  (status) => {
+    if (status === 'invalidated' || status === 'failed') {
+      closeContextMenu()
+    }
+  },
+)
 
 onMounted(() => window.addEventListener('click', closeContextMenu))
 onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
@@ -808,14 +901,16 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
             <div class="hidden group-hover:flex items-center gap-0.5 shrink-0" @click.stop>
               <button
                 type="button"
+                data-testid="explorer-db-new-query-btn"
                 class="btn btn-ghost btn-icon-xs"
                 title="在此库新建查询"
-                @click="wsStore.openQueryTab(node.connId, node.db.name)"
+                @click="wsStore.openDatabaseQuery(node.connId, node.db.name)"
               >
                 <Play class="w-3 h-3" />
               </button>
               <button
                 type="button"
+                data-testid="explorer-db-refresh-btn"
                 class="btn btn-ghost btn-icon-xs"
                 title="刷新对象列表"
                 @click="refreshDatabase(node.connId, node.db.name)"
@@ -865,9 +960,10 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
             <div class="hidden group-hover:flex items-center gap-0.5 shrink-0" @click.stop>
               <button
                 type="button"
+                data-testid="explorer-schema-new-query-btn"
                 class="btn btn-ghost btn-icon-xs"
                 title="在此 Schema 新建查询"
-                @click="wsStore.openQueryTab(node.connId, node.db, node.schema)"
+                @click="wsStore.openSchemaQuery(node.connId, node.db, node.schema)"
               >
                 <Play class="w-3 h-3" />
               </button>

@@ -34,7 +34,6 @@ import { useUiStore } from '@/stores/ui'
 import { useWorkspaceStore, type OverviewTab } from '@/stores/workspace'
 import { copyToClipboard } from '@/utils/clipboard'
 import { engineLabel, envColorHex } from '@/utils/format'
-import { buildQuickSelectSQL } from '@/utils/tableMeta'
 
 const props = defineProps<{
   tab: OverviewTab
@@ -73,16 +72,46 @@ const dbInfo = computed<DatabaseInfo | undefined>(() => {
   return list.find((d) => d.name === props.tab.database)
 })
 
+const isSchemaLoading = computed(() =>
+  hasSchemas.value && schemaStore.isSchemasLoading(props.tab.connectionId, props.tab.database),
+)
+
+const hasFreshSchemaList = computed(() =>
+  !hasSchemas.value || schemaStore.hasFreshSchemas(props.tab.connectionId, props.tab.database),
+)
+
 const availableSchemas = computed<string[]>(() => {
-  if (!hasSchemas.value) return []
+  if (!hasSchemas.value || !hasFreshSchemaList.value) return []
   return schemaStore.schemasMap[schemaStore.dbKey(props.tab.connectionId, props.tab.database)] ?? []
+})
+
+// On schema-bearing engines (PostgreSQL), objects and row/cleanup actions are shown ONLY when the active schema
+// is confirmed in the latest fresh schema list, preventing stale objects or wrong-scope public tables from appearing.
+const isSchemaConfirmed = computed(() => {
+  if (!hasSchemas.value) return true
+  return Boolean(props.tab.schema) && availableSchemas.value.includes(props.tab.schema)
+})
+
+const unconfirmedSchemaState = computed<'none' | 'load_failed' | 'empty_list' | 'desired_missing' | 'select_needed'>(() => {
+  if (!hasSchemas.value || isSchemaConfirmed.value) return 'none'
+  if (!hasFreshSchemaList.value) return 'load_failed'
+  if (availableSchemas.value.length === 0) return 'empty_list'
+  if (props.tab.desiredSchema && !availableSchemas.value.includes(props.tab.desiredSchema)) {
+    return 'desired_missing'
+  }
+  return 'select_needed'
 })
 
 const objectKey = computed(() =>
   schemaStore.objKey(props.tab.connectionId, props.tab.database, props.tab.schema),
 )
-const objs = computed(() => schemaStore.objectsMap[objectKey.value])
-const isLoading = computed(() => Boolean(objs.value?.loading))
+const objs = computed(() => (isSchemaConfirmed.value ? schemaStore.objectsMap[objectKey.value] : undefined))
+const isLoading = computed(() => isSchemaLoading.value || Boolean(objs.value?.loading))
+const objectsLoadError = computed(() =>
+  isSchemaConfirmed.value && !isLoading.value && objs.value && !objs.value.loaded && objs.value.error
+    ? objs.value.error
+    : '',
+)
 
 const allTables = computed<TableSummary[]>(() => objs.value?.tables ?? [])
 const allViews = computed<ObjectSummary[]>(() => objs.value?.views ?? [])
@@ -159,9 +188,9 @@ const visibleRows = computed(() => {
 
 const totalRowsHeight = computed(() => rowVirtualizer.value.getTotalSize())
 
-// Reset selection whenever section, schema, or underlying object list changes
+// Reset selection whenever section, schema, confirmation state, or underlying object list changes
 watch(
-  [() => props.tab.activeSection, () => props.tab.schema, () => props.tab.database, objs],
+  [() => props.tab.activeSection, () => props.tab.schema, () => props.tab.database, isSchemaConfirmed, objs],
   () => {
     selectedSet.value = new Set()
     rowMenu.value = null
@@ -228,10 +257,7 @@ function formatRowCount(rows?: number): string {
 }
 
 async function refreshObjects() {
-  if (hasSchemas.value) {
-    await schemaStore.loadSchemas(props.tab.connectionId, props.tab.database, true).catch(() => {})
-  }
-  await schemaStore.loadObjects(props.tab.connectionId, props.tab.database, props.tab.schema, true).catch(() => {})
+  await wsStore.refreshOverviewTab(props.tab.id)
 }
 
 function onSchemaChange(ev: Event) {
@@ -240,10 +266,12 @@ function onSchemaChange(ev: Event) {
 }
 
 function openBrowse(name: string) {
+  if (!isSchemaConfirmed.value) return
   void wsStore.openTableBrowse(props.tab.connectionId, props.tab.database, props.tab.schema, name)
 }
 
 function openDdl(name: string) {
+  if (!isSchemaConfirmed.value) return
   uiStore.openTableDdl({
     connectionId: props.tab.connectionId,
     database: props.tab.database,
@@ -253,21 +281,11 @@ function openDdl(name: string) {
 }
 
 function openQuickQuery(name?: string) {
-  if (name) {
-    void wsStore.openQueryTab(
-      props.tab.connectionId,
-      props.tab.database,
-      props.tab.schema,
-      buildQuickSelectSQL(props.tab.schema, name, dialect.value),
-      `查询 ${name}`,
-    )
-    return
-  }
-  void wsStore.openQueryTab(props.tab.connectionId, props.tab.database, props.tab.schema)
+  void wsStore.openOverviewQuery(props.tab.id, name)
 }
 
 async function copyNames(names: string[]) {
-  if (names.length === 0) return
+  if (!isSchemaConfirmed.value || names.length === 0) return
   const formatted = names.map((n) => (props.tab.schema ? `${props.tab.schema}.${n}` : n)).join('\n')
   if (await copyToClipboard(formatted)) {
     uiStore.notify('success', names.length > 1 ? `已复制 ${names.length} 个对象名` : `已复制 ${formatted}`)
@@ -277,7 +295,7 @@ async function copyNames(names: string[]) {
 }
 
 async function copyDdls(names: string[]) {
-  if (names.length === 0 || copyingDdl.value) return
+  if (!isSchemaConfirmed.value || names.length === 0 || copyingDdl.value) return
   copyingDdl.value = true
   const targetConnId = props.tab.connectionId
   const targetDb = props.tab.database
@@ -316,7 +334,7 @@ async function copyDdls(names: string[]) {
 }
 
 function requestTruncate(tables: string[]) {
-  if (tables.length === 0) return
+  if (!isSchemaConfirmed.value || tables.length === 0) return
   if (isReadOnly.value) {
     uiStore.notify('warning', '只读连接已禁用清空表操作')
     return
@@ -331,7 +349,7 @@ function requestTruncate(tables: string[]) {
 }
 
 function requestDrop(objects: ObjectRef[]) {
-  if (objects.length === 0) return
+  if (!isSchemaConfirmed.value || objects.length === 0) return
   if (isReadOnly.value) {
     uiStore.notify('warning', '只读连接已禁用删除对象操作')
     return
@@ -392,11 +410,14 @@ onBeforeUnmount(() => {
         <div v-if="hasSchemas" class="flex items-center gap-1 ml-1">
           <Layers class="w-3.5 h-3.5 text-ink-muted shrink-0" />
           <select
-            :value="tab.schema"
+            :value="isSchemaConfirmed ? tab.schema : ''"
             data-testid="overview-schema-select"
             class="input-field input-field-sm h-7 py-0 text-xs font-mono-tabular"
             @change="onSchemaChange"
           >
+            <option v-if="!isSchemaConfirmed && availableSchemas.length > 0" value="" disabled>
+              请选择 Schema
+            </option>
             <option v-for="sch in availableSchemas" :key="sch" :value="sch">
               {{ sch }}
             </option>
@@ -576,6 +597,54 @@ onBeforeUnmount(() => {
         <span>正在加载对象列表...</span>
       </div>
 
+      <div
+        v-else-if="hasSchemas && !isSchemaConfirmed"
+        data-testid="overview-schema-unconfirmed"
+        :data-schema-state="unconfirmedSchemaState"
+        class="py-16 text-center text-xs text-ink-muted space-y-2.5"
+      >
+        <template v-if="unconfirmedSchemaState === 'empty_list'">
+          <div>当前库没有可用的 Schema</div>
+        </template>
+        <template v-else-if="unconfirmedSchemaState === 'desired_missing'">
+          <div>原选择的 Schema「{{ tab.desiredSchema }}」不在当前列表中，请从上方下拉框重新选择</div>
+        </template>
+        <template v-else-if="unconfirmedSchemaState === 'select_needed'">
+          <div>请从上方下拉框选择要查看的 Schema</div>
+        </template>
+        <template v-else>
+          <div>未能加载当前库的 Schema 列表，未加载对象</div>
+          <button
+            type="button"
+            data-testid="overview-retry-schemas-btn"
+            class="btn btn-sm"
+            :disabled="isLoading"
+            @click="refreshObjects"
+          >
+            <RefreshCw class="w-3.5 h-3.5" />
+            重新加载
+          </button>
+        </template>
+      </div>
+
+      <div
+        v-else-if="objectsLoadError"
+        data-testid="overview-objects-load-error"
+        class="py-16 text-center text-xs text-ink-muted space-y-2.5"
+      >
+        <div>加载对象列表失败：{{ objectsLoadError }}</div>
+        <button
+          type="button"
+          data-testid="overview-retry-objects-btn"
+          class="btn btn-sm"
+          :disabled="isLoading"
+          @click="refreshObjects"
+        >
+          <RefreshCw class="w-3.5 h-3.5" />
+          重新加载
+        </button>
+      </div>
+
       <div v-else-if="activeRows.length === 0" class="py-16 text-center text-xs text-ink-muted space-y-1">
         <div>{{ tab.searchQuery ? '未找到匹配的对象' : '当前分类暂无对象' }}</div>
       </div>
@@ -670,6 +739,7 @@ onBeforeUnmount(() => {
             <button
               v-if="row.section !== 'sequences'"
               type="button"
+              :data-testid="`overview-row-query-${row.name}`"
               class="btn btn-ghost btn-xs"
               title="以此表新建查询"
               @click="openQuickQuery(row.name)"
