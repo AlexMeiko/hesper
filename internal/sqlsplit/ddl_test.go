@@ -304,14 +304,16 @@ func TestClassifyRollbackVsSavepoint(t *testing.T) {
 
 func TestClassifyPGSchemaDDLTargets(t *testing.T) {
 	tests := []struct {
-		sql       string
-		wantName  string
-		wantExtra []string
+		sql         string
+		wantName    string
+		wantExtra   []string
+		wantCascade bool
 	}{
-		{"DROP SCHEMA analytics CASCADE;", "analytics", nil},
-		{"DROP SCHEMA IF EXISTS s1, s2 CASCADE;", "s1", []string{"s2"}},
-		{"CREATE SCHEMA IF NOT EXISTS analytics;", "analytics", nil},
-		{"ALTER SCHEMA old_sch RENAME TO new_sch;", "old_sch", []string{"new_sch"}},
+		{"DROP SCHEMA analytics CASCADE;", "analytics", nil, true},
+		{"DROP SCHEMA IF EXISTS s1, s2 CASCADE;", "s1", []string{"s2"}, true},
+		{"DROP SCHEMA analytics RESTRICT;", "analytics", nil, false},
+		{"CREATE SCHEMA IF NOT EXISTS analytics;", "analytics", nil, false},
+		{"ALTER SCHEMA old_sch RENAME TO new_sch;", "old_sch", []string{"new_sch"}, false},
 	}
 	for _, tc := range tests {
 		ddl := InspectDDL(tc.sql, DialectPostgres)
@@ -321,6 +323,9 @@ func TestClassifyPGSchemaDDLTargets(t *testing.T) {
 		if ddl.TargetName != tc.wantName {
 			t.Fatalf("%q: TargetName = %q, want %q", tc.sql, ddl.TargetName, tc.wantName)
 		}
+		if ddl.HasCascade != tc.wantCascade {
+			t.Fatalf("%q: HasCascade = %v, want %v", tc.sql, ddl.HasCascade, tc.wantCascade)
+		}
 		if len(ddl.ExtraObjects) != len(tc.wantExtra) {
 			t.Fatalf("%q: ExtraObjects = %+v, want %v", tc.sql, ddl.ExtraObjects, tc.wantExtra)
 		}
@@ -329,6 +334,12 @@ func TestClassifyPGSchemaDDLTargets(t *testing.T) {
 				t.Fatalf("%q: ExtraObjects[%d].Schema = %q, want %q", tc.sql, i, ddl.ExtraObjects[i].Schema, want)
 			}
 		}
+	}
+	if got := InspectDDL("DROP TABLE s1.t1 CASCADE;", DialectPostgres); !got.HasCascade {
+		t.Fatalf("DROP TABLE ... CASCADE must set HasCascade=true, got %+v", got)
+	}
+	if got := InspectDDL("DROP TABLE s1.t1 RESTRICT;", DialectPostgres); got.HasCascade {
+		t.Fatalf("DROP TABLE ... RESTRICT must keep HasCascade=false, got %+v", got)
 	}
 }
 

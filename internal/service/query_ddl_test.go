@@ -747,6 +747,33 @@ func TestExecuteSQL_SavepointRollbackDiscardsRolledBackDDL(t *testing.T) {
 	if resp.SchemaChanges.ChangedSchemaTargets[0].Schema != "kept_s" {
 		t.Fatalf("expected kept_s, got %+v", resp.SchemaChanges.ChangedSchemaTargets)
 	}
+	if len(resp.SchemaChanges.CrossSchemaDatabases) != 0 {
+		t.Fatalf("rolled-back DROP SCHEMA CASCADE must not populate CrossSchemaDatabases, got %+v", resp.SchemaChanges)
+	}
+}
+
+func TestExecuteSQL_DropSchemaCascadeMarksCrossSchemaDatabases(t *testing.T) {
+	ctx := context.Background()
+	qSvc, _, _, _ := newPGSimFixture(t, "16.4", "app_db", "postgres", "app_db")
+
+	if _, err := qSvc.OpenTabSession(ctx, "tab-pg-cascade", "pg-dev", "app_db", "public"); err != nil {
+		t.Fatalf("OpenTabSession: %v", err)
+	}
+	resp, err := qSvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		TabID:        "tab-pg-cascade",
+		ExecID:       "exec-drop-sch-cascade",
+		ConnectionID: "pg-dev",
+		Database:     "app_db",
+		Schema:       "public",
+		SQL:          "DROP SCHEMA analytics CASCADE;",
+		RunMode:      "all",
+	})
+	if err != nil || resp.Error != nil {
+		t.Fatalf("ExecuteSQL DROP SCHEMA CASCADE failed: err=%v respErr=%+v", err, resp.Error)
+	}
+	if resp.SchemaChanges == nil || len(resp.SchemaChanges.CrossSchemaDatabases) != 1 || resp.SchemaChanges.CrossSchemaDatabases[0] != "app_db" {
+		t.Fatalf("expected CrossSchemaDatabases=[app_db], got %+v", resp.SchemaChanges)
+	}
 }
 
 func TestSaveConnectionEditEmitsPositiveEpochSessionLostAndAllowsManualReconnect(t *testing.T) {

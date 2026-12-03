@@ -125,6 +125,7 @@ type SchemaChanges struct {
 	ChangedSchemas       []string            `json:"changedSchemas,omitempty"`
 	ChangedSchemaTargets []SchemaObjectScope `json:"changedSchemaTargets,omitempty"`
 	ChangedObjects       []SchemaObjectScope `json:"changedObjects,omitempty"`
+	CrossSchemaDatabases []string            `json:"crossSchemaDatabases,omitempty"`
 }
 
 // ConfirmBatchStatement describes one statement in the exact ordered batch selected by the backend

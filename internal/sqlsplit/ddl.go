@@ -41,6 +41,7 @@ type DDLAction struct {
 	ExtraObjects  []DDLObjectTarget
 	IsDropDB      bool
 	HasForce      bool // PostgreSQL DROP DATABASE ... WITH (FORCE)
+	HasCascade    bool // DROP ... CASCADE that may remove dependent objects in sibling schemas
 }
 
 type ddlTokKind int
@@ -198,6 +199,7 @@ func InspectDDL(stmt string, dialect Dialect) DDLAction {
 				act.ExtraObjects = append(act.ExtraObjects, DDLObjectTarget{Schema: extraName})
 				cur = after
 			}
+			act.HasCascade = hasTopLevelKeyword(tokens[cur:], "CASCADE")
 		} else if verb == "ALTER" {
 			// ALTER SCHEMA old RENAME TO new
 			if next+2 < len(tokens) &&
@@ -217,6 +219,9 @@ func InspectDDL(stmt string, dialect Dialect) DDLAction {
 			Verb:  verb,
 		}
 		assignQualifiedObjectTarget(&act, parts, dialect)
+		if verb == "DROP" {
+			act.HasCascade = hasTopLevelKeyword(tokens[next:], "CASCADE")
+		}
 		if verb == "RENAME" && objKind == "TABLE" {
 			parseRenameTableExtraTargets(tokens, next, dialect, &act)
 		}
@@ -800,4 +805,13 @@ func ExtractSavepointAction(stmt string, dialect Dialect) (SavepointAction, stri
 	default:
 		return SavepointNone, ""
 	}
+}
+
+func hasTopLevelKeyword(tokens []ddlToken, kw string) bool {
+	for _, tok := range tokens {
+		if tok.depth == 0 && tok.kind == ddlTokWord && tok.upper == kw {
+			return true
+		}
+	}
+	return false
 }

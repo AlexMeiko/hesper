@@ -1139,6 +1139,7 @@ export interface SchemaChanges {
     "changedSchemas"?: string[] | null;
     "changedSchemaTargets"?: SchemaObjectScope[] | null;
     "changedObjects"?: SchemaObjectScope[] | null;
+    "crossSchemaDatabases"?: string[] | null;
 }
 
 /**

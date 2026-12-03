@@ -610,6 +610,8 @@ type schemaChangeCollector struct {
 	changedSchemaTargets   []dto.SchemaObjectScope
 	changedObjSet          map[string]struct{}
 	changedObjects         []dto.SchemaObjectScope
+	crossSchemaDBSet       map[string]struct{}
+	crossSchemaDBs         []string
 }
 
 func newSchemaChangeCollector() *schemaChangeCollector {
@@ -618,6 +620,17 @@ func newSchemaChangeCollector() *schemaChangeCollector {
 		changedSchemaSet:       make(map[string]struct{}),
 		changedSchemaTargetSet: make(map[string]struct{}),
 		changedObjSet:          make(map[string]struct{}),
+		crossSchemaDBSet:       make(map[string]struct{}),
+	}
+}
+
+func (c *schemaChangeCollector) addCrossSchemaDB(db string) {
+	if db == "" {
+		return
+	}
+	if _, exists := c.crossSchemaDBSet[db]; !exists {
+		c.crossSchemaDBSet[db] = struct{}{}
+		c.crossSchemaDBs = append(c.crossSchemaDBs, db)
 	}
 }
 
@@ -683,17 +696,27 @@ func (c *schemaChangeCollector) add(act sqlsplit.DDLAction, currentDB, currentSc
 			for _, extra := range act.ExtraObjects {
 				c.addSchemaTarget(db, extra.Schema)
 			}
+			if engine == dto.EnginePostgres && (act.Verb == "DROP" || act.HasCascade) {
+				c.addCrossSchemaDB(db)
+			}
 		}
 	case sqlsplit.DDLScopeObject:
 		c.addObjectScope(act.TargetDB, act.TargetSchema, act.SchemaUnknown, currentDB, currentSchema, currentSchemaKnown, engine)
 		for _, extra := range act.ExtraObjects {
 			c.addObjectScope(extra.DB, extra.Schema, extra.SchemaUnknown, currentDB, currentSchema, currentSchemaKnown, engine)
 		}
+		if engine == dto.EnginePostgres && act.HasCascade {
+			db := act.TargetDB
+			if db == "" {
+				db = currentDB
+			}
+			c.addCrossSchemaDB(db)
+		}
 	}
 }
 
 func (c *schemaChangeCollector) build() *dto.SchemaChanges {
-	if !c.databasesChanged && len(c.changedSchemas) == 0 && len(c.changedSchemaTargets) == 0 && len(c.changedObjects) == 0 {
+	if !c.databasesChanged && len(c.changedSchemas) == 0 && len(c.changedSchemaTargets) == 0 && len(c.changedObjects) == 0 && len(c.crossSchemaDBs) == 0 {
 		return nil
 	}
 	return &dto.SchemaChanges{
@@ -702,6 +725,7 @@ func (c *schemaChangeCollector) build() *dto.SchemaChanges {
 		ChangedSchemas:       c.changedSchemas,
 		ChangedSchemaTargets: c.changedSchemaTargets,
 		ChangedObjects:       c.changedObjects,
+		CrossSchemaDatabases: c.crossSchemaDBs,
 	}
 }
 
