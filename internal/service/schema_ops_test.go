@@ -3851,3 +3851,83 @@ func (c *sqliteTempShadowConn) Close() error {
 	}
 	return c.Conn.Close()
 }
+
+func TestCleanup_RejectsConcurrentCleanupOnSameDatabaseWithConflict(t *testing.T) {
+	ctx := context.Background()
+	stepStarted := make(chan struct{})
+	releaseStep := make(chan struct{})
+
+	st := newCleanupTestStack(t, fake.FaultBehavior{
+		OnExecStart: func(step int, _ driver.BoundStatement) {
+			if step == 1 {
+				select {
+				case <-stepStarted:
+				default:
+					close(stepStarted)
+				}
+				<-releaseStep
+			}
+		},
+	})
+	conn := saveTestConn(t, st.connSvc, dto.SaveConnectionRequest{
+		Name:   "concurrent-cleanup-gate",
+		Driver: dto.EngineFake,
+		Params: dto.ConnectionParams{Host: "127.0.0.1", Port: 3306, DefaultDatabase: "app"},
+	})
+	prev, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action:       dto.CleanupActionTruncate,
+		ConnectionID: conn.ID,
+		Database:     "app",
+		Tables:       []string{"t1"},
+	})
+	if err != nil {
+		t.Fatalf("PreviewCleanup: %v", err)
+	}
+
+	type truncRes struct {
+		rep dto.MigrationReport
+		err error
+	}
+	firstDone := make(chan truncRes, 1)
+	go func() {
+		r, e := st.schemaSvc.TruncateTables(ctx, dto.TruncateTablesRequest{
+			ConnectionID:   conn.ID,
+			Database:       "app",
+			Tables:         []string{"t1"},
+			TargetSnapshot: prev.TargetSnapshot,
+		})
+		firstDone <- truncRes{rep: r, err: e}
+	}()
+
+	select {
+	case <-stepStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for first cleanup step to start")
+	}
+
+	// Second concurrent cleanup targeting the same (connID, database) MUST be rejected pre-dispatch!
+	_, conflictErr := st.schemaSvc.TruncateTables(ctx, dto.TruncateTablesRequest{
+		ConnectionID:   conn.ID,
+		Database:       "app",
+		Tables:         []string{"t1"},
+		TargetSnapshot: prev.TargetSnapshot,
+	})
+	assertAppErrorCode(t, conflictErr, dto.ErrConcurrencyConflict)
+
+	close(releaseStep)
+	res1 := <-firstDone
+	if res1.err != nil || res1.rep.OverallStatus != "succeeded" {
+		t.Fatalf("expected first cleanup to succeed, got rep=%+v err=%v", res1.rep, res1.err)
+	}
+
+	// Once the first cleanup finishes and releases the scope gate, a subsequent cleanup succeeds cleanly.
+	res2, err := st.schemaSvc.TruncateTables(ctx, dto.TruncateTablesRequest{
+		ConnectionID:   conn.ID,
+		Database:       "app",
+		Tables:         []string{"t1"},
+		TargetSnapshot: prev.TargetSnapshot,
+	})
+	if err != nil || res2.OverallStatus != "succeeded" {
+		t.Fatalf("expected sequential cleanup after completion to succeed, got rep=%+v err=%v", res2, err)
+	}
+}

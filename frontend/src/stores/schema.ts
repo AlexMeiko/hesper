@@ -28,6 +28,12 @@ export interface CleanupTargetEvaluation {
   reason?: string
 }
 
+export interface UncertainCleanupNotice {
+  reason: string
+  targets: string[]
+  errorMessage?: string
+}
+
 export type SchemaLoadRaceResult =
   | { kind: 'done'; list: string[] | null }
   | { kind: 'err'; err: unknown }
@@ -89,6 +95,9 @@ export const useSchemaStore = defineStore('schema', () => {
   const inflightCatalog = new Map<string, Promise<CompletionCatalog | null>>()
   const schemaSettleWaiters = new Map<string, Set<{ afterSeq: number; wake: () => void }>>()
   const objectsLoadVer = reactive<Record<string, number>>({})
+  // Persists unverified cleanup outcomes per (connId, effectiveDb, schema) across modal close/reopen
+  // until the user explicitly acknowledges after inspecting live objects or the connection/DB resets.
+  const uncertainCleanupMap = reactive<Record<string, UncertainCleanupNotice>>({})
 
   const connEpochs = new Map<string, number>()
   const reqSeqs = new Map<string, number>()
@@ -938,6 +947,49 @@ export const useSchemaStore = defineStore('schema', () => {
         inflightCatalog.delete(k)
       }
     }
+    for (const k of Object.keys(uncertainCleanupMap)) {
+      if (matchesDbObjKey(k)) delete uncertainCleanupMap[k]
+    }
+  }
+
+  /**
+   * Records an unverified cleanup outcome for (connId, db, schema) and immediately evicts stale
+   * object & completion caches for that scope so closing/reopening the cleanup modal cannot reuse
+   * stale pre-cleanup catalog state or blindly re-dispatch the same targets.
+   */
+  function markScopeCleanupUncertain(
+    connId: string,
+    db: string,
+    schema: string,
+    notice: UncertainCleanupNotice,
+  ) {
+    if (!connId) return
+    const effectiveDb = resolveEffectiveDatabase(connId, db)
+    const key = objKey(connId, effectiveDb, schema)
+    uncertainCleanupMap[key] = {
+      reason: notice.reason,
+      targets: [...notice.targets],
+      ...(notice.errorMessage ? { errorMessage: notice.errorMessage } : {}),
+    }
+    delete objectsMap.value[key]
+    delete catalogMap.value[key]
+    nextSeq(`obj::${key}`)
+    nextSeq(`cat::${key}`)
+    inflightObjects.delete(key)
+    inflightCatalog.delete(key)
+    objectsLoadVer[key] = (objectsLoadVer[key] ?? 0) + 1
+  }
+
+  function getScopeCleanupUncertain(connId: string, db: string, schema: string): UncertainCleanupNotice | null {
+    if (!connId) return null
+    const effectiveDb = resolveEffectiveDatabase(connId, db)
+    return uncertainCleanupMap[objKey(connId, effectiveDb, schema)] ?? null
+  }
+
+  function clearScopeCleanupUncertain(connId: string, db: string, schema: string) {
+    if (!connId) return
+    const effectiveDb = resolveEffectiveDatabase(connId, db)
+    delete uncertainCleanupMap[objKey(connId, effectiveDb, schema)]
   }
 
   /**
@@ -1268,6 +1320,9 @@ export const useSchemaStore = defineStore('schema', () => {
     for (const k of Object.keys(objectsLoadVer)) {
       if (matchesConnObj(k)) delete objectsLoadVer[k]
     }
+    for (const k of Object.keys(uncertainCleanupMap)) {
+      if (matchesConnObj(k)) delete uncertainCleanupMap[k]
+    }
     for (const k of inflightSchemas.keys()) {
       if (matchesConnDb(k)) {
         inflightSchemas.delete(k)
@@ -1293,6 +1348,7 @@ export const useSchemaStore = defineStore('schema', () => {
     schemaInvalidationVer,
     objectsMap,
     catalogMap,
+    uncertainCleanupMap,
     dbKey,
     objKey,
     parseDbKey,
@@ -1322,6 +1378,9 @@ export const useSchemaStore = defineStore('schema', () => {
     loadObjects,
     loadCompletionCatalog,
     evictDatabaseCache,
+    markScopeCleanupUncertain,
+    getScopeCleanupUncertain,
+    clearScopeCleanupUncertain,
     invalidateDatabaseOtherSchemas,
     refreshSchemaAfterDDL,
     applySchemaChanges,

@@ -62,6 +62,7 @@ const PRE_DISPATCH_ERROR_CODES = new Set<ErrorCode>([
   ErrorCode.ErrAuthFailed,
   ErrorCode.ErrConnectionFailed,
   ErrorCode.ErrTunnelFailed,
+  ErrorCode.ErrConcurrencyConflict,
   ErrorCode.ErrSchemaChanged,
   ErrorCode.ErrPlanInvalidated,
 ])
@@ -142,6 +143,13 @@ const catalogFailedReason = computed(() =>
   catalogEval.value.status === 'failed' ? catalogEval.value.reason || '目录加载失败，请重新加载对象列表后再选择。' : '',
 )
 
+const persistentUncertain = computed(() => {
+  const cur = req.value
+  if (!cur) return null
+  return schemaStore.getScopeCleanupUncertain(cur.connectionId, cur.database, cur.schema)
+})
+const activeUncertainReason = computed(() => execUncertainReason.value || persistentUncertain.value?.reason || '')
+
 const canExecute = computed(() => {
   return Boolean(
     req.value &&
@@ -149,7 +157,7 @@ const canExecute = computed(() => {
       !previewLoading.value &&
       !previewError.value &&
       !catalogInvalidatedReason.value &&
-      !execUncertainReason.value &&
+      !activeUncertainReason.value &&
       catalogEval.value.status === 'valid' &&
       !uiStore.cleanupExecuting &&
       !hasBlockingTabs.value &&
@@ -250,22 +258,10 @@ watch(
     cascade.value = false
     continueOnError.value = false
     if (next) {
-      const effectiveDb = schemaStore.resolveEffectiveDatabase(next.connectionId, next.database)
-      initialSchemaInvalidationVer.value = schemaStore.getSchemaInvalidationVer(
-        next.connectionId,
-        effectiveDb,
-        next.schema,
-      )
-      const rawRefs: Array<{ kind: ObjectKind; name: string }> =
-        next.action === CleanupAction.CleanupActionTruncate
-          ? (next.tables ?? []).map((name) => ({ kind: ObjectKind.ObjectTable, name }))
-          : (next.objects ?? []).map((o) => ({ kind: o.kind, name: o.name }))
-      initialTargets.value = rawRefs.map((t) => ({
-        kind: t.kind,
-        name: t.name,
-        initialOid: schemaStore.findCatalogObject(next.connectionId, effectiveDb, next.schema, t.kind, t.name).oid,
-      }))
-      void loadPreview()
+      captureInitialTargetRefs(next)
+      if (!schemaStore.getScopeCleanupUncertain(next.connectionId, next.database, next.schema)) {
+        void loadPreview()
+      }
     } else {
       initialTargets.value = []
     }
@@ -273,13 +269,42 @@ watch(
   { immediate: true },
 )
 
+function captureInitialTargetRefs(next: NonNullable<typeof req.value>) {
+  const effectiveDb = schemaStore.resolveEffectiveDatabase(next.connectionId, next.database)
+  initialSchemaInvalidationVer.value = schemaStore.getSchemaInvalidationVer(
+    next.connectionId,
+    effectiveDb,
+    next.schema,
+  )
+  const rawRefs: Array<{ kind: ObjectKind; name: string }> =
+    next.action === CleanupAction.CleanupActionTruncate
+      ? (next.tables ?? []).map((name) => ({ kind: ObjectKind.ObjectTable, name }))
+      : (next.objects ?? []).map((o) => ({ kind: o.kind, name: o.name }))
+  initialTargets.value = rawRefs.map((t) => ({
+    kind: t.kind,
+    name: t.name,
+    initialOid: schemaStore.findCatalogObject(next.connectionId, effectiveDb, next.schema, t.kind, t.name).oid,
+  }))
+}
+
+function acknowledgeUncertainCleanup() {
+  const cur = req.value
+  if (!cur || uiStore.cleanupExecuting) return
+  schemaStore.clearScopeCleanupUncertain(cur.connectionId, cur.database, cur.schema)
+  execUncertainReason.value = ''
+  execError.value = null
+  catalogInvalidatedReason.value = ''
+  captureInitialTargetRefs(cur)
+  void loadPreview()
+}
+
 // Subscribe to unified catalog target evaluation so if a background refresh removes, replaces (OID change),
 // or changes the kind of any target while the confirmation modal is open, the stale preview is invalidated.
 watch(
   catalogEval,
   (evalRes) => {
     const cur = req.value
-    if (!cur || uiStore.cleanupExecuting || catalogInvalidatedReason.value) return
+    if (!cur || uiStore.cleanupExecuting || catalogInvalidatedReason.value || activeUncertainReason.value) return
     if (evalRes.status === 'invalidated') {
       catalogInvalidatedReason.value =
         evalRes.reason || '目标目录状态已失效，当前清理确认已作废，请关闭后从最新对象列表重新选择。'
@@ -291,13 +316,13 @@ watch(
 )
 
 watch([restartIdentity, cascade, continueOnError], () => {
-  if (!req.value || catalogInvalidatedReason.value || execUncertainReason.value) return
+  if (!req.value || catalogInvalidatedReason.value || activeUncertainReason.value) return
   invalidatedNotice.value = ''
   void loadPreview()
 })
 
 watch(connEpoch, (next, prev) => {
-  if (!req.value || next === prev || uiStore.cleanupExecuting || execUncertainReason.value) return
+  if (!req.value || next === prev || uiStore.cleanupExecuting || activeUncertainReason.value) return
   invalidatedNotice.value = '检测到连接配置或状态已变化，已自动重新拉取最新预览，请核对目标与 SQL。'
   typedConfirm.value = ''
   void loadPreview()
@@ -467,9 +492,20 @@ async function handleExecute() {
       execError.value = parsedErr
       if (outcome.failedStage !== 'trust_host_key' && !PRE_DISPATCH_ERROR_CODES.has(parsedErr.code)) {
         // Generic / transport / unknown RPC rejection may occur after backend already began dispatching.
-        // Invalidate the preview and require refreshing & verifying target objects rather than allowing blind replay.
-        execUncertainReason.value =
-          '清理请求可能已派发但未收到明确执行报告，当前预览已作废。请关闭弹窗并刷新核对目标对象的实际状态，切勿直接重复执行。'
+        // Persist the uncertain-outcome gate across modal close/reopen, evict stale cached objects,
+        // and require explicit refresh + user acknowledgment rather than allowing blind replay.
+        const reason =
+          '清理请求可能已派发但未收到明确执行报告，当前预览已作废。请刷新对象列表并核对目标实际状态，确认后再解除警告，切勿直接重复执行。'
+        execUncertainReason.value = reason
+        schemaStore.markScopeCleanupUncertain(currentReq.connectionId, currentReq.database, currentReq.schema, {
+          reason,
+          targets: explicitTargetNames.value,
+          errorMessage: parsedErr.message,
+        })
+        if (preview.value?.mayAffectOtherTables) {
+          const effectiveDb = schemaStore.resolveEffectiveDatabase(currentReq.connectionId, currentReq.database)
+          schemaStore.invalidateDatabaseOtherSchemas(currentReq.connectionId, effectiveDb, currentReq.schema)
+        }
         preview.value = null
         previewLoading.value = false
         previewSeq++
@@ -590,7 +626,7 @@ async function notifyCatalogRefresh(refresh: Promise<SchemaRefreshResult> | null
 
       <!-- Catalog Invalidated / Failed / Refreshing Notice -->
       <div
-        v-if="catalogInvalidatedReason || catalogEval.status === 'invalidated'"
+        v-if="!activeUncertainReason && (catalogInvalidatedReason || catalogEval.status === 'invalidated')"
         data-testid="cleanup-catalog-invalidated-banner"
         class="rounded-lg border border-danger bg-danger-soft text-danger px-3 py-2 flex items-start gap-2"
       >
@@ -598,7 +634,7 @@ async function notifyCatalogRefresh(refresh: Promise<SchemaRefreshResult> | null
         <span>{{ catalogInvalidatedReason || catalogEval.reason }}</span>
       </div>
       <div
-        v-else-if="catalogFailedReason"
+        v-else-if="!activeUncertainReason && catalogFailedReason"
         data-testid="cleanup-catalog-failed-banner"
         class="rounded-lg border border-danger bg-danger-soft text-danger px-3 py-2 flex items-start gap-2"
       >
@@ -606,7 +642,7 @@ async function notifyCatalogRefresh(refresh: Promise<SchemaRefreshResult> | null
         <span>{{ catalogFailedReason }}</span>
       </div>
       <div
-        v-else-if="isCatalogRefreshing"
+        v-else-if="!activeUncertainReason && isCatalogRefreshing"
         data-testid="cleanup-catalog-refreshing-banner"
         class="rounded-lg border border-warning bg-warning-soft text-warning px-3 py-2 flex items-center gap-2"
       >
@@ -803,14 +839,32 @@ async function notifyCatalogRefresh(refresh: Promise<SchemaRefreshResult> | null
         </div>
       </template>
 
-      <!-- Uncertain Execution Outcome Banner (invalidates preview after transport/unknown RPC rejection) -->
+      <!-- Uncertain Execution Outcome Banner (persists across modal close/reopen until acknowledged) -->
       <div
-        v-if="execUncertainReason"
+        v-if="activeUncertainReason"
         data-testid="cleanup-exec-uncertain-banner"
-        class="rounded-lg border border-danger bg-danger-soft text-danger px-3 py-2 flex items-start gap-2"
+        class="rounded-lg border border-danger bg-danger-soft text-danger px-3 py-2.5 space-y-2"
       >
-        <AlertOctagon class="w-4 h-4 shrink-0 mt-0.5" />
-        <span>{{ execUncertainReason }}</span>
+        <div class="flex items-start gap-2">
+          <AlertOctagon class="w-4 h-4 shrink-0 mt-0.5" />
+          <div class="min-w-0 space-y-1">
+            <div>{{ activeUncertainReason }}</div>
+            <div v-if="persistentUncertain?.targets?.length" class="text-[11px] opacity-90">
+              上次未确认目标：{{ persistentUncertain.targets.join(', ') }}
+            </div>
+          </div>
+        </div>
+        <div class="flex justify-end">
+          <button
+            type="button"
+            data-testid="cleanup-ack-uncertain-btn"
+            class="btn btn-xs"
+            :disabled="uiStore.cleanupExecuting"
+            @click="acknowledgeUncertainCleanup"
+          >
+            我已刷新并核对状态，解除警告
+          </button>
+        </div>
       </div>
 
       <!-- Execution Transport / Validation Error -->

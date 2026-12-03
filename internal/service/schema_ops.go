@@ -273,6 +273,18 @@ func (s *SchemaService) executeCleanupInternal(
 		effectiveDB = expected.Target.Database
 	}
 
+	releaseScope, acquired := s.tryAcquireCleanupScope(connID, effectiveDB)
+	if !acquired {
+		appErr := dto.NewAppError(
+			dto.ErrConcurrencyConflict,
+			"当前数据库已有正在执行的清理操作，请等待其完成并刷新核对对象状态后再试",
+			fmt.Sprintf("conn=%s db=%s", connID, effectiveDB),
+		)
+		attachSaveOutcomeToError(appErr, carrier)
+		return dto.MigrationReport{}, appErr
+	}
+	defer releaseScope()
+
 	lease, err := s.sessMgr.AcquireOperation(ctx, connID, effectiveDB, &expected)
 	if err != nil {
 		appErr := asAppError(err, dto.ErrConnectionFailed, "建立清理执行连接失败")

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 
 	"hesper/internal/driver"
 	"hesper/internal/dto"
@@ -16,6 +17,35 @@ type SchemaService struct {
 	sessMgr          *session.Manager
 	inspectSnapshot  func(ctx context.Context, connID, overrideDB, schema string) (TargetSnapshotInfo, error)
 	prepareSSHSecret func(ctx context.Context, connID string, carrier *runtimeSSHSecret)
+
+	cleanupMu     sync.Mutex
+	activeCleanup map[string]struct{}
+}
+
+// tryAcquireCleanupScope serializes cleanup execution per (connID, effectiveDB) so a second cleanup
+// request cannot overlap an already-running cleanup on the same database (e.g. if an IPC transport
+// rejected on the caller side while the backend cleanup goroutine was still running).
+func (s *SchemaService) tryAcquireCleanupScope(connID, database string) (func(), bool) {
+	key := connID + "\x00" + database
+	s.cleanupMu.Lock()
+	if s.activeCleanup == nil {
+		s.activeCleanup = make(map[string]struct{})
+	}
+	if _, busy := s.activeCleanup[key]; busy {
+		s.cleanupMu.Unlock()
+		return nil, false
+	}
+	s.activeCleanup[key] = struct{}{}
+	s.cleanupMu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.cleanupMu.Lock()
+			delete(s.activeCleanup, key)
+			s.cleanupMu.Unlock()
+		})
+	}, true
 }
 
 func NewSchemaService(sessMgr *session.Manager) *SchemaService {
