@@ -7928,3 +7928,107 @@ func TestRealMySQLAndMariaDB_V19_StateChangeRecoveryAndControlIdentity(t *testin
 		})
 	}
 }
+
+// Real PostgreSQL 16 regression tests for CodeRabbit review findings:
+//  1. ListSchemaInfos uses pg_catalog.pg_namespace and pg_catalog.left(nspname::pg_catalog.text, 3)
+//     so a trap left(name, integer) function in an earlier search_path schema is never executed.
+//  2. CheckTableRows identifies an index occupying a former table name as TableOtherKind instead of
+//     returning an unclassified 42809 wrong-object-type error.
+func TestRealPG16_CodeRabbit_ListSchemaInfosHijackAndIndexCheckTableRows(t *testing.T) {
+	requireRealDBsAndCerts(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	adminDSN := "postgres://postgres:sqlm_pg_pw@127.0.0.1:15432/sqlm_demo?sslmode=disable"
+	adminConn, err := pgx.Connect(ctx, adminDSN)
+	if err != nil {
+		t.Fatalf("connect PG admin: %v", err)
+	}
+	defer func() { _ = adminConn.Close(context.Background()) }()
+
+	suffix := strconv.FormatInt(time.Now().UnixNano(), 36)
+	trapSchema := fmt.Sprintf("cr_trap_%s", suffix)
+	idxSchema := fmt.Sprintf("cr_idx_%s", suffix)
+	qTrap := pgdrv.QuoteIdent(trapSchema)
+	qIdx := pgdrv.QuoteIdent(idxSchema)
+
+	for _, ddl := range []string{
+		"CREATE SCHEMA " + qTrap,
+		"CREATE SCHEMA " + qIdx,
+	} {
+		if _, err := adminConn.Exec(ctx, ddl); err != nil {
+			t.Fatalf("setup %q: %v", ddl, err)
+		}
+	}
+	t.Cleanup(func() {
+		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cleanCancel()
+		_, _ = adminConn.Exec(cleanCtx, "DROP SCHEMA IF EXISTS "+qTrap+" CASCADE")
+		_, _ = adminConn.Exec(cleanCtx, "DROP SCHEMA IF EXISTS "+qIdx+" CASCADE")
+	})
+
+	// 1. Install a trap left(name, integer) overload in trapSchema that raises an error if invoked,
+	//    then open a real pgdrv.Conn, set search_path = trapSchema, public, and call ListSchemaInfos.
+	trapFn := fmt.Sprintf(`
+		CREATE FUNCTION %s.left(name, integer) RETURNS text LANGUAGE plpgsql AS $$
+		BEGIN
+			RAISE EXCEPTION 'hijacked left(name, integer) executed';
+		END;
+		$$`, qTrap)
+	if _, err := adminConn.Exec(ctx, trapFn); err != nil {
+		t.Fatalf("create trap left(name,int): %v", err)
+	}
+
+	rawConn, err := pgdrv.NewOpener().Open(ctx, driver.ResolvedConfig{
+		Engine:     dto.EnginePostgres,
+		Host:       "127.0.0.1",
+		Port:       15432,
+		Database:   "sqlm_demo",
+		Username:   "postgres",
+		Password:   "sqlm_pg_pw",
+		TimeoutSec: 5,
+		TLS:        dto.TLSConfig{Mode: "disable"},
+	})
+	if err != nil {
+		t.Fatalf("open pgdrv.Conn: %v", err)
+	}
+	pgConn := rawConn.(*pgdrv.Conn)
+	defer func() { _ = pgConn.Close() }()
+
+	if _, err := pgConn.Exec(ctx, driver.BoundStatement{SQL: fmt.Sprintf("SET search_path TO %s, public", qTrap)}); err != nil {
+		t.Fatalf("SET search_path to trapSchema: %v", err)
+	}
+	infos, err := pgConn.ListSchemaInfos(ctx, "sqlm_demo")
+	if err != nil {
+		t.Fatalf("ListSchemaInfos MUST NOT execute trap left(name,int) on search_path, got err=%v", err)
+	}
+	foundTrap, foundIdx := false, false
+	for _, info := range infos {
+		if info.Name == trapSchema && info.OID > 0 {
+			foundTrap = true
+		}
+		if info.Name == idxSchema && info.OID > 0 {
+			foundIdx = true
+		}
+	}
+	if !foundTrap || !foundIdx {
+		t.Fatalf("expected both %s and %s in ListSchemaInfos, got %+v", trapSchema, idxSchema, infos)
+	}
+
+	// 2. Create a base table and an index whose name occupies the target name, then verify CheckTableRows
+	//    classifies the index as TableOtherKind (with empty Kind) instead of failing with 42809.
+	if _, err := adminConn.Exec(ctx, fmt.Sprintf("CREATE TABLE %s.carrier (id INT PRIMARY KEY, v INT)", qIdx)); err != nil {
+		t.Fatalf("create carrier table: %v", err)
+	}
+	if _, err := adminConn.Exec(ctx, fmt.Sprintf("CREATE INDEX formerly_table ON %s.carrier (v)", qIdx)); err != nil {
+		t.Fatalf("create index formerly_table: %v", err)
+	}
+	rowCheck, err := pgConn.CheckTableRows(ctx, "sqlm_demo", idxSchema, "formerly_table")
+	if err != nil {
+		t.Fatalf("CheckTableRows on same-name index must not fail with 42809: %v", err)
+	}
+	if rowCheck.Finding != driver.TableOtherKind || rowCheck.Kind != "" {
+		t.Fatalf("CheckTableRows on same-name index: got %+v, want TableOtherKind with empty Kind", rowCheck)
+	}
+}

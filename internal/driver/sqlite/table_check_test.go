@@ -172,6 +172,10 @@ func TestCheckTableRowsAndCatalog_MainNamespaceAndTempShadowing(t *testing.T) {
 		if err != nil || missing.Finding != driver.TableMissing {
 			t.Fatalf("db=%q only_temp: want missing in main, got %+v err=%v", okDB, missing, err)
 		}
+		idxCheck, err := conn.CheckTableRows(ctx, okDB, "", "idx_taken")
+		if err != nil || idxCheck.Finding != driver.TableOtherKind || idxCheck.Kind != "" {
+			t.Fatalf("db=%q idx_taken: want other_kind with empty Kind for index, got %+v err=%v", okDB, idxCheck, err)
+		}
 		batch := conn.CheckCatalogObjects(ctx, okDB, "", []string{"t_full", "v_main", "idx_taken", "truly_absent", "only_temp", "only_temp_idx"})
 		if batch.Err != nil {
 			t.Fatalf("db=%q CheckCatalogObjects: %v", okDB, batch.Err)

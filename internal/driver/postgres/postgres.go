@@ -548,8 +548,8 @@ func (c *Conn) ListSchemas(ctx context.Context, db string) ([]string, error) {
 // names such as 'pgsales' are never filtered out.
 func (c *Conn) ListSchemaInfos(ctx context.Context, _ string) ([]dto.SchemaInfo, error) {
 	rows, err := c.conn.Query(ctx, `
-		SELECT nspname, oid FROM pg_namespace
-		WHERE left(nspname, 3) <> 'pg_' AND nspname <> 'information_schema'
+		SELECT nspname, oid FROM pg_catalog.pg_namespace
+		WHERE pg_catalog.left(nspname::pg_catalog.text, 3) <> 'pg_' AND nspname <> 'information_schema'
 		ORDER BY nspname`)
 	if err != nil {
 		return nil, c.classifyError(err)
@@ -1298,12 +1298,39 @@ func (c *Conn) checkBoundTableRows(ctx context.Context, schema, table string) (d
 		return driver.TableRowCheck{Finding: driver.TableMissing}, nil
 	}
 	// Lock the relation via protocol Parse without starting the executor, so an unpopulated materialized view
-	// or replacement view is identified by kind before any cursor is declared.
+	// or replacement view is identified by kind before any cursor is declared. Wrap Parse in a savepoint so
+	// a wrong-object-type error (42809, e.g. an index occupying the old table name) can be rolled back and
+	// classified via a qualified pg_catalog lookup without aborting the read-only transaction.
+	c.ResetWireTracker()
+	if _, err := c.conn.Exec(ctx, "SAVEPOINT hesper_table_check_lock"); err != nil {
+		return driver.TableRowCheck{}, err
+	}
 	if err := c.lockRelationForDrop(ctx, schema, table, false); err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && (pgErr.Code == "42P01" || pgErr.Code == "3F000") {
 			return driver.TableRowCheck{Finding: driver.TableMissing, Err: err}, nil
 		}
+		if errors.As(err, &pgErr) && pgErr.Code == "42809" {
+			c.ResetWireTracker()
+			if _, rbErr := c.conn.Exec(ctx, "ROLLBACK TO SAVEPOINT hesper_table_check_lock"); rbErr != nil {
+				return driver.TableRowCheck{}, rbErr
+			}
+			ids, idErr := c.guardedIdentities(ctx, schema, []string{table})
+			if idErr != nil {
+				return driver.TableRowCheck{}, idErr
+			}
+			id, ok := ids[table]
+			if !ok || id.namespace != nspBefore {
+				return driver.TableRowCheck{Finding: driver.TableSchemaChanged}, nil
+			}
+			if id.relation.Kind != dto.ObjectTable {
+				return driver.TableRowCheck{Finding: driver.TableOtherKind, Kind: id.relation.Kind}, nil
+			}
+		}
+		return driver.TableRowCheck{}, err
+	}
+	c.ResetWireTracker()
+	if _, err := c.conn.Exec(ctx, "RELEASE SAVEPOINT hesper_table_check_lock"); err != nil {
 		return driver.TableRowCheck{}, err
 	}
 	ids, err := c.guardedIdentities(ctx, schema, []string{table})

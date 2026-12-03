@@ -373,14 +373,16 @@ func (c *Conn) CheckTableRows(ctx context.Context, db, _, table string) (driver.
 func (c *Conn) checkTableRowsInTx(ctx context.Context, table string) (driver.TableRowCheck, error) {
 	var kind string
 	err := c.conn.QueryRowContext(ctx,
-		`SELECT type FROM "main".sqlite_master WHERE name = ? COLLATE NOCASE AND type IN ('table', 'view')`, table).Scan(&kind)
+		`SELECT type FROM "main".sqlite_master WHERE name = ? COLLATE NOCASE AND type IN ('table', 'view', 'index')`, table).Scan(&kind)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return driver.TableRowCheck{Finding: driver.TableMissing}, nil
 	case err != nil:
 		return driver.TableRowCheck{}, err
-	case kind != "table":
+	case kind == "view":
 		return driver.TableRowCheck{Finding: driver.TableOtherKind, Kind: dto.ObjectView}, nil
+	case kind != "table":
+		return driver.TableRowCheck{Finding: driver.TableOtherKind}, nil
 	}
 	if afterTableLookup != nil {
 		afterTableLookup()
