@@ -1201,15 +1201,14 @@ func IsReadOnlyEscapeSet(stmt string, dialect Dialect) bool {
 		strings.Contains(upper, "DEFAULT_TRANSACTION_READ_ONLY")
 }
 
-// ExtractUseDatabase parses "USE `dbname`" or "USE dbname" for MySQL session tracking.
+// ExtractUseDatabase parses "USE `ops east`" or "USE dbname" (handling comments, executable
+// comments, and quoted identifiers with spaces or escaped quotes) for MySQL/MariaDB tracking.
 func ExtractUseDatabase(stmt string) string {
-	trimmed := strings.TrimSpace(stmt)
-	trimmed = strings.TrimSuffix(trimmed, ";")
-	fields := strings.Fields(trimmed)
-	if len(fields) < 2 || !strings.EqualFold(fields[0], "USE") {
+	tokens, _ := scanDDLTokens(stmt, DialectMySQL)
+	if len(tokens) < 2 || tokens[0].kind != ddlTokWord || tokens[0].upper != "USE" {
 		return ""
 	}
-	db := strings.Trim(fields[1], "`\"'")
+	db, _ := parseSingleIdent(tokens, 1, DialectMySQL)
 	return db
 }
 

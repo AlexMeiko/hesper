@@ -1254,3 +1254,23 @@ func indexOfMust(t *testing.T, src, needle string) int {
 	t.Fatalf("substring %q not found in %q", needle, src)
 	return -1
 }
+
+func TestExtractUseDatabase_QuotedAndSpacedNames(t *testing.T) {
+	cases := []struct {
+		sql  string
+		want string
+	}{
+		{"USE `ops east`;", "ops east"},
+		{"USE `ops  east`;", "ops  east"},
+		{"USE `a``b east`;", "a`b east"},
+		{`/* switch */ USE "ops east";`, "ops east"},
+		{"/*!40000 USE `ops east` */", "ops east"},
+		{"USE review_b;", "review_b"},
+		{"SELECT 1;", ""},
+	}
+	for _, tc := range cases {
+		if got := ExtractUseDatabase(tc.sql); got != tc.want {
+			t.Fatalf("ExtractUseDatabase(%q) = %q, want %q", tc.sql, got, tc.want)
+		}
+	}
+}

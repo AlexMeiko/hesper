@@ -18,8 +18,9 @@ const (
 // DDLObjectTarget identifies an additional affected (database, schema) container,
 // such as the destination database of a MySQL cross-database RENAME TABLE statement.
 type DDLObjectTarget struct {
-	DB     string
-	Schema string
+	DB            string
+	Schema        string
+	SchemaUnknown bool
 }
 
 // DDLAction describes a parsed structural DDL statement so the session manager and UI
@@ -31,14 +32,15 @@ type DDLObjectTarget struct {
 // Unicode escapes, unquoted non-ASCII identifiers, unclosed quotes, or unexpected trailing tokens),
 // TargetName is intentionally left empty so callers NEVER guess a database name to evict a metadata pool.
 type DDLAction struct {
-	Scope        DDLScope
-	Verb         string // CREATE | DROP | ALTER | RENAME
-	TargetName   string // unambiguously normalized database / schema / object name (empty if ambiguous)
-	TargetDB     string // explicit database qualifier when present
-	TargetSchema string // explicit schema qualifier when present
-	ExtraObjects []DDLObjectTarget
-	IsDropDB     bool
-	HasForce     bool // PostgreSQL DROP DATABASE ... WITH (FORCE)
+	Scope         DDLScope
+	Verb          string // CREATE | DROP | ALTER | RENAME
+	TargetName    string // unambiguously normalized database / schema / object name (empty if ambiguous)
+	TargetDB      string // explicit database qualifier when present
+	TargetSchema  string // explicit schema qualifier when present
+	SchemaUnknown bool   // true when object DDL ran while PG current schema was unknown (must not backfill post-COMMIT schema)
+	ExtraObjects  []DDLObjectTarget
+	IsDropDB      bool
+	HasForce      bool // PostgreSQL DROP DATABASE ... WITH (FORCE)
 }
 
 type ddlTokKind int
@@ -46,6 +48,7 @@ type ddlTokKind int
 const (
 	ddlTokWord ddlTokKind = iota
 	ddlTokQuotedIdent
+	ddlTokString
 	ddlTokDot
 	ddlTokLParen
 	ddlTokRParen
@@ -177,12 +180,35 @@ func InspectDDL(stmt string, dialect Dialect) DDLAction {
 				Verb:  verb,
 			}
 		}
-		name, _ := parseSingleIdent(tokens, idx, dialect)
-		return DDLAction{
+		name, next := parseSingleIdent(tokens, idx, dialect)
+		act := DDLAction{
 			Scope:      DDLScopeSchema,
 			Verb:       verb,
 			TargetName: name,
 		}
+		// DROP SCHEMA [IF EXISTS] s1, s2 [CASCADE|RESTRICT]
+		if verb == "DROP" {
+			cur := next
+			for cur < len(tokens) && tokens[cur].depth == 0 && tokens[cur].kind == ddlTokOther && tokens[cur].raw == "," {
+				cur++
+				extraName, after := parseSingleIdent(tokens, cur, dialect)
+				if extraName == "" {
+					break
+				}
+				act.ExtraObjects = append(act.ExtraObjects, DDLObjectTarget{Schema: extraName})
+				cur = after
+			}
+		} else if verb == "ALTER" {
+			// ALTER SCHEMA old RENAME TO new
+			if next+2 < len(tokens) &&
+				tokens[next].kind == ddlTokWord && tokens[next].upper == "RENAME" &&
+				tokens[next+1].kind == ddlTokWord && tokens[next+1].upper == "TO" {
+				if newName, _ := parseSingleIdent(tokens, next+2, dialect); newName != "" {
+					act.ExtraObjects = append(act.ExtraObjects, DDLObjectTarget{Schema: newName})
+				}
+			}
+		}
+		return act
 
 	case "TABLE", "VIEW", "SEQUENCE":
 		parts, next := parseQualifiedIdent(tokens, idx, dialect)
@@ -546,25 +572,32 @@ func scanDDLTokens(s string, dialect Dialect) ([]ddlToken, bool) {
 			return out, true
 		}
 
-		// Single-quoted string literal (preserve token presence so trailing syntax checks cannot overlook it)
+		// Single-quoted string literal (preserve token presence and decoded payload so SQLite savepoints
+		// accepting single-quoted names can be decoded while DDL syntax checks still see a non-ident token).
 		if ch == '\'' {
 			i++
+			closed := false
+			var sb strings.Builder
 			for i < n {
 				if dialect == DialectMySQL && s[i] == '\\' && i+1 < n {
+					sb.WriteByte(s[i+1])
 					i += 2
 					continue
 				}
 				if s[i] == '\'' {
 					if i+1 < n && s[i+1] == '\'' {
+						sb.WriteByte('\'')
 						i += 2
 						continue
 					}
+					closed = true
 					i++
 					break
 				}
+				sb.WriteByte(s[i])
 				i++
 			}
-			out = append(out, ddlToken{kind: ddlTokOther, raw: "'", depth: depth})
+			out = append(out, ddlToken{kind: ddlTokString, raw: sb.String(), quote: '\'', closed: closed, depth: depth})
 			continue
 		}
 
@@ -685,4 +718,86 @@ func scanDDLTokens(s string, dialect Dialect) ([]ddlToken, bool) {
 	}
 
 	return out, false
+}
+
+// SavepointAction describes a parsed SAVEPOINT / RELEASE SAVEPOINT / ROLLBACK TO SAVEPOINT command.
+type SavepointAction string
+
+const (
+	SavepointNone       SavepointAction = ""
+	SavepointCreate     SavepointAction = "savepoint"
+	SavepointRelease    SavepointAction = "release"
+	SavepointRollbackTo SavepointAction = "rollback_to"
+)
+
+// ExtractSavepointAction parses SAVEPOINT, RELEASE [SAVEPOINT], and ROLLBACK [WORK|TRANSACTION] TO [SAVEPOINT]
+// statements so session transactional DDL buffers discard DDL undone by savepoint rollbacks.
+func ExtractSavepointAction(stmt string, dialect Dialect) (SavepointAction, string) {
+	tokens, _ := scanDDLTokens(stmt, dialect)
+	if len(tokens) < 2 || tokens[0].kind != ddlTokWord {
+		return SavepointNone, ""
+	}
+	normalizeSP := func(name string) string {
+		switch dialect {
+		case DialectPostgres:
+			return name
+		case DialectSQLite:
+			// SQLite sqlite3StrICmp folds ASCII letters only (non-ASCII such as 'Ä' vs 'ä' remain distinct).
+			return asciiToLower(name)
+		default:
+			return strings.ToLower(name)
+		}
+	}
+	parseSavepointName := func(idx int) (string, bool) {
+		if idx >= len(tokens) {
+			return "", false
+		}
+		if name, next := parseSingleIdent(tokens, idx, dialect); next > idx {
+			if name != "" || dialect == DialectSQLite {
+				return normalizeSP(name), true
+			}
+		}
+		// SQLite accepts single-quoted string literals (including empty '') as savepoint names.
+		if dialect == DialectSQLite && tokens[idx].kind == ddlTokString && tokens[idx].closed {
+			return normalizeSP(tokens[idx].raw), true
+		}
+		return "", false
+	}
+	switch tokens[0].upper {
+	case "SAVEPOINT":
+		name, ok := parseSavepointName(1)
+		if !ok {
+			return SavepointNone, ""
+		}
+		return SavepointCreate, name
+	case "RELEASE":
+		idx := 1
+		if idx < len(tokens) && tokens[idx].kind == ddlTokWord && tokens[idx].upper == "SAVEPOINT" {
+			idx++
+		}
+		name, ok := parseSavepointName(idx)
+		if !ok {
+			return SavepointNone, ""
+		}
+		return SavepointRelease, name
+	case "ROLLBACK":
+		idx := 1
+		if idx < len(tokens) && tokens[idx].kind == ddlTokWord && (tokens[idx].upper == "WORK" || tokens[idx].upper == "TRANSACTION") {
+			idx++
+		}
+		if idx >= len(tokens) || tokens[idx].kind != ddlTokWord || tokens[idx].upper != "TO" {
+			return SavepointNone, ""
+		}
+		idx++
+		if idx < len(tokens) && tokens[idx].kind == ddlTokWord && tokens[idx].upper == "SAVEPOINT" {
+			idx++
+		}
+		name, ok := parseSavepointName(idx)
+		if !ok {
+			return SavepointNone, ""
+		}
+		return SavepointRollbackTo, name
+	default:
+		return SavepointNone, ""
+	}
 }

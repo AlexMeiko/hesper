@@ -301,3 +301,76 @@ func TestClassifyRollbackVsSavepoint(t *testing.T) {
 		}
 	}
 }
+
+func TestClassifyPGSchemaDDLTargets(t *testing.T) {
+	tests := []struct {
+		sql       string
+		wantName  string
+		wantExtra []string
+	}{
+		{"DROP SCHEMA analytics CASCADE;", "analytics", nil},
+		{"DROP SCHEMA IF EXISTS s1, s2 CASCADE;", "s1", []string{"s2"}},
+		{"CREATE SCHEMA IF NOT EXISTS analytics;", "analytics", nil},
+		{"ALTER SCHEMA old_sch RENAME TO new_sch;", "old_sch", []string{"new_sch"}},
+	}
+	for _, tc := range tests {
+		ddl := InspectDDL(tc.sql, DialectPostgres)
+		if ddl.Scope != DDLScopeSchema {
+			t.Fatalf("%q: Scope = %q, want %q", tc.sql, ddl.Scope, DDLScopeSchema)
+		}
+		if ddl.TargetName != tc.wantName {
+			t.Fatalf("%q: TargetName = %q, want %q", tc.sql, ddl.TargetName, tc.wantName)
+		}
+		if len(ddl.ExtraObjects) != len(tc.wantExtra) {
+			t.Fatalf("%q: ExtraObjects = %+v, want %v", tc.sql, ddl.ExtraObjects, tc.wantExtra)
+		}
+		for i, want := range tc.wantExtra {
+			if ddl.ExtraObjects[i].Schema != want {
+				t.Fatalf("%q: ExtraObjects[%d].Schema = %q, want %q", tc.sql, i, ddl.ExtraObjects[i].Schema, want)
+			}
+		}
+	}
+}
+
+func TestExtractSavepointAction(t *testing.T) {
+	tests := []struct {
+		sql        string
+		dialect    Dialect
+		wantAction SavepointAction
+		wantName   string
+	}{
+		{"SAVEPOINT sp1;", DialectPostgres, SavepointCreate, "sp1"},
+		{"SAVEPOINT SP1;", DialectPostgres, SavepointCreate, "sp1"},
+		{`SAVEPOINT "SpMixed";`, DialectPostgres, SavepointCreate, "SpMixed"},
+		{"RELEASE SAVEPOINT sp1;", DialectPostgres, SavepointRelease, "sp1"},
+		{"RELEASE sp1;", DialectPostgres, SavepointRelease, "sp1"},
+		{"ROLLBACK TO SAVEPOINT sp1;", DialectPostgres, SavepointRollbackTo, "sp1"},
+		{"ROLLBACK WORK TO sp1;", DialectPostgres, SavepointRollbackTo, "sp1"},
+		{"ROLLBACK TRANSACTION TO SAVEPOINT SP1;", DialectPostgres, SavepointRollbackTo, "sp1"},
+		{"ROLLBACK;", DialectPostgres, SavepointNone, ""},
+		{"SAVEPOINT 'sp1';", DialectSQLite, SavepointCreate, "sp1"},
+		{"SAVEPOINT 'Sp''Quoted';", DialectSQLite, SavepointCreate, "sp'quoted"},
+		{"RELEASE 'sp1';", DialectSQLite, SavepointRelease, "sp1"},
+		{"RELEASE SAVEPOINT 'Sp''Quoted';", DialectSQLite, SavepointRelease, "sp'quoted"},
+		{"ROLLBACK TO 'sp1';", DialectSQLite, SavepointRollbackTo, "sp1"},
+		{"ROLLBACK TRANSACTION TO SAVEPOINT 'Sp''Quoted';", DialectSQLite, SavepointRollbackTo, "sp'quoted"},
+		{"SAVEPOINT '';", DialectSQLite, SavepointCreate, ""},
+		{"RELEASE '';", DialectSQLite, SavepointRelease, ""},
+		{"ROLLBACK TO '';", DialectSQLite, SavepointRollbackTo, ""},
+		{`SAVEPOINT "";`, DialectSQLite, SavepointCreate, ""},
+		{"SAVEPOINT 'Ä';", DialectSQLite, SavepointCreate, "Ä"},
+		{"SAVEPOINT 'ä';", DialectSQLite, SavepointCreate, "ä"},
+		{"RELEASE 'Ä';", DialectSQLite, SavepointRelease, "Ä"},
+		{"RELEASE 'ä';", DialectSQLite, SavepointRelease, "ä"},
+		{"SAVEPOINT 'SpASCII';", DialectSQLite, SavepointCreate, "spascii"},
+		{"SAVEPOINT 'sp1';", DialectPostgres, SavepointNone, ""},
+		{"SAVEPOINT 'sp1';", DialectMySQL, SavepointNone, ""},
+		{`SAVEPOINT "";`, DialectPostgres, SavepointNone, ""},
+	}
+	for _, tc := range tests {
+		act, name := ExtractSavepointAction(tc.sql, tc.dialect)
+		if act != tc.wantAction || name != tc.wantName {
+			t.Fatalf("ExtractSavepointAction(%q) = (%q, %q), want (%q, %q)", tc.sql, act, name, tc.wantAction, tc.wantName)
+		}
+	}
+}
