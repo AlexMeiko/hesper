@@ -263,6 +263,41 @@ func (m *Manager) MarkConnectionLost(connID string, lostGen uint64) {
 	}
 }
 
+// InvalidateConnectionForConfigChange tears down Track A metadata pools and active short-lived
+// operations for connID and increments connLifecycle, while KEEPING Track B TabSessions in m.tabs
+// in SessionLost (preserving SessionCommitUnknown if a write/commit was in flight) with a newly
+// bumped positive SessionEpoch and emitting SessionStateEvent for each tab. Open query tabs
+// immediately receive a usable reconnect banner and reject subsequent SQL with a positive epoch
+// (never epoch 0) until the user manually reconnects using the updated connection settings.
+func (m *Manager) InvalidateConnectionForConfigChange(connID string) {
+	m.mu.Lock()
+	m.connLifecycle[connID]++
+	var pools []*metaPool
+	for k, p := range m.metaPools {
+		if p.connID == connID {
+			pools = append(pools, p)
+			delete(m.metaPools, k)
+		}
+	}
+	var tabs []*TabSession
+	for _, ts := range m.tabs {
+		if ts.connID == connID {
+			tabs = append(tabs, ts)
+		}
+	}
+	opHandles := m.detachOpsForConnectionLocked(connID)
+	m.mu.Unlock()
+
+	abortOpHandles(opHandles)
+
+	for _, p := range pools {
+		p.closeAll()
+	}
+	for _, ts := range tabs {
+		ts.markLostByConfigChange()
+	}
+}
+
 // CloseConnection closes every Track A metadata pool, Track B tab session, and active short-lived
 // managed operation belonging to connID, while incrementing connLifecycle so older plans invalidate naturally.
 func (m *Manager) CloseConnection(connID string) {
@@ -922,6 +957,26 @@ func (ts *TabSession) markLostByTunnel(lostGen uint64) {
 	}
 	// If already lost with no live conn and not in CommitUnknown, avoid duplicate noisy events.
 	if ts.conn == nil && (ts.state == dto.SessionLost || ts.state == dto.SessionCommitUnknown) {
+		ts.stateMu.Unlock()
+		return
+	}
+	old, st, ep := ts.transitionToLostLocked(ts.inFlightMayCommit)
+	ts.stateMu.Unlock()
+
+	if old != nil {
+		_ = old.Close()
+	}
+	ts.mgr.emitStateChanged(dto.SessionStateEvent{
+		TabID:        ts.tabID,
+		ConnectionID: ts.connID,
+		SessionState: st,
+		SessionEpoch: ep,
+	})
+}
+
+func (ts *TabSession) markLostByConfigChange() {
+	ts.stateMu.Lock()
+	if ts.closed {
 		ts.stateMu.Unlock()
 		return
 	}

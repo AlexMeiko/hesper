@@ -431,9 +431,11 @@ func (s *ConnectionService) SaveConnection(ctx context.Context, req dto.SaveConn
 	dtoOut := s.entityToConnectionDTO(ent)
 	s.cfgMu.Unlock()
 
-	// If editing an already-open connection, close stale sessions/pools so new settings apply cleanly.
+	// If editing an already-open connection, close stale pools/connections and transition open query
+	// tabs to SessionLost with a new positive epoch (preserving SessionCommitUnknown) so the UI shows
+	// a reconnect banner, rejects SQL without auto-replay, and allows manual reconnect with new settings.
 	if existing != nil && s.sessMgr != nil {
-		s.sessMgr.CloseConnection(id)
+		s.sessMgr.InvalidateConnectionForConfigChange(id)
 	}
 	return dtoOut, nil
 }

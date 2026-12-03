@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"hesper/internal/driver"
+	"hesper/internal/driver/fake"
 	"hesper/internal/dto"
 	"hesper/internal/entity"
 	"hesper/internal/repository"
@@ -745,5 +746,93 @@ func TestExecuteSQL_SavepointRollbackDiscardsRolledBackDDL(t *testing.T) {
 	}
 	if resp.SchemaChanges.ChangedSchemaTargets[0].Schema != "kept_s" {
 		t.Fatalf("expected kept_s, got %+v", resp.SchemaChanges.ChangedSchemaTargets)
+	}
+}
+
+func TestSaveConnectionEditEmitsPositiveEpochSessionLostAndAllowsManualReconnect(t *testing.T) {
+	ctx := context.Background()
+	st := newCleanupTestStack(t, fake.FaultBehavior{DetectedType: dto.EnginePostgres}, withPGTypedFake)
+	var events []dto.SessionStateEvent
+	var evMu sync.Mutex
+	st.sessMgr.SetOnStateChanged(func(evt dto.SessionStateEvent) {
+		evMu.Lock()
+		events = append(events, evt)
+		evMu.Unlock()
+	})
+	qSvc := service.NewQueryService(st.sessMgr, resultbuf.NewManager(resultbuf.Options{}), st.repo)
+
+	conn, err := st.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+		Name:   "edit-reconn-conn",
+		Driver: dto.EngineFake,
+		Params: dto.ConnectionParams{Host: "127.0.0.1", Port: 5432, DefaultDatabase: "app_db", Username: "u1"},
+	})
+	if err != nil {
+		t.Fatalf("SaveConnection create: %v", err)
+	}
+
+	openInfo, err := qSvc.OpenTabSession(ctx, "tab-edit-1", conn.ID, "app_db", "public")
+	if err != nil {
+		t.Fatalf("OpenTabSession: %v", err)
+	}
+	if openInfo.SessionEpoch <= 0 {
+		t.Fatalf("expected positive initial epoch, got %d", openInfo.SessionEpoch)
+	}
+
+	// Edit existing connection config: must NOT delete tab session with epoch=0; must emit positive-epoch SessionLost!
+	if _, err := st.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+		ID:       conn.ID,
+		Name:     "edit-reconn-conn-updated",
+		Driver:   dto.EngineFake,
+		ReadOnly: true,
+		Params:   dto.ConnectionParams{Host: "127.0.0.1", Port: 5433, DefaultDatabase: "app_db", Username: "u1"},
+	}); err != nil {
+		t.Fatalf("SaveConnection edit: %v", err)
+	}
+
+	evMu.Lock()
+	var lostEvt *dto.SessionStateEvent
+	for i := range events {
+		if events[i].TabID == "tab-edit-1" && events[i].SessionState == dto.SessionLost {
+			e := events[i]
+			lostEvt = &e
+		}
+	}
+	evMu.Unlock()
+	if lostEvt == nil || lostEvt.SessionEpoch <= openInfo.SessionEpoch {
+		t.Fatalf("expected SessionLost event with epoch > %d, got %+v", openInfo.SessionEpoch, lostEvt)
+	}
+
+	// Subsequent ExecuteSQL MUST be rejected with positive SessionEpoch and execute 0 SQL (never auto-replay).
+	beforeExecs := len(st.fakeOpener.ExecutedStatements())
+	execResp, err := qSvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		TabID:                  "tab-edit-1",
+		ExecID:                 "exec-after-edit",
+		ConnectionID:           conn.ID,
+		Database:               "app_db",
+		Schema:                 "public",
+		ExpectedContextVersion: openInfo.ContextVersion,
+		SQL:                    "DELETE FROM orders;",
+		RunMode:                "all",
+	})
+	if err != nil {
+		t.Fatalf("ExecuteSQL unexpected transport err: %v", err)
+	}
+	if execResp.Error == nil || execResp.Error.Code != dto.ErrSessionLost || execResp.SessionState != dto.SessionLost {
+		t.Fatalf("expected ErrSessionLost response, got %+v", execResp)
+	}
+	if execResp.SessionEpoch != lostEvt.SessionEpoch || execResp.SessionEpoch <= openInfo.SessionEpoch {
+		t.Fatalf("expected positive SessionEpoch=%d (> %d), got %d", lostEvt.SessionEpoch, openInfo.SessionEpoch, execResp.SessionEpoch)
+	}
+	if len(st.fakeOpener.ExecutedStatements()) != beforeExecs {
+		t.Fatalf("ExecuteSQL after connection edit must NOT replay SQL")
+	}
+
+	// Manual Reconnect MUST succeed with the updated connection settings (ReadOnly=true) and higher epoch.
+	recInfo, err := qSvc.ReconnectTabSession(ctx, "tab-edit-1", "app_db", "public")
+	if err != nil {
+		t.Fatalf("ReconnectTabSession after connection edit failed: %v", err)
+	}
+	if recInfo.SessionState != dto.SessionAliveIdle || recInfo.SessionEpoch <= lostEvt.SessionEpoch || !recInfo.ReadOnly {
+		t.Fatalf("expected recovered ReadOnly=true session with epoch > %d, got %+v", lostEvt.SessionEpoch, recInfo)
 	}
 }
