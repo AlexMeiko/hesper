@@ -71,6 +71,14 @@ func (s *SchemaService) PreviewCleanup(ctx context.Context, req dto.CleanupPrevi
 	if info.Snapshot.ReadOnly {
 		return dto.CleanupPreview{}, dto.NewAppError(dto.ErrReadOnlyDenied, "当前连接处于只读模式，已拦截清理操作", "")
 	}
+	if info.Snapshot.Engine == dto.EngineSQLite || info.EffectiveDialect == dto.EngineSQLite {
+		if dbErr := validateSQLiteCleanupDB(req.Database); dbErr != nil {
+			return dto.CleanupPreview{}, dbErr
+		}
+		if dbErr := validateSQLiteCleanupDB(info.Snapshot.Database); dbErr != nil {
+			return dto.CleanupPreview{}, dbErr
+		}
+	}
 
 	plan, appErr := buildCleanupSteps(info.EffectiveDialect, cleanupBuildInput{
 		action:          req.Action,
@@ -188,6 +196,16 @@ func (s *SchemaService) executeCleanupInternal(
 		attachSaveOutcomeToError(appErr, carrier)
 		return dto.MigrationReport{}, appErr
 	}
+	if snapshot.Engine == dto.EngineSQLite {
+		if dbErr := validateSQLiteCleanupDB(database); dbErr != nil {
+			attachSaveOutcomeToError(dbErr, carrier)
+			return dto.MigrationReport{}, dbErr
+		}
+		if dbErr := validateSQLiteCleanupDB(snapshot.Database); dbErr != nil {
+			attachSaveOutcomeToError(dbErr, carrier)
+			return dto.MigrationReport{}, dbErr
+		}
+	}
 
 	isProduction := false
 	if s.inspectSnapshot != nil {
@@ -201,6 +219,12 @@ func (s *SchemaService) executeCleanupInternal(
 			appErr := dto.NewAppError(dto.ErrReadOnlyDenied, "当前连接处于只读模式，已拦截清理操作", "")
 			attachSaveOutcomeToError(appErr, carrier)
 			return dto.MigrationReport{}, appErr
+		}
+		if liveInfo.Snapshot.Engine == dto.EngineSQLite || liveInfo.EffectiveDialect == dto.EngineSQLite {
+			if dbErr := validateSQLiteCleanupDB(liveInfo.Snapshot.Database); dbErr != nil {
+				attachSaveOutcomeToError(dbErr, carrier)
+				return dto.MigrationReport{}, dbErr
+			}
 		}
 		if liveInfo.Snapshot.ConfigVersion != expected.ConfigVersion {
 			appErr := dto.NewAppError(dto.ErrPlanInvalidated, "连接配置在预览后已被修改，为确保目标安全已拒绝执行，请重新预览", "")
@@ -444,6 +468,7 @@ func (s *SchemaService) executeCleanupInternal(
 			res.RawDBError = pgRes.rawError
 			res.Completion = pgRes.completion
 			res.ChangedTargets = pgRes.changed
+			res.VerifyTargets = pgRes.verifyTargets
 			switch pgRes.outcome {
 			case dto.StepApplied:
 				res.ErrorCode, res.RawDBError = "", ""
@@ -671,7 +696,7 @@ func executeSQLiteTruncateStep(
 		}
 		if hasSeq {
 			seqStmt := driver.BoundStatement{
-				SQL:  "DELETE FROM sqlite_sequence WHERE name = ? COLLATE NOCASE",
+				SQL:  `DELETE FROM "main"."sqlite_sequence" WHERE name = ? COLLATE NOCASE`,
 				Args: []any{step.sqliteTableName},
 			}
 			if err := runExec(ctx, seqStmt); err != nil {
@@ -726,7 +751,7 @@ func isSQLiteCancelErr(conn driver.Conn, err error) bool {
 
 func sqliteSequenceTableExists(ctx context.Context, execConn driver.QueryExecutor) (bool, error) {
 	stream, err := execConn.Query(ctx, driver.BoundStatement{
-		SQL: "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence' LIMIT 1",
+		SQL: `SELECT 1 FROM "main".sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence' LIMIT 1`,
 	})
 	if err != nil {
 		return false, err
@@ -741,7 +766,7 @@ func sqliteSequenceTableExists(ctx context.Context, execConn driver.QueryExecuto
 
 func sqliteTableHasRemainingRows(ctx context.Context, execConn driver.QueryExecutor, tableName string) (bool, error) {
 	stream, err := execConn.Query(ctx, driver.BoundStatement{
-		SQL: fmt.Sprintf("SELECT 1 FROM %s LIMIT 1", quoteDoubleIdent(tableName)),
+		SQL: fmt.Sprintf(`SELECT 1 FROM "main".%s LIMIT 1`, quoteDoubleIdent(tableName)),
 	})
 	if err != nil {
 		return false, err
@@ -802,14 +827,39 @@ type pgStepResult struct {
 	code     dto.ErrorCode
 	rawError string
 	// completion and changed go into the step result (see dto.MigrationStepResult).
-	completion dto.StepCompletion
-	changed    []string
+	completion    dto.StepCompletion
+	changed       []string
+	verifyTargets []string
 	// removed lists the selected targets, of this step and of later steps, that this step's committed
 	// transaction proved it removed: they become the batch's removal records. Only set on an applied step.
 	removed []driver.RelationGuard
 	// stop ends the batch whatever continueOnError says: the session is gone, the step was canceled, or the
 	// end of its transaction is not confirmed.
 	stop bool
+}
+
+// mergeVerifyTargets merges a step's explicit targets with any selected cascade candidates that were guarded in
+// the same transaction, preserving order without duplicates. Returns nil when there are no candidates so reports
+// without cascade candidates continue to omit VerifyTargets and fall back to Targets.
+func mergeVerifyTargets(targets []string, candidates []driver.RelationGuard) []string {
+	if len(candidates) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(targets)+len(candidates))
+	seen := make(map[string]bool, len(targets)+len(candidates))
+	for _, t := range targets {
+		if t != "" && !seen[t] {
+			seen[t] = true
+			out = append(out, t)
+		}
+	}
+	for _, c := range candidates {
+		if c.Name != "" && !seen[c.Name] {
+			seen[c.Name] = true
+			out = append(out, c.Name)
+		}
+	}
+	return out
 }
 
 // executePGGuardedDropStep runs one PostgreSQL DROP step through driver.GuardedDropExecutor: in a transaction of
@@ -890,7 +940,13 @@ func executePGGuardedDropStep(
 	if !errors.As(err, &gdErr) {
 		// Without a phase nothing tells whether COMMIT was sent.
 		classified := conn.ClassifyError(err, false)
-		return pgStepResult{outcome: dto.StepOutcomeUnknown, code: dto.ErrCommitOutcomeUnknown, rawError: formatCleanupRawError(err, classified), stop: true}
+		return pgStepResult{
+			outcome:       dto.StepOutcomeUnknown,
+			code:          dto.ErrCommitOutcomeUnknown,
+			rawError:      formatCleanupRawError(err, classified),
+			verifyTargets: mergeVerifyTargets(step.preview.Targets, candidates),
+			stop:          true,
+		}
 	}
 
 	var classified *dto.AppError
@@ -1003,10 +1059,14 @@ func executePGGuardedDropStep(
 			return pgStepResult{outcome: dto.StepFailed, code: codeOr(dto.ErrInternal), rawError: withRaw("删除后的复查没有完成，整步已回滚"), stop: txUnconfirmed}
 		}
 	default:
-		return pgCommitFailure(conn, pgTxEnd{
+		res := pgCommitFailure(conn, pgTxEnd{
 			err: gdErr.Err, commitSent: gdErr.CommitSent, rolledBack: gdErr.RolledBack, rollbackErr: gdErr.RollbackErr,
 			lockTimedOut: gdErr.LockTimedOut, lockWaitCap: gdErr.LockWaitCap,
 		}, "没有删除任何对象")
+		if res.outcome == dto.StepOutcomeUnknown {
+			res.verifyTargets = mergeVerifyTargets(step.preview.Targets, candidates)
+		}
+		return res
 	}
 }
 
@@ -1523,6 +1583,16 @@ func cleanupDBEqual(engine dto.EngineType, a, b string) bool {
 	return a == b
 }
 
+// validateSQLiteCleanupDB ensures SQLite cleanup preview, execution, and post-checks only ever target the "main"
+// database: an empty name defaults to "main", case variants of "main" are accepted, and any other name is
+// rejected verbatim (without TrimSpace). This constraint applies only to dedicated cleanup/verify connections.
+func validateSQLiteCleanupDB(db string) *dto.AppError {
+	if db == "" || strings.EqualFold(db, "main") {
+		return nil
+	}
+	return dto.NewAppError(dto.ErrInvalidArgument, fmt.Sprintf("SQLite 清理与核对仅支持 main 数据库，不支持 %q", db), db)
+}
+
 // buildCleanupSteps is the single source of truth shared between PreviewCleanup and execution.
 func buildCleanupSteps(dialect dto.EngineType, in cleanupBuildInput) (cleanupPlan, *dto.AppError) {
 	switch in.action {
@@ -1551,6 +1621,11 @@ func buildTruncateSteps(dialect dto.EngineType, in cleanupBuildInput) (cleanupPl
 	db := in.database
 	if (dialect == dto.EngineMySQL || dialect == dto.EngineMariaDB) && db == "" {
 		return cleanupPlan{}, dto.NewAppError(dto.ErrInvalidArgument, "请先指定目标数据库", "")
+	}
+	if dialect == dto.EngineSQLite {
+		if dbErr := validateSQLiteCleanupDB(db); dbErr != nil {
+			return cleanupPlan{}, dbErr
+		}
 	}
 
 	plan := cleanupPlan{
@@ -1603,13 +1678,13 @@ func buildTruncateSteps(dialect dto.EngineType, in cleanupBuildInput) (cleanupPl
 	case dto.EngineSQLite:
 		plan.steps = make([]cleanupExecStep, len(tables))
 		for i, t := range tables {
-			qTable := quoteDoubleIdent(t)
+			qTable := quoteDoubleIdent("main") + "." + quoteDoubleIdent(t)
 			delSQL := fmt.Sprintf("DELETE FROM %s", qTable)
 			displaySQL := fmt.Sprintf("BEGIN IMMEDIATE;\n%s;\nCOMMIT;", delSQL)
 			var params []string
 			var notes []string
 			if in.restartIdentity {
-				displaySQL = fmt.Sprintf("BEGIN IMMEDIATE;\n%s;\nDELETE FROM sqlite_sequence WHERE name = ? COLLATE NOCASE;\nCOMMIT;", delSQL)
+				displaySQL = fmt.Sprintf("BEGIN IMMEDIATE;\n%s;\nDELETE FROM \"main\".\"sqlite_sequence\" WHERE name = ? COLLATE NOCASE;\nCOMMIT;", delSQL)
 				params = []string{t}
 				notes = []string{"仅在目标库存在 sqlite_sequence 表时执行自增序列重置"}
 			}
@@ -1686,13 +1761,22 @@ func buildDropSteps(dialect dto.EngineType, in cleanupBuildInput) (cleanupPlan, 
 	if (dialect == dto.EngineMySQL || dialect == dto.EngineMariaDB) && db == "" {
 		return cleanupPlan{}, dto.NewAppError(dto.ErrInvalidArgument, "请先指定目标数据库", "")
 	}
+	if dialect == dto.EngineSQLite {
+		if dbErr := validateSQLiteCleanupDB(db); dbErr != nil {
+			return cleanupPlan{}, dbErr
+		}
+	}
 
 	allNames := make([]string, len(objs))
 	hasTable := false
+	hasView := false
 	for i, o := range objs {
 		allNames[i] = o.Name
-		if o.Kind == dto.ObjectTable {
+		switch o.Kind {
+		case dto.ObjectTable:
 			hasTable = true
+		case dto.ObjectView:
+			hasView = true
 		}
 	}
 
@@ -1807,11 +1891,13 @@ func buildDropSteps(dialect dto.EngineType, in cleanupBuildInput) (cleanupPlan, 
 			plan.planAtomicity = dto.AtomicityNonAtomic
 		}
 		// Even under RESTRICT, dropping a table drops what it owns: the partitions of a partitioned table, which
-		// may live in other schemas, and the sequences owned by its columns. So a DROP that includes a table may
-		// remove objects that were not selected, as CASCADE may.
+		// may live in other schemas, and the sequences owned by its columns. A view column can also own a
+		// sequence that DROP VIEW ... RESTRICT removes along with the view.
 		plan.mayAffectOtherTables = in.cascade || hasTable
 		if hasTable {
 			plan.warnings = append(plan.warnings, "删除分区父表可能同时删除未选中的分区；列拥有的序列也可能随所属对象删除")
+		} else if hasView {
+			plan.warnings = append(plan.warnings, "列拥有的序列也可能随所属视图删除")
 		}
 		if in.cascade {
 			plan.warnings = append(plan.warnings, "已勾选 CASCADE：PostgreSQL 将级联删除依赖上述对象的视图、外键约束或其他对象 (可能包含未选中的对象)")
@@ -1824,7 +1910,7 @@ func buildDropSteps(dialect dto.EngineType, in cleanupBuildInput) (cleanupPlan, 
 			if o.Kind == dto.ObjectView {
 				kw = "VIEW"
 			}
-			sqlStr := fmt.Sprintf("DROP %s %s", kw, quoteDoubleIdent(o.Name))
+			sqlStr := fmt.Sprintf("DROP %s %s.%s", kw, quoteDoubleIdent("main"), quoteDoubleIdent(o.Name))
 			plan.steps[i] = cleanupExecStep{
 				preview: dto.CleanupPreviewStep{
 					Index:   i,

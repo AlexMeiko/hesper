@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -106,21 +107,55 @@ func rowReadsIn(stmts []string) map[string]bool {
 	return out
 }
 
-// pgCursorFetches walks the statements of PostgreSQL checks and returns the targets whose cursor was fetched
-// from, keyed by the quoted target the cursor was declared for. A FETCH counts for the cursor declared last in
-// the same transaction.
-func pgCursorFetches(stmts []string) map[string]bool {
+// pgCursorFetches walks the statements of PostgreSQL checks and returns the targets whose expected cursor
+// (hesper_table_check) was fetched from, keyed by the quoted target the cursor was declared for. Every FETCH
+// statement must name a cursor declared in the current transaction (and specifically hesper_table_check); any
+// unexpected FETCH (wrong cursor name, undeclared cursor, or malformed syntax) is returned in unexpected.
+func pgCursorFetches(stmts []string) (map[string]bool, []string) {
+	const (
+		expectedCursor = "hesper_table_check"
+		declarePrefix  = "DECLARE "
+		declareMid     = " NO SCROLL CURSOR FOR SELECT 1 FROM "
+	)
+	out := make(map[string]bool)
+	var unexpected []string
+	declared := make(map[string]string)
+	for _, s := range stmts {
+		upper := strings.ToUpper(strings.TrimSpace(s))
+		switch {
+		case strings.HasPrefix(s, declarePrefix):
+			rest := strings.TrimPrefix(s, declarePrefix)
+			cursor, after, ok := strings.Cut(rest, declareMid)
+			if ok && cursor != "" && strings.HasSuffix(after, " LIMIT 1") {
+				declared[cursor] = strings.TrimSuffix(after, " LIMIT 1")
+			}
+		case strings.HasPrefix(upper, "FETCH "):
+			idx := strings.Index(upper, " FROM ")
+			if idx < 0 {
+				unexpected = append(unexpected, s)
+				continue
+			}
+			cursor := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(s[idx+len(" FROM "):]), ";"))
+			target, ok := declared[cursor]
+			if !ok || cursor != expectedCursor {
+				unexpected = append(unexpected, s)
+				continue
+			}
+			out[target] = true
+		case strings.HasPrefix(upper, "ROLLBACK"):
+			clear(declared)
+		}
+	}
+	return out, unexpected
+}
+
+// pgDeclaredCursors returns the quoted targets for which a hesper_table_check cursor was declared.
+func pgDeclaredCursors(stmts []string) map[string]bool {
 	const declare = "DECLARE hesper_table_check NO SCROLL CURSOR FOR SELECT 1 FROM "
 	out := make(map[string]bool)
-	current := ""
 	for _, s := range stmts {
-		switch {
-		case strings.HasPrefix(s, declare):
-			current = strings.TrimSuffix(strings.TrimPrefix(s, declare), " LIMIT 1")
-		case strings.HasPrefix(s, "FETCH") && current != "":
-			out[current] = true
-		case strings.HasPrefix(s, "ROLLBACK"):
-			current = ""
+		if strings.HasPrefix(s, declare) && strings.HasSuffix(s, " LIMIT 1") {
+			out[strings.TrimSuffix(strings.TrimPrefix(s, declare), " LIMIT 1")] = true
 		}
 	}
 	return out
@@ -185,6 +220,7 @@ func TestRealDBCleanupVerify_Postgres16(t *testing.T) {
 		fmt.Sprintf(`CREATE TABLE %s (id INT)`, q("t_empty")),
 		fmt.Sprintf(`CREATE VIEW %s AS SELECT id FROM %s`, q("v_now"), q("t_rows")),
 		fmt.Sprintf(`CREATE MATERIALIZED VIEW %s AS SELECT id FROM %s`, q("mv_now"), q("t_rows")),
+		fmt.Sprintf(`CREATE MATERIALIZED VIEW %s AS SELECT id FROM %s WITH NO DATA`, q("mv_unpop"), q("t_rows")),
 		fmt.Sprintf(`CREATE SEQUENCE %s`, q("seq_now")),
 		fmt.Sprintf(`CREATE TABLE %s (id INT) PARTITION BY RANGE (id)`, q("t_part")),
 		fmt.Sprintf(`CREATE TABLE %s PARTITION OF %s FOR VALUES FROM (0) TO (100)`, q("t_part_1"), q("t_part")),
@@ -207,7 +243,7 @@ func TestRealDBCleanupVerify_Postgres16(t *testing.T) {
 
 	st := newRealCleanupStack(t)
 	conn, px := realPGVerifyConn(t, st, pgTarget, "real-pg16-cleanup-verify")
-	tables := []string{"t_rows", "t_empty", "t_gone", "v_now", "mv_now", "seq_now", "t_locked", "t_rls", "t_part"}
+	tables := []string{"t_rows", "t_empty", "t_gone", "v_now", "mv_now", "mv_unpop", "seq_now", "t_locked", "t_rls", "t_part"}
 	got := realVerifyTargets(t, st.schemaSvc, conn.ID, "sqlm_demo", schemaName, tables)
 	t.Logf("schema=%s results=%+v", schemaName, got)
 	assertVerifyStatuses(t, got, map[string]dto.CleanupVerifyStatus{
@@ -216,14 +252,16 @@ func TestRealDBCleanupVerify_Postgres16(t *testing.T) {
 		"t_gone":   dto.VerifyTargetMissing,
 		"v_now":    dto.VerifyKindChanged,
 		"mv_now":   dto.VerifyKindChanged,
+		"mv_unpop": dto.VerifyKindChanged,
 		"seq_now":  dto.VerifyKindChanged,
 		"t_locked": dto.VerifyNoPrivilege,
 		"t_rls":    dto.VerifyNoVisibleRows,
 		"t_part":   dto.VerifyHasVisibleRows,
 	}, map[string]dto.ObjectKind{
-		"v_now":   dto.ObjectView,
-		"mv_now":  dto.ObjectMatView,
-		"seq_now": dto.ObjectSequence,
+		"v_now":    dto.ObjectView,
+		"mv_now":   dto.ObjectMatView,
+		"mv_unpop": dto.ObjectMatView,
+		"seq_now":  dto.ObjectSequence,
 	})
 	if raw := got["t_locked"].RawDBError; !strings.Contains(raw, "permission denied") || !strings.Contains(raw, "42501") ||
 		strings.Contains(raw, "写入") {
@@ -232,20 +270,30 @@ func TestRealDBCleanupVerify_Postgres16(t *testing.T) {
 
 	stmts := px.HookStatements()
 	quoted := func(name string) string { return fmt.Sprintf(`"%s"."%s"`, schemaName, name) }
-	fetched := pgCursorFetches(stmts)
+	fetched, unexpectedFetches := pgCursorFetches(stmts)
+	if len(unexpectedFetches) != 0 {
+		t.Errorf("unexpected cursor FETCH statements: %q (all: %q)", unexpectedFetches, stmts)
+	}
+	declared := pgDeclaredCursors(stmts)
 	for _, name := range []string{"t_rows", "t_empty", "t_rls", "t_part"} {
 		if !fetched[quoted(name)] {
 			t.Errorf("table %s must be fetched once confirmed, statements %q", name, stmts)
 		}
 	}
-	// The table the account may not read is refused when its cursor is declared, before any fetch.
-	for _, name := range []string{"t_gone", "v_now", "mv_now", "seq_now", "t_locked"} {
-		if fetched[quoted(name)] {
-			t.Errorf("%s must not be fetched from, statements %q", name, stmts)
+	// Non-tables (including unpopulated materialized views) are rejected before DECLARE; unreadable tables fail at DECLARE.
+	for _, name := range []string{"t_gone", "v_now", "mv_now", "mv_unpop", "seq_now"} {
+		if declared[quoted(name)] || fetched[quoted(name)] {
+			t.Errorf("%s must neither declare a cursor nor be fetched from, statements %q", name, stmts)
 		}
 	}
-	if countPrefixed(stmts, "SELECT 1 FROM ") != 0 {
-		t.Errorf("rows are only read through the bound cursor, never by name, statements %q", stmts)
+	if fetched[quoted("t_locked")] {
+		t.Errorf("t_locked must not be fetched from, statements %q", stmts)
+	}
+	if reads := rowReadsIn(stmts); len(reads) != 0 {
+		t.Errorf("rows are only read through the bound cursor, never by name, read %v", reads)
+	}
+	if countPrefixed(px.HookQueryStatements(), "SELECT 1 FROM ") != 0 {
+		t.Errorf("no simple query SELECT 1 FROM may execute by name (only Parse-only locks), queries %q", px.HookQueryStatements())
 	}
 	if n := countPrefixed(stmts, "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY"); n != len(tables) {
 		t.Errorf("want one read-only transaction per table, got %d BEGIN in %q", n, stmts)
@@ -302,7 +350,8 @@ func TestRealDBCleanupVerify_PostgresChangesWhileTheCheckRuns(t *testing.T) {
 			}
 		}
 	}
-	// side runs a statement on its own session from inside a proxy hook, where it may only report errors.
+	// side runs a statement on its own session from inside a proxy hook with a bounded context so a lock-order
+	// regression fails promptly instead of hanging.
 	side := func() func(string) error {
 		c, err := pgx.Connect(ctx, fmt.Sprintf("postgres://postgres:sqlm_pg_pw@%s:%d/sqlm_demo?sslmode=disable", pgTarget.host, pgTarget.port))
 		if err != nil {
@@ -310,7 +359,9 @@ func TestRealDBCleanupVerify_PostgresChangesWhileTheCheckRuns(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = c.Close(context.Background()) })
 		return func(s string) error {
-			_, err := c.Exec(context.Background(), s)
+			hookCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, err := c.Exec(hookCtx, s)
 			return err
 		}
 	}
@@ -334,6 +385,7 @@ func TestRealDBCleanupVerify_PostgresChangesWhileTheCheckRuns(t *testing.T) {
 			} {
 				if err := run(s); err != nil {
 					t.Errorf("hook %q: %v", s, err)
+					return
 				}
 			}
 		}
@@ -346,18 +398,22 @@ func TestRealDBCleanupVerify_PostgresChangesWhileTheCheckRuns(t *testing.T) {
 	}
 	st := newRealCleanupStack(t)
 
-	t.Run("a view takes the name before the cursor is declared", func(t *testing.T) {
+	t.Run("a view takes the name before the first lock", func(t *testing.T) {
 		admin(
 			fmt.Sprintf(`CREATE TABLE %s.ka (id INT)`, base),
 			fmt.Sprintf(`INSERT INTO %s.ka VALUES (1)`, base),
 			fmt.Sprintf(`GRANT SELECT ON %s.ka TO %s`, base, pgTarget.rwUser),
 		)
 		run := side()
+		if err := run(`SET lock_timeout = '1s'`); err != nil {
+			t.Fatalf("set lock_timeout: %v", err)
+		}
 		conn, px := realPGVerifyConn(t, st, pgTarget, "real-pg16-verify-view-takes-name")
-		px.AddHook("DECLARE", func() {
+		px.AddHook("SELECT 1 FROM ", func() {
 			for _, s := range append([]string{fmt.Sprintf(`ALTER TABLE %s.ka RENAME TO ka_old`, base)}, pgBoomView(base, "ka", pgTarget.rwUser)...) {
 				if err := run(s); err != nil {
 					t.Errorf("hook %q: %v", s, err)
+					return
 				}
 			}
 		})
@@ -367,12 +423,16 @@ func TestRealDBCleanupVerify_PostgresChangesWhileTheCheckRuns(t *testing.T) {
 		}
 		assertVerifyStatuses(t, got, map[string]dto.CleanupVerifyStatus{"ka": dto.VerifyKindChanged}, map[string]dto.ObjectKind{"ka": dto.ObjectView})
 		noError(t, got, "ka")
-		if fetched := pgCursorFetches(px.HookStatements()); len(fetched) != 0 {
-			t.Fatalf("the view that took the name must not be fetched from, fetched %v", fetched)
+		stmts := px.HookStatements()
+		if declared := pgDeclaredCursors(stmts); len(declared) != 0 {
+			t.Fatalf("the view that took the name must never declare a cursor, declared %v", declared)
+		}
+		if fetched, unexpected := pgCursorFetches(stmts); len(fetched) != 0 || len(unexpected) != 0 {
+			t.Fatalf("the view that took the name must not be fetched from, fetched=%v unexpected=%v", fetched, unexpected)
 		}
 	})
 
-	t.Run("a rename waits behind the cursor's lock", func(t *testing.T) {
+	t.Run("a rename waits behind the check's lock", func(t *testing.T) {
 		admin(
 			fmt.Sprintf(`CREATE TABLE %s.kb (id INT)`, base),
 			fmt.Sprintf(`INSERT INTO %s.kb VALUES (1)`, base),
@@ -408,7 +468,7 @@ func TestRealDBCleanupVerify_PostgresChangesWhileTheCheckRuns(t *testing.T) {
 		schemaWith(other, pgBoomView(other, "kc", pgTarget.rwUser)...)
 		run := side()
 		conn, px := realPGVerifyConn(t, st, pgTarget, "real-pg16-verify-schema-moves-before-identity")
-		// The cursor is bound to sch.kc; then the schema name leads to the other schema, whose kc is a view.
+		// The lock is taken on sch.kc; then the schema name leads to the other schema, whose kc is a view.
 		px.AddHook("SELECT c.relname::text", swapSchemas(run, sch, other))
 		got := realVerifyTargets(t, st.schemaSvc, conn.ID, "sqlm_demo", sch, []string{"kc"})
 		if fired := px.HooksFired(); !fired[1] {
@@ -416,8 +476,30 @@ func TestRealDBCleanupVerify_PostgresChangesWhileTheCheckRuns(t *testing.T) {
 		}
 		assertVerifyStatuses(t, got, map[string]dto.CleanupVerifyStatus{"kc": dto.VerifySchemaChanged}, nil)
 		noError(t, got, "kc")
-		if fetched := pgCursorFetches(px.HookStatements()); len(fetched) != 0 {
-			t.Fatalf("nothing may be fetched once the bound object cannot be confirmed, fetched %v", fetched)
+		if fetched, unexpected := pgCursorFetches(px.HookStatements()); len(fetched) != 0 || len(unexpected) != 0 {
+			t.Fatalf("nothing may be fetched once the bound object cannot be confirmed, fetched=%v unexpected=%v", fetched, unexpected)
+		}
+	})
+
+	t.Run("the schema name moves before DECLARE", func(t *testing.T) {
+		sch, other := base+"_ke", base+"_ke2"
+		schemaWith(sch,
+			fmt.Sprintf(`CREATE TABLE %s.ke (id INT)`, sch),
+			fmt.Sprintf(`INSERT INTO %s.ke VALUES (1)`, sch),
+			fmt.Sprintf(`GRANT SELECT ON %s.ke TO %s`, sch, pgTarget.rwUser))
+		schemaWith(other, pgBoomView(other, "ke", pgTarget.rwUser)...)
+		run := side()
+		conn, px := realPGVerifyConn(t, st, pgTarget, "real-pg16-verify-schema-moves-before-declare")
+		// First kind check confirmed sch.ke is a table; before DECLARE, the schema name is swapped to other's view.
+		px.AddHook("DECLARE", swapSchemas(run, sch, other))
+		got := realVerifyTargets(t, st.schemaSvc, conn.ID, "sqlm_demo", sch, []string{"ke"})
+		if fired := px.HooksFired(); !fired[1] {
+			t.Fatalf("the schema swap hook never ran: %v", fired)
+		}
+		assertVerifyStatuses(t, got, map[string]dto.CleanupVerifyStatus{"ke": dto.VerifySchemaChanged}, nil)
+		noError(t, got, "ke")
+		if fetched, unexpected := pgCursorFetches(px.HookStatements()); len(fetched) != 0 || len(unexpected) != 0 {
+			t.Fatalf("nothing may be fetched when schema moved before DECLARE, fetched=%v unexpected=%v", fetched, unexpected)
 		}
 	})
 
@@ -674,7 +756,7 @@ func TestRealDBCleanupVerify_MySQLAndMariaDBChangesWhileTheCheckRuns(t *testing.
 			kA, kB, kHeld, kAfter := "vfk_a_"+suffix, "vfk_b_"+suffix, "vfk_held_"+suffix, "vfk_after_"+suffix
 			t.Cleanup(func() {
 				_, _ = rootDB.Exec(fmt.Sprintf("DROP VIEW IF EXISTS `%s`", kA))
-				for _, name := range []string{kA + "_old", kB, kB + "_old", kHeld, kAfter} {
+				for _, name := range []string{kA, kA + "_old", kB, kB + "_old", kHeld, kAfter} {
 					_, _ = rootDB.Exec(fmt.Sprintf("DROP TABLE IF EXISTS `%s`", name))
 				}
 			})
@@ -696,8 +778,14 @@ func TestRealDBCleanupVerify_MySQLAndMariaDBChangesWhileTheCheckRuns(t *testing.
 			}
 			t.Cleanup(func() { _ = side.Close() })
 			run := func(s string) error {
-				_, err := side.ExecContext(context.Background(), s)
+				qCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				_, err := side.ExecContext(qCtx, s)
 				return err
+			}
+			// Bound metadata-lock waits before the first hook so a regression taking a lock early fails promptly.
+			if err := run("SET SESSION lock_wait_timeout = 1"); err != nil {
+				t.Fatalf("set lock_wait_timeout: %v", err)
 			}
 			quoted := func(name string) string { return "`sqlm_write_test`.`" + name + "`" }
 			st := newRealCleanupStack(t)
@@ -706,13 +794,12 @@ func TestRealDBCleanupVerify_MySQLAndMariaDBChangesWhileTheCheckRuns(t *testing.
 			// under the lock finds it, and no row is read.
 			connA, pxA := realMySQLVerifyConn(t, st, target, "real-"+target.name+"-verify-view-takes-name", target.rwUser, target.rwPass)
 			pxA.AddHook("SELECT 1 FROM "+quoted(kA)+" LIMIT 0", func() {
-				for _, s := range []string{
-					fmt.Sprintf("RENAME TABLE `%s` TO `%s_old`", kA, kA),
-					fmt.Sprintf("CREATE VIEW `%s` AS SELECT 1 AS id", kA),
-				} {
-					if err := run(s); err != nil {
-						t.Errorf("hook %q: %v", s, err)
-					}
+				if err := run(fmt.Sprintf("RENAME TABLE `%s` TO `%s_old`", kA, kA)); err != nil {
+					t.Errorf("hook rename %s: %v", kA, err)
+					return
+				}
+				if err := run(fmt.Sprintf("CREATE VIEW `%s` AS SELECT 1 AS id", kA)); err != nil {
+					t.Errorf("hook create view %s: %v", kA, err)
 				}
 			})
 			gotA := realVerifyTargets(t, st.schemaSvc, connA.ID, "sqlm_write_test", "", []string{kA})
@@ -725,9 +812,6 @@ func TestRealDBCleanupVerify_MySQLAndMariaDBChangesWhileTheCheckRuns(t *testing.
 			}
 
 			// 2. Under the metadata lock a rename waits until its lock_wait_timeout, and the table is read.
-			if err := run("SET SESSION lock_wait_timeout = 1"); err != nil {
-				t.Fatalf("set lock_wait_timeout: %v", err)
-			}
 			var renameErr error
 			connB, pxB := realMySQLVerifyConn(t, st, target, "real-"+target.name+"-verify-rename-waits", target.rwUser, target.rwPass)
 			pxB.AddHook("SELECT 1 FROM "+quoted(kB)+" LIMIT 1", func() {
@@ -827,4 +911,209 @@ func TestRealSQLite_CleanupVerifyTargets(t *testing.T) {
 		"t_gone":  dto.VerifyTargetMissing,
 		"v_now":   dto.VerifyKindChanged,
 	}, map[string]dto.ObjectKind{"v_now": dto.ObjectView})
+}
+
+// pgCursorFetches must match each FETCH to its declared cursor name and reject unexpected cursor fetches.
+func TestPGCursorFetches_RejectsUnexpectedCursor(t *testing.T) {
+	stmts := []string{
+		`DECLARE hesper_table_check NO SCROLL CURSOR FOR SELECT 1 FROM "s"."t_ok" LIMIT 1`,
+		`FETCH 1 FROM hesper_table_check`,
+		`FETCH 1 FROM rogue_cursor`,
+		`ROLLBACK`,
+	}
+	fetched, unexpected := pgCursorFetches(stmts)
+	if !fetched[`"s"."t_ok"`] || len(fetched) != 1 {
+		t.Fatalf("want only t_ok fetched, got %v", fetched)
+	}
+	if !slices.Equal(unexpected, []string{`FETCH 1 FROM rogue_cursor`}) {
+		t.Fatalf("want rogue cursor flagged as unexpected, got %q", unexpected)
+	}
+}
+
+// On real PostgreSQL 16, MySQL 8.4, MariaDB 11.4 and SQLite 3.54.1, VerifyDropTargets pins the read-only catalog
+// lookup to the report's TargetSnapshot, returns results ONLY for the requested targets with accurate kinds, and
+// refuses a stale or edited snapshot without querying the new target.
+func TestRealDBCleanupVerify_DropTargetsSnapshotPinned(t *testing.T) {
+	_ = requireRealDBsAndCerts(t)
+	ctx := context.Background()
+
+	t.Run("postgres16", func(t *testing.T) {
+		pgTarget, _, schemaName := realPGSetup(t, "cln_dvfy_")
+		q := func(name string) string { return schemaName + "." + name }
+		realPGExecAsCleanupUser(t, pgTarget,
+			fmt.Sprintf(`CREATE TABLE %s (id INT)`, q("t_stay")),
+			fmt.Sprintf(`CREATE TABLE %s (id INT)`, q("t_unrelated")),
+			fmt.Sprintf(`CREATE VIEW %s AS SELECT 1 AS id`, q("v_stay")),
+			fmt.Sprintf(`CREATE MATERIALIZED VIEW %s AS SELECT 1 AS id WITH NO DATA`, q("mv_unpop")),
+			fmt.Sprintf(`CREATE SEQUENCE %s`, q("seq_stay")),
+		)
+		st := newRealCleanupStack(t)
+		conn := saveTestConn(t, st.connSvc, dto.SaveConnectionRequest{
+			Name:   "real-pg16-drop-verify",
+			Driver: dto.EnginePostgres,
+			Params: dto.ConnectionParams{
+				Host: pgTarget.host, Port: pgTarget.port, Username: pgTarget.rwUser, DefaultDatabase: "sqlm_demo",
+				TLS: dto.TLSConfig{Mode: "disable"},
+			},
+			Password: pgTarget.rwPass, UpdatePassword: true,
+		})
+		prev, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+			Action: dto.CleanupActionDrop, ConnectionID: conn.ID, Database: "sqlm_demo", Schema: schemaName,
+			Objects: []dto.ObjectRef{{Kind: dto.ObjectTable, Name: "t_stay"}},
+		})
+		if err != nil {
+			t.Fatalf("preview drop: %v", err)
+		}
+		reqTargets := []string{"t_stay", "v_stay", "mv_unpop", "seq_stay", "gone_obj"}
+		res, err := st.schemaSvc.VerifyDropTargets(ctx, dto.DropVerifyRequest{
+			ConnectionID: conn.ID, Database: "sqlm_demo", Schema: schemaName, Targets: reqTargets, TargetSnapshot: prev.TargetSnapshot,
+		})
+		if err != nil {
+			t.Fatalf("VerifyDropTargets: %v", err)
+		}
+		if len(res.Targets) != len(reqTargets) {
+			t.Fatalf("must return ONLY the %d requested targets (excluding t_unrelated), got %+v", len(reqTargets), res.Targets)
+		}
+		got := map[string]dto.DropVerifyTargetResult{}
+		for _, r := range res.Targets {
+			got[r.Target] = r
+		}
+		if got["t_stay"].Status != dto.DropVerifyVisible || got["t_stay"].ActualKind != dto.ObjectTable ||
+			got["v_stay"].Status != dto.DropVerifyVisible || got["v_stay"].ActualKind != dto.ObjectView ||
+			got["mv_unpop"].Status != dto.DropVerifyVisible || got["mv_unpop"].ActualKind != dto.ObjectMatView ||
+			got["seq_stay"].Status != dto.DropVerifyVisible || got["seq_stay"].ActualKind != dto.ObjectSequence ||
+			got["gone_obj"].Status != dto.DropVerifyNotFound {
+			t.Fatalf("unexpected PG drop verify results: %+v", got)
+		}
+		// Editing the connection invalidates the report snapshot.
+		_ = saveTestConn(t, st.connSvc, dto.SaveConnectionRequest{
+			ID: conn.ID, Name: "real-pg16-drop-verify-edited", Driver: dto.EnginePostgres,
+			Params: dto.ConnectionParams{
+				Host: pgTarget.host, Port: pgTarget.port, Username: pgTarget.rwUser, DefaultDatabase: "sqlm_demo",
+				TLS: dto.TLSConfig{Mode: "disable"},
+			},
+			Password: pgTarget.rwPass, UpdatePassword: true,
+		})
+		_, err = st.schemaSvc.VerifyDropTargets(ctx, dto.DropVerifyRequest{
+			ConnectionID: conn.ID, Database: "sqlm_demo", Schema: schemaName, Targets: reqTargets, TargetSnapshot: prev.TargetSnapshot,
+		})
+		assertAppErrorCode(t, err, dto.ErrPlanInvalidated)
+	})
+
+	for _, target := range realDBTargets() {
+		if target.engine != dto.EngineMySQL && target.engine != dto.EngineMariaDB {
+			continue
+		}
+		target := target
+		t.Run(target.name, func(t *testing.T) {
+			rootDB, suffix := realMySQLVerifySetup(t, target)
+			tStay, tExtra, vStay, sStay, gone := "dv_t_"+suffix, "dv_extra_"+suffix, "dv_v_"+suffix, "dv_s_"+suffix, "dv_gone_"+suffix
+			t.Cleanup(func() {
+				_, _ = rootDB.Exec(fmt.Sprintf("DROP VIEW IF EXISTS `%s`", vStay))
+				if target.engine == dto.EngineMariaDB {
+					_, _ = rootDB.Exec(fmt.Sprintf("DROP SEQUENCE IF EXISTS `%s`", sStay))
+				}
+				_, _ = rootDB.Exec(fmt.Sprintf("DROP TABLE IF EXISTS `%s`", tStay))
+				_, _ = rootDB.Exec(fmt.Sprintf("DROP TABLE IF EXISTS `%s`", tExtra))
+			})
+			stmts := []string{
+				fmt.Sprintf("CREATE TABLE `%s` (id INT PRIMARY KEY) ENGINE=InnoDB", tStay),
+				fmt.Sprintf("CREATE TABLE `%s` (id INT PRIMARY KEY) ENGINE=InnoDB", tExtra),
+				fmt.Sprintf("CREATE VIEW `%s` AS SELECT 1 AS id", vStay),
+			}
+			reqTargets := []string{tStay, vStay, gone}
+			if target.engine == dto.EngineMariaDB {
+				stmts = append(stmts, fmt.Sprintf("CREATE SEQUENCE `%s`", sStay))
+				reqTargets = []string{tStay, vStay, sStay, gone}
+			}
+			for _, s := range stmts {
+				if _, err := rootDB.Exec(s); err != nil {
+					t.Fatalf("setup %q: %v", s, err)
+				}
+			}
+			st := newRealCleanupStack(t)
+			conn := saveTestConn(t, st.connSvc, dto.SaveConnectionRequest{
+				Name:   "real-" + target.name + "-drop-verify",
+				Driver: target.engine,
+				Params: dto.ConnectionParams{
+					Host: target.host, Port: target.port, Username: target.rwUser, DefaultDatabase: "sqlm_write_test",
+					TLS: dto.TLSConfig{Mode: "disable"},
+				},
+				Password: target.rwPass, UpdatePassword: true,
+			})
+			prev, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+				Action: dto.CleanupActionDrop, ConnectionID: conn.ID, Database: "sqlm_write_test",
+				Objects: []dto.ObjectRef{{Kind: dto.ObjectTable, Name: tStay}},
+			})
+			if err != nil {
+				t.Fatalf("preview drop: %v", err)
+			}
+			res, err := st.schemaSvc.VerifyDropTargets(ctx, dto.DropVerifyRequest{
+				ConnectionID: conn.ID, Database: "sqlm_write_test", Targets: reqTargets, TargetSnapshot: prev.TargetSnapshot,
+			})
+			if err != nil {
+				t.Fatalf("VerifyDropTargets: %v", err)
+			}
+			if len(res.Targets) != len(reqTargets) {
+				t.Fatalf("must return only %d requested targets, got %+v", len(reqTargets), res.Targets)
+			}
+			got := map[string]dto.DropVerifyTargetResult{}
+			for _, r := range res.Targets {
+				got[r.Target] = r
+			}
+			if got[tStay].Status != dto.DropVerifyVisible || got[tStay].ActualKind != dto.ObjectTable ||
+				got[vStay].Status != dto.DropVerifyVisible || got[vStay].ActualKind != dto.ObjectView ||
+				got[gone].Status != dto.DropVerifyNotFound {
+				t.Fatalf("unexpected %s drop verify results: %+v", target.name, got)
+			}
+			if target.engine == dto.EngineMariaDB && (got[sStay].Status != dto.DropVerifyVisible || got[sStay].ActualKind != dto.ObjectSequence) {
+				t.Fatalf("MariaDB sequence must be visible, got %+v", got[sStay])
+			}
+		})
+	}
+
+	t.Run("sqlite", func(t *testing.T) {
+		st := newCleanupTestStack(t, fake.FaultBehavior{})
+		dbPath := filepath.Join(t.TempDir(), "drop_verify.db")
+		db, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatalf("open sqlite: %v", err)
+		}
+		for _, s := range []string{
+			`CREATE TABLE t_stay (id INTEGER PRIMARY KEY)`,
+			`CREATE TABLE t_extra (id INTEGER PRIMARY KEY)`,
+			`CREATE VIEW v_stay AS SELECT 1 AS id`,
+			`CREATE INDEX idx_taken ON t_stay (id)`,
+		} {
+			if _, err := db.Exec(s); err != nil {
+				t.Fatalf("setup %q: %v", s, err)
+			}
+		}
+		_ = db.Close()
+		conn := saveTestConn(t, st.connSvc, dto.SaveConnectionRequest{
+			Name:   "sqlite-drop-verify",
+			Driver: dto.EngineSQLite,
+			Params: dto.ConnectionParams{FilePath: dbPath},
+		})
+		prev, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+			Action: dto.CleanupActionDrop, ConnectionID: conn.ID, Database: "MAIN",
+			Objects: []dto.ObjectRef{{Kind: dto.ObjectTable, Name: "t_stay"}},
+		})
+		if err != nil {
+			t.Fatalf("preview drop: %v", err)
+		}
+		res, err := st.schemaSvc.VerifyDropTargets(ctx, dto.DropVerifyRequest{
+			ConnectionID: conn.ID, Database: "MAIN", Targets: []string{"T_STAY", "v_stay", "idx_taken", "gone_obj"}, TargetSnapshot: prev.TargetSnapshot,
+		})
+		if err != nil {
+			t.Fatalf("VerifyDropTargets sqlite: %v", err)
+		}
+		if len(res.Targets) != 4 ||
+			res.Targets[0].Status != dto.DropVerifyVisible || res.Targets[0].ActualKind != dto.ObjectTable ||
+			res.Targets[1].Status != dto.DropVerifyVisible || res.Targets[1].ActualKind != dto.ObjectView ||
+			res.Targets[2].Status != dto.DropVerifyVisible || res.Targets[2].ActualKind != "" ||
+			res.Targets[3].Status != dto.DropVerifyNotFound {
+			t.Fatalf("unexpected SQLite drop verify results: %+v", res.Targets)
+		}
+	})
 }

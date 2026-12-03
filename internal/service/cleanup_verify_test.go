@@ -5,11 +5,13 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"hesper/internal/driver"
 	"hesper/internal/driver/fake"
+	sqlitedrv "hesper/internal/driver/sqlite"
 	"hesper/internal/dto"
 )
 
@@ -232,5 +234,588 @@ func TestVerifyCleanupTargets_RefusesAnotherTarget(t *testing.T) {
 	assertAppErrorCode(t, verify(prev2.TargetSnapshot), dto.ErrPlanInvalidated)
 	if checked := st.fakeOpener.CheckedTables(); len(checked) != 0 {
 		t.Fatalf("a refused check must check nothing, checked %v", checked)
+	}
+}
+
+// Caller context cancellation or deadline expiry (before dispatch, during a table check, or between two checks)
+// stops verification with VerifyNotChecked and Disconnected=false, unlike an explicit connection disconnect or
+// driver-confirmed ErrSessionLost which sets Disconnected=true.
+func TestVerifyCleanupTargets_CallerCancelAndDeadlineDoNotClaimDisconnect(t *testing.T) {
+	t.Run("canceled_before_first_table", func(t *testing.T) {
+		st := newCleanupTestStack(t, fake.FaultBehavior{DetectedType: dto.EnginePostgres}, withPGTypedFake)
+		pgConn := savePGFakeConn(t, st, "pg-verify-pre-cancel")
+		prev, err := st.schemaSvc.PreviewCleanup(context.Background(), dto.CleanupPreviewRequest{
+			Action: dto.CleanupActionTruncate, ConnectionID: pgConn.ID, Database: "app_db", Schema: "public", Tables: []string{"t1", "t2"},
+		})
+		if err != nil {
+			t.Fatalf("preview: %v", err)
+		}
+		// Cancel caller context immediately after AcquireOperation succeeds (inside first OnTableRowCheck or via deadline).
+		// Here we trigger caller cancel inside a custom context after dialing by using OnTableRowCheck on t1.
+		cancelCtx, cancel := context.WithCancel(context.Background())
+		st.fakeOpener.SetBehavior(fake.FaultBehavior{
+			DetectedType: dto.EnginePostgres,
+			OnTableRowCheck: func(ctx context.Context, table string) error {
+				cancel()
+				<-ctx.Done()
+				return ctx.Err()
+			},
+		})
+		res, err := st.schemaSvc.VerifyCleanupTargets(cancelCtx, dto.CleanupVerifyRequest{
+			ConnectionID: pgConn.ID, Database: "app_db", Schema: "public", Tables: []string{"t1", "t2"}, TargetSnapshot: prev.TargetSnapshot,
+		})
+		if err != nil {
+			t.Fatalf("VerifyCleanupTargets: %v", err)
+		}
+		got := verifyStatuses(res)
+		for _, name := range []string{"t1", "t2"} {
+			if got[name].Status != dto.VerifyNotChecked || got[name].Disconnected {
+				t.Fatalf("%s: want not_checked with Disconnected=false on caller cancel, got %+v", name, got[name])
+			}
+		}
+		if checked := st.fakeOpener.CheckedTables(); !slices.Equal(checked, []string{"t1"}) {
+			t.Fatalf("t2 must not be dispatched after caller cancel, checked %v", checked)
+		}
+	})
+
+	t.Run("deadline_expires_between_tables", func(t *testing.T) {
+		st := newCleanupTestStack(t, fake.FaultBehavior{DetectedType: dto.EnginePostgres}, withPGTypedFake)
+		pgConn := savePGFakeConn(t, st, "pg-verify-between-deadline")
+		prev, err := st.schemaSvc.PreviewCleanup(context.Background(), dto.CleanupPreviewRequest{
+			Action: dto.CleanupActionTruncate, ConnectionID: pgConn.ID, Database: "app_db", Schema: "public", Tables: []string{"t1", "t2", "t3"},
+		})
+		if err != nil {
+			t.Fatalf("preview: %v", err)
+		}
+		// Start the deadline only after setup and preview have completed, so t1 is always dispatched first and
+		// waits for the genuine deadline to expire before returning success.
+		dlCtx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		st.fakeOpener.SetBehavior(fake.FaultBehavior{
+			DetectedType: dto.EnginePostgres,
+			OnTableRowCheck: func(_ context.Context, table string) error {
+				if table == "t1" {
+					<-dlCtx.Done()
+				}
+				return nil
+			},
+		})
+		res, err := st.schemaSvc.VerifyCleanupTargets(dlCtx, dto.CleanupVerifyRequest{
+			ConnectionID: pgConn.ID, Database: "app_db", Schema: "public", Tables: []string{"t1", "t2", "t3"}, TargetSnapshot: prev.TargetSnapshot,
+		})
+		if err != nil {
+			t.Fatalf("VerifyCleanupTargets: %v", err)
+		}
+		if !errors.Is(dlCtx.Err(), context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded, got %v", dlCtx.Err())
+		}
+		got := verifyStatuses(res)
+		if got["t1"].Status != dto.VerifyHasVisibleRows {
+			t.Fatalf("t1 finished before deadline check of t2, got %+v", got["t1"])
+		}
+		for _, name := range []string{"t2", "t3"} {
+			if got[name].Status != dto.VerifyNotChecked || got[name].Disconnected {
+				t.Fatalf("%s: pre-dispatch deadline expiry must keep Disconnected=false, got %+v", name, got[name])
+			}
+		}
+		if checked := st.fakeOpener.CheckedTables(); !slices.Equal(checked, []string{"t1"}) {
+			t.Fatalf("only t1 may be dispatched before deadline, got %v", checked)
+		}
+	})
+
+	t.Run("deadline_expires_during_table_read", func(t *testing.T) {
+		st := newCleanupTestStack(t, fake.FaultBehavior{DetectedType: dto.EnginePostgres}, withPGTypedFake)
+		pgConn := savePGFakeConn(t, st, "pg-verify-during-deadline")
+		prev, err := st.schemaSvc.PreviewCleanup(context.Background(), dto.CleanupPreviewRequest{
+			Action: dto.CleanupActionTruncate, ConnectionID: pgConn.ID, Database: "app_db", Schema: "public", Tables: []string{"t1", "t2"},
+		})
+		if err != nil {
+			t.Fatalf("preview: %v", err)
+		}
+		// Start the deadline only after setup and preview have completed, then let t1 block until deadline fires.
+		dlCtx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		st.fakeOpener.SetBehavior(fake.FaultBehavior{
+			DetectedType: dto.EnginePostgres,
+			OnTableRowCheck: func(checkCtx context.Context, _ string) error {
+				<-checkCtx.Done()
+				return checkCtx.Err()
+			},
+		})
+		res, err := st.schemaSvc.VerifyCleanupTargets(dlCtx, dto.CleanupVerifyRequest{
+			ConnectionID: pgConn.ID, Database: "app_db", Schema: "public", Tables: []string{"t1", "t2"}, TargetSnapshot: prev.TargetSnapshot,
+		})
+		if err != nil {
+			t.Fatalf("VerifyCleanupTargets: %v", err)
+		}
+		if !errors.Is(dlCtx.Err(), context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded, got %v", dlCtx.Err())
+		}
+		got := verifyStatuses(res)
+		for _, name := range []string{"t1", "t2"} {
+			if got[name].Status != dto.VerifyNotChecked || got[name].Disconnected {
+				t.Fatalf("%s: mid-read deadline expiry must keep Disconnected=false, got %+v", name, got[name])
+			}
+		}
+		if checked := st.fakeOpener.CheckedTables(); !slices.Equal(checked, []string{"t1"}) {
+			t.Fatalf("t1 must be dispatched and t2 must not be dispatched, got %v", checked)
+		}
+	})
+
+	t.Run("driver_session_lost_during_caller_cancel_preserves_disconnect", func(t *testing.T) {
+		cancelCtx, cancel := context.WithCancel(context.Background())
+		st := newCleanupTestStack(t, fake.FaultBehavior{
+			DetectedType: dto.EnginePostgres,
+			OnTableRowCheck: func(_ context.Context, _ string) error {
+				cancel()
+				return errors.New("EOF")
+			},
+		}, withPGTypedFake)
+		pgConn := savePGFakeConn(t, st, "pg-verify-lost-during-cancel")
+		prev, err := st.schemaSvc.PreviewCleanup(context.Background(), dto.CleanupPreviewRequest{
+			Action: dto.CleanupActionTruncate, ConnectionID: pgConn.ID, Database: "app_db", Schema: "public", Tables: []string{"t1", "t2"},
+		})
+		if err != nil {
+			t.Fatalf("preview: %v", err)
+		}
+		res, err := st.schemaSvc.VerifyCleanupTargets(cancelCtx, dto.CleanupVerifyRequest{
+			ConnectionID: pgConn.ID, Database: "app_db", Schema: "public", Tables: []string{"t1", "t2"}, TargetSnapshot: prev.TargetSnapshot,
+		})
+		if err != nil {
+			t.Fatalf("VerifyCleanupTargets: %v", err)
+		}
+		got := verifyStatuses(res)
+		for _, name := range []string{"t1", "t2"} {
+			if got[name].Status != dto.VerifyNotChecked || !got[name].Disconnected {
+				t.Fatalf("%s: driver-confirmed session loss must preserve Disconnected=true, got %+v", name, got[name])
+			}
+		}
+	})
+}
+
+// VerifyDropTargets pins the catalog check to TargetSnapshot, returns results only for requested targets with
+// their kinds, distinguishes disconnect from caller cancellation, and rejects edited/stale snapshots before dialing.
+func TestVerifyDropTargets_MapsCatalogFindingsAndPinsSnapshot(t *testing.T) {
+	ctx := context.Background()
+	st := newCleanupTestStack(t, fake.FaultBehavior{
+		DetectedType: dto.EnginePostgres,
+		CatalogObjects: map[string]driver.CatalogObjectCheck{
+			"t_still":  {Finding: driver.CatalogObjectVisible, Kind: dto.ObjectTable},
+			"v_now":    {Finding: driver.CatalogObjectVisible, Kind: dto.ObjectView},
+			"extra_db": {Finding: driver.CatalogObjectVisible, Kind: dto.ObjectTable},
+		},
+	}, withPGTypedFake)
+	pgConn := savePGFakeConn(t, st, "pg-drop-verify")
+	prev, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action: dto.CleanupActionDrop, ConnectionID: pgConn.ID, Database: "app_db", Schema: "public",
+		Objects: []dto.ObjectRef{{Kind: dto.ObjectTable, Name: "t_still"}, {Kind: dto.ObjectTable, Name: "gone"}},
+	})
+	if err != nil {
+		t.Fatalf("preview drop: %v", err)
+	}
+	res, err := st.schemaSvc.VerifyDropTargets(ctx, dto.DropVerifyRequest{
+		ConnectionID: pgConn.ID, Database: "app_db", Schema: "public",
+		Targets: []string{"t_still", "v_now", "gone"}, TargetSnapshot: prev.TargetSnapshot,
+	})
+	if err != nil {
+		t.Fatalf("VerifyDropTargets: %v", err)
+	}
+	if len(res.Targets) != 3 ||
+		res.Targets[0].Target != "t_still" || res.Targets[0].Status != dto.DropVerifyVisible || res.Targets[0].ActualKind != dto.ObjectTable ||
+		res.Targets[1].Target != "v_now" || res.Targets[1].Status != dto.DropVerifyVisible || res.Targets[1].ActualKind != dto.ObjectView ||
+		res.Targets[2].Target != "gone" || res.Targets[2].Status != dto.DropVerifyNotFound {
+		t.Fatalf("unexpected VerifyDropTargets results: %+v", res.Targets)
+	}
+
+	// Caller cancellation sets DropVerifyNotChecked with Disconnected=false.
+	cancelCtx, cancel := context.WithCancel(ctx)
+	st.fakeOpener.SetBehavior(fake.FaultBehavior{
+		DetectedType: dto.EnginePostgres,
+		OnCatalogCheck: func(checkCtx context.Context, _ []string) error {
+			cancel()
+			<-checkCtx.Done()
+			return checkCtx.Err()
+		},
+	})
+	canceledRes, err := st.schemaSvc.VerifyDropTargets(cancelCtx, dto.DropVerifyRequest{
+		ConnectionID: pgConn.ID, Database: "app_db", Schema: "public",
+		Targets: []string{"t_still"}, TargetSnapshot: prev.TargetSnapshot,
+	})
+	if err != nil {
+		t.Fatalf("VerifyDropTargets canceled: %v", err)
+	}
+	if len(canceledRes.Targets) != 1 || canceledRes.Targets[0].Status != dto.DropVerifyNotChecked || canceledRes.Targets[0].Disconnected {
+		t.Fatalf("caller cancel must yield not_checked with Disconnected=false, got %+v", canceledRes.Targets)
+	}
+
+	// Explicit disconnect sets DropVerifyNotChecked with Disconnected=true.
+	waiting := make(chan struct{})
+	st.fakeOpener.SetBehavior(fake.FaultBehavior{
+		DetectedType: dto.EnginePostgres,
+		OnCatalogCheck: func(checkCtx context.Context, _ []string) error {
+			close(waiting)
+			<-checkCtx.Done()
+			return checkCtx.Err()
+		},
+	})
+	go func() {
+		<-waiting
+		st.connSvc.Disconnect(pgConn.ID)
+	}()
+	discRes, err := st.schemaSvc.VerifyDropTargets(ctx, dto.DropVerifyRequest{
+		ConnectionID: pgConn.ID, Database: "app_db", Schema: "public",
+		Targets: []string{"t_still"}, TargetSnapshot: prev.TargetSnapshot,
+	})
+	if err != nil {
+		t.Fatalf("VerifyDropTargets disconnected: %v", err)
+	}
+	if len(discRes.Targets) != 1 || discRes.Targets[0].Status != dto.DropVerifyNotChecked || !discRes.Targets[0].Disconnected {
+		t.Fatalf("disconnect must yield not_checked with Disconnected=true, got %+v", discRes.Targets)
+	}
+
+	// Stale snapshot (after disconnect above) is rejected with ERR_PLAN_INVALIDATED without opening a connection.
+	openedBefore := st.fakeOpener.Opened.Load()
+	_, err = st.schemaSvc.VerifyDropTargets(ctx, dto.DropVerifyRequest{
+		ConnectionID: pgConn.ID, Database: "app_db", Schema: "public",
+		Targets: []string{"t_still"}, TargetSnapshot: prev.TargetSnapshot,
+	})
+	assertAppErrorCode(t, err, dto.ErrPlanInvalidated)
+	_, err = st.schemaSvc.VerifyDropTargets(ctx, dto.DropVerifyRequest{
+		ConnectionID: pgConn.ID, Database: "app_db", Schema: "public",
+		Targets: []string{"t_still"}, TargetSnapshot: dto.OperationTargetSnapshot{},
+	})
+	assertAppErrorCode(t, err, dto.ErrPlanInvalidated)
+	if st.fakeOpener.Opened.Load() != openedBefore {
+		t.Fatalf("refused VerifyDropTargets must not open a connection")
+	}
+
+	// Editing the connection config bumps ConfigVersion and invalidates the previous snapshot before dialing.
+	prev2, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action: dto.CleanupActionDrop, ConnectionID: pgConn.ID, Database: "app_db", Schema: "public",
+		Objects: []dto.ObjectRef{{Kind: dto.ObjectTable, Name: "t_still"}},
+	})
+	if err != nil {
+		t.Fatalf("re-preview drop: %v", err)
+	}
+	_ = saveTestConn(t, st.connSvc, dto.SaveConnectionRequest{
+		ID:     pgConn.ID,
+		Name:   "pg-drop-verify",
+		Driver: dto.EnginePostgres,
+		Params: dto.ConnectionParams{Host: "10.0.0.99", Port: 5432, Username: "postgres", DefaultDatabase: "app_db"},
+	})
+	openedBeforeEdit := st.fakeOpener.Opened.Load()
+	_, err = st.schemaSvc.VerifyDropTargets(ctx, dto.DropVerifyRequest{
+		ConnectionID: pgConn.ID, Database: "app_db", Schema: "public",
+		Targets: []string{"t_still"}, TargetSnapshot: prev2.TargetSnapshot,
+	})
+	assertAppErrorCode(t, err, dto.ErrPlanInvalidated)
+	if st.fakeOpener.Opened.Load() != openedBeforeEdit {
+		t.Fatalf("config-invalidated VerifyDropTargets must not open a connection")
+	}
+}
+
+// Per-target CheckCatalogObjects (MySQL / MariaDB / SQLite) preserves already-checked targets when a later
+// target fails mid-batch, records the error reason on the failing target, and marks undispatched targets
+// not_checked with Disconnected set only on confirmed session loss or disconnect.
+func TestVerifyDropTargets_MidBatchFailurePreservesCompletedResults(t *testing.T) {
+	ctx := context.Background()
+	baseCatalog := map[string]driver.CatalogObjectCheck{
+		"t1": {Finding: driver.CatalogObjectVisible, Kind: dto.ObjectTable},
+		"t2": {Finding: driver.CatalogObjectVisible, Kind: dto.ObjectView},
+		"t3": {Finding: driver.CatalogObjectNotFound},
+	}
+	setupConn := func(t *testing.T, name string, behavior fake.FaultBehavior) (*cleanupTestStack, dto.ConnectionDTO, dto.CleanupPreview) {
+		t.Helper()
+		behavior.DetectedType = dto.EngineMySQL
+		behavior.CatalogObjects = baseCatalog
+		st := newCleanupTestStack(t, behavior)
+		conn := saveTestConn(t, st.connSvc, dto.SaveConnectionRequest{
+			Name: name, Driver: dto.EngineFake,
+			Params: dto.ConnectionParams{Host: "127.0.0.1", Port: 3306, Username: "root", DefaultDatabase: "app_db"},
+		})
+		prev, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+			Action: dto.CleanupActionDrop, ConnectionID: conn.ID, Database: "app_db",
+			Objects: []dto.ObjectRef{
+				{Kind: dto.ObjectTable, Name: "t1"},
+				{Kind: dto.ObjectTable, Name: "t2"},
+				{Kind: dto.ObjectTable, Name: "t3"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("preview drop: %v", err)
+		}
+		return st, conn, prev
+	}
+
+	t.Run("second_target_db_error", func(t *testing.T) {
+		st, conn, prev := setupConn(t, "drop-mid-err", fake.FaultBehavior{
+			CatalogCheckTargetErrs: map[string]error{"t2": errors.New("Error 1205: lock wait timeout")},
+		})
+		res, err := st.schemaSvc.VerifyDropTargets(ctx, dto.DropVerifyRequest{
+			ConnectionID: conn.ID, Database: "app_db", Targets: []string{"t1", "t2", "t3"}, TargetSnapshot: prev.TargetSnapshot,
+		})
+		if err != nil {
+			t.Fatalf("VerifyDropTargets: %v", err)
+		}
+		if len(res.Targets) != 3 ||
+			res.Targets[0].Target != "t1" || res.Targets[0].Status != dto.DropVerifyVisible || res.Targets[0].ActualKind != dto.ObjectTable ||
+			res.Targets[1].Target != "t2" || res.Targets[1].Status != dto.DropVerifyFailed || !strings.Contains(res.Targets[1].RawDBError, "1205") ||
+			res.Targets[2].Target != "t3" || res.Targets[2].Status != dto.DropVerifyNotChecked || res.Targets[2].Disconnected {
+			t.Fatalf("unexpected results on mid-batch DB error: %+v", res.Targets)
+		}
+		if items := st.fakeOpener.CheckedCatalogItems(); !slices.Equal(items, []string{"t1", "t2"}) {
+			t.Fatalf("t3 must never be dispatched after t2 failed, got %v", items)
+		}
+	})
+
+	t.Run("second_target_caller_cancel", func(t *testing.T) {
+		cancelCtx, cancel := context.WithCancel(ctx)
+		st, conn, prev := setupConn(t, "drop-mid-cancel", fake.FaultBehavior{
+			OnCatalogCheckTarget: func(checkCtx context.Context, name string) error {
+				if name == "t2" {
+					cancel()
+					<-checkCtx.Done()
+					return checkCtx.Err()
+				}
+				return nil
+			},
+		})
+		res, err := st.schemaSvc.VerifyDropTargets(cancelCtx, dto.DropVerifyRequest{
+			ConnectionID: conn.ID, Database: "app_db", Targets: []string{"t1", "t2", "t3"}, TargetSnapshot: prev.TargetSnapshot,
+		})
+		if err != nil {
+			t.Fatalf("VerifyDropTargets: %v", err)
+		}
+		if len(res.Targets) != 3 ||
+			res.Targets[0].Status != dto.DropVerifyVisible || res.Targets[0].ActualKind != dto.ObjectTable ||
+			res.Targets[1].Status != dto.DropVerifyNotChecked || res.Targets[1].Disconnected ||
+			res.Targets[2].Status != dto.DropVerifyNotChecked || res.Targets[2].Disconnected {
+			t.Fatalf("unexpected results on mid-batch caller cancel: %+v", res.Targets)
+		}
+		if items := st.fakeOpener.CheckedCatalogItems(); !slices.Equal(items, []string{"t1", "t2"}) {
+			t.Fatalf("t3 must never be dispatched after caller cancel, got %v", items)
+		}
+	})
+
+	t.Run("second_target_driver_session_lost", func(t *testing.T) {
+		st, conn, prev := setupConn(t, "drop-mid-eof", fake.FaultBehavior{
+			CatalogCheckTargetErrs: map[string]error{"t2": errors.New("EOF")},
+		})
+		res, err := st.schemaSvc.VerifyDropTargets(ctx, dto.DropVerifyRequest{
+			ConnectionID: conn.ID, Database: "app_db", Targets: []string{"t1", "t2", "t3"}, TargetSnapshot: prev.TargetSnapshot,
+		})
+		if err != nil {
+			t.Fatalf("VerifyDropTargets: %v", err)
+		}
+		if len(res.Targets) != 3 ||
+			res.Targets[0].Status != dto.DropVerifyVisible || res.Targets[0].ActualKind != dto.ObjectTable ||
+			res.Targets[1].Status != dto.DropVerifyFailed || res.Targets[1].ErrorCode != dto.ErrSessionLost ||
+			res.Targets[2].Status != dto.DropVerifyNotChecked || !res.Targets[2].Disconnected {
+			t.Fatalf("unexpected results on mid-batch session loss: %+v", res.Targets)
+		}
+		if items := st.fakeOpener.CheckedCatalogItems(); !slices.Equal(items, []string{"t1", "t2"}) {
+			t.Fatalf("t3 must never be dispatched after session loss, got %v", items)
+		}
+	})
+
+	t.Run("second_target_lifecycle_disconnect", func(t *testing.T) {
+		waiting := make(chan struct{})
+		st, conn, prev := setupConn(t, "drop-mid-disc", fake.FaultBehavior{
+			OnCatalogCheckTarget: func(checkCtx context.Context, name string) error {
+				if name == "t2" {
+					close(waiting)
+					<-checkCtx.Done()
+					return checkCtx.Err()
+				}
+				return nil
+			},
+		})
+		go func() {
+			<-waiting
+			st.connSvc.Disconnect(conn.ID)
+		}()
+		res, err := st.schemaSvc.VerifyDropTargets(ctx, dto.DropVerifyRequest{
+			ConnectionID: conn.ID, Database: "app_db", Targets: []string{"t1", "t2", "t3"}, TargetSnapshot: prev.TargetSnapshot,
+		})
+		if err != nil {
+			t.Fatalf("VerifyDropTargets: %v", err)
+		}
+		if len(res.Targets) != 3 ||
+			res.Targets[0].Status != dto.DropVerifyVisible || res.Targets[0].ActualKind != dto.ObjectTable ||
+			res.Targets[1].Status != dto.DropVerifyNotChecked || !res.Targets[1].Disconnected ||
+			res.Targets[2].Status != dto.DropVerifyNotChecked || !res.Targets[2].Disconnected {
+			t.Fatalf("unexpected results on mid-batch lifecycle disconnect: %+v", res.Targets)
+		}
+		if items := st.fakeOpener.CheckedCatalogItems(); !slices.Equal(items, []string{"t1", "t2"}) {
+			t.Fatalf("t3 must never be dispatched after disconnect, got %v", items)
+		}
+	})
+}
+
+// When all catalog lookups completed with explicit visible/not_found findings and only read-only transaction
+// teardown (such as SQLite ROLLBACK) failed, every completed finding is preserved and the teardown error is
+// reported as BatchWarning. By contrast, when a single-query catalog read (such as PG) fails with no Checked
+// observations, no target may be reported as not_found.
+func TestVerifyDropTargets_TeardownErrorPreservesFindingsVsBatchFailure(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("all_checked_then_rollback_teardown_error", func(t *testing.T) {
+		st := newCleanupTestStack(t, fake.FaultBehavior{
+			DetectedType: dto.EngineSQLite,
+			CatalogObjects: map[string]driver.CatalogObjectCheck{
+				"tbl_a": {Finding: driver.CatalogObjectVisible, Kind: dto.ObjectTable},
+				"tbl_b": {Finding: driver.CatalogObjectNotFound},
+			},
+			CatalogTeardownErr: errors.New("SQLITE_BUSY: cannot rollback read tx"),
+		})
+		conn := saveTestConn(t, st.connSvc, dto.SaveConnectionRequest{
+			Name: "drop-teardown-warn", Driver: dto.EngineFake,
+			Params: dto.ConnectionParams{Host: "127.0.0.1", Port: 3306, DefaultDatabase: "main"},
+		})
+		prev, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+			Action: dto.CleanupActionDrop, ConnectionID: conn.ID, Database: "main",
+			Objects: []dto.ObjectRef{{Kind: dto.ObjectTable, Name: "tbl_a"}, {Kind: dto.ObjectTable, Name: "tbl_b"}},
+		})
+		if err != nil {
+			t.Fatalf("preview drop: %v", err)
+		}
+		res, err := st.schemaSvc.VerifyDropTargets(ctx, dto.DropVerifyRequest{
+			ConnectionID: conn.ID, Database: "main", Targets: []string{"tbl_a", "tbl_b"}, TargetSnapshot: prev.TargetSnapshot,
+		})
+		if err != nil {
+			t.Fatalf("VerifyDropTargets: %v", err)
+		}
+		if len(res.Targets) != 2 ||
+			res.Targets[0].Target != "tbl_a" || res.Targets[0].Status != dto.DropVerifyVisible || res.Targets[0].ActualKind != dto.ObjectTable ||
+			res.Targets[1].Target != "tbl_b" || res.Targets[1].Status != dto.DropVerifyNotFound {
+			t.Fatalf("all explicit observations must be preserved across teardown error, got %+v", res.Targets)
+		}
+		if !strings.Contains(res.BatchWarning, "结束只读事务失败") || !strings.Contains(res.BatchWarning, "cannot rollback read tx") {
+			t.Fatalf("expected BatchWarning naming rollback teardown failure, got %q", res.BatchWarning)
+		}
+	})
+
+	t.Run("batch_query_failure_without_checked_never_reports_not_found", func(t *testing.T) {
+		st := newCleanupTestStack(t, fake.FaultBehavior{
+			DetectedType:    dto.EnginePostgres,
+			CatalogCheckErr: errors.New("ERROR: pg_class query failed"),
+		}, withPGTypedFake)
+		pgConn := savePGFakeConn(t, st, "pg-drop-batch-err")
+		prev, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+			Action: dto.CleanupActionDrop, ConnectionID: pgConn.ID, Database: "app_db", Schema: "public",
+			Objects: []dto.ObjectRef{{Kind: dto.ObjectTable, Name: "tbl_a"}, {Kind: dto.ObjectTable, Name: "tbl_b"}},
+		})
+		if err != nil {
+			t.Fatalf("preview drop: %v", err)
+		}
+		res, err := st.schemaSvc.VerifyDropTargets(ctx, dto.DropVerifyRequest{
+			ConnectionID: pgConn.ID, Database: "app_db", Schema: "public", Targets: []string{"tbl_a", "tbl_b"}, TargetSnapshot: prev.TargetSnapshot,
+		})
+		if err != nil {
+			t.Fatalf("VerifyDropTargets: %v", err)
+		}
+		if len(res.Targets) != 2 {
+			t.Fatalf("want 2 target results, got %+v", res.Targets)
+		}
+		for _, r := range res.Targets {
+			if r.Status == dto.DropVerifyNotFound || r.Status != dto.DropVerifyFailed || !strings.Contains(r.RawDBError, "pg_class query failed") {
+				t.Fatalf("batch failure without Checked must report failed (never not_found), got %+v", r)
+			}
+		}
+		if res.BatchWarning != "" {
+			t.Fatalf("batch failure with no completed targets must not set BatchWarning, got %q", res.BatchWarning)
+		}
+	})
+}
+
+type countingSQLiteOpener struct {
+	base   driver.Opener
+	opened atomic.Int32
+}
+
+func (o *countingSQLiteOpener) Type() dto.EngineType { return dto.EngineSQLite }
+
+func (o *countingSQLiteOpener) Open(ctx context.Context, cfg driver.ResolvedConfig) (driver.Conn, error) {
+	o.opened.Add(1)
+	return o.base.Open(ctx, cfg)
+}
+
+// SQLite private in-memory databases (:memory: and file::memory:... equivalents) exist only in their original
+// session: both VerifyCleanupTargets and VerifyDropTargets must refuse cross-connection verification before
+// opening any new connection rather than opening an empty memory DB and misreporting objects as missing.
+func TestVerifyTargets_SQLitePrivateMemoryRefused(t *testing.T) {
+	ctx := context.Background()
+	for _, memPath := range []string{":memory:", "file::memory:?cache=shared"} {
+		t.Run(memPath, func(t *testing.T) {
+			countOp := &countingSQLiteOpener{base: sqlitedrv.NewOpener()}
+			st := newCleanupTestStack(t, fake.FaultBehavior{}, func(*fake.Opener) driver.Opener { return countOp })
+			conn := saveTestConn(t, st.connSvc, dto.SaveConnectionRequest{
+				Name:   "sqlite-mem-" + memPath,
+				Driver: dto.EngineSQLite,
+				Params: dto.ConnectionParams{FilePath: memPath},
+			})
+			// Create a real table inside an active session of this private memory DB.
+			if err := st.sessMgr.WithMetaConn(ctx, conn.ID, "main", func(c driver.Conn) error {
+				execConn := c.(driver.QueryExecutor)
+				for _, s := range []string{
+					`CREATE TABLE mem_tbl (id INTEGER PRIMARY KEY)`,
+					`INSERT INTO mem_tbl VALUES (1)`,
+				} {
+					if _, err := execConn.Exec(ctx, driver.BoundStatement{SQL: s}); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("seed memory session(%q): %v", memPath, err)
+			}
+			openedAfterSeed := countOp.opened.Load()
+			if openedAfterSeed != 1 {
+				t.Fatalf("expected 1 SQLite connection opened to seed original session, got %d", openedAfterSeed)
+			}
+
+			truncPrev, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+				Action: dto.CleanupActionTruncate, ConnectionID: conn.ID, Database: "main", Tables: []string{"mem_tbl"},
+			})
+			if err != nil {
+				t.Fatalf("preview truncate: %v", err)
+			}
+			dropPrev, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+				Action: dto.CleanupActionDrop, ConnectionID: conn.ID, Database: "main",
+				Objects: []dto.ObjectRef{{Kind: dto.ObjectTable, Name: "mem_tbl"}},
+			})
+			if err != nil {
+				t.Fatalf("preview drop: %v", err)
+			}
+
+			const wantMsg = "原内存库仅存在于原会话，无法通过独立连接核实"
+			if res, err := st.schemaSvc.VerifyCleanupTargets(ctx, dto.CleanupVerifyRequest{
+				ConnectionID: conn.ID, Database: "main", Tables: []string{"mem_tbl"}, TargetSnapshot: truncPrev.TargetSnapshot,
+			}); err == nil {
+				t.Fatalf("VerifyCleanupTargets(%q) must fail, got %+v", memPath, res)
+			} else {
+				assertAppErrorCode(t, err, dto.ErrUnsupported)
+				if !strings.Contains(err.Error(), wantMsg) {
+					t.Fatalf("VerifyCleanupTargets(%q): want %q, got %v", memPath, wantMsg, err)
+				}
+			}
+			if got := countOp.opened.Load(); got != openedAfterSeed {
+				t.Fatalf("VerifyCleanupTargets(%q) must refuse BEFORE opening any connection: opened %d -> %d", memPath, openedAfterSeed, got)
+			}
+
+			if res, err := st.schemaSvc.VerifyDropTargets(ctx, dto.DropVerifyRequest{
+				ConnectionID: conn.ID, Database: "main", Targets: []string{"mem_tbl"}, TargetSnapshot: dropPrev.TargetSnapshot,
+			}); err == nil {
+				t.Fatalf("VerifyDropTargets(%q) must fail, got %+v", memPath, res)
+			} else {
+				assertAppErrorCode(t, err, dto.ErrUnsupported)
+				if !strings.Contains(err.Error(), wantMsg) {
+					t.Fatalf("VerifyDropTargets(%q): want %q, got %v", memPath, wantMsg, err)
+				}
+			}
+			if got := countOp.opened.Load(); got != openedAfterSeed {
+				t.Fatalf("VerifyDropTargets(%q) must refuse BEFORE opening any connection: opened %d -> %d", memPath, openedAfterSeed, got)
+			}
+		})
 	}
 }

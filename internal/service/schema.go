@@ -85,6 +85,33 @@ func (s *SchemaService) ListSchemas(ctx context.Context, connID, db string) ([]s
 	return out, wrapErr(err, dto.ErrInternal, "获取 Schema 列表失败")
 }
 
+// ListSchemaInfos returns user-visible schemas with optional engine-level OIDs (e.g. PostgreSQL pg_namespace.oid)
+// so the frontend can detect external drop-and-recreate under the same schema name.
+func (s *SchemaService) ListSchemaInfos(ctx context.Context, connID, db string) ([]dto.SchemaInfo, error) {
+	var out []dto.SchemaInfo
+	err := s.sessMgr.WithMetaConn(ctx, connID, db, func(conn driver.Conn) error {
+		if metaInsp, ok := conn.(driver.SchemaMetadataInspector); ok {
+			var err error
+			out, err = metaInsp.ListSchemaInfos(ctx, db)
+			return err
+		}
+		insp, ok := conn.(driver.MetaInspector)
+		if !ok {
+			return nil
+		}
+		names, err := insp.ListSchemas(ctx, db)
+		if err != nil {
+			return err
+		}
+		out = make([]dto.SchemaInfo, len(names))
+		for i, name := range names {
+			out[i] = dto.SchemaInfo{Name: name}
+		}
+		return nil
+	})
+	return out, wrapErr(err, dto.ErrInternal, "获取 Schema 列表失败")
+}
+
 func (s *SchemaService) ListTables(ctx context.Context, connID, db, schema string) ([]dto.TableSummary, error) {
 	var out []dto.TableSummary
 	err := s.sessMgr.WithMetaConn(ctx, connID, db, func(conn driver.Conn) error {

@@ -2352,6 +2352,25 @@ func TestRealDBCleanup_PostgresGuardedDropSchemaSwapAndPrivileges(t *testing.T) 
 	if !slices.Contains(otherTags, "CREATE TABLE") || !slices.Contains(otherTags, "CREATE VIEW") || !slices.Contains(otherTags, "DROP TABLE") {
 		t.Fatalf("the window must also hold the other session's DDL, which the filter keeps out, got %q", otherTags)
 	}
+	// Event triggers only record committed DDL (rolled-back savepoint DDL disappears from ddl_log), so also assert
+	// the proxy trace of the cleanup session's pinned connection sent only the previewed DROP DDL statements.
+	var proxyDDL []string
+	for _, s := range logProxy.HookStatements() {
+		upper := strings.ToUpper(strings.TrimSpace(s))
+		for _, kw := range []string{"CREATE ", "ALTER ", "DROP ", "TRUNCATE ", "COMMENT ", "GRANT ", "REVOKE "} {
+			if strings.HasPrefix(upper, kw) {
+				proxyDDL = append(proxyDDL, s)
+				break
+			}
+		}
+	}
+	wantProxyDDL := make([]string, len(prevOwned.Steps))
+	for i, step := range prevOwned.Steps {
+		wantProxyDDL[i] = step.SQL
+	}
+	if !slices.Equal(proxyDDL, wantProxyDDL) {
+		t.Fatalf("pinned cleanup connection DDL trace = %q, want only previewed DROPs %q", proxyDDL, wantProxyDDL)
+	}
 
 	// Views that reach each other cannot be parsed (infinite recursion), so they are locked with LOCK TABLE,
 	// which needs SELECT on them. Without it the step stops with a lock error and drops nothing; with it the
@@ -2541,8 +2560,9 @@ type sqlProxyHook struct {
 
 // sqlProxyStmt is one relayed client statement and the proxied connection it came from.
 type sqlProxyStmt struct {
-	conn int64
-	sql  string
+	conn      int64
+	frameType byte
+	sql       string
 }
 
 // sqlHookProxy forwards plaintext PostgreSQL traffic between the client and the real backend and runs an
@@ -2644,6 +2664,20 @@ func (p *sqlHookProxy) HookStatements() []string {
 	return out
 }
 
+// HookQueryStatements returns every PostgreSQL Simple Query ('Q') or MySQL COM_QUERY statement relayed on the
+// pinned connection, excluding Parse-only ('P') frames.
+func (p *sqlHookProxy) HookQueryStatements() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var out []string
+	for _, s := range p.stmts {
+		if p.pinned != 0 && s.conn == p.pinned && s.frameType != 'P' {
+			out = append(out, s.sql)
+		}
+	}
+	return out
+}
+
 // onClientFrame records the statement, runs the next matching hook (if any) and records a relayed DROP. It
 // runs before the frame is forwarded so the hook's side effects are committed before the backend processes
 // the statement.
@@ -2652,12 +2686,16 @@ func (p *sqlHookProxy) onClientFrame(conn int64, frame []byte) {
 	if sql == "" {
 		return
 	}
+	var frameType byte
+	if len(frame) > 0 {
+		frameType = frame[0]
+	}
 	cmd := strings.ToUpper(sql)
 	if strings.HasPrefix(cmd, "DROP") {
 		p.dropFwd.Store(true)
 	}
 	p.mu.Lock()
-	p.stmts = append(p.stmts, sqlProxyStmt{conn: conn, sql: sql})
+	p.stmts = append(p.stmts, sqlProxyStmt{conn: conn, frameType: frameType, sql: sql})
 	var run func()
 	if p.next < len(p.hooks) && (p.pinned == 0 || p.pinned == conn) {
 		if h := p.hooks[p.next]; strings.HasPrefix(cmd, h.prefixUpper) {

@@ -24,6 +24,10 @@ func (b *SchemaBinding) ListSchemas(ctx context.Context, connID, db string) ([]s
 	return b.svc.ListSchemas(ctx, connID, db)
 }
 
+func (b *SchemaBinding) ListSchemaInfos(ctx context.Context, connID, db string) ([]dto.SchemaInfo, error) {
+	return b.svc.ListSchemaInfos(ctx, connID, db)
+}
+
 func (b *SchemaBinding) ListTables(ctx context.Context, connID, db, schema string) ([]dto.TableSummary, error) {
 	return b.svc.ListTables(ctx, connID, db, schema)
 }
@@ -89,4 +93,17 @@ func (b *SchemaBinding) VerifyCleanupTargetsWithSSHSecret(
 	saveSecret bool,
 ) (dto.CleanupVerifyResult, error) {
 	return b.svc.VerifyCleanupTargetsWithSSHSecret(ctx, req, sshSecret, saveSecret)
+}
+
+func (b *SchemaBinding) VerifyDropTargets(ctx context.Context, req dto.DropVerifyRequest) (dto.DropVerifyResult, error) {
+	return b.svc.VerifyDropTargets(ctx, req)
+}
+
+func (b *SchemaBinding) VerifyDropTargetsWithSSHSecret(
+	ctx context.Context,
+	req dto.DropVerifyRequest,
+	sshSecret string,
+	saveSecret bool,
+) (dto.DropVerifyResult, error) {
+	return b.svc.VerifyDropTargetsWithSSHSecret(ctx, req, sshSecret, saveSecret)
 }

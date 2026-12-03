@@ -106,10 +106,12 @@ func TestRealDBCleanup_PostgresLockWaitCap(t *testing.T) {
 		var once sync.Once
 		rollback := func() { once.Do(func() { _ = tx.Rollback(context.Background()) }) }
 		watchdog := time.AfterFunc(20*time.Second, rollback)
-		return func() {
+		release := func() {
 			watchdog.Stop()
 			rollback()
 		}
+		t.Cleanup(release)
+		return release
 	}
 	timed := func(run func() (dto.MigrationReport, error)) (dto.MigrationReport, time.Duration) {
 		t.Helper()
@@ -311,12 +313,14 @@ func TestRealDBCleanup_PostgresLockWaitAtCommit(t *testing.T) {
 			t.Fatalf("lock the parent row: %v", err)
 		}
 		var once sync.Once
-		release := func() { once.Do(func() { _ = tx.Rollback(context.Background()) }) }
-		watchdog := time.AfterFunc(20*time.Second, release)
-		return func() {
+		rollback := func() { once.Do(func() { _ = tx.Rollback(context.Background()) }) }
+		watchdog := time.AfterFunc(20*time.Second, rollback)
+		release := func() {
 			watchdog.Stop()
-			release()
+			rollback()
 		}
+		t.Cleanup(release)
+		return release
 	}
 	count := func(query string) int {
 		t.Helper()

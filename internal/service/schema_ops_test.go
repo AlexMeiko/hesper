@@ -4,9 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -305,6 +307,29 @@ func TestPreviewCleanup_DialectsSemanticsAndQuoting(t *testing.T) {
 	}
 	if pgDropRestrict.Steps[3].SQL != `DROP SEQUENCE "public"."seq_order" RESTRICT` {
 		t.Fatalf("unexpected PG DROP SEQUENCE SQL: %s", pgDropRestrict.Steps[3].SQL)
+	}
+
+	// View-only PG DROP RESTRICT keeps MayAffectOtherTables=false and warns about owned sequences without mentioning partitions.
+	pgDropViewOnly, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action:       dto.CleanupActionDrop,
+		ConnectionID: pgConn.ID,
+		Database:     "analytics",
+		Schema:       "public",
+		Objects:      []dto.ObjectRef{{Kind: dto.ObjectView, Name: "v_summary"}},
+	})
+	if err != nil {
+		t.Fatalf("PG view-only drop preview failed: %v", err)
+	}
+	if pgDropViewOnly.MayAffectOtherTables {
+		t.Fatalf("view-only PG DROP RESTRICT must keep MayAffectOtherTables=false")
+	}
+	if !slices.Contains(pgDropViewOnly.Warnings, "列拥有的序列也可能随所属视图删除") {
+		t.Fatalf("view-only PG DROP RESTRICT must warn about owned sequences, got %q", pgDropViewOnly.Warnings)
+	}
+	for _, w := range pgDropViewOnly.Warnings {
+		if strings.Contains(w, "分区") {
+			t.Fatalf("view-only PG DROP RESTRICT must not emit partition warning, got %q", pgDropViewOnly.Warnings)
+		}
 	}
 
 	pgDropCascade, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
@@ -1110,9 +1135,11 @@ func (c *sqliteSimConn) ClassifyError(err error, _ bool) *dto.AppError {
 
 type emptyRowStream struct{}
 
-func (emptyRowStream) Columns() []dto.ColumnMeta                                { return nil }
-func (emptyRowStream) Next(driver.BlobRegistrar) ([]dto.CellValue, bool, error) { return nil, false, nil }
-func (emptyRowStream) Close() error                                             { return nil }
+func (emptyRowStream) Columns() []dto.ColumnMeta { return nil }
+func (emptyRowStream) Next(driver.BlobRegistrar) ([]dto.CellValue, bool, error) {
+	return nil, false, nil
+}
+func (emptyRowStream) Close() error { return nil }
 
 func (c *sqliteSimConn) Query(_ context.Context, stmt driver.BoundStatement) (driver.RowStream, error) {
 	if strings.HasPrefix(stmt.SQL, "SELECT 1 FROM ") {
@@ -1235,7 +1262,7 @@ func TestSQLiteCleanup_TruncateTxFinalizerCases(t *testing.T) {
 		op := &sqliteSimOpener{}
 		op.handler = func(_ context.Context, stmt driver.BoundStatement) error {
 			switch stmt.SQL {
-			case `DELETE FROM "t1"`:
+			case `DELETE FROM "main"."t1"`:
 				connSvc.Disconnect(connID)
 				return context.Canceled
 			case "ROLLBACK":
@@ -1285,7 +1312,7 @@ func TestSQLiteCleanup_TruncateTxFinalizerCases(t *testing.T) {
 		op := &sqliteSimOpener{}
 		op.handler = func(_ context.Context, stmt driver.BoundStatement) error {
 			switch stmt.SQL {
-			case `DELETE FROM "t1"`:
+			case `DELETE FROM "main"."t1"`:
 				return errors.New("trigger RAISE(FAIL)")
 			case "ROLLBACK":
 				// Transaction is STILL open/unconfirmed (NOT "no transaction is active")!
@@ -1395,7 +1422,7 @@ func TestSQLiteCleanup_TruncateTxFinalizerCases(t *testing.T) {
 		var connID string
 		op := &sqliteSimOpener{}
 		op.handler = func(_ context.Context, stmt driver.BoundStatement) error {
-			if stmt.SQL == `DELETE FROM "t1"` {
+			if stmt.SQL == `DELETE FROM "main"."t1"` {
 				connSvc.Disconnect(connID)
 				return errors.New("constraint failed: job interrupted")
 			}
@@ -2504,6 +2531,19 @@ func TestCleanup_PGImplicitlyRemovedTargetsNeedEvidence(t *testing.T) {
 			wantChanged:     map[int][]string{0: {"orders_id_seq"}, 1: {"orders_id_seq"}},
 		},
 		{
+			name: "the predicted sequence disappeared at lock time (42P01)",
+			behavior: fake.FaultBehavior{
+				DropTargets: allTargets, DropRemoves: ownedBy,
+				GuardCandidateLockErr: &dto.AppError{Code: dto.ErrInternal, Message: `relation "orders_id_seq" does not exist`, SQLState: "42P01"},
+			},
+			wantStatus:     "failed",
+			wantOutcomes:   []dto.StepOutcome{failed, notRun, notRun},
+			wantExec:       nil,
+			wantCandidates: [][]string{{"orders_id_seq"}},
+			wantRaw:        map[int]string{0: candidateGone},
+			wantChanged:    map[int][]string{0: {"orders_id_seq"}},
+		},
+		{
 			name: "the lock of the predicted sequence cannot be taken",
 			behavior: fake.FaultBehavior{
 				DropTargets: allTargets, DropRemoves: ownedBy,
@@ -3510,10 +3550,304 @@ func TestCleanup_PGTruncateRunsInLockCappedTransaction(t *testing.T) {
 			if timedOut := strings.Contains(res.RawDBError, "等待数据库锁超时"); timedOut != (tc.wantCode == dto.ErrLockTimeout) {
 				t.Fatalf("timeout wording = %v, want %v: %q", timedOut, tc.wantCode == dto.ErrLockTimeout, res.RawDBError)
 			}
-			// The business SQL is exactly the previewed statement, sent once.
-			if got := fakeExecutedSQL(st); tc.wantSent != slices.Equal(got, []string{truncateSQL}) {
-				t.Fatalf("executed %q, want the previewed TRUNCATE sent = %v", got, tc.wantSent)
+			// The business SQL is exactly the previewed statement, sent once (or empty when not dispatched).
+			var wantLog []string
+			if tc.wantSent {
+				wantLog = []string{truncateSQL}
+			}
+			if got := fakeExecutedSQL(st); !slices.Equal(got, wantLog) {
+				t.Fatalf("executed %q, want %q", got, wantLog)
 			}
 		})
 	}
+}
+
+// SQLite cleanup preview, execution (TRUNCATE / DROP) and post-checks accept only empty or case-insensitive "main",
+// reject any other database name verbatim without issuing cleanup SQL (leaving main intact), and explicitly qualify
+// main in cleanup SQL, remaining-row checks and sqlite_sequence resets so temp objects never shadow main.
+func TestSQLiteCleanup_MainOnlyAndTempShadowing(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "sqlite_main_only.db")
+	setup, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	for _, s := range []string{
+		`CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)`,
+		`INSERT INTO items (name) VALUES ('keep-1'), ('keep-2')`,
+		`CREATE VIEW v_items AS SELECT id, name FROM items`,
+	} {
+		if _, err := setup.Exec(s); err != nil {
+			t.Fatalf("setup %q: %v", s, err)
+		}
+	}
+	_ = setup.Close()
+
+	st := newCleanupTestStack(t, fake.FaultBehavior{})
+	conn := saveTestConn(t, st.connSvc, dto.SaveConnectionRequest{
+		Name:   "sqlite-main-only",
+		Driver: dto.EngineSQLite,
+		Params: dto.ConnectionParams{FilePath: dbPath},
+	})
+	rowCount := func(table string) int {
+		t.Helper()
+		d, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatalf("open check db: %v", err)
+		}
+		defer d.Close()
+		var n int
+		if err := d.QueryRow(`SELECT COUNT(*) FROM "main".` + `"` + table + `"`).Scan(&n); err != nil {
+			t.Fatalf("count %s: %v", table, err)
+		}
+		return n
+	}
+
+	// 1. Preview, Truncate, Drop, VerifyCleanupTargets and VerifyDropTargets reject "aux" and " main " verbatim,
+	// without dispatching any SQL and leaving main.items and its rows intact.
+	validPrev, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action:          dto.CleanupActionTruncate,
+		ConnectionID:    conn.ID,
+		Database:        "MAIN",
+		Tables:          []string{"items"},
+		RestartIdentity: true,
+	})
+	if err != nil {
+		t.Fatalf("MAIN preview must succeed: %v", err)
+	}
+	wantTruncSQL := "BEGIN IMMEDIATE;\nDELETE FROM \"main\".\"items\";\nDELETE FROM \"main\".\"sqlite_sequence\" WHERE name = ? COLLATE NOCASE;\nCOMMIT;"
+	if len(validPrev.Steps) != 1 || validPrev.Steps[0].SQL != wantTruncSQL {
+		t.Fatalf("SQLite truncate preview must qualify main, got %+v", validPrev.Steps)
+	}
+
+	for _, badDB := range []string{"aux", " main "} {
+		if _, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+			Action: dto.CleanupActionTruncate, ConnectionID: conn.ID, Database: badDB, Tables: []string{"items"},
+		}); err == nil {
+			t.Fatalf("PreviewCleanup TRUNCATE(%q) must fail", badDB)
+		} else {
+			assertAppErrorCode(t, err, dto.ErrInvalidArgument)
+		}
+		if _, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+			Action: dto.CleanupActionDrop, ConnectionID: conn.ID, Database: badDB, Objects: []dto.ObjectRef{{Kind: dto.ObjectTable, Name: "items"}},
+		}); err == nil {
+			t.Fatalf("PreviewCleanup DROP(%q) must fail", badDB)
+		} else {
+			assertAppErrorCode(t, err, dto.ErrInvalidArgument)
+		}
+		forgedSnap := validPrev.TargetSnapshot
+		forgedSnap.Database = badDB
+		if _, err := st.schemaSvc.TruncateTables(ctx, dto.TruncateTablesRequest{
+			ConnectionID: conn.ID, Database: badDB, Tables: []string{"items"}, TargetSnapshot: forgedSnap,
+		}); err == nil {
+			t.Fatalf("TruncateTables(%q) must fail", badDB)
+		} else {
+			assertAppErrorCode(t, err, dto.ErrInvalidArgument)
+		}
+		if _, err := st.schemaSvc.DropObjects(ctx, dto.DropObjectsRequest{
+			ConnectionID: conn.ID, Database: badDB, Objects: []dto.ObjectRef{{Kind: dto.ObjectTable, Name: "items"}}, TargetSnapshot: forgedSnap,
+		}); err == nil {
+			t.Fatalf("DropObjects(%q) must fail", badDB)
+		} else {
+			assertAppErrorCode(t, err, dto.ErrInvalidArgument)
+		}
+		if _, err := st.schemaSvc.VerifyCleanupTargets(ctx, dto.CleanupVerifyRequest{
+			ConnectionID: conn.ID, Database: badDB, Tables: []string{"items"}, TargetSnapshot: forgedSnap,
+		}); err == nil {
+			t.Fatalf("VerifyCleanupTargets(%q) must fail", badDB)
+		} else {
+			assertAppErrorCode(t, err, dto.ErrInvalidArgument)
+		}
+		if _, err := st.schemaSvc.VerifyDropTargets(ctx, dto.DropVerifyRequest{
+			ConnectionID: conn.ID, Database: badDB, Targets: []string{"items"}, TargetSnapshot: forgedSnap,
+		}); err == nil {
+			t.Fatalf("VerifyDropTargets(%q) must fail", badDB)
+		} else {
+			assertAppErrorCode(t, err, dto.ErrInvalidArgument)
+		}
+	}
+	// Also verify via simulated opener that zero cleanup SQL is sent when Database="aux".
+	simOp := &sqliteSimOpener{}
+	simConnSvc, simSchemaSvc := newSQLiteSimStack(t, simOp)
+	simConn := saveTestConn(t, simConnSvc, dto.SaveConnectionRequest{
+		Name:   "sq-sim-aux",
+		Driver: dto.EngineSQLite,
+		Params: dto.ConnectionParams{FilePath: filepath.Join(t.TempDir(), "sim.db")},
+	})
+	if _, err := simSchemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action: dto.CleanupActionTruncate, ConnectionID: simConn.ID, Database: "aux", Tables: []string{"items"},
+	}); err == nil {
+		t.Fatalf("PreviewCleanup with Database=aux must fail")
+	} else {
+		assertAppErrorCode(t, err, dto.ErrInvalidArgument)
+	}
+	if _, err := simSchemaSvc.TruncateTables(ctx, dto.TruncateTablesRequest{
+		ConnectionID: simConn.ID, Database: "aux", Tables: []string{"items"},
+		TargetSnapshot: dto.OperationTargetSnapshot{
+			ConnectionID: simConn.ID, ConfigVersion: 1, Engine: dto.EngineSQLite,
+			FilePath: simConn.Params.FilePath, Database: "aux",
+		},
+	}); err == nil {
+		t.Fatalf("TruncateTables with aux must fail")
+	} else {
+		assertAppErrorCode(t, err, dto.ErrInvalidArgument)
+	}
+	if _, err := simSchemaSvc.DropObjects(ctx, dto.DropObjectsRequest{
+		ConnectionID: simConn.ID, Database: "aux",
+		Objects: []dto.ObjectRef{{Kind: dto.ObjectTable, Name: "items"}},
+		TargetSnapshot: dto.OperationTargetSnapshot{
+			ConnectionID: simConn.ID, ConfigVersion: 1, Engine: dto.EngineSQLite,
+			FilePath: simConn.Params.FilePath, Database: "aux",
+		},
+	}); err == nil {
+		t.Fatalf("DropObjects with aux must fail")
+	} else {
+		assertAppErrorCode(t, err, dto.ErrInvalidArgument)
+	}
+	if len(simOp.execLog) != 0 {
+		t.Fatalf("aux request must dispatch zero SQL, got %v", simOp.execLog)
+	}
+	if got := rowCount("items"); got != 2 {
+		t.Fatalf("main.items and its 2 rows must remain untouched after rejected aux requests, got %d", got)
+	}
+
+	// 2. Legal "MAIN" truncate + drop qualify "main" and succeed, and a shadowing TEMP object on the same
+	// connection cannot hijack cleanup SQL, remaining-row checks, or sqlite_sequence resets.
+	// Use a dedicated SQLite connection that pre-creates TEMP TABLE items (with a row) and TEMP VIEW v_items.
+	tempShadowOp := &sqliteTempShadowOpener{base: sqlitedrv.NewOpener()}
+	shadowStack := newCleanupTestStack(t, fake.FaultBehavior{}, func(*fake.Opener) driver.Opener { return tempShadowOp })
+	shadowConnSvc := shadowStack.connSvc
+	shadowSchemaSvc := shadowStack.schemaSvc
+
+	shadowConn := saveTestConn(t, shadowConnSvc, dto.SaveConnectionRequest{
+		Name:   "sqlite-shadow",
+		Driver: dto.EngineSQLite,
+		Params: dto.ConnectionParams{FilePath: dbPath},
+	})
+	truncPrev, err := shadowSchemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action: dto.CleanupActionTruncate, ConnectionID: shadowConn.ID, Database: "MAIN", Tables: []string{"items"}, RestartIdentity: true,
+	})
+	if err != nil {
+		t.Fatalf("shadow preview truncate: %v", err)
+	}
+	truncRep, err := shadowSchemaSvc.TruncateTables(ctx, dto.TruncateTablesRequest{
+		ConnectionID: shadowConn.ID, Database: "MAIN", Tables: []string{"items"}, RestartIdentity: true, TargetSnapshot: truncPrev.TargetSnapshot,
+	})
+	if err != nil || truncRep.OverallStatus != "succeeded" {
+		t.Fatalf("MAIN truncate with temp shadow must succeed, err=%v rep=%+v", err, truncRep)
+	}
+	if got := rowCount("items"); got != 0 {
+		t.Fatalf("main.items must be cleared despite TEMP TABLE items, got %d rows", got)
+	}
+	// On the exact connection that held the AUTOINCREMENT TEMP TABLE items, temp.items and temp.sqlite_sequence
+	// must remain untouched while main.sqlite_sequence was reset.
+	if tempShadowOp.lastInspectErr != nil {
+		t.Fatalf("failed to inspect temp/main sqlite_sequence on shared connection: %v", tempShadowOp.lastInspectErr)
+	}
+	if tempShadowOp.lastTempRows != 1 || tempShadowOp.lastTempSeq != 1 || tempShadowOp.lastMainSeqRows != 0 {
+		t.Fatalf("only main.sqlite_sequence may be reset on the shared connection: tempRows=%d tempSeq=%d mainSeqRows=%d",
+			tempShadowOp.lastTempRows, tempShadowOp.lastTempSeq, tempShadowOp.lastMainSeqRows)
+	}
+
+	dropPrev, err := shadowSchemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action: dto.CleanupActionDrop, ConnectionID: shadowConn.ID, Database: "",
+		Objects: []dto.ObjectRef{{Kind: dto.ObjectView, Name: "v_items"}, {Kind: dto.ObjectTable, Name: "items"}},
+	})
+	if err != nil {
+		t.Fatalf("shadow preview drop: %v", err)
+	}
+	if dropPrev.Steps[0].SQL != `DROP VIEW "main"."v_items"` || dropPrev.Steps[1].SQL != `DROP TABLE "main"."items"` {
+		t.Fatalf("SQLite drop preview must qualify main, got %+v", dropPrev.Steps)
+	}
+	dropRep, err := shadowSchemaSvc.DropObjects(ctx, dto.DropObjectsRequest{
+		ConnectionID: shadowConn.ID, Database: "",
+		Objects:        []dto.ObjectRef{{Kind: dto.ObjectView, Name: "v_items"}, {Kind: dto.ObjectTable, Name: "items"}},
+		TargetSnapshot: dropPrev.TargetSnapshot,
+	})
+	if err != nil || dropRep.OverallStatus != "succeeded" {
+		t.Fatalf("empty-db drop with temp shadow must succeed, err=%v rep=%+v", err, dropRep)
+	}
+	// Verify both main objects are gone via VerifyDropTargets.
+	dvRes, err := shadowSchemaSvc.VerifyDropTargets(ctx, dto.DropVerifyRequest{
+		ConnectionID: shadowConn.ID, Database: "main", Targets: []string{"v_items", "items"}, TargetSnapshot: dropPrev.TargetSnapshot,
+	})
+	if err != nil || len(dvRes.Targets) != 2 ||
+		dvRes.Targets[0].Status != dto.DropVerifyNotFound || dvRes.Targets[1].Status != dto.DropVerifyNotFound {
+		t.Fatalf("main objects must be gone despite TEMP shadows, err=%v res=%+v", err, dvRes)
+	}
+}
+
+// sqliteTempShadowOpener wraps the real SQLite opener and creates shadowing AUTOINCREMENT TEMP TABLE items
+// (populating temp.sqlite_sequence) and TEMP VIEW v_items on every opened connection. On Close(), before closing
+// the underlying SQLite connection, it records temp.items rows, temp.sqlite_sequence seq, and main.sqlite_sequence
+// rows so tests prove only main and main.sqlite_sequence were touched on that connection.
+type sqliteTempShadowOpener struct {
+	base            driver.Opener
+	lastTempRows    int
+	lastTempSeq     int64
+	lastMainSeqRows int
+	lastInspectErr  error
+}
+
+func (o *sqliteTempShadowOpener) Type() dto.EngineType { return dto.EngineSQLite }
+
+func (o *sqliteTempShadowOpener) Open(ctx context.Context, cfg driver.ResolvedConfig) (driver.Conn, error) {
+	c, err := o.base.Open(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	exec := c.(driver.QueryExecutor)
+	for _, s := range []string{
+		`CREATE TEMP TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)`,
+		`INSERT INTO temp.items (name) VALUES ('temp-shadow-row')`,
+		`CREATE TEMP VIEW v_items AS SELECT 1 AS id`,
+	} {
+		if _, err := exec.Exec(ctx, driver.BoundStatement{SQL: s}); err != nil {
+			_ = c.Close()
+			return nil, err
+		}
+	}
+	return &sqliteTempShadowConn{Conn: c.(*sqlitedrv.Conn), owner: o}, nil
+}
+
+type sqliteTempShadowConn struct {
+	*sqlitedrv.Conn
+	owner *sqliteTempShadowOpener
+}
+
+func (c *sqliteTempShadowConn) Close() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	readSingleInt := func(q string) (int64, error) {
+		rs, err := c.Conn.Query(ctx, driver.BoundStatement{SQL: q})
+		if err != nil {
+			return 0, fmt.Errorf("query %q: %w", q, err)
+		}
+		defer rs.Close()
+		row, ok, err := rs.Next(nil)
+		if err != nil {
+			return 0, fmt.Errorf("next %q: %w", q, err)
+		}
+		if !ok || len(row) == 0 {
+			return 0, fmt.Errorf("query %q returned no rows", q)
+		}
+		v, err := strconv.ParseInt(strings.TrimSpace(row[0].Text), 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("parse %q value %q: %w", q, row[0].Text, err)
+		}
+		return v, nil
+	}
+	c.owner.lastInspectErr = nil
+	if tempRows, err := readSingleInt(`SELECT COUNT(*) FROM temp.items`); err != nil {
+		c.owner.lastInspectErr = err
+	} else if tempSeq, err := readSingleInt(`SELECT seq FROM temp.sqlite_sequence WHERE name = 'items'`); err != nil {
+		c.owner.lastInspectErr = err
+	} else if mainSeqRows, err := readSingleInt(`SELECT COUNT(*) FROM "main".sqlite_sequence WHERE name = 'items'`); err != nil {
+		c.owner.lastInspectErr = err
+	} else {
+		c.owner.lastTempRows = int(tempRows)
+		c.owner.lastTempSeq = tempSeq
+		c.owner.lastMainSeqRows = int(mainSeqRows)
+	}
+	return c.Conn.Close()
 }

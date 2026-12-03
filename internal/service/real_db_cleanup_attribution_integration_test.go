@@ -84,6 +84,9 @@ func TestRealDBCleanup_PostgresCascadeAttribution(t *testing.T) {
 			}
 			out = append(out, n)
 		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("iterate PG objects: %v", err)
+		}
 		return strings.Join(out, ",")
 	}
 	// summary is "status: outcome/completion, ..." for every step.
@@ -359,9 +362,36 @@ func TestRealDBCleanup_PostgresCascadeAttribution(t *testing.T) {
 		if len(rep.StepResults[1].Cascaded) != 0 {
 			t.Fatalf("an unconfirmed COMMIT must not attribute anything, got %+v", rep.StepResults[1].Cascaded)
 		}
+		// Step 0 keeps explicit Targets as only the SQL target, while VerifyTargets merges the guarded cascade
+		// candidate (the owned sequence) so post-check verifies both without rewriting outcome_unknown.
+		if !slices.Equal(rep.StepResults[0].Targets, []string{"a5_t"}) {
+			t.Fatalf("step 0 explicit Targets must remain [a5_t], got %v", rep.StepResults[0].Targets)
+		}
+		if !slices.Equal(rep.StepResults[0].VerifyTargets, []string{"a5_t", "a5_seq"}) {
+			t.Fatalf("step 0 VerifyTargets must include guarded cascade candidate [a5_t a5_seq], got %v", rep.StepResults[0].VerifyTargets)
+		}
 		// COMMIT reached the server, so both are in fact gone; the report cannot know that.
 		if got := present("a5_t", "a5_seq"); got != "" {
 			t.Fatalf("expected the committed DROP to have removed both, remaining %q", got)
+		}
+		// Post-check using the report's VerifyTargets on the same pinned snapshot checks both names cleanly.
+		dvRes, err := st.schemaSvc.VerifyDropTargets(ctx, dto.DropVerifyRequest{
+			ConnectionID:   conn.ID,
+			Database:       "sqlm_demo",
+			Schema:         schemaName,
+			Targets:        rep.StepResults[0].VerifyTargets,
+			TargetSnapshot: prev.TargetSnapshot,
+		})
+		if err != nil {
+			t.Fatalf("VerifyDropTargets with VerifyTargets: %v", err)
+		}
+		if len(dvRes.Targets) != 2 ||
+			dvRes.Targets[0].Target != "a5_t" || dvRes.Targets[0].Status != dto.DropVerifyNotFound ||
+			dvRes.Targets[1].Target != "a5_seq" || dvRes.Targets[1].Status != dto.DropVerifyNotFound {
+			t.Fatalf("expected both a5_t and a5_seq checked as not_found, got %+v", dvRes.Targets)
+		}
+		if rep.OverallStatus != "outcome_unknown" || !rep.RequireInspectDDL {
+			t.Fatalf("original report must remain outcome_unknown after verification, got %+v", rep)
 		}
 	})
 }
