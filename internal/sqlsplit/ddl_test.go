@@ -1,6 +1,10 @@
 package sqlsplit
 
-import "testing"
+import (
+	"fmt"
+	"strings"
+	"testing"
+)
 
 func TestInspectDDL(t *testing.T) {
 	tests := []struct {
@@ -340,6 +344,34 @@ func TestClassifyPGSchemaDDLTargets(t *testing.T) {
 	}
 	if got := InspectDDL("DROP TABLE s1.t1 RESTRICT;", DialectPostgres); got.HasCascade {
 		t.Fatalf("DROP TABLE ... RESTRICT must keep HasCascade=false, got %+v", got)
+	}
+
+	// Long DROP TABLE / DROP SCHEMA statements exceeding the 128-token prefix cap must still detect CASCADE
+	// (and full extra schema list) while ignoring commented or quoted "cascade".
+	var tblTargets []string
+	for i := 0; i < 50; i++ {
+		tblTargets = append(tblTargets, fmt.Sprintf("s1.t_%d", i))
+	}
+	longDropTableCascade := "DROP TABLE " + strings.Join(tblTargets, ", ") + " CASCADE;"
+	if got := InspectDDL(longDropTableCascade, DialectPostgres); !got.HasCascade {
+		t.Fatalf("long DROP TABLE ... CASCADE (>128 tokens) must set HasCascade=true, got %+v", got)
+	}
+	longDropTableRestrict := "DROP TABLE " + strings.Join(tblTargets, ", ") + " /* CASCADE */ RESTRICT;"
+	if got := InspectDDL(longDropTableRestrict, DialectPostgres); !got.HasCascade {
+		t.Fatalf("truncated DROP TABLE modifier must conservatively set HasCascade=true, got %+v", got)
+	}
+	completeDropTableRestrict := "DROP TABLE " + strings.Join(tblTargets[:10], ", ") + " /* CASCADE */ RESTRICT;"
+	if got := InspectDDL(completeDropTableRestrict, DialectPostgres); got.HasCascade {
+		t.Fatalf("complete DROP TABLE ... /* CASCADE */ RESTRICT must keep HasCascade=false, got %+v", got)
+	}
+
+	var schTargets []string
+	for i := 0; i < 80; i++ {
+		schTargets = append(schTargets, fmt.Sprintf("sch_%d", i))
+	}
+	longDropSchemaCascade := "DROP SCHEMA " + strings.Join(schTargets, ", ") + " CASCADE;"
+	if got := InspectDDL(longDropSchemaCascade, DialectPostgres); !got.HasCascade || got.TargetName != "sch_0" {
+		t.Fatalf("long DROP SCHEMA ... CASCADE (>128 tokens): HasCascade=%v TargetName=%q, want true and sch_0", got.HasCascade, got.TargetName)
 	}
 }
 

@@ -199,7 +199,9 @@ func InspectDDL(stmt string, dialect Dialect) DDLAction {
 				act.ExtraObjects = append(act.ExtraObjects, DDLObjectTarget{Schema: extraName})
 				cur = after
 			}
-			act.HasCascade = hasTopLevelKeyword(tokens[cur:], "CASCADE")
+			// The token prefix may end before the modifier. Conservatively request cross-schema
+			// invalidation when the statement was truncated and CASCADE vs RESTRICT is unknown.
+			act.HasCascade = truncated || hasTopLevelKeyword(tokens[cur:], "CASCADE")
 		} else if verb == "ALTER" {
 			// ALTER SCHEMA old RENAME TO new
 			if next+2 < len(tokens) &&
@@ -220,7 +222,8 @@ func InspectDDL(stmt string, dialect Dialect) DDLAction {
 		}
 		assignQualifiedObjectTarget(&act, parts, dialect)
 		if verb == "DROP" {
-			act.HasCascade = hasTopLevelKeyword(tokens[next:], "CASCADE")
+			// Missing the modifier in a truncated prefix is ambiguous, so invalidate conservatively.
+			act.HasCascade = truncated || hasTopLevelKeyword(tokens[next:], "CASCADE")
 		}
 		if verb == "RENAME" && objKind == "TABLE" {
 			parseRenameTableExtraTargets(tokens, next, dialect, &act)
