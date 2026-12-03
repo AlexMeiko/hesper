@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/binary"
-	"fmt"
 	"net"
 	"os"
 	"strconv"
@@ -280,11 +279,34 @@ func TestV17_ClassifyMySQLCommand_SetTargetsAndPreparedStmtIDIsolation(t *testin
 	}
 }
 
+func mariadbTestHostPortFromEnv() (string, int) {
+	if addr := os.Getenv("HESPER_TEST_MARIADB_ADDR"); addr != "" {
+		if h, p, err := net.SplitHostPort(addr); err == nil {
+			if port, convErr := strconv.Atoi(p); convErr == nil {
+				return h, port
+			}
+		}
+	}
+	return "127.0.0.1", 13307
+}
+
+func TestMariaDBTestHostPortFromEnv(t *testing.T) {
+	t.Setenv("HESPER_TEST_MARIADB_ADDR", "")
+	if h, p := mariadbTestHostPortFromEnv(); h != "127.0.0.1" || p != 13307 {
+		t.Fatalf("default addr: got %s:%d, want 127.0.0.1:13307", h, p)
+	}
+	t.Setenv("HESPER_TEST_MARIADB_ADDR", "127.0.0.1:23307")
+	if h, p := mariadbTestHostPortFromEnv(); h != "127.0.0.1" || p != 23307 {
+		t.Fatalf("custom addr: got %s:%d, want 127.0.0.1:23307", h, p)
+	}
+}
+
 // TestRealMySQLAndMariaDB_V17_ConcurrentPreparedHandlesIsolation verifies on BOTH real MySQL 8.4
 // and real MariaDB 11.4 that simultaneously open binary prepared statements (one SET touching
 // session_track_system_variables and one independent SELECT ?) maintain strict per-statement_id
 // flag isolation across interleaved executions, handle close/re-prepare, and SwitchDatabase recovery.
 func TestRealMySQLAndMariaDB_V17_ConcurrentPreparedHandlesIsolation(t *testing.T) {
+	mariaHost, mariaPort := mariadbTestHostPortFromEnv()
 	targets := []struct {
 		name   string
 		engine dto.EngineType
@@ -292,13 +314,13 @@ func TestRealMySQLAndMariaDB_V17_ConcurrentPreparedHandlesIsolation(t *testing.T
 		port   int
 	}{
 		{"MySQL84", dto.EngineMySQL, "127.0.0.1", 13306},
-		{"MariaDB114", dto.EngineMariaDB, "127.0.0.1", 13307},
+		{"MariaDB114", dto.EngineMariaDB, mariaHost, mariaPort},
 	}
 
 	for _, target := range targets {
 		target := target
 		t.Run(target.name, func(t *testing.T) {
-			probe, err := net.DialTimeout("tcp", fmt.Sprintf("%s:%d", target.host, target.port), 2*time.Second)
+			probe, err := net.DialTimeout("tcp", net.JoinHostPort(target.host, strconv.Itoa(target.port)), 2*time.Second)
 			if err != nil {
 				if os.Getenv("HESPER_REQUIRE_REAL_DB") == "1" {
 					t.Fatalf("%s not reachable at %s:%d (HESPER_REQUIRE_REAL_DB=1): %v", target.name, target.host, target.port, err)

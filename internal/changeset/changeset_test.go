@@ -1424,6 +1424,9 @@ func TestPostgreSQLRequiresCompleteTableIdentityInPlanAndExecute(t *testing.T) {
 		if marked || res.Summary.AppliedCount != 0 {
 			t.Fatalf("%s: expected abort before execution, marked=%v applied=%d", name, marked, res.Summary.AppliedCount)
 		}
+		if stmts := opener.ExecutedStatements(); len(stmts) != 0 {
+			t.Fatalf("%s: expected 0 SQL statements executed on fake opener, got %d", name, len(stmts))
+		}
 	}
 
 	planNilID := *plan
@@ -1434,11 +1437,17 @@ func TestPostgreSQLRequiresCompleteTableIdentityInPlanAndExecute(t *testing.T) {
 	planPartialID.ExpectedIdentity = &dto.TableIdentity{DatabaseOID: 100, SchemaOID: 0, RelationOID: 300}
 	checkExecReject("plan partial ExpectedIdentity", &planPartialID, ws)
 
+	// Align plan.SchemaFingerprint with each live WriteSchema so fingerprint comparison passes and
+	// ONLY the dedicated TableIdentity check is isolated and exercised.
 	wsNilID := ws
 	wsNilID.Identity = nil
-	checkExecReject("live nil Identity", plan, wsNilID)
+	planForNilLiveID := *plan
+	planForNilLiveID.SchemaFingerprint = changeset.ComputeSchemaFingerprint(wsNilID)
+	checkExecReject("live nil Identity", &planForNilLiveID, wsNilID)
 
 	wsMismatchedID := ws
 	wsMismatchedID.Identity = &dto.TableIdentity{DatabaseOID: 100, SchemaOID: 200, RelationOID: 301}
-	checkExecReject("live mismatched Identity", plan, wsMismatchedID)
+	planForMismatchLiveID := *plan
+	planForMismatchLiveID.SchemaFingerprint = changeset.ComputeSchemaFingerprint(wsMismatchedID)
+	checkExecReject("live mismatched Identity", &planForMismatchLiveID, wsMismatchedID)
 }

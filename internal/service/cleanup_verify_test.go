@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -287,15 +288,15 @@ func TestVerifyCleanupTargets_CallerCancelAndDeadlineDoNotClaimDisconnect(t *tes
 		if err != nil {
 			t.Fatalf("preview: %v", err)
 		}
-		// Start the deadline only after setup and preview have completed, so t1 is always dispatched first and
-		// waits for the genuine deadline to expire before returning success.
-		dlCtx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-		defer cancel()
+		// Trigger deadline deterministically right after t1 enters OnTableRowCheck so slow runners
+		// never expire before t1 is dispatched.
+		dlCtx := newTriggerableDeadlineCtx()
 		st.fakeOpener.SetBehavior(fake.FaultBehavior{
 			DetectedType: dto.EnginePostgres,
-			OnTableRowCheck: func(_ context.Context, table string) error {
+			OnTableRowCheck: func(checkCtx context.Context, table string) error {
 				if table == "t1" {
-					<-dlCtx.Done()
+					dlCtx.expire()
+					<-checkCtx.Done()
 				}
 				return nil
 			},
@@ -332,12 +333,14 @@ func TestVerifyCleanupTargets_CallerCancelAndDeadlineDoNotClaimDisconnect(t *tes
 		if err != nil {
 			t.Fatalf("preview: %v", err)
 		}
-		// Start the deadline only after setup and preview have completed, then let t1 block until deadline fires.
-		dlCtx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-		defer cancel()
+		// Trigger deadline deterministically while t1 is executing, then wait for derived checkCtx to observe it.
+		dlCtx := newTriggerableDeadlineCtx()
 		st.fakeOpener.SetBehavior(fake.FaultBehavior{
 			DetectedType: dto.EnginePostgres,
-			OnTableRowCheck: func(checkCtx context.Context, _ string) error {
+			OnTableRowCheck: func(checkCtx context.Context, table string) error {
+				if table == "t1" {
+					dlCtx.expire()
+				}
 				<-checkCtx.Done()
 				return checkCtx.Err()
 			},
@@ -819,3 +822,39 @@ func TestVerifyTargets_SQLitePrivateMemoryRefused(t *testing.T) {
 		})
 	}
 }
+
+// triggerableDeadlineCtx is a deterministic context.Context whose Done channel closes with
+// context.DeadlineExceeded only when expire() is explicitly called by a test hook.
+type triggerableDeadlineCtx struct {
+	done    chan struct{}
+	once    sync.Once
+	expired atomic.Bool
+}
+
+func newTriggerableDeadlineCtx() *triggerableDeadlineCtx {
+	return &triggerableDeadlineCtx{done: make(chan struct{})}
+}
+
+func (c *triggerableDeadlineCtx) expire() {
+	c.once.Do(func() {
+		c.expired.Store(true)
+		close(c.done)
+	})
+}
+
+func (c *triggerableDeadlineCtx) Deadline() (time.Time, bool) {
+	return time.Now().Add(time.Hour), true
+}
+
+func (c *triggerableDeadlineCtx) Done() <-chan struct{} {
+	return c.done
+}
+
+func (c *triggerableDeadlineCtx) Err() error {
+	if c.expired.Load() {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+func (c *triggerableDeadlineCtx) Value(_ any) any { return nil }
