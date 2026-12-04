@@ -93,7 +93,7 @@ jobs:
       - name: Run Go unit, SQLite, and real DB integration tests (-race)
         env:
           HESPER_REQUIRE_REAL_DB: "1"
-        run: go test -tags server -v -race -count=1 ./internal/...
+        run: go test -tags "server purego" -v -race -count=1 ./internal/...
 
       - name: Run Gate 2 real 4-engine frontend -> Wails -> DB E2E
         run: bash scripts/run-gate2-e2e.sh
@@ -195,7 +195,7 @@ jobs:
           HESPER_ORACLE_EXPECT_KIND: "query_text"
           HESPER_ORACLE_INVISIBLE_VIEW: "SECRET_UNGRANTED_VIEW"
         run: |
-          go test -tags server -v -race -count=1 ./internal/driver/oracle ./internal/sqlsplit ./internal/session ./internal/service
+          go test -tags "server purego" -v -race -count=1 ./internal/driver/oracle ./internal/sqlsplit ./internal/session ./internal/service
 
       - name: Verify Oracle owner full GET_DDL view declaration (-race)
         env:
@@ -207,7 +207,7 @@ jobs:
           HESPER_ORACLE_TEST_VIEW: "V_ORDERS_SHORT"
           HESPER_ORACLE_EXPECT_KIND: "ddl"
         run: |
-          go test -tags server -v -race -count=1 ./internal/driver/oracle -run TestOracleRealViewDefinition
+          go test -tags "server purego" -v -race -count=1 ./internal/driver/oracle -run TestOracleRealViewDefinition
 
       - name: Dump Oracle container logs on failure
         if: failure()
