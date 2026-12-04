@@ -312,11 +312,21 @@ type MigrationReport struct {
 
 ---
 
-## 6. 配套基础能力 (SSH / TLS、SQL 拆分)
+## 6. 配套基础能力 (SSH / TLS、SQL 拆分与流式 SQL 传输)
 
 - **SSH 隧道池 (`internal/tunnel`)**：支持密码、私钥 (含 Passphrase) 与系统 SSH Agent；通过 `sshClient.DialContext` 直接注入 `pgx` / `mysql` / `go-ora` Dialer (不占本地监听端口)；每 30 秒心跳保活；Known Hosts 首次指纹确认持久化；隧道断线时同步将依赖它的活跃 `TabSession` 切入 `SessionLost`。
 - **SSL/TLS**：MySQL / MariaDB / PostgreSQL 统一支持 `disable` / `prefer` / `require` / `verify-ca` / `verify-full` 与自定义 CA/Client 证书；Oracle 仅开放 `disable` (TCP) 与 `verify-full` (TCPS / 可选双向 mTLS)，严格拒绝 `prefer`/`require`/`verify-ca` 且绝不降级 TCP。
-- **多方言 SQL 拆分器 (`internal/sqlsplit`)**：状态机跳过引号、注释、PG `` `$$tag$$` `` 美元引号与 MySQL `DELIMITER`；输出每条语句的起止偏移、行号及粗分类 (识别 `COMMIT`、写语句、DDL 供会话保护与只读护栏使用)。
+- **多方言 SQL 拆分器 (`internal/sqlsplit`)**：状态机跳过引号、注释、PG `` `$$tag$$` `` 美元引号、SQLite `CREATE TRIGGER ... BEGIN ... END;` 复合块与 MySQL `DELIMITER`；输出每条语句的起止偏移、行号及粗分类 (识别 `COMMIT`、写语句、DDL 供会话保护与只读护栏使用)；同时提供增量流式扫描器 `Scan(io.Reader, Dialect, ScanOptions, onStmt)`，与 `Split` 共用同一状态机，自动剥离 UTF-8 BOM、强制单句 64 MiB 上限 (`ERR_STATEMENT_TOO_LARGE`)，并在对应行号以 `ERR_UNSUPPORTED` 拦截 PG `COPY ... FROM stdin;`、`psql` 元命令 (`\connect`/`\c`/`\set`/`\.`/`\i` 等) 与 MySQL 非 `DELIMITER` 客户端元命令 (`SOURCE`/`\.`/`\u`)。
+- **流式 SQL 导出与导入 (`internal/transfer` + `driver.TableExportInspector` / `TxStateInspector` / `InFlightAborter`)**：
+  - **覆盖引擎**：MySQL / MariaDB / PostgreSQL / SQLite 四库；Oracle (`EngineOracle`) 在预览、导出与导入接口均显式返回 `ERR_UNSUPPORTED` (留待后续专用增量开放)。
+  - **声明范围同方言往返导出 (`PreviewExportSQL` + `ExportTablesSQL`)**：
+    - `PreviewExportSQL` 不建 `PlanStore`/TTL，返回通用 `OperationTargetSnapshot`、阻断导出的 `UnsupportedObjects` (如 PG 分区表 `relkind='p'`、表继承、自定义域/枚举/复合类型、排他约束 `contype='x'`、依赖外部函数的触发器或缺少所属序列 `SELECT` 权限)、同库/同 Schema 缺失父表 `ExternalFKParents`、跨 Schema 外部父表前提 `CrossSchemaFKParents` 与快照提示 `SnapshotWarnings`；仅数据导出 (`IncludeDDL=false`) 时拒绝 `IncludeDropTable=true` (`ERR_INVALID_ARGUMENT`)；检测到循环外键 (含数据导出时的自引用环) 直接在创建临时文件前拒绝。
+    - 导出经 `withExpectedConfigVersion` + `AcquireOperation(..., expected)` 复核 `OperationTargetSnapshot`，在单连接一致读快照事务内执行：MySQL / MariaDB 必须先执行 `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ` 再执行 `START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY` (含 MyISAM 等非事务表时输出快照警示)；PostgreSQL 使用 `BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY` (序列以导出读取时刻观察到的真实 `(last_value, is_called)` 同步，不退化为 `MAX(id)`)；SQLite 使用 `PRAGMA query_only = ON` + `BEGIN DEFERRED` 并复用 `maxPairedTypeofCols=1000` 宽表读取分支。
+    - 严格按四阶段写出：① 逆拓扑序 `DROP TABLE IF EXISTS` (仅 `IncludeDDL && IncludeDropTable`)；② 拓扑序 `PreTableSequences` → `CreateTableSQL` → `PostTableAlterSeqs` → `StandaloneIndexes` (排除约束支撑索引/autoindex 避免重复，保留供子表外键引用的独立唯一索引)；③ 拓扑序行列+字节双重切批 `INSERT` (`DefaultBatchRows=100`、上限 `500`、`DefaultMaxBatchBytes=4 MiB`、单行超 `64 MiB` 报 `ERR_STATEMENT_TOO_LARGE`；跳过生成列，PG `IDENTITY ALWAYS` 附 `OVERRIDING SYSTEM VALUE`；MySQL/MariaDB 含 `\` 或控制字符字符串输出 `NO_BACKSLASH_ESCAPES` 无关的 `CONVERT(X'...' USING utf8mb4)`；完整抓回 BLOB/长文本并在截断无流引用时 fail-closed)；④ 装载后 `PostDataTriggers` (防审计触发器翻倍) 与 `IncludeDDL=true` 时的精确序列恢复 (`pg_catalog.setval` / `sqlite_sequence`)。使用目标目录唯一临时文件 (`os.CreateTemp`) 写出并 `Flush` → `Sync` → `Close` 后原子替换原文件；取消或失败仅删临时文件不伤原文件。
+  - **流式 SQL 导入 (`PreviewImportSQL` + `ImportSQLFile` + `CancelTransfer`)**：
+    - `PreviewImportSQL` 无密无拨号，读取有限预览 (前 8 KiB / 20 行) 并返回 `OperationTargetSnapshot` 与生产确认名 `ConfirmTarget`；只读连接直接以 `ERR_READ_ONLY_DENIED` 拒绝；正式执行通过 `OperationTargetSnapshot` 校验防错库，显式限定对象名按原名执行、不做 Schema 重映射。
+    - MySQL / MariaDB 先显式 `SET SESSION autocommit = 1`；从脚本首句起即拦截不支持的事务模式 (MySQL/MariaDB `SET ... autocommit ...` 与 `XA ...`，PostgreSQL `PREPARE TRANSACTION`/`COMMIT PREPARED`/`ROLLBACK PREPARED`)。进入显式事务后：PostgreSQL 以协议层 `PgConn().TxStatus()` 为权威；MySQL / MariaDB 在发送前预拒会隐式提交的 DDL，同时放行 `CREATE/DROP TEMPORARY TABLE` 并维持事务态，且出错前在显式事务内 (`wasInTx=true`) 时无视 `ContinueOnError` 立即中止；SQLite 将最外层 `SAVEPOINT` 纳入活跃事务态并核实 `ROLLBACK` 结果。`ContinueOnError` 仅在报错前后均确认处于事务外、连接健康且服务端返回明确拒绝错误时生效 (保留前 200 条明细 + 总失败数)；扫描至 EOF 仍有未提交事务时绝不自动提交，强制 `ROLLBACK` 并标为 `failed`。
+    - 每条语句发送前 `ResetWireTracker()`，遇错在任何 `InspectTxState`/`ROLLBACK` 之前第一时间捕获 `writeSent := conn.WriteSent()`：可能产生持久副作用的语句 (含写/DDL/`COMMIT`/`SELECT pg_catalog.setval(...)` 等) 若已发往网络且未收到明确服务端结果，一律标为 `outcome_unknown` (优先级高于 `canceled`) 并置 `RequireInspectDDL=true`、`UnknownStmtIndex` 与 `UnknownStmtLine`。`CancelTransfer(taskID)` 优先走旁路 `ExecutionCanceler.CancelInFlight`，失败或超时后走线程安全的 `InFlightAborter.AbortInFlight()` 唤醒阻塞 I/O，始终由任务协程独占完成收尾并调用 `lease.Release()`。进度与结果统一报告 `ExecutedSucceededStmts` (界面标「执行成功语句数」，严禁标「已提交数」) 与 `TxRolledBackOnError` (界面限定标「事务性改动已回滚」)。
 
 ## Oracle 引擎支持与边界
 

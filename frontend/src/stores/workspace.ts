@@ -24,6 +24,7 @@ import { useConnectionsStore } from './connections'
 import { useGridEditStore } from './gridEdit'
 import { useSchemaStore, type SchemaRefreshResult } from './schema'
 import { useSettingsStore } from './settings'
+import { useTransferStore } from './transfer'
 import { useUiStore, type ConfirmBatchStatementItem, type ConfirmContextInfo } from './ui'
 
 export interface BrowseTab {
@@ -1956,6 +1957,19 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       if (!ok) return
     } else if (opts?.confirmDirty && tab.kind === 'browse' && gridEdit.hasChanges(tab.id)) {
       const ok = await confirmDiscardBrowseDrafts(tab.id, '关闭标签页')
+      if (!ok) return
+    } else if (
+      opts?.confirmDirty &&
+      tab.kind === 'overview' &&
+      useTransferStore().hasActiveTransfersForScope(tab.connectionId, tab.database)
+    ) {
+      const ok = await uiStore.requestConfirm({
+        title: '关闭含运行中 SQL 传输的库总览标签',
+        message: `当前数据库「${tab.title}」仍有运行中的 SQL 导入或导出任务，关闭总览标签不会自动中止传输任务，确认关闭标签页吗？`,
+        tone: 'warning',
+        confirmLabel: '关闭标签',
+        cancelLabel: '保留',
+      })
       if (!ok) return
     }
 

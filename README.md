@@ -41,6 +41,11 @@
 - 明确区分 `NULL` 与空字符串 `""`，支持不可见字符显示，长文本、JSON 与二进制 BLOB 支持弹窗预览与按需下载。
 - 支持复制与导出为 TSV、CSV、大数保真 JSON 及按方言转义的 `INSERT SQL`。
 
+### 流式 SQL 文件导出与导入
+
+- **同方言往返保真流式导出 (`.sql`)**：覆盖 MySQL / MariaDB / PostgreSQL / SQLite 四引擎。导出前通过轻量 `PreviewExportSQL` 检查不支持特性、循环外键与同库缺失父表 (支持一键补选) 及快照边界提示；采用单连接一致性读快照 (MySQL 显式先设 `REPEATABLE READ`，PostgreSQL 采用 `REPEATABLE READ READ ONLY` 并按导出时刻同步序列真实 `(last_value, is_called)`，SQLite 使用 `query_only` 读事务并复用 1000+ 列宽表分支)，按逆序 `DROP`、拓扑序建表与独立索引 (`StandaloneIndexes`)、行列/字节双重切批 `INSERT` (MySQL 使用 `NO_BACKSLASH_ESCAPES` 无关的 `CONVERT(X'...' USING utf8mb4)`，PG 保留 `IDENTITY ALWAYS` 的 `OVERRIDING SYSTEM VALUE`)、以及装载后触发器与序列恢复四阶段写出，先落目标目录唯一临时文件并 `Sync` 后原子替换。
+- **统一 `sqlsplit.Scan` 流式导入 (`.sql`)**：与编辑器共享一套多方言切分状态机，支持大文件增量扫描、UTF-8 BOM 剥离与 64 MiB 单句上限，拒绝 `COPY ... FROM stdin` 与客户端元命令 (`\connect`/`SOURCE` 等)。导入携带通用 `OperationTargetSnapshot` 防错库快照，生产环境强制输入起始目标名并默认聚焦取消，只读连接直接拦截；首句即拦截 `SET autocommit` / `XA` / `PREPARE TRANSACTION`，显式事务内预拒隐式提交 DDL (放行 `CREATE/DROP TEMPORARY TABLE`)，遇传输中断时先捕获 `WriteSent()` 诚实回报 `outcome_unknown` (精确定位语句号与行号)，支持运行中即时取消等锁/慢语句，界面严格标示「执行成功语句数」与「事务性改动已回滚」。Oracle SQL 文件导入导出留待后续专用增量开放。
+
 ---
 
 ## 常用快捷键
@@ -133,6 +138,7 @@ hesper/
 │   ├── binding/            # 前端 RPC 绑定与二进制流式接口
 │   ├── service/            # 连接、查询、元数据与网格变更编排
 │   ├── changeset/          # 事务变更计划、结构指纹复核与单持有者状态机
+│   ├── transfer/           # 纯 Go 流式 SQL 导入导出引擎 (同方言保真格式化、拓扑排序与事务护栏)
 │   ├── tunnel/             # SSH 隧道池、通道适配、Known Hosts 与 Agent
 │   ├── session/            # 会话管理、取消栅栏与状态同步
 │   ├── driver/             # 共享 TLS/mTLS 与四库驱动实现

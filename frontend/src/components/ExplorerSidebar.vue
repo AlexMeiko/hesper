@@ -25,6 +25,7 @@ import {
 import { parseAppError } from '@/api/client'
 import {
   CleanupAction,
+  EngineType,
   ObjectKind,
   type ConnectionDTO,
   type ConnectResult,
@@ -35,6 +36,7 @@ import {
 import { useConnectionsStore } from '@/stores/connections'
 import { useSchemaStore } from '@/stores/schema'
 import { useSettingsStore } from '@/stores/settings'
+import { useTransferStore } from '@/stores/transfer'
 import { useUiStore } from '@/stores/ui'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { copyToClipboard } from '@/utils/clipboard'
@@ -43,6 +45,7 @@ import { buildQuickSelectSQL } from '@/utils/tableMeta'
 
 const connStore = useConnectionsStore()
 const schemaStore = useSchemaStore()
+const transferStore = useTransferStore()
 const wsStore = useWorkspaceStore()
 const uiStore = useUiStore()
 const settings = useSettingsStore()
@@ -600,18 +603,28 @@ async function onDisconnect(connId: string) {
     return
   }
   const hasUnknown = wsStore.hasCommitUnknownTabs(connId)
-  if (hasUnknown || wsStore.hasDirtyOrRunningTabs(connId)) {
+  const hasActiveTransfer = transferStore.hasActiveTransfers(connId)
+  if (hasUnknown || hasActiveTransfer || wsStore.hasDirtyOrRunningTabs(connId)) {
     const conn = connStore.getConnection(connId)
     const confirmed = await uiStore.requestConfirm({
-      title: hasUnknown ? '断开含待核对批次的连接' : '断开数据库连接',
+      title: hasUnknown
+        ? '断开含待核对批次的连接'
+        : hasActiveTransfer
+          ? '断开含运行中 SQL 传输的连接'
+          : '断开数据库连接',
       message: hasUnknown
-        ? `连接「${conn?.name ?? connId}」存在提交结果未知的待核对批次，数据库可能已提交，断开并关闭标签后将丢失本地冻结的核对摘要 (未提交草稿与运行中查询也会一并关闭)，确认断开吗？`
-        : `连接「${conn?.name ?? connId}」下仍有运行中查询或未提交的编辑草稿，断开将立即关闭这些标签并放弃未提交草稿，确认断开吗？`,
-      tone: hasUnknown ? 'danger' : 'warning',
-      confirmLabel: '确认断开',
+        ? `连接「${conn?.name ?? connId}」存在提交结果未知的待核对批次，数据库可能已提交，断开并关闭标签后将丢失本地冻结的核对摘要 (未提交草稿、运行中查询与传输任务也会一并关闭/中止)，确认断开吗？`
+        : hasActiveTransfer
+          ? `连接「${conn?.name ?? connId}」存在正在执行的 SQL 导出或导入任务，断开连接将请求取消并中断传输 (未提交草稿与运行中查询也会一并关闭)，确认断开吗？`
+          : `连接「${conn?.name ?? connId}」下仍有运行中查询或未提交的编辑草稿，断开将立即关闭这些标签并放弃未提交草稿，确认断开吗？`,
+      tone: hasUnknown || hasActiveTransfer ? 'danger' : 'warning',
+      confirmLabel: hasActiveTransfer ? '取消传输并断开' : '确认断开',
       cancelLabel: '保留连接',
     })
     if (!confirmed) return
+    if (hasActiveTransfer) {
+      await transferStore.cancelActiveTransfers(connId)
+    }
   }
   expandedConns.value[connId] = false
   await connStore.disconnect(connId, {
@@ -625,19 +638,29 @@ async function onDelete(conn: ConnectionDTO) {
     return
   }
   const hasUnknown = wsStore.hasCommitUnknownTabs(conn.id)
+  const hasActiveTransfer = transferStore.hasActiveTransfers(conn.id)
   const hasDirty = wsStore.hasDirtyOrRunningTabs(conn.id)
   const confirmed = await uiStore.requestConfirm({
-    title: hasUnknown ? '删除含待核对批次的连接' : '删除连接配置',
+    title: hasUnknown
+      ? '删除含待核对批次的连接'
+      : hasActiveTransfer
+        ? '删除含运行中 SQL 传输的连接'
+        : '删除连接配置',
     message: hasUnknown
       ? `确定删除连接「${conn.name}」吗？该连接存在提交结果未知的待核对批次，数据库可能已提交，删除并关闭标签后将丢失本地冻结的核对摘要 (不会影响目标数据库数据)。`
-      : hasDirty
-        ? `确定删除连接「${conn.name}」吗？该连接下仍有运行中查询或未提交的编辑草稿将被一并关闭 (不会影响目标数据库数据)。`
-        : `确定删除连接「${conn.name}」吗？ (仅删除本地配置，不会影响目标数据库数据)`,
+      : hasActiveTransfer
+        ? `确定删除连接「${conn.name}」吗？该连接存在正在进行的 SQL 导出或导入任务，删除前将请求取消并中断传输 (不会影响已写入的目标数据库数据)。`
+        : hasDirty
+          ? `确定删除连接「${conn.name}」吗？该连接下仍有运行中查询或未提交的编辑草稿将被一并关闭 (不会影响目标数据库数据)。`
+          : `确定删除连接「${conn.name}」吗？ (仅删除本地配置，不会影响目标数据库数据)`,
     tone: 'danger',
     confirmLabel: '删除连接',
     cancelLabel: '取消',
   })
   if (!confirmed) return
+  if (hasActiveTransfer) {
+    await transferStore.cancelActiveTransfers(conn.id)
+  }
   expandedConns.value[conn.id] = false
   await connStore.deleteConnection(conn.id, {
     beforeDelete: () => wsStore.closeTabsByConnection(conn.id),
@@ -701,6 +724,25 @@ const ctxMenuReadOnly = computed(() => {
   const active = connStore.getActive(ctxMenu.value.connId)
   return Boolean(conn?.readOnly || active?.capabilities.viewDefinitionsOnly)
 })
+
+const ctxMenuIsOracle = computed(() => {
+  if (!ctxMenu.value) return false
+  const conn = connStore.getConnection(ctxMenu.value.connId)
+  const active = connStore.getActive(ctxMenu.value.connId)
+  return (active?.detectedType ?? conn?.driver) === EngineType.EngineOracle
+})
+
+function openExportSqlFromMenu() {
+  if (!ctxMenu.value || ctxMenuIsOracle.value) return
+  const { connId, db, schema, table } = ctxMenu.value
+  uiStore.openSqlExportModal({
+    connectionId: connId,
+    database: db,
+    schema,
+    tables: [table],
+  })
+  closeContextMenu()
+}
 
 function evaluateContextMenuTarget(target: NonNullable<typeof ctxMenu.value>) {
   return schemaStore.evaluateCleanupTargets({
@@ -1216,6 +1258,17 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
         @click="copyTableName(ctxMenu.schema, ctxMenu.table)"
       >
         复制表名
+      </button>
+      <button
+        type="button"
+        data-testid="explorer-ctx-export-sql"
+        class="w-full text-left px-3 py-1.5 text-xs border-0 bg-transparent"
+        :class="ctxMenuIsOracle ? 'text-ink-faint cursor-not-allowed' : 'text-ink hover:bg-subtle cursor-pointer'"
+        :disabled="ctxMenuIsOracle"
+        :title="ctxMenuIsOracle ? 'Oracle 暂不支持 SQL 文件流式导出，将在后续版本单独开放' : '导出该表为 .sql 文件'"
+        @click="openExportSqlFromMenu"
+      >
+        导出 SQL 文件
       </button>
       <div class="my-1 border-t border-border" />
       <button

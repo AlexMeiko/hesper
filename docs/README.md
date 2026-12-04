@@ -45,6 +45,6 @@ Oracle 连接使用普通密码账号访问单个固定 `service` 的业务 PDB�
 | :--- | :--- |
 | [**README.md**](./README.md) | 四库产品范围、共同体验基线与文档导航 |
 | [**01-system-architecture.md**](./01-system-architecture.md) | 技术栈清单、模块分层与依赖方向、小接口由谁消费、状态由谁持有、跨界通信通道与本地安全存储 |
-| [**02-database-engine-design.md**](./02-database-engine-design.md) | 驱动接口与能力模型、取消与断线状态机、只读与翻页语义、网格写入与并发冲突规则、对象清理的执行与结果报告的**唯一权威定义** |
+| [**02-database-engine-design.md**](./02-database-engine-design.md) | 驱动接口与能力模型、取消与断线状态机、只读与翻页语义、网格写入与并发冲突规则、对象清理的执行与结果报告、流式 SQL 导入导出契约的**唯一权威定义** |
 | [**03-ui-ux-and-frontend.md**](./03-ui-ux-and-frontend.md) | 高频短路径交互流程、异常提示落点与用户决策引导、前端状态归属与快捷键规范 |
 | [**04-build-packaging-roadmap.md**](./04-build-packaging-roadmap.md) | 跨平台构建、打包与 Linux 桌面兼容，支持的数据库版本与已知限制 |

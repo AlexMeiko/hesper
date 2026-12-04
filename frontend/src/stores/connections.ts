@@ -4,6 +4,7 @@ import { api, parseAppError } from '@/api/client'
 import { EngineType, type ConnectionDTO, type ConnectResult, type SaveConnectionRequest } from '@/api/types'
 import { runWithSSHChallenges } from '@/utils/sshChallenge'
 import { useSchemaStore } from './schema'
+import { useTransferStore } from './transfer'
 import { useUiStore } from './ui'
 import { useWorkspaceStore } from './workspace'
 
@@ -240,9 +241,25 @@ export const useConnectionsStore = defineStore('connections', () => {
     return promise
   }
 
-  async function disconnect(connId: string, opts?: { beforeClose?: () => Promise<void> }) {
+  async function disconnect(
+    connId: string,
+    opts?: { beforeClose?: () => Promise<void>; confirmActiveTransfer?: boolean },
+  ): Promise<boolean> {
     const uiStore = useUiStore()
     const schemaStore = useSchemaStore()
+    const transferStore = useTransferStore()
+    if (opts?.confirmActiveTransfer && transferStore.hasActiveTransfers(connId)) {
+      const conn = getConnection(connId)
+      const confirmed = await uiStore.requestConfirm({
+        title: '断开含运行中 SQL 传输的连接',
+        message: `连接「${conn?.name ?? connId}」当前有正在进行的 SQL 文件导出或导入任务，断开连接将请求取消并中断传输，确认继续断开吗？`,
+        tone: 'danger',
+        confirmLabel: '取消任务并断开',
+        cancelLabel: '保留连接',
+      })
+      if (!confirmed) return false
+      await transferStore.cancelActiveTransfers(connId)
+    }
     // Invalidate immediately BEFORE closing tabs or awaiting backend RPC so any concurrent
     // openQueryTab() or connect() aborts cleanly instead of leaving orphan tabs or stale caches.
     const discEpoch = invalidateConnection(connId)
@@ -261,6 +278,7 @@ export const useConnectionsStore = defineStore('connections', () => {
         uiStore.notify('info', '已断开连接并释放会话与缓存')
       }
     }
+    return true
   }
 
   function getConnection(connId: string): ConnectionDTO | undefined {
