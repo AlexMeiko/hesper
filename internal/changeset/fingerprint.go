@@ -15,6 +15,7 @@ type schemaFingerprintPayload struct {
 	Database           string                    `json:"database"`
 	Schema             string                    `json:"schema"`
 	Table              string                    `json:"table"`
+	Identity           *dto.TableIdentity        `json:"identity,omitempty"`
 	StorageEngine      string                    `json:"storageEngine"`
 	WithoutRowID       bool                      `json:"withoutRowId"`
 	Strict             bool                      `json:"strict"`
@@ -92,6 +93,7 @@ func ComputeSchemaFingerprint(ws driver.WriteSchema) string {
 		Database:           ws.Database,
 		Schema:             ws.Schema,
 		Table:              ws.Table,
+		Identity:           ws.Identity,
 		StorageEngine:      ws.StorageEngine,
 		WithoutRowID:       ws.WithoutRowID,
 		Strict:             ws.Strict,

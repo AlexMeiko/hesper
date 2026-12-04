@@ -90,6 +90,7 @@ export interface BrowseTableResponse {
     "stableOrderUsed": boolean;
     "orderColumns"?: string[] | null;
     "editability": TableEditability;
+    "tableIdentity"?: TableIdentity | null;
 }
 
 /**
@@ -126,6 +127,28 @@ export interface Capabilities {
     "supportsExplain": boolean;
     "ddlTransactional": boolean;
     "supportsSingleStmtAlterAll": boolean;
+}
+
+/**
+ * CascadeCount is the number of targets of other steps that one step removed.
+ */
+export interface CascadeCount {
+    "byStep": number;
+    "count": number;
+}
+
+/**
+ * CascadedTarget is a target that an earlier step of the batch removed: that step's own transaction locked and
+ * checked the target's original object before its DROP, found the original OID gone after it, and the server
+ * confirmed its COMMIT.
+ */
+export interface CascadedTarget {
+    "target": string;
+
+    /**
+     * ByStep is the index of the step that removed it.
+     */
+    "byStep": number;
 }
 
 /**
@@ -182,6 +205,161 @@ export interface ChangeStepPreview {
 }
 
 /**
+ * CleanupAction identifies a database overview cleanup operation.
+ */
+export enum CleanupAction {
+    /**
+     * The Go zero value for the underlying type of the enum.
+     */
+    $zero = "",
+
+    CleanupActionTruncate = "truncate",
+    CleanupActionDrop = "drop",
+};
+
+/**
+ * CleanupPreview is the authoritative backend preview returned to the confirmation dialog.
+ */
+export interface CleanupPreview {
+    "action": CleanupAction;
+    "engine": EngineType;
+    "targetSnapshot": OperationTargetSnapshot;
+    "planAtomicity": DDLAtomicity;
+    "steps": CleanupPreviewStep[] | null;
+    "warnings"?: string[] | null;
+    "mayAffectOtherTables"?: boolean;
+    "confirmTarget": string;
+}
+
+/**
+ * CleanupPreviewRequest requests an authoritative backend preview of TRUNCATE or DROP steps.
+ */
+export interface CleanupPreviewRequest {
+    "action": CleanupAction;
+    "connectionId": string;
+    "database": string;
+    "schema"?: string;
+    "tables"?: string[] | null;
+    "objects"?: ObjectRef[] | null;
+    "restartIdentity"?: boolean;
+    "cascade"?: boolean;
+    "continueOnError"?: boolean;
+}
+
+/**
+ * CleanupPreviewStep describes one real database execution unit shared verbatim between preview and execution.
+ */
+export interface CleanupPreviewStep {
+    "index": number;
+    "targets": string[] | null;
+    "title": string;
+    "sql": string;
+    "params"?: string[] | null;
+    "notes"?: string[] | null;
+}
+
+/**
+ * CleanupVerifyRequest asks, after a TRUNCATE whose outcome is unknown, whether each target table still has a
+ * row the connection's account can see. It names the targets of the report only and is pinned to the report's
+ * TargetSnapshot: it accepts no SQL, filter, offset or order.
+ */
+export interface CleanupVerifyRequest {
+    "connectionId": string;
+    "database": string;
+    "schema"?: string;
+    "tables": string[] | null;
+    "targetSnapshot": OperationTargetSnapshot;
+}
+
+/**
+ * CleanupVerifyResult lists the check of every requested target, in request order.
+ */
+export interface CleanupVerifyResult {
+    "targets": CleanupVerifyTargetResult[] | null;
+    "credentialSaved"?: boolean;
+    "saveWarning"?: string;
+}
+
+/**
+ * CleanupVerifyStatus is what checking one target found at the time of the check. Only the two "rows" statuses
+ * come from a read, and only from a read of the object the check confirmed to be a table.
+ */
+export enum CleanupVerifyStatus {
+    /**
+     * The Go zero value for the underlying type of the enum.
+     */
+    $zero = "",
+
+    /**
+     * VerifyHasVisibleRows: the table has at least one row the current account can see.
+     */
+    VerifyHasVisibleRows = "has_visible_rows",
+
+    /**
+     * VerifyNoVisibleRows: the table has no row the current account can see (row security may hide some).
+     */
+    VerifyNoVisibleRows = "no_visible_rows",
+
+    /**
+     * VerifyTargetMissing: no object exists under the name.
+     */
+    VerifyTargetMissing = "target_missing",
+
+    /**
+     * VerifyKindChanged: the name now belongs to another kind of object; no row of it was read.
+     */
+    VerifyKindChanged = "kind_changed",
+
+    /**
+     * VerifyKindUnconfirmed: the catalog does not show the name to the current account (MySQL and MariaDB list
+     * only what an account may access), so it could not be confirmed to be a table; nothing under it was read.
+     */
+    VerifyKindUnconfirmed = "kind_unconfirmed",
+
+    /**
+     * VerifySchemaChanged: the schema name was renamed or replaced while the check ran (PostgreSQL), so the check
+     * could not confirm which object it had bound; nothing was read.
+     */
+    VerifySchemaChanged = "schema_changed",
+
+    /**
+     * VerifyNoPrivilege: the current account may not check the target: it may not resolve the name (no USAGE on
+     * the schema, say) or read the object. RawDBError keeps the server's own text.
+     */
+    VerifyNoPrivilege = "no_privilege",
+
+    /**
+     * VerifyFailed: the check failed for another reason; ErrorCode and RawDBError tell which.
+     */
+    VerifyFailed = "failed",
+
+    /**
+     * VerifyNotChecked: the check of this target did not complete, or never started because the check of an
+     * earlier target stopped the run. Disconnected tells whether a lost connection is the confirmed reason.
+     */
+    VerifyNotChecked = "not_checked",
+};
+
+/**
+ * CleanupVerifyTargetResult is the check of one target table.
+ */
+export interface CleanupVerifyTargetResult {
+    "table": string;
+    "status": CleanupVerifyStatus;
+    "actualKind"?: ObjectKind;
+    "errorCode"?: ErrorCode;
+    "rawDbError"?: string;
+
+    /**
+     * Disconnected reports, on a target that was not checked, that the run stopped because the connection is
+     * confirmed gone: the operation was disconnected (lifecycle or tunnel abort), or the session was lost.
+     * False means the check stopped for another reason (caller cancellation or deadline, a canceled statement,
+     * a transaction whose end is not confirmed, ...).
+     */
+    "disconnected"?: boolean;
+}
+
+/**
  * ColumnDetail describes a table column's structural metadata.
  */
 export interface ColumnDetail {
@@ -233,6 +411,17 @@ export interface CompletionCatalog {
      * tableName -> column names
      */
     "tables": { [_ in string]?: string[] | null } | null;
+}
+
+/**
+ * ConfirmBatchStatement describes one statement in the exact ordered batch selected by the backend
+ * for execution once the user confirms a production high-risk SQL prompt.
+ */
+export interface ConfirmBatchStatement {
+    "index": number;
+    "sql": string;
+    "highRisk"?: boolean;
+    "riskLabels"?: string[] | null;
 }
 
 /**
@@ -292,6 +481,20 @@ export interface ConnectionParams {
 }
 
 /**
+ * DDLAtomicity classifies the execution atomicity boundary of a DDL or cleanup plan.
+ */
+export enum DDLAtomicity {
+    /**
+     * The Go zero value for the underlying type of the enum.
+     */
+    $zero = "",
+
+    AtomicityTransactional = "transactional",
+    AtomicitySingleStmt = "single_stmt",
+    AtomicityNonAtomic = "non_atomic",
+};
+
+/**
  * DatabaseInfo represents a database entry in the explorer tree.
  */
 export interface DatabaseInfo {
@@ -299,6 +502,99 @@ export interface DatabaseInfo {
     "charset"?: string;
     "collation"?: string;
     "isSystem": boolean;
+}
+
+/**
+ * DropObjectsRequest executes object removal for one or more schema objects pinned to TargetSnapshot.
+ */
+export interface DropObjectsRequest {
+    "connectionId": string;
+    "database": string;
+    "schema"?: string;
+    "objects": ObjectRef[] | null;
+    "cascade"?: boolean;
+    "continueOnError"?: boolean;
+    "targetSnapshot": OperationTargetSnapshot;
+    "confirmText"?: string;
+}
+
+/**
+ * DropVerifyRequest asks, after a DROP whose outcome is unknown, whether each target object name is currently
+ * visible in the catalog on the report's original physical target. It is pinned to the report's TargetSnapshot
+ * via AcquireOperation and returns results only for the requested targets.
+ */
+export interface DropVerifyRequest {
+    "connectionId": string;
+    "database": string;
+    "schema"?: string;
+    "targets": string[] | null;
+    "targetSnapshot": OperationTargetSnapshot;
+}
+
+/**
+ * DropVerifyResult lists the catalog check of every requested DROP target, in request order.
+ */
+export interface DropVerifyResult {
+    "targets": DropVerifyTargetResult[] | null;
+
+    /**
+     * BatchWarning reports a batch teardown error (such as failing to end a read-only transaction after all
+     * target lookups already completed) alongside the preserved per-target observations.
+     */
+    "batchWarning"?: string;
+    "credentialSaved"?: boolean;
+    "saveWarning"?: string;
+}
+
+/**
+ * DropVerifyStatus is what checking one DROP target in the catalog found at the time of the check. Even a
+ * visible same-named object may have been recreated afterward, so none of these statuses proves the DROP outcome.
+ */
+export enum DropVerifyStatus {
+    /**
+     * The Go zero value for the underlying type of the enum.
+     */
+    $zero = "",
+
+    /**
+     * DropVerifyVisible: an object with the target name is currently visible in the catalog (ActualKind tells
+     * its kind, or "" for a kind outside cleanup's supported object kinds).
+     */
+    DropVerifyVisible = "visible",
+
+    /**
+     * DropVerifyNotFound: no object with the target name is visible in the catalog to the current account.
+     */
+    DropVerifyNotFound = "not_found",
+
+    /**
+     * DropVerifyNoPrivilege: the current account may not inspect the catalog for the target; RawDBError keeps
+     * the server's own text.
+     */
+    DropVerifyNoPrivilege = "no_privilege",
+
+    /**
+     * DropVerifyFailed: the catalog check failed for another reason; ErrorCode and RawDBError tell which.
+     */
+    DropVerifyFailed = "failed",
+
+    /**
+     * DropVerifyNotChecked: the catalog check did not complete or never started; Disconnected tells whether a
+     * lost connection is the confirmed reason.
+     */
+    DropVerifyNotChecked = "not_checked",
+};
+
+/**
+ * DropVerifyTargetResult is the catalog check of one target object after an unknown DROP.
+ */
+export interface DropVerifyTargetResult {
+    "target": string;
+    "status": DropVerifyStatus;
+    "actualKind"?: ObjectKind;
+    "errorCode"?: ErrorCode;
+    "rawDbError"?: string;
+    "disconnected"?: boolean;
 }
 
 /**
@@ -341,6 +637,12 @@ export enum ErrorCode {
     ErrRowNotIdentifiable = "ERR_ROW_NOT_IDENTIFIABLE",
     ErrBatchNonTx = "ERR_BATCH_NON_TRANSACTIONAL",
     ErrSchemaChanged = "ERR_SCHEMA_CHANGED",
+
+    /**
+     * ErrLockTimeout: a cleanup statement waited for a database lock until the lock wait cap of its transaction
+     * ended the wait (PostgreSQL 55P03 raised by lock_timeout itself, not a NOWAIT refusal).
+     */
+    ErrLockTimeout = "ERR_LOCK_TIMEOUT",
     ErrPlanInvalidated = "ERR_PLAN_INVALIDATED",
     ErrPrecisionUnsupported = "ERR_PRECISION_UNSUPPORTED",
     ErrInvalidArgument = "ERR_INVALID_ARGUMENT",
@@ -358,6 +660,7 @@ export interface ExecuteSQLRequest {
     "connectionId": string;
     "database"?: string;
     "schema"?: string;
+    "expectedContextVersion"?: number;
     "sql": string;
 
     /**
@@ -388,7 +691,14 @@ export interface ExecuteSQLResponse {
     "tabId": string;
     "execId": string;
     "currentDb": string;
+    "currentDbKnown": boolean;
+    "previousDb"?: string;
     "currentSchema"?: string;
+    "currentSchemaKnown": boolean;
+    "effectiveSearchPath"?: string[] | null;
+    "previousSearchPath"?: string[] | null;
+    "confirmContextChanged"?: boolean;
+    "contextVersion"?: number;
     "sessionState": SessionState;
     "sessionEpoch"?: number;
     "statements": StatementResult[] | null;
@@ -397,6 +707,7 @@ export interface ExecuteSQLResponse {
     "requiresConfirm"?: boolean;
     "confirmToken"?: string;
     "highRiskStatements"?: HighRiskStatement[] | null;
+    "confirmStatements"?: ConfirmBatchStatement[] | null;
     "schemaChanges"?: SchemaChanges | null;
     "error"?: AppError | null;
 }
@@ -497,11 +808,116 @@ export interface IndexDetail {
 }
 
 /**
+ * MigrationReport is the shared five-state report of the cleanup operations (TRUNCATE and DROP).
+ */
+export interface MigrationReport {
+    "action"?: CleanupAction;
+    "planAtomicity": DDLAtomicity;
+
+    /**
+     * succeeded | rolled_back | partial_applied | failed | outcome_unknown
+     */
+    "overallStatus": string;
+    "stepResults": MigrationStepResult[] | null;
+    "mayAffectOtherTables"?: boolean;
+    "requireInspectDdl": boolean;
+    "succeededCount": number;
+    "failedCount": number;
+    "unknownCount": number;
+
+    /**
+     * Removal counts what a PostgreSQL DROP batch removed, from the same removal records as the steps' Cascaded
+     * and AlsoRemoved lists. Reports of other operations leave it nil.
+     */
+    "removal"?: RemovalSummary | null;
+    "credentialSaved"?: boolean;
+    "saveWarning"?: string;
+}
+
+/**
+ * MigrationStepResult reports the five-state result of one execution unit.
+ */
+export interface MigrationStepResult {
+    "index": number;
+    "targets"?: string[] | null;
+    "title": string;
+    "sql": string;
+    "outcome": StepOutcome;
+    "errorCode"?: ErrorCode;
+    "rawDbError"?: string;
+
+    /**
+     * "verify_object_exists" | "verify_table_data"
+     */
+    "recoveryFact"?: string;
+
+    /**
+     * Completion tells, on an applied step of a PostgreSQL DROP, what removed its targets. Reports of other
+     * operations and reports written before it existed leave it empty; only the outcome is known then.
+     */
+    "completion"?: StepCompletion;
+
+    /**
+     * Cascaded lists the targets of this step whose original object an earlier step of the batch removed, as
+     * the batch's removal records prove, whatever this step's own outcome: every target when Completion is
+     * cascaded, and some or all of them on a step that failed or did not run.
+     */
+    "cascaded"?: CascadedTarget[] | null;
+
+    /**
+     * AlsoRemoved lists the selected targets of later steps that this step's own committed transaction removed
+     * together with its own targets. Each of them is also in the Cascaded list of its own step.
+     */
+    "alsoRemoved"?: RemovedTarget[] | null;
+
+    /**
+     * ChangedTargets names the selected targets whose object this step could not confirm to be the one read before
+     * step 0: the name led to another object or to none, or its schema was renamed, replaced or gone meanwhile (a
+     * schema renamed away and back counts, although its relations may be the original ones). A tab showing one of
+     * these names cannot tell which object it shows now. A target the step stopped for any other reason is not
+     * listed, even when the step fails with ErrSchemaChanged.
+     */
+    "changedTargets"?: string[] | null;
+
+    /**
+     * VerifyTargets lists the target names that post-check should verify when this step's outcome is unknown,
+     * combining this step's explicit Targets with any selected cascade candidates that were guarded in the same
+     * transaction (for example a column-owned sequence or partition on a PostgreSQL DROP whose COMMIT answer was
+     * lost). Targets continues to express only the explicit SQL targets; when VerifyTargets is empty, callers
+     * fall back to Targets.
+     */
+    "verifyTargets"?: string[] | null;
+}
+
+/**
  * NewCellValue carries one user-supplied target cell value.
  */
 export interface NewCellValue {
     "mode": CellInputMode;
     "text"?: string;
+}
+
+/**
+ * ObjectKind identifies the type of schema object targeted by DropObjects.
+ */
+export enum ObjectKind {
+    /**
+     * The Go zero value for the underlying type of the enum.
+     */
+    $zero = "",
+
+    ObjectTable = "table",
+    ObjectView = "view",
+    ObjectMatView = "matview",
+    ObjectSequence = "sequence",
+};
+
+/**
+ * ObjectRef identifies a single schema object by kind and name.
+ */
+export interface ObjectRef {
+    "kind": ObjectKind;
+    "name": string;
 }
 
 /**
@@ -511,12 +927,35 @@ export interface ObjectSummary {
     "database": string;
     "schema"?: string;
     "name": string;
+    "oid"?: number;
 
     /**
      * view | matview | sequence | function | procedure
      */
     "kind": string;
     "comment"?: string;
+}
+
+/**
+ * OperationTargetSnapshot captures public physical target metadata (never credentials) at preview time.
+ * Execution endpoints verify this snapshot via session.Manager.AcquireOperation(..., expected) and
+ * expectedConfigVersion so config edits after preview (e.g. SQLite a.db -> b.db) fail closed.
+ */
+export interface OperationTargetSnapshot {
+    "connectionId": string;
+    "configVersion": number;
+    "lifecycleEpoch": number;
+
+    /**
+     * configured driver type matching ResolvedConfig.Engine
+     */
+    "engine": EngineType;
+    "host"?: string;
+    "port"?: number;
+    "filePath"?: string;
+    "database": string;
+    "schema"?: string;
+    "readOnly": boolean;
 }
 
 /**
@@ -542,6 +981,7 @@ export interface PreviewGridChangesRequest {
     "database": string;
     "schema"?: string;
     "table": string;
+    "tableIdentity"?: TableIdentity | null;
     "deletes"?: GridRowDelete[] | null;
     "updates"?: GridRowUpdate[] | null;
     "inserts"?: GridRowInsert[] | null;
@@ -574,6 +1014,40 @@ export interface QueryHistoryItem {
     "affectedRows": number;
     "errorCode"?: string;
     "executedAt": number;
+}
+
+/**
+ * RemovalSummary counts the removal records of a PostgreSQL DROP batch. There is one record per selected target
+ * whose original object a step of the batch removed in a transaction whose COMMIT the server confirmed, whatever
+ * the outcome of the target's own step, so every count is of distinct targets.
+ */
+export interface RemovalSummary {
+    /**
+     * Targets is the number of targets with a removal record.
+     */
+    "targets": number;
+
+    /**
+     * ExplicitSteps is the number of applied steps whose own statement ran and committed.
+     */
+    "explicitSteps": number;
+
+    /**
+     * Cascaded counts, per removing step in step order, the targets of other steps it removed.
+     */
+    "cascaded"?: CascadeCount[] | null;
+}
+
+/**
+ * RemovedTarget is a selected target of another step that a step removed.
+ */
+export interface RemovedTarget {
+    "target": string;
+
+    /**
+     * Step is the index of the step the target belongs to.
+     */
+    "step": number;
 }
 
 /**
@@ -663,7 +1137,18 @@ export interface SchemaChanges {
     "databasesChanged"?: boolean;
     "droppedDatabases"?: string[] | null;
     "changedSchemas"?: string[] | null;
+    "changedSchemaTargets"?: SchemaObjectScope[] | null;
     "changedObjects"?: SchemaObjectScope[] | null;
+    "crossSchemaDatabases"?: string[] | null;
+}
+
+/**
+ * SchemaInfo represents a schema entry in the explorer tree with optional engine-level OID
+ * (e.g. PostgreSQL pg_namespace.oid) so external drop-and-recreate under the same name is detected.
+ */
+export interface SchemaInfo {
+    "name": string;
+    "oid"?: number;
 }
 
 /**
@@ -726,6 +1211,42 @@ export interface StatementResult {
 }
 
 /**
+ * StepCompletion tells what removed the targets of an applied step.
+ */
+export enum StepCompletion {
+    /**
+     * The Go zero value for the underlying type of the enum.
+     */
+    $zero = "",
+
+    /**
+     * CompletionExplicit: the step's own statement ran and its transaction committed.
+     */
+    CompletionExplicit = "explicit",
+
+    /**
+     * CompletionCascaded: earlier steps removed every target, as Cascaded tells; this step sent nothing.
+     */
+    CompletionCascaded = "cascaded",
+};
+
+/**
+ * StepOutcome represents the authoritative five-state outcome of one DDL or cleanup execution unit.
+ */
+export enum StepOutcome {
+    /**
+     * The Go zero value for the underlying type of the enum.
+     */
+    $zero = "",
+
+    StepApplied = "applied",
+    StepRolledBack = "rolled_back",
+    StepFailed = "failed",
+    StepNotRun = "not_run",
+    StepOutcomeUnknown = "outcome_unknown",
+};
+
+/**
  * TLSConfig holds optional TLS/SSL connection parameters.
  */
 export interface TLSConfig {
@@ -745,7 +1266,10 @@ export interface TabSessionInfo {
     "tabId": string;
     "connectionId": string;
     "currentDb": string;
+    "currentDbKnown": boolean;
     "currentSchema"?: string;
+    "currentSchemaKnown": boolean;
+    "contextVersion"?: number;
     "sessionState": SessionState;
     "sessionEpoch"?: number;
     "serverConnId"?: string;
@@ -781,12 +1305,24 @@ export interface TableEditability {
 }
 
 /**
+ * TableIdentity binds a browsed or previewed table to its engine-level physical object identity
+ * (e.g. PostgreSQL database, schema, and relation OIDs) so drafts cannot be applied to a recreated
+ * same-name, same-structure table.
+ */
+export interface TableIdentity {
+    "databaseOid"?: number;
+    "schemaOid"?: number;
+    "relationOid"?: number;
+}
+
+/**
  * TableSummary represents a table entry in the explorer tree.
  */
 export interface TableSummary {
     "database": string;
     "schema"?: string;
     "name": string;
+    "oid"?: number;
     "engine"?: string;
     "estimatedRows": number;
     "comment"?: string;
@@ -802,6 +1338,21 @@ export interface TestConnectionResult {
     "latencyMs": number;
     "capabilities": Capabilities;
     "error"?: AppError | null;
+}
+
+/**
+ * TruncateTablesRequest executes table truncation for one or more tables pinned to TargetSnapshot.
+ */
+export interface TruncateTablesRequest {
+    "connectionId": string;
+    "database": string;
+    "schema"?: string;
+    "tables": string[] | null;
+    "restartIdentity"?: boolean;
+    "cascade"?: boolean;
+    "continueOnError"?: boolean;
+    "targetSnapshot": OperationTargetSnapshot;
+    "confirmText"?: string;
 }
 
 /**

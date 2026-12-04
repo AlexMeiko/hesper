@@ -22,7 +22,15 @@ import {
   Trash2,
 } from 'lucide-vue-next'
 import { parseAppError } from '@/api/client'
-import type { ConnectionDTO, ConnectResult, DatabaseInfo, ObjectSummary, TableSummary } from '@/api/types'
+import {
+  CleanupAction,
+  ObjectKind,
+  type ConnectionDTO,
+  type ConnectResult,
+  type DatabaseInfo,
+  type ObjectSummary,
+  type TableSummary,
+} from '@/api/types'
 import { useConnectionsStore } from '@/stores/connections'
 import { useSchemaStore } from '@/stores/schema'
 import { useSettingsStore } from '@/stores/settings'
@@ -210,6 +218,33 @@ function isActiveBrowseNode(node: TreeNode): boolean {
   return node.db === target.db
 }
 
+const activeOverviewTarget = computed(() => {
+  const tab = wsStore.activeTab
+  if (!tab || tab.kind !== 'overview') return null
+  return {
+    connId: tab.connectionId,
+    db: tab.database,
+    schema: tab.schema,
+  }
+})
+
+function isActiveOverviewNode(node: TreeNode): boolean {
+  const target = activeOverviewTarget.value
+  if (!target) return false
+  if (node.kind === 'connection') {
+    return Boolean(node.active && !node.active.capabilities.hasDatabases && node.conn.id === target.connId)
+  }
+  if (node.kind === 'database') {
+    const active = connStore.getActive(node.connId)
+    if (active?.capabilities.hasSchemas) return false
+    return node.connId === target.connId && node.db.name === target.db
+  }
+  if (node.kind === 'schema') {
+    return node.connId === target.connId && node.db === target.db && node.schema === target.schema
+  }
+  return false
+}
+
 function scrollNodeIntoView(idx: number) {
   if (idx < 0) return
   const el = treeScrollRef.value
@@ -244,22 +279,39 @@ async function syncExplorerToActiveBrowseTab(target: NonNullable<typeof activeBr
     expandedDbs.value[dKey] = true
 
     if (active.capabilities.hasSchemas) {
-      if (!schemaStore.schemasMap[dKey]) {
-        const schemas = await schemaStore.loadSchemas(target.connId, target.db)
-        if (seq !== browseSyncSeq || !schemas) return
+      const capturedConnEpoch = connStore.getConnectionEpoch(target.connId)
+      const capturedEvictSeq = schemaStore.getDatabaseEvictSeq(target.connId, target.db)
+      const isSyncStillValid = () =>
+        seq === browseSyncSeq &&
+        connStore.getConnectionEpoch(target.connId) === capturedConnEpoch &&
+        schemaStore.getDatabaseEvictSeq(target.connId, target.db) === capturedEvictSeq
+
+      for (let attempt = 0; attempt < 8 && !schemaStore.hasFreshSchemas(target.connId, target.db); attempt++) {
+        if (!isSyncStillValid()) return
+        const pending = schemaStore.pendingSchemas(target.connId, target.db)
+        const p = pending ?? schemaStore.loadSchemas(target.connId, target.db)
+        const waitedSeq = schemaStore.getSchemaSeq(target.connId, target.db)
+        const race = await schemaStore.awaitSchemaLoad(target.connId, target.db, p, waitedSeq)
+        if (!isSyncStillValid()) return
+        if (race.kind === 'err') return
+        if (race.kind === 'done' && race.list !== null) break
+        if (race.kind === 'wakeup' && schemaStore.hasFreshSchemas(target.connId, target.db)) break
+        if (race.kind === 'wakeup' && schemaStore.getLatestSchemaFailure(target.connId, target.db, waitedSeq)) return
       }
-      if (target.schema) {
+      if (!isSyncStillValid()) return
+      const freshSchemas = schemaStore.schemasMap[dKey] ?? []
+      if (target.schema && schemaStore.hasFreshSchemas(target.connId, target.db) && freshSchemas.includes(target.schema)) {
         const sKey = schemaStore.objKey(target.connId, target.db, target.schema)
         expandedSchemas.value[sKey] = true
         if (!schemaStore.objectsMap[sKey]?.loaded) {
-          await schemaStore.loadObjects(target.connId, target.db, target.schema)
-          if (seq !== browseSyncSeq) return
+          await schemaStore.loadObjects(target.connId, target.db, target.schema).catch(() => {})
+          if (!isSyncStillValid()) return
         }
       }
     } else {
       const oKey = schemaStore.objKey(target.connId, target.db, '')
       if (!schemaStore.objectsMap[oKey]?.loaded) {
-        await schemaStore.loadObjects(target.connId, target.db, '')
+        await schemaStore.loadObjects(target.connId, target.db, '').catch(() => {})
         if (seq !== browseSyncSeq) return
       }
     }
@@ -267,7 +319,7 @@ async function syncExplorerToActiveBrowseTab(target: NonNullable<typeof activeBr
     const db = schemaStore.resolveEffectiveDatabase(target.connId)
     const oKey = schemaStore.objKey(target.connId, db, '')
     if (!schemaStore.objectsMap[oKey]?.loaded) {
-      await schemaStore.loadObjects(target.connId, db, '')
+      await schemaStore.loadObjects(target.connId, db, '').catch(() => {})
       if (seq !== browseSyncSeq) return
     }
   }
@@ -306,7 +358,11 @@ function indentPx(depth: number): number {
   return depth === 0 ? 8 : 8 + depth * 14
 }
 
-async function toggleConn(conn: ConnectionDTO) {
+function toggleConnExpandOnly(connId: string) {
+  expandedConns.value[connId] = !expandedConns.value[connId]
+}
+
+async function onClickConnNode(conn: ConnectionDTO) {
   const active = connStore.getActive(conn.id)
   if (!active) {
     const res = await connStore.connect(conn.id)
@@ -322,6 +378,12 @@ async function toggleConn(conn: ConnectionDTO) {
     }
     return
   }
+  if (!active.capabilities.hasDatabases) {
+    expandedConns.value[conn.id] = true
+    const db = schemaStore.resolveEffectiveDatabase(conn.id)
+    void wsStore.openDatabaseOverview(conn.id, db)
+    return
+  }
   expandedConns.value[conn.id] = !expandedConns.value[conn.id]
 }
 
@@ -330,16 +392,24 @@ async function expandDatabase(connId: string, dbName: string) {
   expandedDbs.value[key] = true
   const active = connStore.getActive(connId)
   if (active?.capabilities.hasSchemas) {
-    const schemas = await schemaStore.loadSchemas(connId, dbName)
+    let schemas: string[] | null = null
+    const p = schemaStore.loadSchemas(connId, dbName)
+    const reqSeq = schemaStore.getSchemaSeq(connId, dbName)
+    try {
+      schemas = await p
+    } catch (err) {
+      schemaStore.notifySchemaLoadFailureOnce(connId, dbName, reqSeq, err)
+      return
+    }
     if (!schemas) return
     const defaultSchema = schemaStore.resolveDefaultSchema(schemas)
     if (defaultSchema) {
       const sKey = schemaStore.objKey(connId, dbName, defaultSchema)
       expandedSchemas.value[sKey] = true
-      await schemaStore.loadObjects(connId, dbName, defaultSchema)
+      await schemaStore.loadObjects(connId, dbName, defaultSchema).catch(() => {})
     }
   } else {
-    await schemaStore.loadObjects(connId, dbName, '')
+    await schemaStore.loadObjects(connId, dbName, '').catch(() => {})
   }
 }
 
@@ -352,6 +422,22 @@ async function toggleDatabase(connId: string, dbName: string) {
   await expandDatabase(connId, dbName)
 }
 
+async function openDatabaseNode(connId: string, dbName: string) {
+  const key = schemaStore.dbKey(connId, dbName)
+  const shouldExpand = !expandedDbs.value[key]
+  if (shouldExpand) {
+    expandedDbs.value[key] = true
+  }
+  const active = connStore.getActive(connId)
+  // openDatabaseOverview owns the single schema-list / object-list load and any failure notification so
+  // clicking a collapsed database node never notifies twice for the same failed request.
+  const tab = await wsStore.openDatabaseOverview(connId, dbName)
+  if (shouldExpand && active?.capabilities.hasSchemas && tab?.schema) {
+    const sKey = schemaStore.objKey(connId, dbName, tab.schema)
+    expandedSchemas.value[sKey] = true
+  }
+}
+
 async function toggleSchema(connId: string, dbName: string, schemaName: string) {
   const key = schemaStore.objKey(connId, dbName, schemaName)
   if (expandedSchemas.value[key]) {
@@ -359,7 +445,15 @@ async function toggleSchema(connId: string, dbName: string, schemaName: string) 
     return
   }
   expandedSchemas.value[key] = true
-  await schemaStore.loadObjects(connId, dbName, schemaName)
+  await schemaStore.loadObjects(connId, dbName, schemaName).catch(() => {})
+}
+
+async function openSchemaNode(connId: string, dbName: string, schemaName: string) {
+  const tab = await wsStore.openDatabaseOverview(connId, dbName, schemaName)
+  if (tab?.schema === schemaName) {
+    const key = schemaStore.objKey(connId, dbName, schemaName)
+    expandedSchemas.value[key] = true
+  }
 }
 
 function refreshConnectionDatabases(connId: string) {
@@ -372,31 +466,32 @@ function refreshConnectionDatabases(connId: string) {
 async function refreshDatabase(connId: string, dbName: string) {
   const active = connStore.getActive(connId)
   if (active?.capabilities.hasSchemas) {
+    const p = schemaStore.loadSchemas(connId, dbName, true)
+    const reqSeq = schemaStore.getSchemaSeq(connId, dbName)
     try {
-      const schemas = await schemaStore.loadSchemas(connId, dbName, true)
+      const schemas = await p
       if (!schemas) return
       for (const sch of schemas) {
         const sKey = schemaStore.objKey(connId, dbName, sch)
         if (expandedSchemas.value[sKey]) {
-          void schemaStore.loadObjects(connId, dbName, sch, true)
+          void schemaStore.loadObjects(connId, dbName, sch, true).catch(() => {})
         }
       }
     } catch (err) {
-      const e = parseAppError(err)
-      uiStore.notify('error', '刷新 Schema 列表失败', e.message)
+      schemaStore.notifySchemaLoadFailureOnce(connId, dbName, reqSeq, err)
     }
   } else {
-    void schemaStore.loadObjects(connId, dbName, '', true)
+    void schemaStore.loadObjects(connId, dbName, '', true).catch(() => {})
   }
 }
 
 function refreshSchema(connId: string, dbName: string, schemaName: string) {
-  void schemaStore.loadObjects(connId, dbName, schemaName, true)
+  void schemaStore.loadObjects(connId, dbName, schemaName, true).catch(() => {})
 }
 
 function refreshSingleFileObjects(connId: string) {
   const db = schemaStore.resolveEffectiveDatabase(connId)
-  void schemaStore.loadObjects(connId, db, '', true)
+  void schemaStore.loadObjects(connId, db, '', true).catch(() => {})
 }
 
 // Prune stale expanded states whenever databases are dropped/removed from a connection's database list.
@@ -405,20 +500,39 @@ watch(
   (map) => {
     for (const [connId, dbs] of Object.entries(map)) {
       const valid = new Set((dbs ?? []).map((d) => d.name))
-      const connPrefix = `${connId}::`
       for (const key of Object.keys(expandedDbs.value)) {
-        if (!key.startsWith(connPrefix)) continue
-        const dbName = key.slice(connPrefix.length)
-        if (!valid.has(dbName)) {
+        const parsed = schemaStore.parseDbKey(key)
+        if (!parsed || parsed[0] !== connId) continue
+        if (!valid.has(parsed[1])) {
           delete expandedDbs.value[key]
         }
       }
       for (const key of Object.keys(expandedSchemas.value)) {
-        if (!key.startsWith(connPrefix)) continue
-        const rest = key.slice(connPrefix.length)
-        const sep = rest.indexOf('::')
-        const dbName = sep >= 0 ? rest.slice(0, sep) : rest
-        if (!valid.has(dbName)) {
+        const parsed = schemaStore.parseObjKey(key)
+        if (!parsed || parsed[0] !== connId) continue
+        if (!valid.has(parsed[1])) {
+          delete expandedSchemas.value[key]
+        }
+      }
+    }
+  },
+  { deep: true },
+)
+
+// Prune stale expanded schema states whenever a confirmed schema list removes a schema.
+watch(
+  () => schemaStore.schemasMap,
+  (map) => {
+    for (const [dKey, list] of Object.entries(map)) {
+      if (!Array.isArray(list)) continue
+      const parsedDb = schemaStore.parseDbKey(dKey)
+      if (!parsedDb) continue
+      const [connId, db] = parsedDb
+      const valid = new Set(list)
+      for (const key of Object.keys(expandedSchemas.value)) {
+        const parsed = schemaStore.parseObjKey(key)
+        if (!parsed || parsed[0] !== connId || parsed[1] !== db) continue
+        if (!valid.has(parsed[2])) {
           delete expandedSchemas.value[key]
         }
       }
@@ -477,20 +591,39 @@ async function onDelete(conn: ConnectionDTO) {
   })
 }
 
+const ctxMenuRef = ref<HTMLElement | null>(null)
+let ctxMenuSchemaInvalidationVer = 0
+let ctxMenuTableOid: number | undefined
+
 function openTableContextMenu(ev: MouseEvent, connId: string, db: string, schema: string, table: string) {
   ev.preventDefault()
+  const effectiveDb = schemaStore.resolveEffectiveDatabase(connId, db)
+  ctxMenuSchemaInvalidationVer = schemaStore.getSchemaInvalidationVer(connId, effectiveDb, schema)
+  ctxMenuTableOid = schemaStore.findCatalogObject(connId, effectiveDb, schema, ObjectKind.ObjectTable, table).oid
   ctxMenu.value = { x: ev.clientX, y: ev.clientY, connId, db, schema, table }
+  void nextTick(() => {
+    const el = ctxMenuRef.value
+    const cur = ctxMenu.value
+    if (!el || !cur) return
+    const margin = 8
+    const rect = el.getBoundingClientRect()
+    const maxX = Math.max(margin, window.innerWidth - rect.width - margin)
+    const maxY = Math.max(margin, window.innerHeight - rect.height - margin)
+    cur.x = Math.min(Math.max(margin, cur.x), maxX)
+    cur.y = Math.min(Math.max(margin, cur.y), maxY)
+  })
 }
 
 function closeContextMenu() {
   ctxMenu.value = null
+  ctxMenuTableOid = undefined
 }
 
 function openQuickQueryFromMenu() {
   if (!ctxMenu.value) return
   const { connId, db, schema, table } = ctxMenu.value
   const dialect = connStore.getActive(connId)?.detectedType ?? connStore.getConnection(connId)?.driver
-  void wsStore.openQueryTab(connId, db, schema, buildQuickSelectSQL(schema, table, dialect), `查询 ${table}`)
+  void wsStore.openSchemaQuery(connId, db, schema, buildQuickSelectSQL(schema, table, dialect), `查询 ${table}`)
   closeContextMenu()
 }
 
@@ -501,6 +634,55 @@ async function copyTableName(schema: string, table: string) {
   }
   closeContextMenu()
 }
+
+const ctxMenuReadOnly = computed(() =>
+  ctxMenu.value ? Boolean(connStore.getConnection(ctxMenu.value.connId)?.readOnly) : false,
+)
+
+function evaluateContextMenuTarget(target: NonNullable<typeof ctxMenu.value>) {
+  return schemaStore.evaluateCleanupTargets({
+    connectionId: target.connId,
+    database: target.db,
+    schema: target.schema,
+    targets: [{ kind: ObjectKind.ObjectTable, name: target.table, initialOid: ctxMenuTableOid }],
+    initialSchemaInvalidationVer: ctxMenuSchemaInvalidationVer,
+  })
+}
+
+function openCleanupFromMenu(action: CleanupAction) {
+  if (!ctxMenu.value || ctxMenuReadOnly.value) return
+  const target = ctxMenu.value
+  const evalRes = evaluateContextMenuTarget(target)
+  if (evalRes.status !== 'valid') {
+    const title =
+      evalRes.status === 'refreshing'
+        ? '目录正在刷新中'
+        : evalRes.status === 'failed'
+          ? '目录加载失败'
+          : '目标对象已失效'
+    uiStore.notify('warning', title, evalRes.reason || '请等待或刷新最新对象列表后重新选择')
+    closeContextMenu()
+    return
+  }
+  const { connId, db, schema, table } = target
+  uiStore.openCleanupModal(
+    action === CleanupAction.CleanupActionTruncate
+      ? { action, connectionId: connId, database: db, schema, tables: [table] }
+      : { action, connectionId: connId, database: db, schema, objects: [{ kind: ObjectKind.ObjectTable, name: table }] },
+  )
+  closeContextMenu()
+}
+
+// Automatically dismiss an open table context menu as soon as the unified catalog evaluation confirms
+// its schema/table vanished, changed kind/OID, or failed to load.
+watch(
+  () => (ctxMenu.value ? evaluateContextMenuTarget(ctxMenu.value).status : null),
+  (status) => {
+    if (status === 'invalidated' || status === 'failed') {
+      closeContextMenu()
+    }
+  },
+)
 
 onMounted(() => window.addEventListener('click', closeContextMenu))
 onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
@@ -571,19 +753,34 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
           <!-- 1. Connection Node -->
           <div
             v-if="node.kind === 'connection'"
-            class="group w-full h-full flex items-center gap-1.5 px-2 rounded-md cursor-pointer transition-colors hover:bg-subtle"
-            @click="toggleConn(node.conn)"
+            data-testid="explorer-conn-row"
+            :data-selected="isActiveOverviewNode(node) ? 'true' : undefined"
+            class="group w-full h-full flex items-center gap-1.5 px-2 rounded-md transition-colors"
+            :class="isActiveOverviewNode(node) ? 'bg-accent-soft text-accent-text' : 'hover:bg-subtle'"
+            @click="onClickConnNode(node.conn)"
           >
             <span class="w-1.5 h-4 rounded-full shrink-0" :style="{ background: envColorHex(node.conn.envColor) }" />
 
             <Loader2 v-if="connStore.connectingMap[node.conn.id]" class="w-3.5 h-3.5 shrink-0 animate-spin text-accent" />
-            <template v-else-if="node.active">
-              <ChevronDown v-if="expandedConns[node.conn.id]" class="w-3.5 h-3.5 shrink-0 text-ink-muted" />
-              <ChevronRight v-else class="w-3.5 h-3.5 shrink-0 text-ink-muted" />
-            </template>
+            <button
+              v-else-if="node.active"
+              type="button"
+              data-testid="explorer-conn-chevron"
+              class="w-4 h-4 -ml-0.5 flex items-center justify-center rounded border-0 bg-transparent text-ink-muted hover:bg-hover cursor-pointer shrink-0"
+              title="展开 / 折叠节点"
+              :aria-expanded="Boolean(expandedConns[node.conn.id])"
+              @click.stop="toggleConnExpandOnly(node.conn.id)"
+            >
+              <ChevronDown v-if="expandedConns[node.conn.id]" class="w-3.5 h-3.5" />
+              <ChevronRight v-else class="w-3.5 h-3.5" />
+            </button>
             <Plug v-else class="w-3.5 h-3.5 shrink-0 text-ink-faint" />
 
-            <div class="min-w-0 flex-1">
+            <button
+              type="button"
+              class="min-w-0 flex-1 text-left border-0 bg-transparent p-0 cursor-pointer"
+              @click.stop="onClickConnNode(node.conn)"
+            >
               <div class="flex items-center gap-1.5 min-w-0">
                 <span class="font-medium truncate text-ink" :title="node.conn.name">
                   {{ node.conn.name }}
@@ -603,7 +800,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
                   · <span class="text-success">已连接</span>
                 </template>
               </div>
-            </div>
+            </button>
 
             <!-- Hover Quick Actions -->
             <div class="hidden group-hover:flex items-center gap-0.5 shrink-0" @click.stop>
@@ -661,30 +858,59 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
           <!-- 2. Database Node -->
           <div
             v-else-if="node.kind === 'database'"
-            class="group w-full h-full flex items-center gap-1.5 pr-2 rounded-md cursor-pointer hover:bg-subtle"
+            data-testid="explorer-db-row"
+            :data-selected="isActiveOverviewNode(node) ? 'true' : undefined"
+            class="group w-full h-full flex items-center gap-1.5 pr-2 rounded-md transition-colors"
+            :class="isActiveOverviewNode(node) ? 'bg-accent-soft text-accent-text font-medium' : 'hover:bg-subtle'"
             :style="{ paddingLeft: `${indentPx(node.depth)}px` }"
-            @click="toggleDatabase(node.connId, node.db.name)"
+            @click="openDatabaseNode(node.connId, node.db.name)"
           >
-            <ChevronDown
-              v-if="expandedDbs[schemaStore.dbKey(node.connId, node.db.name)]"
-              class="w-3.5 h-3.5 shrink-0 text-ink-muted"
-            />
-            <ChevronRight v-else class="w-3.5 h-3.5 shrink-0 text-ink-muted" />
-            <Database class="w-3.5 h-3.5 shrink-0 text-accent" />
-            <span class="truncate flex-1" :class="node.db.isSystem ? 'text-ink-muted' : 'text-ink'">
-              {{ node.db.name }}
-            </span>
+            <button
+              type="button"
+              data-testid="explorer-db-chevron"
+              class="w-4 h-4 -ml-0.5 flex items-center justify-center rounded border-0 bg-transparent text-ink-muted hover:bg-hover cursor-pointer shrink-0"
+              title="展开 / 折叠数据库节点"
+              :aria-expanded="Boolean(expandedDbs[schemaStore.dbKey(node.connId, node.db.name)])"
+              @click.stop="toggleDatabase(node.connId, node.db.name)"
+            >
+              <ChevronDown
+                v-if="expandedDbs[schemaStore.dbKey(node.connId, node.db.name)]"
+                class="w-3.5 h-3.5"
+              />
+              <ChevronRight v-else class="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              class="min-w-0 flex-1 h-full flex items-center gap-1.5 text-left border-0 bg-transparent p-0 cursor-pointer"
+              @click.stop="openDatabaseNode(node.connId, node.db.name)"
+            >
+              <Database class="w-3.5 h-3.5 shrink-0 text-accent" />
+              <span
+                class="truncate flex-1"
+                :class="
+                  isActiveOverviewNode(node)
+                    ? 'text-accent-text'
+                    : node.db.isSystem
+                      ? 'text-ink-muted'
+                      : 'text-ink'
+                "
+              >
+                {{ node.db.name }}
+              </span>
+            </button>
             <div class="hidden group-hover:flex items-center gap-0.5 shrink-0" @click.stop>
               <button
                 type="button"
+                data-testid="explorer-db-new-query-btn"
                 class="btn btn-ghost btn-icon-xs"
                 title="在此库新建查询"
-                @click="wsStore.openQueryTab(node.connId, node.db.name)"
+                @click="wsStore.openDatabaseQuery(node.connId, node.db.name)"
               >
                 <Play class="w-3 h-3" />
               </button>
               <button
                 type="button"
+                data-testid="explorer-db-refresh-btn"
                 class="btn btn-ghost btn-icon-xs"
                 title="刷新对象列表"
                 @click="refreshDatabase(node.connId, node.db.name)"
@@ -697,23 +923,47 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
           <!-- 3. Schema Node (PostgreSQL) -->
           <div
             v-else-if="node.kind === 'schema'"
-            class="group w-full h-full flex items-center gap-1.5 pr-2 rounded-md cursor-pointer hover:bg-subtle"
+            data-testid="explorer-schema-row"
+            :data-selected="isActiveOverviewNode(node) ? 'true' : undefined"
+            class="group w-full h-full flex items-center gap-1.5 pr-2 rounded-md transition-colors"
+            :class="isActiveOverviewNode(node) ? 'bg-accent-soft text-accent-text font-medium' : 'hover:bg-subtle'"
             :style="{ paddingLeft: `${indentPx(node.depth)}px` }"
-            @click="toggleSchema(node.connId, node.db, node.schema)"
+            @click="openSchemaNode(node.connId, node.db, node.schema)"
           >
-            <ChevronDown
-              v-if="expandedSchemas[schemaStore.objKey(node.connId, node.db, node.schema)]"
-              class="w-3.5 h-3.5 shrink-0 text-ink-muted"
-            />
-            <ChevronRight v-else class="w-3.5 h-3.5 shrink-0 text-ink-muted" />
-            <Layers class="w-3.5 h-3.5 shrink-0 text-ink-secondary" />
-            <span class="truncate flex-1 text-ink">{{ node.schema }}</span>
+            <button
+              type="button"
+              data-testid="explorer-schema-chevron"
+              class="w-4 h-4 -ml-0.5 flex items-center justify-center rounded border-0 bg-transparent text-ink-muted hover:bg-hover cursor-pointer shrink-0"
+              title="展开 / 折叠 Schema 节点"
+              :aria-expanded="Boolean(expandedSchemas[schemaStore.objKey(node.connId, node.db, node.schema)])"
+              @click.stop="toggleSchema(node.connId, node.db, node.schema)"
+            >
+              <ChevronDown
+                v-if="expandedSchemas[schemaStore.objKey(node.connId, node.db, node.schema)]"
+                class="w-3.5 h-3.5"
+              />
+              <ChevronRight v-else class="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              class="min-w-0 flex-1 h-full flex items-center gap-1.5 text-left border-0 bg-transparent p-0 cursor-pointer"
+              @click.stop="openSchemaNode(node.connId, node.db, node.schema)"
+            >
+              <Layers
+                class="w-3.5 h-3.5 shrink-0"
+                :class="isActiveOverviewNode(node) ? 'text-accent-text' : 'text-ink-secondary'"
+              />
+              <span class="truncate flex-1" :class="isActiveOverviewNode(node) ? 'text-accent-text' : 'text-ink'">
+                {{ node.schema }}
+              </span>
+            </button>
             <div class="hidden group-hover:flex items-center gap-0.5 shrink-0" @click.stop>
               <button
                 type="button"
+                data-testid="explorer-schema-new-query-btn"
                 class="btn btn-ghost btn-icon-xs"
                 title="在此 Schema 新建查询"
-                @click="wsStore.openQueryTab(node.connId, node.db, node.schema)"
+                @click="wsStore.openSchemaQuery(node.connId, node.db, node.schema)"
               >
                 <Play class="w-3 h-3" />
               </button>
@@ -812,7 +1062,8 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
     <!-- Table Context Menu -->
     <div
       v-if="ctxMenu"
-      class="fixed z-50 w-44 rounded-lg border border-border-strong bg-elevated py-1 shadow-xl"
+      ref="ctxMenuRef"
+      class="fixed z-50 w-44 max-h-[calc(100vh-16px)] overflow-y-auto rounded-lg border border-border-strong bg-elevated py-1 shadow-xl"
       :style="{ left: `${ctxMenu.x}px`, top: `${ctxMenu.y}px` }"
       @click.stop
     >
@@ -852,6 +1103,27 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
         @click="copyTableName(ctxMenu.schema, ctxMenu.table)"
       >
         复制表名
+      </button>
+      <div class="my-1 border-t border-border" />
+      <button
+        type="button"
+        class="w-full text-left px-3 py-1.5 text-xs border-0 bg-transparent"
+        :class="ctxMenuReadOnly ? 'text-ink-faint cursor-not-allowed' : 'text-danger hover:bg-danger-soft cursor-pointer'"
+        :disabled="ctxMenuReadOnly"
+        :title="ctxMenuReadOnly ? '当前连接处于只读模式，已禁用破坏性操作' : ''"
+        @click="openCleanupFromMenu(CleanupAction.CleanupActionTruncate)"
+      >
+        清空表
+      </button>
+      <button
+        type="button"
+        class="w-full text-left px-3 py-1.5 text-xs border-0 bg-transparent"
+        :class="ctxMenuReadOnly ? 'text-ink-faint cursor-not-allowed' : 'text-danger hover:bg-danger-soft cursor-pointer'"
+        :disabled="ctxMenuReadOnly"
+        :title="ctxMenuReadOnly ? '当前连接处于只读模式，已禁用破坏性操作' : ''"
+        @click="openCleanupFromMenu(CleanupAction.CleanupActionDrop)"
+      >
+        删除表
       </button>
     </div>
   </aside>

@@ -21,6 +21,9 @@ const (
 	ErrRowNotIdentifiable   ErrorCode = "ERR_ROW_NOT_IDENTIFIABLE"
 	ErrBatchNonTx           ErrorCode = "ERR_BATCH_NON_TRANSACTIONAL"
 	ErrSchemaChanged        ErrorCode = "ERR_SCHEMA_CHANGED"
+	// ErrLockTimeout: a cleanup statement waited for a database lock until the lock wait cap of its transaction
+	// ended the wait (PostgreSQL 55P03 raised by lock_timeout itself, not a NOWAIT refusal).
+	ErrLockTimeout          ErrorCode = "ERR_LOCK_TIMEOUT"
 	ErrPlanInvalidated      ErrorCode = "ERR_PLAN_INVALIDATED"
 	ErrPrecisionUnsupported ErrorCode = "ERR_PRECISION_UNSUPPORTED"
 	ErrInvalidArgument      ErrorCode = "ERR_INVALID_ARGUMENT"

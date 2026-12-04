@@ -141,10 +141,10 @@ hesper/
 │   └── secret/             # 系统钥匙串与加密回退凭据库
 ├── frontend/               # Vue 3 + TypeScript + Pinia + CodeMirror 6
 ├── scripts/                # AppImage 打包、测试证书与端到端验收脚本
-└── docs/                   # 系统架构、引擎契约、交互规范与路线图
+└── docs/                   # 系统架构、引擎契约、交互规范与支持版本
 ```
 
-更多设计细节与阶段规划请查阅 [docs/](docs/README.md)。
+更多系统架构、引擎契约与支持版本请查阅 [docs/](docs/README.md)。
 
 ---
 

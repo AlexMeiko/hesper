@@ -68,7 +68,7 @@ const activeContext = computed(() => {
     conn: c,
     version: a?.serverVersion || '',
     db: tab.database,
-    schema: tab.schema,
+    schema: tab.kind === 'overview' ? (wsStore.getConfirmedQueryTarget(tab)?.schema ?? '') : tab.schema,
   }
 })
 </script>
@@ -93,7 +93,13 @@ const activeContext = computed(() => {
         新建连接
       </button>
 
-      <button type="button" class="btn" title="新建查询标签 (Ctrl+N)" @click="wsStore.openQuickQuery()">
+      <button
+        type="button"
+        data-testid="topbar-new-query-btn"
+        class="btn"
+        title="新建查询标签 (Ctrl+N)"
+        @click="wsStore.openQuickQuery()"
+      >
         <FilePlus2 class="w-3.5 h-3.5" />
         新建查询
       </button>

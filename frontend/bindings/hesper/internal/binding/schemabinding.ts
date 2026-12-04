@@ -14,6 +14,14 @@ import { Call as $Call, CancellablePromise as $CancellablePromise } from "@wails
 // @ts-ignore: Unused imports
 import * as dto$0 from "../dto/models.js";
 
+export function DropObjects(req: dto$0.DropObjectsRequest): $CancellablePromise<dto$0.MigrationReport> {
+    return $Call.ByID(2313090687, req);
+}
+
+export function DropObjectsWithSSHSecret(req: dto$0.DropObjectsRequest, sshSecret: string, saveSecret: boolean): $CancellablePromise<dto$0.MigrationReport> {
+    return $Call.ByID(211924231, req, sshSecret, saveSecret);
+}
+
 export function FetchCompletionCatalog(connID: string, db: string, schema: string): $CancellablePromise<dto$0.CompletionCatalog | null> {
     return $Call.ByID(1615561033, connID, db, schema);
 }
@@ -30,6 +38,10 @@ export function ListDatabases(connID: string): $CancellablePromise<dto$0.Databas
     return $Call.ByID(4163787710, connID);
 }
 
+export function ListSchemaInfos(connID: string, db: string): $CancellablePromise<dto$0.SchemaInfo[] | null> {
+    return $Call.ByID(252950376, connID, db);
+}
+
 export function ListSchemas(connID: string, db: string): $CancellablePromise<string[] | null> {
     return $Call.ByID(72656612, connID, db);
 }
@@ -44,4 +56,32 @@ export function ListTables(connID: string, db: string, schema: string): $Cancell
 
 export function ListViews(connID: string, db: string, schema: string): $CancellablePromise<dto$0.ObjectSummary[] | null> {
     return $Call.ByID(2363751754, connID, db, schema);
+}
+
+export function PreviewCleanup(req: dto$0.CleanupPreviewRequest): $CancellablePromise<dto$0.CleanupPreview> {
+    return $Call.ByID(1066387652, req);
+}
+
+export function TruncateTables(req: dto$0.TruncateTablesRequest): $CancellablePromise<dto$0.MigrationReport> {
+    return $Call.ByID(4223862691, req);
+}
+
+export function TruncateTablesWithSSHSecret(req: dto$0.TruncateTablesRequest, sshSecret: string, saveSecret: boolean): $CancellablePromise<dto$0.MigrationReport> {
+    return $Call.ByID(2584147435, req, sshSecret, saveSecret);
+}
+
+export function VerifyCleanupTargets(req: dto$0.CleanupVerifyRequest): $CancellablePromise<dto$0.CleanupVerifyResult> {
+    return $Call.ByID(4157095243, req);
+}
+
+export function VerifyCleanupTargetsWithSSHSecret(req: dto$0.CleanupVerifyRequest, sshSecret: string, saveSecret: boolean): $CancellablePromise<dto$0.CleanupVerifyResult> {
+    return $Call.ByID(1839855411, req, sshSecret, saveSecret);
+}
+
+export function VerifyDropTargets(req: dto$0.DropVerifyRequest): $CancellablePromise<dto$0.DropVerifyResult> {
+    return $Call.ByID(2393346134, req);
+}
+
+export function VerifyDropTargetsWithSSHSecret(req: dto$0.DropVerifyRequest, sshSecret: string, saveSecret: boolean): $CancellablePromise<dto$0.DropVerifyResult> {
+    return $Call.ByID(201878308, req, sshSecret, saveSecret);
 }

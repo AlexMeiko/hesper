@@ -16,10 +16,14 @@ import (
 // Never counted as real database acceptance (per Criterion #4).
 type FaultBehavior struct {
 	QueryDelay                   time.Duration
+	ExecDelay                    time.Duration
+	OnExecStart                  func(step int, stmt driver.BoundStatement)
 	CancelDelay                  time.Duration
 	OpenDelay                    time.Duration
 	CancelConfirmed              bool
 	DropAfterWrite               bool // simulates EOF after wire write with zero server response bytes
+	DropAfterPartialResponse     bool // simulates EOF after wire write AND partial response bytes (WriteSent=true, WriteSentWithoutResponse=false)
+	DropAtStep                   int  // if > 0, apply DropAfterWrite/DropAfterPartialResponse only on this 1-indexed Exec call
 	ReturnReadOnlyErr            bool
 	WriteSchema                  *driver.WriteSchema
 	MutateSchemaBeforeBeginWrite func() driver.WriteSchema
@@ -29,14 +33,126 @@ type FaultBehavior struct {
 	CommitResultOverride         *driver.CommitResult
 	DropOnCommitZeroBytes        bool
 	DropOnCommitPartialBytes     bool // simulates COMMIT written + partial response bytes received before EOF
+	// DetectedType, if set, overrides ServerFact().DetectedType (e.g. EnginePostgres to run PostgreSQL
+	// cleanup plans); ViewDependencies are served by ListViewDependencies (filtered to the requested
+	// names) unless ViewDependenciesErr is set.
+	DetectedType        dto.EngineType
+	ViewDependencies    []driver.ViewDependency
+	ViewDependenciesErr error
+	// QueryAnswer, if set, answers every Query with the returned rows (or error) instead of the default two
+	// rows; every Query is recorded in the opener's QueryLog either way.
+	QueryAnswer func(stmt driver.BoundStatement) ([][]dto.CellValue, error)
+	// ReadDropEvidence serves DropTargets (targets that exist before step 0) and DropRemoves (dropping the key
+	// also removes these names) unless DropEvidenceErr is set; ExistingRelations reports ExistingOIDs unless
+	// ExistingRelationsErr is set.
+	DropTargets          map[string]driver.RelationIdentity
+	DropRemoves          map[string][]string
+	DropEvidenceErr      error
+	ExistingOIDs         map[int64]bool
+	ExistingRelationsErr error
+	// ExecGuardedDrop fails the pre-lock schema read with GuardCheckErr when that is set, then reports
+	// GuardSchemaMissing (the schema was gone at the pre-lock read, so no DROP is sent), then fails to lock its
+	// first target with GuardLockErr when that is set, and otherwise resolves
+	// every guarded name through GuardIdentity, or through DropTargets when only that is set (a missing name
+	// fails like locking a missing relation); with neither set every guard passes.
+	// GuardSchemaMovedBeforeDrop reports, after the locks and identity check but before the DROP, that the
+	// schema name moved during locking, so no DROP is sent. After the DROP, GuardSurvivor names a guarded
+	// target that is still there and GuardSchemaMoved reports that the schema name moved to another schema.
+	// GuardCommitErr fails the COMMIT (GuardCommitSent: it reached the wire), GuardCommitRolledBack makes the
+	// server answer COMMIT with ROLLBACK, and GuardRollbackErr is reported as the failed ROLLBACK of every
+	// guarded DROP that does not commit.
+	//
+	// Candidates are resolved the same way after the guards: one whose name resolves to nothing or to another
+	// identity stops the step before the DROP. GuardCandidateLockErr fails the lock of the first candidate
+	// instead. After the DROP every candidate counts as removed by it, except those GuardCandidateSurvivors names
+	// (an owned sequence whose owner changed meanwhile, say).
+	//
+	// GuardLockTimedOut marks the errors of GuardLockErr, GuardCandidateLockErr, of the statement itself and of
+	// GuardCommitErr as the server ending a lock wait at the cap, GuardLockWaitCap (5s when zero), which every
+	// failure after the cap was set reports. ExecLockCapped runs its statement through ExecWithContext as well and
+	// answers COMMIT with the same commit and rollback faults.
+	//
+	// CheckTableRows answers each table with TableRowChecks[table], TableHasRows when it has no entry, or fails it
+	// with TableRowCheckErrs[table]. OnTableRowCheck runs first with the check's context and may block on it (a
+	// lock wait, say); an error it returns fails the check. Every table checked is logged, in order.
+	TableRowChecks             map[string]driver.TableRowCheck
+	TableRowCheckErrs          map[string]error
+	OnTableRowCheck            func(ctx context.Context, table string) error
+	CatalogObjects             map[string]driver.CatalogObjectCheck
+	CatalogCheckErr            error
+	CatalogTeardownErr         error
+	CatalogCheckTargetErrs     map[string]error
+	OnCatalogCheck             func(ctx context.Context, names []string) error
+	OnCatalogCheckTarget       func(ctx context.Context, name string) error
+	GuardIdentity              func(name string) (driver.RelationIdentity, bool)
+	GuardCheckErr              error
+	GuardSchemaMissing         bool
+	GuardLockErr               error
+	GuardCandidateLockErr      error
+	GuardCandidateSurvivors    map[string]bool
+	GuardLockTimedOut          bool
+	GuardLockWaitCap           time.Duration
+	GuardSurvivor              string
+	GuardSchemaMovedBeforeDrop bool
+	GuardSchemaMoved           bool
+	GuardCommitErr             error
+	GuardCommitSent            bool
+	GuardCommitRolledBack      bool
+	GuardRollbackErr           error
 }
 
 type Opener struct {
-	mu       sync.Mutex
-	Behavior FaultBehavior
-	Opened   atomic.Int32
-	Closed   atomic.Int32
-	ExecLog  []driver.BoundStatement
+	mu                  sync.Mutex
+	Behavior            FaultBehavior
+	Opened              atomic.Int32
+	Closed              atomic.Int32
+	ExecLog             []driver.BoundStatement
+	QueryLog            []driver.BoundStatement
+	GuardLog            []GuardedDropCall
+	RowCheckLog         []string
+	CatalogCheckLog     [][]string
+	CatalogCheckItemLog []string
+}
+
+// CheckedTables returns every table CheckTableRows was called for, in order.
+func (o *Opener) CheckedTables() []string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return append([]string(nil), o.RowCheckLog...)
+}
+
+// CheckedCatalogTargets returns every name batch CheckCatalogObjects was called with, in order.
+func (o *Opener) CheckedCatalogTargets() [][]string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	out := make([][]string, len(o.CatalogCheckLog))
+	for i, batch := range o.CatalogCheckLog {
+		out[i] = append([]string(nil), batch...)
+	}
+	return out
+}
+
+// CheckedCatalogItems returns every individual target CheckCatalogObjects dispatched, in order.
+func (o *Opener) CheckedCatalogItems() []string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return append([]string(nil), o.CatalogCheckItemLog...)
+}
+
+// GuardedDropCall records one ExecGuardedDrop that got past the empty-guards check.
+type GuardedDropCall struct {
+	Guards     []driver.RelationGuard
+	Candidates []driver.RelationGuard
+	SQL        string
+}
+
+// GuardedDropCalls returns every recorded ExecGuardedDrop call, in order.
+func (o *Opener) GuardedDropCalls() []GuardedDropCall {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	out := make([]GuardedDropCall, len(o.GuardLog))
+	copy(out, o.GuardLog)
+	return out
 }
 
 func NewOpener(b FaultBehavior) *Opener {
@@ -54,6 +170,15 @@ func (o *Opener) ExecutedStatements() []driver.BoundStatement {
 	defer o.mu.Unlock()
 	out := make([]driver.BoundStatement, len(o.ExecLog))
 	copy(out, o.ExecLog)
+	return out
+}
+
+// QueriedStatements returns every statement sent through Query, in order.
+func (o *Opener) QueriedStatements() []driver.BoundStatement {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	out := make([]driver.BoundStatement, len(o.QueryLog))
+	copy(out, o.QueryLog)
 	return out
 }
 
@@ -80,16 +205,17 @@ func (o *Opener) Open(ctx context.Context, cfg driver.ResolvedConfig) (driver.Co
 }
 
 type Conn struct {
-	mu         sync.Mutex
-	opener     *Opener
-	behavior   FaultBehavior
-	dbName     string
-	readOnly   bool
-	closed     bool
-	writeSent  bool
-	cancelCh   chan struct{}
-	QueryCount atomic.Int32
-	ExecCount  atomic.Int32
+	mu          sync.Mutex
+	opener      *Opener
+	behavior    FaultBehavior
+	dbName      string
+	readOnly    bool
+	closed      bool
+	writeSent   bool
+	partialResp bool
+	cancelCh    chan struct{}
+	QueryCount  atomic.Int32
+	ExecCount   atomic.Int32
 }
 
 func (c *Conn) Ping(ctx context.Context) error {
@@ -117,8 +243,14 @@ func (c *Conn) Close() error {
 }
 
 func (c *Conn) ServerFact(_ context.Context) (driver.ServerFact, error) {
+	c.mu.Lock()
+	detected := c.behavior.DetectedType
+	c.mu.Unlock()
+	if detected == "" {
+		detected = dto.EngineFake
+	}
 	return driver.ServerFact{
-		DetectedType:  dto.EngineFake,
+		DetectedType:  detected,
 		ServerVersion: "fake-1.0.0",
 		CurrentDB:     c.dbName,
 		ServerConnID:  "fake-1",
@@ -138,13 +270,20 @@ func (c *Conn) Capabilities(_ string) dto.Capabilities {
 func (c *Conn) ResetWireTracker() {
 	c.mu.Lock()
 	c.writeSent = false
+	c.partialResp = false
 	c.mu.Unlock()
+}
+
+func (c *Conn) WriteSent() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.writeSent
 }
 
 func (c *Conn) WriteSentWithoutResponse() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.writeSent
+	return c.writeSent && !c.partialResp
 }
 
 func (c *Conn) ClassifyError(err error, _ bool) *dto.AppError {
@@ -164,11 +303,23 @@ func (c *Conn) ClassifyError(err error, _ bool) *dto.AppError {
 
 func (c *Conn) Query(_ context.Context, stmt driver.BoundStatement) (driver.RowStream, error) {
 	c.QueryCount.Add(1)
+	c.opener.mu.Lock()
+	c.opener.QueryLog = append(c.opener.QueryLog, stmt)
+	c.opener.mu.Unlock()
 	c.mu.Lock()
 	ch := make(chan struct{})
 	c.cancelCh = ch
 	delay := c.behavior.QueryDelay
+	answer := c.behavior.QueryAnswer
 	c.mu.Unlock()
+	if answer != nil {
+		rows, err := answer(stmt)
+		if err != nil {
+			return nil, err
+		}
+		cols := []dto.ColumnMeta{{Name: "val", DatabaseType: "VARCHAR", Kind: dto.KindString}}
+		return &fakeStream{cols: cols, rows: rows}, nil
+	}
 
 	if delay > 0 {
 		select {
@@ -186,7 +337,7 @@ func (c *Conn) Query(_ context.Context, stmt driver.BoundStatement) (driver.RowS
 }
 
 func (c *Conn) Exec(_ context.Context, stmt driver.BoundStatement) (driver.ExecFact, error) {
-	c.ExecCount.Add(1)
+	stepNum := int(c.ExecCount.Add(1))
 	c.opener.mu.Lock()
 	c.opener.ExecLog = append(c.opener.ExecLog, stmt)
 	c.opener.mu.Unlock()
@@ -194,17 +345,78 @@ func (c *Conn) Exec(_ context.Context, stmt driver.BoundStatement) (driver.ExecF
 	b := c.behavior
 	c.mu.Unlock()
 
+	return c.applyExecFaultLockedStep(stepNum, b)
+}
+
+func (c *Conn) applyExecFaultLockedStep(stepNum int, b FaultBehavior) (driver.ExecFact, error) {
 	if b.ReturnReadOnlyErr {
 		return driver.ExecFact{}, dto.NewAppError(dto.ErrReadOnlyDenied, "fake read-only denied", "")
 	}
-	if b.DropAfterWrite {
+	if b.ExecErrAtStep != nil {
+		if stepErr, ok := b.ExecErrAtStep[stepNum]; ok && stepErr != nil {
+			c.mu.Lock()
+			c.writeSent = true
+			c.partialResp = true
+			c.mu.Unlock()
+			return driver.ExecFact{}, stepErr
+		}
+	}
+	shouldDrop := b.DropAtStep == 0 || b.DropAtStep == stepNum
+	if shouldDrop && b.DropAfterPartialResponse {
 		c.mu.Lock()
 		c.writeSent = true
+		c.partialResp = true
+		c.closed = true
+		c.mu.Unlock()
+		return driver.ExecFact{}, errors.New("unexpected EOF")
+	}
+	if shouldDrop && b.DropAfterWrite {
+		c.mu.Lock()
+		c.writeSent = true
+		c.partialResp = false
 		c.closed = true
 		c.mu.Unlock()
 		return driver.ExecFact{}, errors.New("unexpected EOF")
 	}
 	return driver.ExecFact{AffectedRows: 1}, nil
+}
+
+func (c *Conn) ExecWithContext(ctx context.Context, stmt driver.BoundStatement) (driver.ExecFact, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return driver.ExecFact{}, err
+		}
+	}
+	c.mu.Lock()
+	b := c.behavior
+	c.mu.Unlock()
+
+	if b.ExecDelay > 0 || b.OnExecStart != nil {
+		stepNum := int(c.ExecCount.Add(1))
+		c.opener.mu.Lock()
+		c.opener.ExecLog = append(c.opener.ExecLog, stmt)
+		c.opener.mu.Unlock()
+		c.mu.Lock()
+		c.writeSent = true
+		c.partialResp = false
+		c.mu.Unlock()
+		if b.OnExecStart != nil {
+			b.OnExecStart(stepNum, stmt)
+		}
+		if b.ExecDelay > 0 {
+			select {
+			case <-time.After(b.ExecDelay):
+			case <-ctx.Done():
+				return driver.ExecFact{}, ctx.Err()
+			}
+		} else if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return driver.ExecFact{}, err
+			}
+		}
+		return c.applyExecFaultLockedStep(stepNum, b)
+	}
+	return c.Exec(ctx, stmt)
 }
 
 func (c *Conn) CancelInFlight(_ context.Context, _ driver.Conn) (bool, error) {
@@ -235,6 +447,343 @@ func (c *Conn) SwitchDatabase(_ context.Context, db string) error {
 	c.dbName = db
 	c.mu.Unlock()
 	return nil
+}
+
+// ReadDropEvidence implements optional driver.DropEvidenceInspector from FaultBehavior.DropTargets / DropRemoves.
+func (c *Conn) ReadDropEvidence(ctx context.Context, _ string, _ bool, stepTargets [][]string) (driver.DropEvidence, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return driver.DropEvidence{}, err
+		}
+	}
+	c.mu.Lock()
+	b := c.behavior
+	c.mu.Unlock()
+	if b.DropEvidenceErr != nil {
+		return driver.DropEvidence{}, b.DropEvidenceErr
+	}
+	evidence := driver.DropEvidence{Targets: map[string]driver.RelationIdentity{}, Removes: make([][]string, len(stepTargets))}
+	stepOf := make(map[string]int)
+	for k, targets := range stepTargets {
+		for _, name := range targets {
+			if identity, ok := b.DropTargets[name]; ok {
+				evidence.Targets[name] = identity
+			}
+			if _, seen := stepOf[name]; !seen {
+				stepOf[name] = k
+			}
+		}
+	}
+	for k, targets := range stepTargets {
+		for _, name := range targets {
+			for _, removed := range b.DropRemoves[name] {
+				if later, ok := stepOf[removed]; ok && later > k {
+					evidence.Removes[k] = append(evidence.Removes[k], removed)
+				}
+			}
+		}
+	}
+	return evidence, nil
+}
+
+// ExistingRelations implements optional driver.DropEvidenceInspector from FaultBehavior.ExistingOIDs.
+func (c *Conn) ExistingRelations(_ context.Context, oids []int64) (map[int64]bool, error) {
+	c.mu.Lock()
+	b := c.behavior
+	c.mu.Unlock()
+	if b.ExistingRelationsErr != nil {
+		return nil, b.ExistingRelationsErr
+	}
+	out := make(map[int64]bool, len(oids))
+	for _, oid := range oids {
+		if b.ExistingOIDs[oid] {
+			out[oid] = true
+		}
+	}
+	return out, nil
+}
+
+// ExecGuardedDrop implements optional driver.GuardedDropExecutor. Like the PostgreSQL driver it rejects an empty
+// guards list first, before anything is counted or logged. The guards and then the candidates are checked as
+// described on FaultBehavior.GuardIdentity; the DROP itself goes through ExecWithContext, so ExecErrAtStep and
+// the drop faults apply to it and only the DROP shows up in the exec log. After the DROP every candidate counts as
+// removed unless GuardCandidateSurvivors names it, and the removed ones are returned once COMMIT succeeds.
+func (c *Conn) ExecGuardedDrop(
+	ctx context.Context,
+	_ string,
+	guards, candidates []driver.RelationGuard,
+	stmt driver.BoundStatement,
+) (driver.GuardedDropResult, error) {
+	none := driver.GuardedDropResult{}
+	if len(guards) == 0 {
+		return none, &driver.GuardedDropError{Phase: driver.GuardedDropBeforeDrop, Err: errors.New("guarded drop: no targets to guard")}
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return none, &driver.GuardedDropError{Phase: driver.GuardedDropBeforeDrop, Err: err}
+		}
+	}
+	c.opener.mu.Lock()
+	c.opener.GuardLog = append(c.opener.GuardLog, GuardedDropCall{
+		Guards:     append([]driver.RelationGuard(nil), guards...),
+		Candidates: append([]driver.RelationGuard(nil), candidates...),
+		SQL:        stmt.SQL,
+	})
+	c.opener.mu.Unlock()
+	c.mu.Lock()
+	b := c.behavior
+	c.mu.Unlock()
+	if b.GuardCheckErr != nil {
+		return none, &driver.GuardedDropError{Phase: driver.GuardedDropBeforeDrop, Err: b.GuardCheckErr, RollbackErr: b.GuardRollbackErr}
+	}
+	if b.GuardSchemaMissing {
+		return none, &driver.GuardedDropError{Phase: driver.GuardedDropBeforeDrop, SchemaMissing: true, RollbackErr: b.GuardRollbackErr}
+	}
+	if b.GuardLockErr != nil {
+		return none, &driver.GuardedDropError{
+			Phase: driver.GuardedDropBeforeDrop, Err: b.GuardLockErr, LockFailed: guards[0].Name, RollbackErr: b.GuardRollbackErr,
+			LockTimedOut: b.GuardLockTimedOut, LockWaitCap: b.lockWaitCap(),
+		}
+	}
+	if b.GuardCandidateLockErr != nil && len(candidates) > 0 {
+		var appErr *dto.AppError
+		var sqlStateErr interface{ SQLState() string }
+		isMissing := (errors.As(b.GuardCandidateLockErr, &appErr) && appErr.SQLState == "42P01") ||
+			(errors.As(b.GuardCandidateLockErr, &sqlStateErr) && sqlStateErr.SQLState() == "42P01")
+		if isMissing {
+			// Mirror PostgreSQL: locking a missing candidate (42P01) reports an identity change with Err cleared.
+			return none, &driver.GuardedDropError{
+				Phase: driver.GuardedDropBeforeDrop, Changed: candidates[0].Name, Candidate: true, RollbackErr: b.GuardRollbackErr,
+			}
+		}
+		return none, &driver.GuardedDropError{
+			Phase: driver.GuardedDropBeforeDrop, Err: b.GuardCandidateLockErr, LockFailed: candidates[0].Name, Candidate: true, RollbackErr: b.GuardRollbackErr,
+			LockTimedOut: b.GuardLockTimedOut, LockWaitCap: b.lockWaitCap(),
+		}
+	}
+	if b.GuardIdentity != nil || b.DropTargets != nil {
+		resolve := func(name string) (driver.RelationIdentity, bool) {
+			if b.GuardIdentity != nil {
+				return b.GuardIdentity(name)
+			}
+			current, ok := b.DropTargets[name]
+			return current, ok
+		}
+		for _, g := range guards {
+			current, ok := resolve(g.Name)
+			switch {
+			case !ok:
+				return none, &driver.GuardedDropError{
+					Phase:       driver.GuardedDropBeforeDrop,
+					Err:         &dto.AppError{Code: dto.ErrInternal, Message: fmt.Sprintf(`relation "%s" does not exist`, g.Name), SQLState: "42P01"},
+					LockFailed:  g.Name,
+					RollbackErr: b.GuardRollbackErr,
+				}
+			case current.OID != g.OID || current.Kind != g.Kind:
+				return none, &driver.GuardedDropError{Phase: driver.GuardedDropBeforeDrop, Changed: g.Name, Current: current, RollbackErr: b.GuardRollbackErr}
+			}
+		}
+		for _, cand := range candidates {
+			current, ok := resolve(cand.Name)
+			if !ok {
+				current = driver.RelationIdentity{}
+			}
+			if current.OID != cand.OID || current.Kind != cand.Kind {
+				return none, &driver.GuardedDropError{
+					Phase: driver.GuardedDropBeforeDrop, Changed: cand.Name, Current: current, Candidate: true, RollbackErr: b.GuardRollbackErr,
+				}
+			}
+		}
+	}
+	if b.GuardSchemaMovedBeforeDrop {
+		return none, &driver.GuardedDropError{Phase: driver.GuardedDropBeforeDrop, SchemaChanged: true, RollbackErr: b.GuardRollbackErr}
+	}
+	c.ResetWireTracker()
+	if _, err := c.ExecWithContext(ctx, stmt); err != nil {
+		phase := driver.GuardedDropInDrop
+		if !c.WriteSent() {
+			phase = driver.GuardedDropBeforeDrop
+		}
+		return none, &driver.GuardedDropError{
+			Phase: phase, Err: err, RollbackErr: b.GuardRollbackErr, LockTimedOut: b.GuardLockTimedOut, LockWaitCap: b.lockWaitCap(),
+		}
+	}
+	for _, g := range guards {
+		if g.Name == b.GuardSurvivor {
+			return none, &driver.GuardedDropError{Phase: driver.GuardedDropAfterDrop, Changed: g.Name, Current: driver.RelationIdentity{OID: g.OID, Kind: g.Kind}, RollbackErr: b.GuardRollbackErr}
+		}
+	}
+	if b.GuardSchemaMoved {
+		return none, &driver.GuardedDropError{Phase: driver.GuardedDropAfterDrop, SchemaChanged: true, RollbackErr: b.GuardRollbackErr}
+	}
+	var proven driver.GuardedDropResult
+	for _, cand := range candidates {
+		if !b.GuardCandidateSurvivors[cand.Name] {
+			proven.Cascaded = append(proven.Cascaded, cand)
+		}
+	}
+	if b.GuardCommitRolledBack {
+		return none, &driver.GuardedDropError{
+			Phase: driver.GuardedDropInCommit, Err: errors.New("COMMIT returned ROLLBACK"), CommitSent: true, RolledBack: true, LockWaitCap: b.lockWaitCap(),
+		}
+	}
+	if b.GuardCommitErr != nil {
+		gdErr := &driver.GuardedDropError{
+			Phase: driver.GuardedDropInCommit, Err: b.GuardCommitErr, CommitSent: b.GuardCommitSent,
+			LockTimedOut: b.GuardLockTimedOut, LockWaitCap: b.lockWaitCap(),
+		}
+		if !b.GuardCommitSent {
+			gdErr.RollbackErr = b.GuardRollbackErr
+		}
+		return none, gdErr
+	}
+	return proven, nil
+}
+
+func (b FaultBehavior) lockWaitCap() time.Duration {
+	if b.GuardLockWaitCap > 0 {
+		return b.GuardLockWaitCap
+	}
+	return 5 * time.Second
+}
+
+// ExecLockCapped implements optional driver.LockCappedExecutor. The statement goes through ExecWithContext, so
+// ExecErrAtStep and the drop faults apply to it; COMMIT is answered by the guarded DROP's commit faults.
+func (c *Conn) ExecLockCapped(ctx context.Context, stmt driver.BoundStatement) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return &driver.CappedTxError{Phase: driver.CappedTxBeforeStmt, Err: err}
+		}
+	}
+	c.mu.Lock()
+	b := c.behavior
+	c.mu.Unlock()
+	c.ResetWireTracker()
+	if _, err := c.ExecWithContext(ctx, stmt); err != nil {
+		phase := driver.CappedTxInStmt
+		if !c.WriteSent() {
+			phase = driver.CappedTxBeforeStmt
+		}
+		return &driver.CappedTxError{
+			Phase: phase, Err: err, RollbackErr: b.GuardRollbackErr, LockTimedOut: b.GuardLockTimedOut, LockWaitCap: b.lockWaitCap(),
+		}
+	}
+	if b.GuardCommitRolledBack {
+		return &driver.CappedTxError{
+			Phase: driver.CappedTxInCommit, Err: errors.New("COMMIT returned ROLLBACK"), CommitSent: true, RolledBack: true, LockWaitCap: b.lockWaitCap(),
+		}
+	}
+	if b.GuardCommitErr != nil {
+		txErr := &driver.CappedTxError{
+			Phase: driver.CappedTxInCommit, Err: b.GuardCommitErr, CommitSent: b.GuardCommitSent,
+			LockTimedOut: b.GuardLockTimedOut, LockWaitCap: b.lockWaitCap(),
+		}
+		if !b.GuardCommitSent {
+			txErr.RollbackErr = b.GuardRollbackErr
+		}
+		return txErr
+	}
+	return nil
+}
+
+// CheckTableRows implements optional driver.TableRowChecker from FaultBehavior.TableRowChecks, TableRowCheckErrs
+// and OnTableRowCheck. It sends no statement.
+func (c *Conn) CheckTableRows(ctx context.Context, _, _, table string) (driver.TableRowCheck, error) {
+	if err := ctx.Err(); err != nil {
+		return driver.TableRowCheck{}, err
+	}
+	c.opener.mu.Lock()
+	c.opener.RowCheckLog = append(c.opener.RowCheckLog, table)
+	c.opener.mu.Unlock()
+	c.mu.Lock()
+	b := c.behavior
+	c.mu.Unlock()
+	if b.OnTableRowCheck != nil {
+		if err := b.OnTableRowCheck(ctx, table); err != nil {
+			return driver.TableRowCheck{}, err
+		}
+	}
+	if err := b.TableRowCheckErrs[table]; err != nil {
+		return driver.TableRowCheck{}, err
+	}
+	if check, ok := b.TableRowChecks[table]; ok {
+		return check, nil
+	}
+	return driver.TableRowCheck{Finding: driver.TableHasRows}, nil
+}
+
+// CheckCatalogObjects implements optional driver.CatalogObjectChecker from FaultBehavior.CatalogObjects,
+// CatalogCheckErr, CatalogCheckTargetErrs, OnCatalogCheck and OnCatalogCheckTarget.
+func (c *Conn) CheckCatalogObjects(ctx context.Context, _, _ string, names []string) driver.CatalogObjectBatchResult {
+	if err := ctx.Err(); err != nil {
+		return driver.CatalogObjectBatchResult{FailedIndex: -1, Err: err}
+	}
+	c.opener.mu.Lock()
+	c.opener.CatalogCheckLog = append(c.opener.CatalogCheckLog, append([]string(nil), names...))
+	c.opener.mu.Unlock()
+	c.mu.Lock()
+	b := c.behavior
+	c.mu.Unlock()
+	if b.OnCatalogCheck != nil {
+		if err := b.OnCatalogCheck(ctx, names); err != nil {
+			return driver.CatalogObjectBatchResult{FailedIndex: -1, Err: err}
+		}
+	}
+	if b.CatalogCheckErr != nil {
+		return driver.CatalogObjectBatchResult{FailedIndex: -1, Err: b.CatalogCheckErr}
+	}
+	out := make(map[string]driver.CatalogObjectCheck, len(names))
+	for i, name := range names {
+		if err := ctx.Err(); err != nil {
+			return driver.CatalogObjectBatchResult{Checked: out, FailedIndex: i, Err: err}
+		}
+		c.opener.mu.Lock()
+		c.opener.CatalogCheckItemLog = append(c.opener.CatalogCheckItemLog, name)
+		c.opener.mu.Unlock()
+		if b.OnCatalogCheckTarget != nil {
+			if err := b.OnCatalogCheckTarget(ctx, name); err != nil {
+				return driver.CatalogObjectBatchResult{Checked: out, FailedIndex: i, Err: err}
+			}
+		}
+		if err := b.CatalogCheckTargetErrs[name]; err != nil {
+			return driver.CatalogObjectBatchResult{Checked: out, FailedIndex: i, Err: err}
+		}
+		if check, ok := b.CatalogObjects[name]; ok {
+			out[name] = check
+		} else {
+			out[name] = driver.CatalogObjectCheck{Finding: driver.CatalogObjectNotFound}
+		}
+	}
+	if b.CatalogTeardownErr != nil {
+		return driver.CatalogObjectBatchResult{Checked: out, FailedIndex: -1, Err: b.CatalogTeardownErr}
+	}
+	return driver.CatalogObjectBatchResult{Checked: out, FailedIndex: -1}
+}
+
+// ListViewDependencies implements optional driver.ViewDependencyInspector from FaultBehavior.ViewDependencies.
+func (c *Conn) ListViewDependencies(ctx context.Context, _ string, names []string) ([]driver.ViewDependency, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	c.mu.Lock()
+	b := c.behavior
+	c.mu.Unlock()
+	if b.ViewDependenciesErr != nil {
+		return nil, b.ViewDependenciesErr
+	}
+	requested := make(map[string]bool, len(names))
+	for _, n := range names {
+		requested[n] = true
+	}
+	var out []driver.ViewDependency
+	for _, dep := range b.ViewDependencies {
+		if requested[dep.Dependent] && requested[dep.Referenced] {
+			out = append(out, dep)
+		}
+	}
+	return out, nil
 }
 
 func (c *Conn) InspectWriteSchema(_ context.Context, target driver.WriteTarget, clientReadOnly bool) (driver.WriteSchema, error) {

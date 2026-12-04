@@ -192,6 +192,7 @@ async function loadPreview(activeTabId: string, seq: number) {
     rows: curTab.response?.rows ?? [],
     editability: curTab.response?.editability,
     tableDetail: curTab.tableDetail,
+    tableIdentity: curTab.response?.tableIdentity,
   })
 
   previewLoading.value = true
@@ -294,16 +295,30 @@ watch(
   },
 )
 
-function buildUnknownSnapshot(
+interface FrozenApplyTarget {
+  planId: string
+  connEpoch: number
+  connectionId: string
+  connectionName: string
+  targetSummary: string
+  database: string
+  schema: string
+  table: string
+  tableIdentity?: { databaseOid?: number; schemaOid?: number; relationOid?: number }
+  deleteCount: number
+  updateCount: number
+  insertCount: number
+  stepsPreview: string[]
+}
+
+function captureFrozenApplyTarget(
   curTab: NonNullable<typeof tab.value>,
   curPlan: PreviewGridChangesResponse,
   capturedConnEpoch: number,
-  err: AppError,
-): CommitUnknownContext {
+): FrozenApplyTarget {
   const curConn = connStore.getConnection(curTab.connectionId)
   const curActive = connStore.getActive(curTab.connectionId)
   return {
-    error: err,
     planId: curPlan.planId,
     connEpoch: capturedConnEpoch,
     connectionId: curTab.connectionId,
@@ -318,16 +333,52 @@ function buildUnknownSnapshot(
     database: curTab.database,
     schema: curTab.schema,
     table: curTab.table,
+    tableIdentity: curTab.response?.tableIdentity ? { ...curTab.response.tableIdentity } : undefined,
     deleteCount: curPlan.deleteCount,
     updateCount: curPlan.updateCount,
     insertCount: curPlan.insertCount,
     stepsPreview: (curPlan.steps ?? []).map((s) => s.previewSql),
-    refreshedOnSameTarget: false,
-    targetInvalidatedReason: curTab.droppedNotice
-      ? `原目标数据库「${curTab.database}」已被删除，无法自动确认当前连接指向的仍是原目标`
-      : undefined,
   }
 }
+
+function buildUnknownSnapshot(
+  frozen: FrozenApplyTarget,
+  liveTab: typeof tab.value | undefined,
+  err: AppError,
+): CommitUnknownContext {
+  return {
+    error: err,
+    planId: frozen.planId,
+    connEpoch: frozen.connEpoch,
+    connectionId: frozen.connectionId,
+    connectionName: frozen.connectionName,
+    targetSummary: frozen.targetSummary,
+    database: frozen.database,
+    schema: frozen.schema,
+    table: frozen.table,
+    tableIdentity: frozen.tableIdentity ? { ...frozen.tableIdentity } : undefined,
+    deleteCount: frozen.deleteCount,
+    updateCount: frozen.updateCount,
+    insertCount: frozen.insertCount,
+    stepsPreview: [...frozen.stepsPreview],
+    refreshedOnSameTarget: false,
+    targetInvalidatedReason: liveTab?.droppedNotice
+      ? `原目标数据库「${frozen.database}」已被删除，无法自动确认当前连接指向的仍是原目标`
+      : liveTab?.staleConnectionNotice || undefined,
+  }
+}
+
+// Immediately invalidate any open preview when the underlying BrowseTab turns stale (e.g. its schema
+// disappeared or was replaced while the ChangePlanModal was already open).
+watch(isTabStale, (stale) => {
+  if (!stale || !tab.value || !uiStore.changePlanTabId || isSubmitting.value || isCommitUnknown.value) return
+  plan.value = null
+  previewLoading.value = false
+  previewStaleReason.value =
+    tab.value.droppedNotice ||
+    tab.value.staleConnectionNotice ||
+    '目标表或所属 Schema 已发生变化，当前预览已失效，请重新读取表数据后再预览'
+})
 
 async function submitPlan() {
   const curTab = tab.value
@@ -340,6 +391,9 @@ async function submitPlan() {
   const fixedPlanId = curPlan.planId
   const connId = curTab.connectionId
   const capturedConnEpoch = previewConnEpoch.value
+  // Freeze target metadata and complete physical tableIdentity BEFORE first Apply dispatch so all
+  // unknown-outcome branches share this exact pre-dispatch snapshot rather than re-reading tab.response later.
+  const frozenTarget = captureFrozenApplyTarget(curTab, curPlan, capturedConnEpoch)
 
   // Enforce single in-flight Apply per tab
   if (!gridEdit.beginSubmitting(activeTabId, fixedPlanId)) {
@@ -456,7 +510,7 @@ async function submitPlan() {
         ...err,
         retrySafe: false,
       }
-      gridEdit.setCommitUnknown(activeTabId, buildUnknownSnapshot(curTab, curPlan, capturedConnEpoch, unknownErr))
+      gridEdit.setCommitUnknown(activeTabId, buildUnknownSnapshot(frozenTarget, wsStore.findBrowseTab(activeTabId), unknownErr))
       if (isStillModalCurrent()) {
         applyInFlightConflict.value = true
         applyOutcome.value = GridApplyOutcome.GridApplyUnknown
@@ -475,7 +529,7 @@ async function submitPlan() {
             detail: `${err.code}: ${err.message}${err.detail ? ` (${err.detail})` : ''}`,
             retrySafe: false,
           }
-    gridEdit.setCommitUnknown(activeTabId, buildUnknownSnapshot(curTab, curPlan, capturedConnEpoch, unknownErr))
+    gridEdit.setCommitUnknown(activeTabId, buildUnknownSnapshot(frozenTarget, wsStore.findBrowseTab(activeTabId), unknownErr))
     if (isStillModalCurrent()) {
       applyOutcome.value = GridApplyOutcome.GridApplyUnknown
       applyError.value = unknownErr
@@ -512,7 +566,7 @@ async function submitPlan() {
       message: '事务 COMMIT 已发出，但在收到数据库确认前连接中断，结果未知。请先核对数据库实际数据，切勿重试。',
       retrySafe: false,
     }
-    gridEdit.setCommitUnknown(activeTabId, buildUnknownSnapshot(curTab, curPlan, capturedConnEpoch, unknownErr))
+    gridEdit.setCommitUnknown(activeTabId, buildUnknownSnapshot(frozenTarget, wsStore.findBrowseTab(activeTabId), unknownErr))
     if (isStillModalCurrent()) {
       applyOutcome.value = GridApplyOutcome.GridApplyUnknown
       applyError.value = unknownErr
@@ -649,9 +703,13 @@ async function confirmResolveUnknown() {
 async function discardAndRefresh() {
   const activeId = tab.value?.id
   if (!activeId || gridEdit.isCommitUnknown(activeId) || gridEdit.isSubmitting(activeId)) return
-  uiStore.closeChangePlanModal()
-  gridEdit.discardDrafts(activeId)
-  await wsStore.refreshBrowseTab(activeId, { force: true, reloadDetail: true })
+  const ok = await wsStore.refreshBrowseTab(activeId, {
+    reloadDetail: true,
+    actionLabel: '放弃未提交草稿并重新读取表数据',
+  })
+  if (ok && uiStore.changePlanTabId === activeId) {
+    uiStore.closeChangePlanModal()
+  }
 }
 
 function handleClose() {

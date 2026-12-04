@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 
 	"hesper/internal/driver"
 	"hesper/internal/dto"
@@ -13,11 +14,53 @@ import (
 // SchemaService uses Track A (independent metadata pool) to browse databases, schemas, tables, views,
 // optional sequences, DDL, and completion catalogs without interfering with query tab sessions.
 type SchemaService struct {
-	sessMgr *session.Manager
+	sessMgr          *session.Manager
+	inspectSnapshot  func(ctx context.Context, connID, overrideDB, schema string) (TargetSnapshotInfo, error)
+	prepareSSHSecret func(ctx context.Context, connID string, carrier *runtimeSSHSecret)
+
+	cleanupMu     sync.Mutex
+	activeCleanup map[string]struct{}
+}
+
+// tryAcquireCleanupScope serializes cleanup execution per (connID, effectiveDB) so a second cleanup
+// request cannot overlap an already-running cleanup on the same database (e.g. if an IPC transport
+// rejected on the caller side while the backend cleanup goroutine was still running).
+func (s *SchemaService) tryAcquireCleanupScope(connID, database string) (func(), bool) {
+	key := connID + "\x00" + database
+	s.cleanupMu.Lock()
+	if s.activeCleanup == nil {
+		s.activeCleanup = make(map[string]struct{})
+	}
+	if _, busy := s.activeCleanup[key]; busy {
+		s.cleanupMu.Unlock()
+		return nil, false
+	}
+	s.activeCleanup[key] = struct{}{}
+	s.cleanupMu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.cleanupMu.Lock()
+			delete(s.activeCleanup, key)
+			s.cleanupMu.Unlock()
+		})
+	}, true
 }
 
 func NewSchemaService(sessMgr *session.Manager) *SchemaService {
 	return &SchemaService{sessMgr: sessMgr}
+}
+
+// SetTargetSnapshotInspector wires ConnectionService.InspectTargetSnapshot so PreviewCleanup
+// captures public physical target metadata without reading secrets or dialing SSH.
+func (s *SchemaService) SetTargetSnapshotInspector(fn func(ctx context.Context, connID, overrideDB, schema string) (TargetSnapshotInfo, error)) {
+	s.inspectSnapshot = fn
+}
+
+// SetSSHSecretPreparer wires ConnectionService.PrepareRuntimeSSHCredential for SSH-tunneled cleanup execution.
+func (s *SchemaService) SetSSHSecretPreparer(fn func(ctx context.Context, connID string, carrier *runtimeSSHSecret)) {
+	s.prepareSSHSecret = fn
 }
 
 func (s *SchemaService) ListDatabases(ctx context.Context, connID string) ([]dto.DatabaseInfo, error) {
@@ -68,6 +111,33 @@ func (s *SchemaService) ListSchemas(ctx context.Context, connID, db string) ([]s
 		var err error
 		out, err = insp.ListSchemas(ctx, db)
 		return err
+	})
+	return out, wrapErr(err, dto.ErrInternal, "获取 Schema 列表失败")
+}
+
+// ListSchemaInfos returns user-visible schemas with optional engine-level OIDs (e.g. PostgreSQL pg_namespace.oid)
+// so the frontend can detect external drop-and-recreate under the same schema name.
+func (s *SchemaService) ListSchemaInfos(ctx context.Context, connID, db string) ([]dto.SchemaInfo, error) {
+	var out []dto.SchemaInfo
+	err := s.sessMgr.WithMetaConn(ctx, connID, db, func(conn driver.Conn) error {
+		if metaInsp, ok := conn.(driver.SchemaMetadataInspector); ok {
+			var err error
+			out, err = metaInsp.ListSchemaInfos(ctx, db)
+			return err
+		}
+		insp, ok := conn.(driver.MetaInspector)
+		if !ok {
+			return nil
+		}
+		names, err := insp.ListSchemas(ctx, db)
+		if err != nil {
+			return err
+		}
+		out = make([]dto.SchemaInfo, len(names))
+		for i, name := range names {
+			out[i] = dto.SchemaInfo{Name: name}
+		}
+		return nil
 	})
 	return out, wrapErr(err, dto.ErrInternal, "获取 Schema 列表失败")
 }

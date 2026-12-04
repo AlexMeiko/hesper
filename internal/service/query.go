@@ -161,6 +161,11 @@ func (s *QueryService) BrowseTable(ctx context.Context, req dto.BrowseTableReque
 				clientRO = ent.ReadOnly
 			}
 		}
+		if atomicBrowser, ok := conn.(driver.AtomicTableBrowser); ok {
+			var err error
+			resp, err = atomicBrowser.BrowseTableAtomic(ctx, req, clientRO)
+			return err
+		}
 		edit, err := insp.InspectTableEditability(ctx, req.Database, req.Schema, req.Table, clientRO)
 		if err != nil {
 			return err
@@ -195,27 +200,82 @@ func (s *QueryService) ExecuteSQL(ctx context.Context, req dto.ExecuteSQLRequest
 		pageSize = 5000
 	}
 
-	ts, err := s.sessMgr.GetOrCreateTabSession(ctx, req.TabID, req.ConnectionID, req.Database, req.Schema)
+	var (
+		ts           *session.TabSession
+		releaseBatch func()
+		err          error
+	)
+	if existing, exists := s.sessMgr.GetTabSession(req.TabID); exists {
+		if req.ConnectionID != "" && existing.ConnectionID() != req.ConnectionID {
+			err = dto.NewAppError(
+				dto.ErrInvalidArgument,
+				"标签页会话归属连接不匹配，已拒绝执行",
+				fmt.Sprintf("tab %s belongs to connection %s, got %s", req.TabID, existing.ConnectionID(), req.ConnectionID),
+			)
+		} else {
+			// Acquire per-tab operation lock and verify DB/Schema/ContextVersion atomically.
+			// Established sessions NEVER implicitly switch back to a stale request's DB or Schema!
+			var batchErr *dto.AppError
+			releaseBatch, _, batchErr = existing.AcquireBatch(req.Database, req.Schema, req.ExpectedContextVersion)
+			if batchErr != nil {
+				err = batchErr
+			} else {
+				ts = existing
+			}
+		}
+	} else if req.ExpectedContextVersion > 0 || strings.TrimSpace(req.ConfirmToken) != "" {
+		// Never silently recreate a closed/missing TabSession for a request carrying a prior
+		// ExpectedContextVersion or high-risk ConfirmToken — doing so would execute stale SQL on a fresh connection.
+		err = &dto.AppError{
+			Code:      dto.ErrSessionLost,
+			Message:   "原会话已关闭或失效，已拒绝执行携带旧上下文或旧确认的 SQL 请求，请重新连接后再执行",
+			Detail:    fmt.Sprintf("tabId=%s expectedContextVersion=%d hasConfirmToken=%v", req.TabID, req.ExpectedContextVersion, strings.TrimSpace(req.ConfirmToken) != ""),
+			RetrySafe: false,
+			Session:   dto.SessionLost,
+		}
+	} else {
+		ts, err = s.sessMgr.GetOrCreateTabSession(ctx, req.TabID, req.ConnectionID, req.Database, req.Schema)
+		if err == nil {
+			var batchErr *dto.AppError
+			releaseBatch, _, batchErr = ts.AcquireBatch(req.Database, req.Schema, req.ExpectedContextVersion)
+			if batchErr != nil {
+				err = batchErr
+			}
+		}
+	}
 	if err != nil {
 		appErr := asAppError(err, dto.ErrConnectionFailed, "无法获取标签页会话")
 		st := dto.SessionLost
-		var ep int64
+		var ep, ctxVer int64
+		var curDB, curSchema string
+		var dbKnown, schemaKnown bool
 		if cur, ok := s.sessMgr.GetTabSession(req.TabID); ok {
 			info := cur.Info()
 			st = info.SessionState
 			ep = info.SessionEpoch
+			ctxVer = info.ContextVersion
+			curDB = info.CurrentDB
+			dbKnown = info.CurrentDBKnown
+			curSchema = info.CurrentSchema
+			schemaKnown = info.CurrentSchemaKnown
 		}
 		if appErr.SessionEpoch == 0 && ep > 0 {
 			appErr.SessionEpoch = ep
 		}
 		return &dto.ExecuteSQLResponse{
-			TabID:        req.TabID,
-			ExecID:       execID,
-			SessionState: st,
-			SessionEpoch: ep,
-			Error:        appErr,
+			TabID:              req.TabID,
+			ExecID:             execID,
+			CurrentDB:          curDB,
+			CurrentDBKnown:     dbKnown,
+			CurrentSchema:      curSchema,
+			CurrentSchemaKnown: schemaKnown,
+			ContextVersion:     ctxVer,
+			SessionState:       st,
+			SessionEpoch:       ep,
+			Error:              appErr,
 		}, nil
 	}
+	defer releaseBatch()
 
 	connID := ts.ConnectionID()
 	dialect := sqlsplit.DialectMySQL
@@ -240,13 +300,16 @@ func (s *QueryService) ExecuteSQL(ctx context.Context, req dto.ExecuteSQLRequest
 	if len(stmts) == 0 {
 		info := ts.Info()
 		return &dto.ExecuteSQLResponse{
-			TabID:         req.TabID,
-			ExecID:        execID,
-			CurrentDB:     info.CurrentDB,
-			CurrentSchema: info.CurrentSchema,
-			SessionState:  info.SessionState,
-			SessionEpoch:  info.SessionEpoch,
-			Error:         dto.NewAppError(dto.ErrInvalidArgument, "未找到可执行的 SQL 语句", ""),
+			TabID:              req.TabID,
+			ExecID:             execID,
+			CurrentDB:          info.CurrentDB,
+			CurrentDBKnown:     info.CurrentDBKnown,
+			CurrentSchema:      info.CurrentSchema,
+			CurrentSchemaKnown: info.CurrentSchemaKnown,
+			ContextVersion:     info.ContextVersion,
+			SessionState:       info.SessionState,
+			SessionEpoch:       info.SessionEpoch,
+			Error:              dto.NewAppError(dto.ErrInvalidArgument, "未找到可执行的 SQL 语句", ""),
 		}, nil
 	}
 
@@ -256,20 +319,23 @@ func (s *QueryService) ExecuteSQL(ctx context.Context, req dto.ExecuteSQLRequest
 		if st.SplitError != "" {
 			info := ts.Info()
 			return &dto.ExecuteSQLResponse{
-				TabID:         req.TabID,
-				ExecID:        execID,
-				CurrentDB:     info.CurrentDB,
-				CurrentSchema: info.CurrentSchema,
-				SessionState:  info.SessionState,
-				SessionEpoch:  info.SessionEpoch,
-				Error:         dto.NewAppError(dto.ErrInvalidArgument, st.SplitError, st.Text),
+				TabID:              req.TabID,
+				ExecID:             execID,
+				CurrentDB:          info.CurrentDB,
+				CurrentDBKnown:     info.CurrentDBKnown,
+				CurrentSchema:      info.CurrentSchema,
+				CurrentSchemaKnown: info.CurrentSchemaKnown,
+				ContextVersion:     info.ContextVersion,
+				SessionState:       info.SessionState,
+				SessionEpoch:       info.SessionEpoch,
+				Error:              dto.NewAppError(dto.ErrInvalidArgument, st.SplitError, st.Text),
 			}, nil
 		}
 	}
 
 	// Production high-risk safeguard (docs/03 §4.2): inspect the exact statements that will execute,
 	// fail closed if connection safety metadata cannot be read, and bind confirmation to a digest
-	// of the exact statements and matched risks using the session's verified ConnectionID.
+	// of the exact statements, matched risks, AND the verified DB/Schema/ContextVersion target.
 	if s.repo != nil {
 		ent, rerr := s.repo.GetConnection(ctx, connID)
 		if rerr != nil || ent == nil {
@@ -279,40 +345,142 @@ func (s *QueryService) ExecuteSQL(ctx context.Context, req dto.ExecuteSQLRequest
 			}
 			info := ts.Info()
 			return &dto.ExecuteSQLResponse{
-				TabID:         req.TabID,
-				ExecID:        execID,
-				CurrentDB:     info.CurrentDB,
-				CurrentSchema: info.CurrentSchema,
-				SessionState:  info.SessionState,
-				SessionEpoch:  info.SessionEpoch,
-				Error:         dto.NewAppError(dto.ErrInternal, "读取连接安全配置失败，已中止执行", detail),
+				TabID:              req.TabID,
+				ExecID:             execID,
+				CurrentDB:          info.CurrentDB,
+				CurrentDBKnown:     info.CurrentDBKnown,
+				CurrentSchema:      info.CurrentSchema,
+				CurrentSchemaKnown: info.CurrentSchemaKnown,
+				ContextVersion:     info.ContextVersion,
+				SessionState:       info.SessionState,
+				SessionEpoch:       info.SessionEpoch,
+				Error:              dto.NewAppError(dto.ErrInternal, "读取连接安全配置失败，已中止执行", detail),
 			}, nil
 		}
 		if ent.EnvColor == "red" {
 			var risks []dto.HighRiskStatement
-			for _, st := range stmts {
-				for _, m := range sqlsplit.DetectHighRisk(st, dialect) {
-					risks = append(risks, dto.HighRiskStatement{
-						Kind:  m.Kind,
-						Label: m.Label,
-						SQL:   m.SQL,
-					})
+			confirmStmts := make([]dto.ConfirmBatchStatement, len(stmts))
+			for i, st := range stmts {
+				matches := sqlsplit.DetectHighRisk(st, dialect)
+				var labels []string
+				if len(matches) > 0 {
+					seen := make(map[string]struct{}, len(matches))
+					for _, m := range matches {
+						risks = append(risks, dto.HighRiskStatement{
+							Kind:  m.Kind,
+							Label: m.Label,
+							SQL:   m.SQL,
+						})
+						if _, dup := seen[m.Label]; !dup {
+							seen[m.Label] = struct{}{}
+							labels = append(labels, m.Label)
+						}
+					}
+				}
+				confirmStmts[i] = dto.ConfirmBatchStatement{
+					Index:      i,
+					SQL:        st.Text,
+					HighRisk:   len(matches) > 0,
+					RiskLabels: labels,
 				}
 			}
 			if len(risks) > 0 {
-				expectedToken := computeHighRiskConfirmToken(connID, req.TabID, stmts, risks)
-				if req.ConfirmToken == "" || subtle.ConstantTimeCompare([]byte(req.ConfirmToken), []byte(expectedToken)) != 1 {
-					info := ts.Info()
+				liveSnap, liveErr := ts.InspectLiveContextForHighRisk(ctx)
+				liveInfo := liveSnap.Info
+				if liveErr != nil {
 					return &dto.ExecuteSQLResponse{
 						TabID:              req.TabID,
 						ExecID:             execID,
-						CurrentDB:          info.CurrentDB,
-						CurrentSchema:      info.CurrentSchema,
-						SessionState:       info.SessionState,
-						SessionEpoch:       info.SessionEpoch,
-						RequiresConfirm:    true,
-						ConfirmToken:       expectedToken,
-						HighRiskStatements: risks,
+						CurrentDB:          liveInfo.CurrentDB,
+						CurrentDBKnown:     liveInfo.CurrentDBKnown,
+						CurrentSchema:      liveInfo.CurrentSchema,
+						CurrentSchemaKnown: liveInfo.CurrentSchemaKnown,
+						ContextVersion:     liveInfo.ContextVersion,
+						SessionState:       liveInfo.SessionState,
+						SessionEpoch:       liveInfo.SessionEpoch,
+						Error:              liveErr,
+					}, nil
+				}
+				if !liveSnap.Verified {
+					// Fail closed when effective target context cannot be verified without disturbing user session state
+					// (PG before first snapshot / FailedTx, or MySQL/MariaDB when protocol session_track_schema is inactive/unverified).
+					unverifiedMsg := "当前 PostgreSQL 事务尚未执行首次查询或处于失败态，暂无法在不占用事务快照的前提下核实生产环境高危 SQL 的有效 search_path；请先执行一次查询核实上下文或结束事务后再确认执行"
+					if ts.Dialect() != dto.EnginePostgres {
+						unverifiedMsg = "当前会话未能通过协议状态跟踪核实物理数据库 (可能已切库待核实或未启用 session_track_schema)，已阻止生产环境高危 SQL 执行；请在工具栏重新切换数据库或重新连接后再确认执行"
+					}
+					return &dto.ExecuteSQLResponse{
+						TabID:              req.TabID,
+						ExecID:             execID,
+						CurrentDB:          liveInfo.CurrentDB,
+						CurrentDBKnown:     liveInfo.CurrentDBKnown,
+						CurrentSchema:      liveInfo.CurrentSchema,
+						CurrentSchemaKnown: liveInfo.CurrentSchemaKnown,
+						ContextVersion:     liveInfo.ContextVersion,
+						SessionState:       liveInfo.SessionState,
+						SessionEpoch:       liveInfo.SessionEpoch,
+						Error: &dto.AppError{
+							Code:         dto.ErrPlanInvalidated,
+							Message:      unverifiedMsg,
+							RetrySafe:    false,
+							Session:      liveInfo.SessionState,
+							SessionEpoch: liveInfo.SessionEpoch,
+						},
+					}, nil
+				}
+				expectedToken := computeHighRiskConfirmToken(
+					connID,
+					req.TabID,
+					liveInfo.CurrentDB,
+					liveInfo.CurrentSchema,
+					liveInfo.CurrentSchemaKnown,
+					liveSnap.SearchPathSig,
+					liveInfo.ContextVersion,
+					stmts,
+					risks,
+				)
+				if req.ConfirmToken == "" {
+					return &dto.ExecuteSQLResponse{
+						TabID:                 req.TabID,
+						ExecID:                execID,
+						CurrentDB:             liveInfo.CurrentDB,
+						CurrentDBKnown:        liveInfo.CurrentDBKnown,
+						PreviousDB:            liveSnap.PreviousDB,
+						CurrentSchema:         liveInfo.CurrentSchema,
+						CurrentSchemaKnown:    liveInfo.CurrentSchemaKnown,
+						EffectiveSearchPath:   liveSnap.EffectiveSearchPath,
+						PreviousSearchPath:    liveSnap.PreviousSearchPath,
+						ConfirmContextChanged: liveSnap.Changed,
+						ContextVersion:        liveInfo.ContextVersion,
+						SessionState:          liveInfo.SessionState,
+						SessionEpoch:          liveInfo.SessionEpoch,
+						RequiresConfirm:       true,
+						ConfirmToken:          expectedToken,
+						HighRiskStatements:    risks,
+						ConfirmStatements:     confirmStmts,
+					}, nil
+				}
+				if subtle.ConstantTimeCompare([]byte(req.ConfirmToken), []byte(expectedToken)) != 1 {
+					// Return ONLY an explicit invalidation error (never attaching a fresh confirmToken or
+					// RequiresConfirm) so the frontend updates the epoch-verified context, surfaces the error,
+					// and requires the user to explicitly re-run before obtaining a new confirmation.
+					return &dto.ExecuteSQLResponse{
+						TabID:               req.TabID,
+						ExecID:              execID,
+						CurrentDB:           liveInfo.CurrentDB,
+						CurrentDBKnown:      liveInfo.CurrentDBKnown,
+						CurrentSchema:       liveInfo.CurrentSchema,
+						CurrentSchemaKnown:  liveInfo.CurrentSchemaKnown,
+						EffectiveSearchPath: liveSnap.EffectiveSearchPath,
+						ContextVersion:      liveInfo.ContextVersion,
+						SessionState:        liveInfo.SessionState,
+						SessionEpoch:        liveInfo.SessionEpoch,
+						Error: &dto.AppError{
+							Code:         dto.ErrPlanInvalidated,
+							Message:      "确认期间当前会话的数据库、Schema、有效 search_path 或待执行语句已变化，原确认已失效，未执行 SQL，请核对当前目标后重新运行并确认",
+							RetrySafe:    false,
+							Session:      liveInfo.SessionState,
+							SessionEpoch: liveInfo.SessionEpoch,
+						},
 					}, nil
 				}
 			}
@@ -409,49 +577,21 @@ func (s *QueryService) ExecuteSQL(ctx context.Context, req dto.ExecuteSQLRequest
 			break
 		}
 
-		// Record structural DDL effects (deferring transactional DDL until COMMIT succeeds).
-		if ddl.Scope != sqlsplit.DDLScopeNone {
-			if outcome.SessionState == dto.SessionAliveInTx {
-				scoped := ddl
-				if scoped.TargetDB == "" {
-					scoped.TargetDB = outcome.CurrentDB
-				}
-				if scoped.TargetSchema == "" && ts.Dialect() == dto.EnginePostgres {
-					scoped.TargetSchema = outcome.CurrentSchema
-				}
-				if len(scoped.ExtraObjects) > 0 {
-					extras := make([]sqlsplit.DDLObjectTarget, len(scoped.ExtraObjects))
-					copy(extras, scoped.ExtraObjects)
-					for i := range extras {
-						if extras[i].DB == "" {
-							extras[i].DB = outcome.CurrentDB
-						}
-						if extras[i].Schema == "" && ts.Dialect() == dto.EnginePostgres {
-							extras[i].Schema = outcome.CurrentSchema
-						}
-					}
-					scoped.ExtraObjects = extras
-				}
-				ts.RecordPendingTxDDL(scoped)
-			} else {
-				changes.add(ddl, outcome.CurrentDB, outcome.CurrentSchema, ts.Dialect())
-				if ddl.IsDropDB && ddl.TargetName != "" {
-					s.sessMgr.CloseDatabaseMetaPool(connID, ddl.TargetName)
-				}
+		// Consume DDL changes recorded/committed atomically inside TabSession.ExecuteStatement under execMu.
+		for _, committedDDL := range outcome.CommittedDDLs {
+			changes.add(committedDDL, outcome.CurrentDB, outcome.CurrentSchema, outcome.CurrentSchemaKnown, ts.Dialect())
+			if committedDDL.IsDropDB && committedDDL.TargetName != "" {
+				s.sessMgr.CloseDatabaseMetaPool(connID, committedDDL.TargetName)
 			}
-		} else if stmt.Kind == sqlsplit.KindCommit {
-			for _, pending := range ts.DrainPendingTxDDL() {
-				changes.add(pending, outcome.CurrentDB, outcome.CurrentSchema, ts.Dialect())
-			}
-		} else if stmt.Kind == sqlsplit.KindRollback {
-			// Only full ROLLBACK discards pending DDL; ROLLBACK TO SAVEPOINT preserves pre-savepoint DDL.
-			ts.ClearPendingTxDDL()
 		}
 	}
 
 	info := ts.Info()
 	resp.CurrentDB = info.CurrentDB
+	resp.CurrentDBKnown = info.CurrentDBKnown
 	resp.CurrentSchema = info.CurrentSchema
+	resp.CurrentSchemaKnown = info.CurrentSchemaKnown
+	resp.ContextVersion = info.ContextVersion
 	resp.SessionState = info.SessionState
 	resp.SessionEpoch = info.SessionEpoch
 	resp.ExecutedAll = req.RunMode != "selection" && resp.Error == nil && len(resp.Statements) == len(allStmts)
@@ -461,29 +601,62 @@ func (s *QueryService) ExecuteSQL(ctx context.Context, req dto.ExecuteSQLRequest
 }
 
 type schemaChangeCollector struct {
-	databasesChanged bool
-	droppedDBSet     map[string]struct{}
-	droppedDBs       []string
-	changedSchemaSet map[string]struct{}
-	changedSchemas   []string
-	changedObjSet    map[string]struct{}
-	changedObjects   []dto.SchemaObjectScope
+	databasesChanged       bool
+	droppedDBSet           map[string]struct{}
+	droppedDBs             []string
+	changedSchemaSet       map[string]struct{}
+	changedSchemas         []string
+	changedSchemaTargetSet map[string]struct{}
+	changedSchemaTargets   []dto.SchemaObjectScope
+	changedObjSet          map[string]struct{}
+	changedObjects         []dto.SchemaObjectScope
+	crossSchemaDBSet       map[string]struct{}
+	crossSchemaDBs         []string
 }
 
 func newSchemaChangeCollector() *schemaChangeCollector {
 	return &schemaChangeCollector{
-		droppedDBSet:     make(map[string]struct{}),
-		changedSchemaSet: make(map[string]struct{}),
-		changedObjSet:    make(map[string]struct{}),
+		droppedDBSet:           make(map[string]struct{}),
+		changedSchemaSet:       make(map[string]struct{}),
+		changedSchemaTargetSet: make(map[string]struct{}),
+		changedObjSet:          make(map[string]struct{}),
+		crossSchemaDBSet:       make(map[string]struct{}),
 	}
 }
 
-func (c *schemaChangeCollector) addObjectScope(db, sch, currentDB, currentSchema string, engine dto.EngineType) {
+func (c *schemaChangeCollector) addCrossSchemaDB(db string) {
+	if db == "" {
+		return
+	}
+	if _, exists := c.crossSchemaDBSet[db]; !exists {
+		c.crossSchemaDBSet[db] = struct{}{}
+		c.crossSchemaDBs = append(c.crossSchemaDBs, db)
+	}
+}
+
+func (c *schemaChangeCollector) addSchemaTarget(db, sch string) {
+	if db == "" || sch == "" {
+		return
+	}
+	key := db + "\x00" + sch
+	if _, exists := c.changedSchemaTargetSet[key]; !exists {
+		c.changedSchemaTargetSet[key] = struct{}{}
+		c.changedSchemaTargets = append(c.changedSchemaTargets, dto.SchemaObjectScope{
+			Database: db,
+			Schema:   sch,
+		})
+	}
+}
+
+func (c *schemaChangeCollector) addObjectScope(db, sch string, schemaUnknown bool, currentDB, currentSchema string, currentSchemaKnown bool, engine dto.EngineType) {
 	if db == "" {
 		db = currentDB
 	}
 	if engine == dto.EnginePostgres {
-		if sch == "" {
+		// Never backfill post-COMMIT currentSchema (e.g. "public") onto a DDL executed while schema was unknown
+		// (e.g. BEGIN; SET LOCAL search_path TO analytics; CREATE TABLE ...; COMMIT;). Leaving Schema empty signals
+		// the frontend to refresh all loaded schemas of this database instead of attributing it only to public.
+		if sch == "" && !schemaUnknown && currentSchemaKnown {
 			sch = currentSchema
 		}
 	} else {
@@ -499,7 +672,7 @@ func (c *schemaChangeCollector) addObjectScope(db, sch, currentDB, currentSchema
 	}
 }
 
-func (c *schemaChangeCollector) add(act sqlsplit.DDLAction, currentDB, currentSchema string, engine dto.EngineType) {
+func (c *schemaChangeCollector) add(act sqlsplit.DDLAction, currentDB, currentSchema string, currentSchemaKnown bool, engine dto.EngineType) {
 	switch act.Scope {
 	case sqlsplit.DDLScopeDatabase:
 		c.databasesChanged = true
@@ -519,34 +692,61 @@ func (c *schemaChangeCollector) add(act sqlsplit.DDLAction, currentDB, currentSc
 				c.changedSchemaSet[db] = struct{}{}
 				c.changedSchemas = append(c.changedSchemas, db)
 			}
+			c.addSchemaTarget(db, act.TargetName)
+			for _, extra := range act.ExtraObjects {
+				c.addSchemaTarget(db, extra.Schema)
+			}
+			if engine == dto.EnginePostgres && (act.Verb == "DROP" || act.HasCascade) {
+				c.addCrossSchemaDB(db)
+			}
 		}
 	case sqlsplit.DDLScopeObject:
-		c.addObjectScope(act.TargetDB, act.TargetSchema, currentDB, currentSchema, engine)
+		c.addObjectScope(act.TargetDB, act.TargetSchema, act.SchemaUnknown, currentDB, currentSchema, currentSchemaKnown, engine)
 		for _, extra := range act.ExtraObjects {
-			c.addObjectScope(extra.DB, extra.Schema, currentDB, currentSchema, engine)
+			c.addObjectScope(extra.DB, extra.Schema, extra.SchemaUnknown, currentDB, currentSchema, currentSchemaKnown, engine)
+		}
+		if engine == dto.EnginePostgres && act.HasCascade {
+			db := act.TargetDB
+			if db == "" {
+				db = currentDB
+			}
+			c.addCrossSchemaDB(db)
 		}
 	}
 }
 
 func (c *schemaChangeCollector) build() *dto.SchemaChanges {
-	if !c.databasesChanged && len(c.changedSchemas) == 0 && len(c.changedObjects) == 0 {
+	if !c.databasesChanged && len(c.changedSchemas) == 0 && len(c.changedSchemaTargets) == 0 && len(c.changedObjects) == 0 && len(c.crossSchemaDBs) == 0 {
 		return nil
 	}
 	return &dto.SchemaChanges{
-		DatabasesChanged: c.databasesChanged,
-		DroppedDatabases: c.droppedDBs,
-		ChangedSchemas:   c.changedSchemas,
-		ChangedObjects:   c.changedObjects,
+		DatabasesChanged:     c.databasesChanged,
+		DroppedDatabases:     c.droppedDBs,
+		ChangedSchemas:       c.changedSchemas,
+		ChangedSchemaTargets: c.changedSchemaTargets,
+		ChangedObjects:       c.changedObjects,
+		CrossSchemaDatabases: c.crossSchemaDBs,
 	}
 }
 
-func computeHighRiskConfirmToken(connID, tabID string, stmts []sqlsplit.Statement, risks []dto.HighRiskStatement) string {
+func computeHighRiskConfirmToken(
+	connID, tabID, currentDB, currentSchema string,
+	schemaKnown bool,
+	currentSearchPath string,
+	contextVersion int64,
+	stmts []sqlsplit.Statement,
+	risks []dto.HighRiskStatement,
+) string {
 	h := sha256.New()
 	writePart := func(s string) {
 		_, _ = fmt.Fprintf(h, "%d:%s|", len(s), s)
 	}
 	writePart(connID)
 	writePart(tabID)
+	writePart(currentDB)
+	writePart(currentSchema)
+	writePart(currentSearchPath)
+	_, _ = fmt.Fprintf(h, "known=%v|ctxVer=%d|", schemaKnown, contextVersion)
 	_, _ = fmt.Fprintf(h, "stmts=%d|", len(stmts))
 	for _, st := range stmts {
 		writePart(st.Text)

@@ -203,10 +203,10 @@ func Split(src string, dialect Dialect) []Statement {
 			continue
 		}
 
-		// Single-line comment: -- ...
+		// Single-line comment: -- ... (PostgreSQL ends line comments at either CR or LF per scan.l)
 		if ch == '-' && i+1 < n && src[i+1] == '-' && (i+2 == n || src[i+2] == ' ' || src[i+2] == '\t' || src[i+2] == '\r' || src[i+2] == '\n' || src[i+2] == '\f' || src[i+2] == '\v' || dialect != DialectMySQL) {
 			i += 2
-			for i < n && src[i] != '\n' {
+			for i < n && src[i] != '\n' && !(dialect == DialectPostgres && src[i] == '\r') {
 				i++
 			}
 			continue
@@ -520,10 +520,10 @@ func tokenizeSQL(s string, dialect Dialect) []sqlToken {
 			continue
 		}
 
-		// Single-line comment --
+		// Single-line comment -- (PostgreSQL ends line comments at either CR or LF per scan.l)
 		if ch == '-' && i+1 < n && s[i+1] == '-' && (i+2 == n || s[i+2] == ' ' || s[i+2] == '\t' || s[i+2] == '\r' || s[i+2] == '\n' || s[i+2] == '\f' || s[i+2] == '\v' || dialect != DialectMySQL) {
 			i += 2
-			for i < n && s[i] != '\n' {
+			for i < n && s[i] != '\n' && !(dialect == DialectPostgres && s[i] == '\r') {
 				i++
 			}
 			continue
@@ -687,6 +687,20 @@ func tokenizeSQL(s string, dialect Dialect) []sqlToken {
 	}
 
 	return out
+}
+
+// HasTopLevelKeyword reports whether stmt contains keyword (ASCII case-insensitive) at
+// parenthesis depth 0 outside comments, string literals, quoted identifiers, and PostgreSQL
+// dollar-quoted blocks, using the dialect's exact lexical identifier rules (including '$'
+// inside PostgreSQL unquoted identifiers such as report$tag$).
+func HasTopLevelKeyword(stmt string, dialect Dialect, keyword string) bool {
+	upper := strings.ToUpper(keyword)
+	for _, tok := range tokenizeSQL(stmt, dialect) {
+		if tok.kind == tokWord && tok.depth == 0 && tok.upper == upper {
+			return true
+		}
+	}
+	return false
 }
 
 // unwrapExplainOrMariaAnalyze checks whether tokens represent a wrapper command that ACTUALLY executes
@@ -1201,15 +1215,14 @@ func IsReadOnlyEscapeSet(stmt string, dialect Dialect) bool {
 		strings.Contains(upper, "DEFAULT_TRANSACTION_READ_ONLY")
 }
 
-// ExtractUseDatabase parses "USE `dbname`" or "USE dbname" for MySQL session tracking.
+// ExtractUseDatabase parses "USE `ops east`" or "USE dbname" (handling comments, executable
+// comments, and quoted identifiers with spaces or escaped quotes) for MySQL/MariaDB tracking.
 func ExtractUseDatabase(stmt string) string {
-	trimmed := strings.TrimSpace(stmt)
-	trimmed = strings.TrimSuffix(trimmed, ";")
-	fields := strings.Fields(trimmed)
-	if len(fields) < 2 || !strings.EqualFold(fields[0], "USE") {
+	tokens, _ := scanDDLTokens(stmt, DialectMySQL)
+	if len(tokens) < 2 || tokens[0].kind != ddlTokWord || tokens[0].upper != "USE" {
 		return ""
 	}
-	db := strings.Trim(fields[1], "`\"'")
+	db, _ := parseSingleIdent(tokens, 1, DialectMySQL)
 	return db
 }
 
@@ -1296,7 +1309,8 @@ func stripCommentsAndStrings(s string, dialect Dialect) string {
 			continue
 		}
 		if ch == '-' && i+1 < n && s[i+1] == '-' && (i+2 == n || s[i+2] == ' ' || s[i+2] == '\t' || s[i+2] == '\r' || s[i+2] == '\n' || s[i+2] == '\f' || s[i+2] == '\v' || dialect != DialectMySQL) {
-			for i < n && s[i] != '\n' {
+			i += 2
+			for i < n && s[i] != '\n' && !(dialect == DialectPostgres && s[i] == '\r') {
 				i++
 			}
 			b.WriteByte(' ')

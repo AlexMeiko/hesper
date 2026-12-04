@@ -88,9 +88,20 @@ const schemas = computed(() => {
 })
 
 const completionCatalog = computed(() => {
+  if (capabilities.value?.hasDatabases !== false && !props.tab.database) {
+    return null
+  }
+  if (capabilities.value?.hasSchemas && (!props.tab.schemaKnown || !props.tab.schema)) {
+    return null
+  }
   const effectiveDb = schemaStore.resolveEffectiveDatabase(props.tab.connectionId, props.tab.database)
   return schemaStore.catalogMap[schemaStore.objKey(props.tab.connectionId, effectiveDb, props.tab.schema)] ?? null
 })
+
+const UNKNOWN_SCHEMA_SENTINEL = '__hesper_unknown_schema__'
+const schemaSelectValue = computed(() =>
+  !props.tab.schemaKnown ? UNKNOWN_SCHEMA_SENTINEL : props.tab.schema,
+)
 
 const activeStatement = computed(() => {
   if (props.tab.activeResultIdx < 0) return null
@@ -114,20 +125,26 @@ const sessionPill = computed(() => {
   }
 })
 
+const queryReady = computed(() => wsStore.isQueryTabReady(props.tab))
+
 function runCurrentFromButton() {
+  if (!queryReady.value) return
   const ctx = editorRef.value?.getExecutionContext() ?? { runMode: 'current' as const, cursorOffset: 0 }
   void wsStore.executeQuery(props.tab.id, ctx)
 }
 
 function runCurrentFromEditor(payload: { sqlOverride?: string; runMode: 'current' | 'selection'; cursorOffset: number }) {
+  if (!queryReady.value) return
   void wsStore.executeQuery(props.tab.id, payload)
 }
 
 function runAll() {
+  if (!queryReady.value) return
   void wsStore.executeQuery(props.tab.id, { runMode: 'all', cursorOffset: 0 })
 }
 
 function runRollback() {
+  if (!queryReady.value) return
   void wsStore.executeQuery(props.tab.id, {
     sqlOverride: 'ROLLBACK;',
     runMode: 'all',
@@ -136,6 +153,7 @@ function runRollback() {
 }
 
 function rerunExpiredStatement() {
+  if (!queryReady.value) return
   const stmt = activeStatement.value
   if (!stmt) return
   void wsStore.executeQuery(props.tab.id, {
@@ -184,8 +202,9 @@ function onGridCopied(notice: GridCopyNotice) {
         <button
           v-if="!tab.running"
           type="button"
+          data-testid="query-run-btn"
           class="btn btn-primary"
-          :disabled="tab.sessionState === SessionState.SessionCommitUnknown || !tab.sql.trim()"
+          :disabled="!queryReady || !tab.sql.trim()"
           title="执行当前光标所在语句或选中片段 (Ctrl+Enter)"
           @click="runCurrentFromButton"
         >
@@ -196,8 +215,9 @@ function onGridCopied(notice: GridCopyNotice) {
         <button
           v-if="!tab.running"
           type="button"
+          data-testid="query-run-all-btn"
           class="btn"
-          :disabled="tab.sessionState === SessionState.SessionCommitUnknown || !tab.sql.trim()"
+          :disabled="!queryReady || !tab.sql.trim()"
           title="顺序执行编辑器中的全部语句 (Ctrl+Shift+Enter)"
           @click="runAll"
         >
@@ -242,9 +262,10 @@ function onGridCopied(notice: GridCopyNotice) {
         <div v-if="capabilities?.hasDatabases !== false" class="flex items-center gap-1 text-xs text-ink-muted">
           <Database class="w-3.5 h-3.5" />
           <select
+            data-testid="query-db-select"
             :value="tab.database"
             class="input-field select-sm max-w-[180px]"
-            :disabled="tab.running || tab.sessionState === SessionState.SessionCommitUnknown"
+            :disabled="!queryReady"
             :title="
               capabilities?.switchDbReconnects
                 ? '切换 PostgreSQL 数据库将重建当前标签页物理连接'
@@ -271,13 +292,30 @@ function onGridCopied(notice: GridCopyNotice) {
         <div v-if="capabilities?.hasSchemas" class="flex items-center gap-1 text-xs text-ink-muted">
           <Layers class="w-3.5 h-3.5" />
           <select
-            :value="tab.schema"
+            data-testid="query-schema-select"
+            :value="schemaSelectValue"
             class="input-field select-sm max-w-[150px]"
-            :disabled="tab.running || tab.sessionState === SessionState.SessionCommitUnknown"
+            :disabled="!queryReady"
             title="切换当前会话的 Schema (search_path)"
             @change="wsStore.switchQuerySchema(tab.id, ($event.target as HTMLSelectElement).value)"
           >
-            <option v-for="sch in schemas" :key="sch" :value="sch">
+            <option
+              v-if="!tab.schemaKnown"
+              :value="UNKNOWN_SCHEMA_SENTINEL"
+              disabled
+              selected
+            >
+              (Schema 未知)
+            </option>
+            <option
+              v-if="tab.schemaKnown && !tab.schema"
+              value=""
+              disabled
+              selected
+            >
+              (无当前 Schema)
+            </option>
+            <option v-for="sch in schemas" :key="sch" :value="sch" :selected="tab.schemaKnown && sch === tab.schema">
               {{ sch }}
             </option>
           </select>
@@ -321,6 +359,7 @@ function onGridCopied(notice: GridCopyNotice) {
           v-if="tab.sessionState === SessionState.SessionLost"
           type="button"
           class="btn btn-sm"
+          :disabled="Boolean(tab.pendingOp)"
           @click="wsStore.reconnectQueryTab(tab.id)"
         >
           <RefreshCw class="w-3.5 h-3.5" />

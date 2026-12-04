@@ -1,6 +1,17 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
-import type { CellInputMode, CellValue, ColumnMeta, ConnectionDTO, NewCellValue, SSHAuthPrompt } from '@/api/types'
+import type {
+  CellInputMode,
+  CellValue,
+  CleanupAction,
+  ColumnMeta,
+  ConnectionDTO,
+  MigrationReport,
+  NewCellValue,
+  ObjectRef,
+  OperationTargetSnapshot,
+  SSHAuthPrompt,
+} from '@/api/types'
 import { useGridEditStore } from './gridEdit'
 import { useSettingsStore } from './settings'
 
@@ -35,12 +46,35 @@ export interface DdlTarget {
   table: string
 }
 
+export interface ConfirmBatchStatementItem {
+  index: number
+  sql: string
+  highRisk: boolean
+  riskLabels?: string[]
+}
+
+export interface ConfirmContextInfo {
+  database?: string
+  previousDatabase?: string
+  showSchema?: boolean
+  schema?: string
+  schemaKnown?: boolean
+  effectiveSearchPath?: string[]
+  previousSearchPath?: string[]
+  contextChanged?: boolean
+  contextChangedNotice?: string
+  isBatch?: boolean
+  batchTotalCount?: number
+}
+
 export interface ConfirmOptions {
   title: string
   message: string
   tone?: 'danger' | 'warning' | 'default'
+  contextInfo?: ConfirmContextInfo
   bullets?: string[]
   codePreview?: string
+  batchStatements?: ConfirmBatchStatementItem[]
   confirmLabel?: string
   cancelLabel?: string
 }
@@ -49,6 +83,25 @@ export interface ConfirmDialogState extends ConfirmOptions {
   tone: 'danger' | 'warning' | 'default'
   confirmLabel: string
   cancelLabel: string
+}
+
+export interface CleanupModalRequest {
+  action: CleanupAction
+  connectionId: string
+  database: string
+  schema: string
+  tables?: string[]
+  objects?: ObjectRef[]
+}
+
+export interface DDLReportModalState {
+  connectionId: string
+  database: string
+  schema: string
+  report: MigrationReport
+  targetSnapshot?: OperationTargetSnapshot
+  connEpoch: number
+  targetSummary: string
 }
 
 export interface SSHSecretSubmission {
@@ -85,6 +138,11 @@ export const useUiStore = defineStore('ui', () => {
   const ddlTarget = ref<DdlTarget | null>(null)
   const inspectedCell = ref<InspectedCell | null>(null)
   const changePlanTabId = ref<string | null>(null)
+  const cleanupModal = ref<CleanupModalRequest | null>(null)
+  const cleanupExecToken = ref<number | null>(null)
+  let cleanupExecSeq = 0
+  const cleanupExecuting = computed(() => cleanupExecToken.value !== null)
+  const ddlReportModal = ref<DDLReportModalState | null>(null)
   const confirmDialog = ref<ConfirmDialogState | null>(null)
   let confirmResolver: ((ok: boolean) => void) | null = null
   const sshSecretPrompt = ref<SSHAuthPrompt | null>(null)
@@ -156,6 +214,36 @@ export const useUiStore = defineStore('ui', () => {
     changePlanTabId.value = null
   }
 
+  function openCleanupModal(req: CleanupModalRequest) {
+    if (cleanupExecuting.value) return
+    cleanupModal.value = req
+  }
+
+  function closeCleanupModal() {
+    if (cleanupExecuting.value) return
+    cleanupModal.value = null
+  }
+
+  function beginCleanupExecution(): number {
+    const token = ++cleanupExecSeq
+    cleanupExecToken.value = token
+    return token
+  }
+
+  function endCleanupExecution(token: number) {
+    if (cleanupExecToken.value === token) {
+      cleanupExecToken.value = null
+    }
+  }
+
+  function openDdlReportModal(state: DDLReportModalState) {
+    ddlReportModal.value = state
+  }
+
+  function closeDdlReportModal() {
+    ddlReportModal.value = null
+  }
+
   function requestConfirm(opts: ConfirmOptions): Promise<boolean> {
     if (confirmResolver) {
       confirmResolver(false)
@@ -208,6 +296,8 @@ export const useUiStore = defineStore('ui', () => {
       Boolean(confirmDialog.value) ||
       Boolean(sshSecretPrompt.value) ||
       Boolean(changePlanTabId.value) ||
+      Boolean(cleanupModal.value) ||
+      Boolean(ddlReportModal.value) ||
       Boolean(inspectedCell.value) ||
       gridEdit.activeEditor?.surface === 'modal' ||
       commandPaletteOpen.value ||
@@ -237,6 +327,17 @@ export const useUiStore = defineStore('ui', () => {
         return true
       }
       closeChangePlanModal()
+      return true
+    }
+    if (cleanupModal.value) {
+      if (cleanupExecuting.value) {
+        return true
+      }
+      closeCleanupModal()
+      return true
+    }
+    if (ddlReportModal.value) {
+      closeDdlReportModal()
       return true
     }
     if (inspectedCell.value) {
@@ -308,6 +409,9 @@ export const useUiStore = defineStore('ui', () => {
     ddlTarget,
     inspectedCell,
     changePlanTabId,
+    cleanupModal,
+    cleanupExecuting,
+    ddlReportModal,
     confirmDialog,
     sshSecretPrompt,
     sshSecretSaveMode,
@@ -326,6 +430,12 @@ export const useUiStore = defineStore('ui', () => {
     closeInspector,
     openChangePlanModal,
     closeChangePlanModal,
+    openCleanupModal,
+    closeCleanupModal,
+    beginCleanupExecution,
+    endCleanupExecution,
+    openDdlReportModal,
+    closeDdlReportModal,
     requestConfirm,
     resolveConfirm,
     requestSSHSecret,

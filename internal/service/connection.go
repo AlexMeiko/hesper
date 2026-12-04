@@ -34,6 +34,7 @@ type ConnectionService struct {
 	// and updated/invalidated atomically by SaveConnection, DeleteConnection, and pre-auth credential saves.
 	cfgMu                sync.RWMutex
 	configVer            map[string]uint64
+	detectedEngines      map[string]dto.EngineType
 	pendingSecretCleanup map[string]map[string]struct{} // orphaned newly-added refs whose rollback Delete failed
 
 	// Optional test hook to inject UpsertConnection failures deterministically; nil uses repo.UpsertConnection.
@@ -52,6 +53,7 @@ func NewConnectionService(
 		sessMgr:              sessMgr,
 		resMgr:               resMgr,
 		configVer:            make(map[string]uint64),
+		detectedEngines:      make(map[string]dto.EngineType),
 		pendingSecretCleanup: make(map[string]map[string]struct{}),
 	}
 }
@@ -157,6 +159,91 @@ func (s *ConnectionService) ResolveConfig(ctx context.Context, connID string, ov
 		DialContext:   dialCtx,
 		TunnelGen:     tunnelGen,
 		ConfigVersion: cfgVer,
+	}, nil
+}
+
+// TargetSnapshotInfo combines the public OperationTargetSnapshot with connection display/dialect metadata.
+// Produced strictly from local metadata without reading secrets, dialing SSH, or opening DB connections.
+type TargetSnapshotInfo struct {
+	Snapshot         dto.OperationTargetSnapshot
+	EffectiveDialect dto.EngineType
+	ConnectionName   string
+	EnvColor         string
+}
+
+// InspectTargetSnapshot captures a credential-free, connection-free snapshot of the physical target
+// pinned at preview time so execution endpoints can verify it via session.Manager.AcquireOperation.
+func (s *ConnectionService) InspectTargetSnapshot(
+	ctx context.Context,
+	connID string,
+	overrideDB string,
+	schema string,
+) (TargetSnapshotInfo, error) {
+	if strings.TrimSpace(connID) == "" {
+		return TargetSnapshotInfo{}, dto.NewAppError(dto.ErrInvalidArgument, "连接 ID 不能为空", "")
+	}
+	s.cfgMu.RLock()
+	ent, err := s.repo.GetConnection(ctx, connID)
+	cfgVer := s.configVerLocked(connID)
+	detected := s.detectedEngines[connID]
+	s.cfgMu.RUnlock()
+	if err != nil {
+		return TargetSnapshotInfo{}, dto.NewAppError(dto.ErrInternal, "读取连接配置失败", err.Error())
+	}
+	if ent == nil {
+		return TargetSnapshotInfo{}, dto.NewAppError(dto.ErrNotFound, "连接配置不存在", connID)
+	}
+
+	var params dto.ConnectionParams
+	if err := json.Unmarshal([]byte(ent.ConfigJSON), &params); err != nil {
+		return TargetSnapshotInfo{}, dto.NewAppError(dto.ErrInternal, "连接参数解析失败", err.Error())
+	}
+
+	cfgEngine := dto.EngineType(ent.Driver)
+	effectiveDialect := cfgEngine
+	if detected != "" {
+		effectiveDialect = detected
+	}
+
+	db := overrideDB
+	if db == "" {
+		db = params.DefaultDatabase
+	}
+	if db == "" {
+		switch cfgEngine {
+		case dto.EnginePostgres:
+			db = "postgres"
+		case dto.EngineSQLite:
+			db = "main"
+		}
+	}
+
+	normSchema := schema
+	if effectiveDialect == dto.EnginePostgres && normSchema == "" {
+		normSchema = "public"
+	}
+
+	var epoch uint64
+	if s.sessMgr != nil {
+		epoch = s.sessMgr.CurrentLifecycleEpoch(connID)
+	}
+
+	return TargetSnapshotInfo{
+		Snapshot: dto.OperationTargetSnapshot{
+			ConnectionID:   ent.ID,
+			ConfigVersion:  cfgVer,
+			LifecycleEpoch: epoch,
+			Engine:         cfgEngine,
+			Host:           params.Host,
+			Port:           params.Port,
+			FilePath:       params.FilePath,
+			Database:       db,
+			Schema:         normSchema,
+			ReadOnly:       ent.ReadOnly,
+		},
+		EffectiveDialect: effectiveDialect,
+		ConnectionName:   ent.Name,
+		EnvColor:         ent.EnvColor,
 	}, nil
 }
 
@@ -337,15 +424,23 @@ func (s *ConnectionService) SaveConnection(ctx context.Context, req dto.SaveConn
 	}
 
 	newVer := s.bumpConfigVerLocked(id)
+	delete(s.detectedEngines, id)
 	if s.tunnelMgr != nil {
 		s.tunnelMgr.InvalidateConfig(id, newVer)
+	}
+	var invalidatedLife uint64
+	if existing != nil && s.sessMgr != nil {
+		// Advance connection lifecycle BEFORE unlocking cfgMu so no concurrent batch dispatch on an
+		// older writable physical session can slip through after the new config is persisted.
+		invalidatedLife = s.sessMgr.AdvanceConnectionLifecycle(id)
 	}
 	dtoOut := s.entityToConnectionDTO(ent)
 	s.cfgMu.Unlock()
 
-	// If editing an already-open connection, close stale sessions/pools so new settings apply cleanly.
+	// Tear down stale pools/connections/dials predating invalidatedLife and emit positive-epoch
+	// SessionLost (preserving SessionCommitUnknown) without disrupting any new-config reconnect.
 	if existing != nil && s.sessMgr != nil {
-		s.sessMgr.CloseConnection(id)
+		s.sessMgr.TeardownConnectionForLifecycle(id, invalidatedLife)
 	}
 	return dtoOut, nil
 }
@@ -362,6 +457,7 @@ func (s *ConnectionService) DeleteConnection(ctx context.Context, id string) err
 
 	s.cfgMu.Lock()
 	newVer := s.bumpConfigVerLocked(id)
+	delete(s.detectedEngines, id)
 	if s.tunnelMgr != nil {
 		s.tunnelMgr.InvalidateConfig(id, newVer)
 	}
@@ -558,6 +654,14 @@ func (s *ConnectionService) connectInternal(ctx context.Context, connID string, 
 	// (which skips ResolveConfig when an idle connection is already warm).
 	s.PrepareRuntimeSSHCredential(ctx, connID, carrier)
 
+	s.cfgMu.RLock()
+	startCfgVer := s.configVerLocked(connID)
+	s.cfgMu.RUnlock()
+	var startEpoch uint64
+	if s.sessMgr != nil {
+		startEpoch = s.sessMgr.CurrentLifecycleEpoch(connID)
+	}
+
 	var res dto.ConnectResult
 	err := s.sessMgr.WithMetaConn(ctx, connID, "", func(conn driver.Conn) error {
 		fact, err := conn.ServerFact(ctx)
@@ -578,6 +682,15 @@ func (s *ConnectionService) connectInternal(ctx context.Context, connID string, 
 		attachSaveOutcomeToError(appErr, carrier)
 		return dto.ConnectResult{}, appErr
 	}
+	if res.DetectedType != "" {
+		s.cfgMu.Lock()
+		sameCfg := s.configVerLocked(connID) == startCfgVer
+		sameEpoch := s.sessMgr == nil || s.sessMgr.CurrentLifecycleEpoch(connID) == startEpoch
+		if sameCfg && sameEpoch {
+			s.detectedEngines[connID] = res.DetectedType
+		}
+		s.cfgMu.Unlock()
+	}
 	if carrier != nil {
 		res.CredentialSaved = carrier.credentialSaved.Load()
 		res.SaveWarning = carrier.getSaveWarning()
@@ -588,6 +701,9 @@ func (s *ConnectionService) connectInternal(ctx context.Context, connID string, 
 // Disconnect releases ONLY runtime resources (Track A/B sessions, ResultBuffer snapshots, and active
 // SSH tunnel) for connID. It NEVER deletes saved database or SSH credentials!
 func (s *ConnectionService) Disconnect(connID string) {
+	s.cfgMu.Lock()
+	delete(s.detectedEngines, connID)
+	s.cfgMu.Unlock()
 	if s.sessMgr != nil {
 		s.sessMgr.CloseConnection(connID)
 	}

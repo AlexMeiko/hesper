@@ -7,24 +7,34 @@ import {
   type BrowseTableRequest,
   type BrowseTableResponse,
   type CancelExecutionResponse,
+  type CleanupPreview,
+  type CleanupPreviewRequest,
+  type CleanupVerifyRequest,
+  type CleanupVerifyResult,
   type CompletionCatalog,
   type ConnectionDTO,
   type ConnectResult,
   type DatabaseInfo,
+  type DropObjectsRequest,
+  type DropVerifyRequest,
+  type DropVerifyResult,
   type ExecuteSQLRequest,
   type ExecuteSQLResponse,
   type FetchResultPageRequest,
   type FetchResultPageResponse,
+  type MigrationReport,
   type ObjectSummary,
   type PreviewGridChangesRequest,
   type PreviewGridChangesResponse,
   type QueryHistoryItem,
   type SaveConnectionRequest,
+  type SchemaInfo,
   type SessionStateEvent,
   type TableDetail,
   type TableSummary,
   type TabSessionInfo,
   type TestConnectionResult,
+  type TruncateTablesRequest,
 } from './types'
 
 export * from './types'
@@ -189,6 +199,9 @@ export const api = {
   async listSchemas(connID: string, db: string): Promise<string[]> {
     return (await call(async () => (await schemaBinding()).ListSchemas(connID, db))) ?? []
   },
+  async listSchemaInfos(connID: string, db: string): Promise<SchemaInfo[]> {
+    return (await call(async () => (await schemaBinding()).ListSchemaInfos(connID, db))) ?? []
+  },
   async listTables(connID: string, db: string, schema: string): Promise<TableSummary[]> {
     return (await call(async () => (await schemaBinding()).ListTables(connID, db, schema))) ?? []
   },
@@ -206,6 +219,49 @@ export const api = {
   },
   fetchCompletionCatalog(connID: string, db: string, schema: string): Promise<CompletionCatalog | null> {
     return call(async () => (await schemaBinding()).FetchCompletionCatalog(connID, db, schema))
+  },
+  previewCleanup(req: CleanupPreviewRequest): Promise<CleanupPreview> {
+    return call(async () => (await schemaBinding()).PreviewCleanup(req))
+  },
+  truncateTables(req: TruncateTablesRequest): Promise<MigrationReport> {
+    return call(async () => (await schemaBinding()).TruncateTables(req))
+  },
+  truncateTablesWithSSHSecret(
+    req: TruncateTablesRequest,
+    sshSecret: string,
+    saveSecret: boolean,
+  ): Promise<MigrationReport> {
+    return call(async () => (await schemaBinding()).TruncateTablesWithSSHSecret(req, sshSecret, saveSecret))
+  },
+  dropObjects(req: DropObjectsRequest): Promise<MigrationReport> {
+    return call(async () => (await schemaBinding()).DropObjects(req))
+  },
+  dropObjectsWithSSHSecret(
+    req: DropObjectsRequest,
+    sshSecret: string,
+    saveSecret: boolean,
+  ): Promise<MigrationReport> {
+    return call(async () => (await schemaBinding()).DropObjectsWithSSHSecret(req, sshSecret, saveSecret))
+  },
+  verifyCleanupTargets(req: CleanupVerifyRequest): Promise<CleanupVerifyResult> {
+    return call(async () => (await schemaBinding()).VerifyCleanupTargets(req))
+  },
+  verifyCleanupTargetsWithSSHSecret(
+    req: CleanupVerifyRequest,
+    sshSecret: string,
+    saveSecret: boolean,
+  ): Promise<CleanupVerifyResult> {
+    return call(async () => (await schemaBinding()).VerifyCleanupTargetsWithSSHSecret(req, sshSecret, saveSecret))
+  },
+  verifyDropTargets(req: DropVerifyRequest): Promise<DropVerifyResult> {
+    return call(async () => (await schemaBinding()).VerifyDropTargets(req))
+  },
+  verifyDropTargetsWithSSHSecret(
+    req: DropVerifyRequest,
+    sshSecret: string,
+    saveSecret: boolean,
+  ): Promise<DropVerifyResult> {
+    return call(async () => (await schemaBinding()).VerifyDropTargetsWithSSHSecret(req, sshSecret, saveSecret))
   },
 
   // --- Query & Live Browse (Track A Browse + Track B Dedicated Query Session) ---

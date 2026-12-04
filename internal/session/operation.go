@@ -41,11 +41,23 @@ type OperationLease struct {
 	once      sync.Once
 }
 
-func (l *OperationLease) Context() context.Context       { return l.ctx }
-func (l *OperationLease) Conn() driver.Conn              { return l.conn }
-func (l *OperationLease) ReadOnly() bool                 { return l.cfg.ReadOnly }
+func (l *OperationLease) Context() context.Context              { return l.ctx }
+func (l *OperationLease) Conn() driver.Conn                     { return l.conn }
+func (l *OperationLease) ReadOnly() bool                        { return l.cfg.ReadOnly }
 func (l *OperationLease) ResolvedConfig() driver.ResolvedConfig { return l.cfg }
-func (l *OperationLease) SourceRef() driver.SourceRef    { return l.sourceRef }
+func (l *OperationLease) SourceRef() driver.SourceRef           { return l.sourceRef }
+
+// AbortedByDisconnect reports whether this operation lease was canceled because the connection lifecycle ended
+// (disconnect/delete/config save) or its SSH tunnel dropped, as opposed to caller context cancellation or deadline.
+func (l *OperationLease) AbortedByDisconnect() bool {
+	if l == nil || l.mgr == nil || l.op == nil {
+		return false
+	}
+	l.mgr.mu.Lock()
+	disconnected := l.op.abortedByLifecycle || l.op.abortedByTunnel
+	l.mgr.mu.Unlock()
+	return disconnected
+}
 
 // Release unregisters the managed operation from session.Manager, cancels its context,
 // and closes the dedicated physical connection. Safe to call multiple times.
@@ -295,9 +307,18 @@ func mismatchResolvedTarget(expected driver.ResolvedTarget, actual driver.Resolv
 
 // detachOpsForConnectionLocked collects and detaches all inFlightOps for connID (caller holds m.mu).
 func (m *Manager) detachOpsForConnectionLocked(connID string) []abortedOpHandle {
+	return m.detachOpsForConnectionBeforeLocked(connID, 0)
+}
+
+// detachOpsForConnectionBeforeLocked collects and detaches inFlightOps for connID started strictly
+// before minLifecycle (or all for connID when minLifecycle == 0). Caller holds m.mu.
+func (m *Manager) detachOpsForConnectionBeforeLocked(connID string, minLifecycle uint64) []abortedOpHandle {
 	var handles []abortedOpHandle
 	for id, op := range m.inFlightOps {
 		if op.connID != connID {
+			continue
+		}
+		if minLifecycle > 0 && op.lifecycleEpoch >= minLifecycle {
 			continue
 		}
 		op.aborted = true

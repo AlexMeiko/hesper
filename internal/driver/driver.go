@@ -2,9 +2,12 @@ package driver
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"hesper/internal/dto"
 )
@@ -40,17 +43,19 @@ type BoundStatement struct {
 
 // ServerFact reports raw server identity facts obtained from the database after handshake.
 type ServerFact struct {
-	DetectedType  dto.EngineType
-	ServerVersion string
-	CurrentDB     string
-	CurrentSchema string
-	ServerConnID  string
+	DetectedType      dto.EngineType
+	ServerVersion     string
+	CurrentDB         string
+	CurrentSchema     string
+	CurrentSearchPath string
+	ServerConnID      string
 }
 
 // ExecFact reports raw execution outcomes from non-row-returning statements.
 type ExecFact struct {
 	AffectedRows int64
 	LastInsertID int64
+	CommandTag   string
 }
 
 // BlobRegistrar allows drivers to offload binary or oversized cell values during streaming.
@@ -71,6 +76,9 @@ type Conn interface {
 	ServerFact(ctx context.Context) (ServerFact, error)
 	Capabilities(serverVersion string) dto.Capabilities
 	Dialect() dto.EngineType
+	// WriteSent returns true if the last statement wrote at least one byte onto the wire
+	// since ResetWireTracker(), even if partial response bytes were received before disconnect.
+	WriteSent() bool
 	// WriteSentWithoutResponse returns true if the last statement wrote bytes onto the wire
 	// and encountered a connection error before receiving any response bytes from the server.
 	WriteSentWithoutResponse() bool
@@ -92,11 +100,47 @@ type QueryExecutor interface {
 	Exec(ctx context.Context, stmt BoundStatement) (ExecFact, error)
 }
 
+// ContextExecutor is implemented by drivers so dedicated OperationLease connections (e.g. cleanup DDL)
+// can bind statement execution directly to the lease context and abort promptly on disconnect without
+// changing Track B SQL editor cancel semantics.
+type ContextExecutor interface {
+	ExecWithContext(ctx context.Context, stmt BoundStatement) (ExecFact, error)
+}
+
 // ExecutionCanceler is consumed by Session to cancel an in-flight statement via bypass/protocol control.
 // confirmed == true means the cancel signal has been processed by the server and will NOT arrive late
 // to disturb a subsequent statement on the same physical connection.
 type ExecutionCanceler interface {
 	CancelInFlight(ctx context.Context, controlConn Conn) (confirmed bool, err error)
+}
+
+// ErrDatabaseSwitchUnverified wraps an error returned after a physical USE statement succeeded
+// (or may have taken effect on the server) when the driver could not verify the resulting database.
+var ErrDatabaseSwitchUnverified = errors.New("database switch unverified")
+
+// ProtocolDatabaseState reports the active database observed directly from the database
+// wire protocol (e.g., MySQL / MariaDB CLIENT_SESSION_TRACK SESSION_TRACK_SCHEMA) without
+// issuing any synthetic SQL statements on the user's connection.
+type ProtocolDatabaseState struct {
+	Database string
+	Known    bool
+	Trusted  bool
+	Seq      uint64
+}
+
+// ProtocolDatabaseTracker is an optional interface implemented by drivers (MySQL / MariaDB)
+// that track active database changes from protocol OK/EOF session state packets.
+type ProtocolDatabaseTracker interface {
+	ProtocolDatabaseState() ProtocolDatabaseState
+}
+
+// ProtocolTrackingVerifier is an optional interface implemented by drivers (MySQL / MariaDB)
+// that can independently verify live protocol tracking variables via a separate bypass control
+// connection (e.g. performance_schema.variables_by_thread) without issuing any SQL on the
+// user's physical connection (preserving ROW_COUNT(), LAST_INSERT_ID(), and warnings).
+type ProtocolTrackingVerifier interface {
+	NeedsControlTrackingVerify() bool
+	VerifyTrackingViaControl(ctx context.Context, controlConn Conn) (verified bool, err error)
 }
 
 // DatabaseSwitcher is implemented by drivers that can switch databases in-place on an existing connection (e.g., MySQL USE).
@@ -105,10 +149,40 @@ type DatabaseSwitcher interface {
 	SwitchDatabase(ctx context.Context, db string) error
 }
 
+// LiveDatabaseInspector is an optional interface implemented by engines whose active database
+// can change in-place on an existing physical connection (e.g., MySQL / MariaDB via USE or
+// DROP DATABASE of the current DB), allowing Session to query SELECT DATABASE() directly.
+type LiveDatabaseInspector interface {
+	CurrentDatabaseLive(ctx context.Context) (string, error)
+}
+
 // SchemaSwitcher is an optional interface exposed by second-driver (PostgreSQL) verification
 // for engines with a Database -> Schema -> Table hierarchy (e.g., SET search_path).
 type SchemaSwitcher interface {
 	SwitchSchema(ctx context.Context, schema string) error
+}
+
+// LiveSchemaInspector is an optional interface implemented by schema-bearing drivers (e.g. PostgreSQL)
+// to query the live resolved current_schema() directly on the physical connection after statements
+// such as ROLLBACK, ROLLBACK TO SAVEPOINT, COMMIT (ending SET LOCAL), or SET search_path.
+type LiveSchemaInspector interface {
+	CurrentSchemaLive(ctx context.Context) (string, error)
+}
+
+// LiveSearchPathInspector is an optional extension of LiveSchemaInspector (implemented by PostgreSQL)
+// that returns BOTH current_schema() and a signature of the full effective search_path
+// (current_schemas(false) + current_setting('search_path')) in one round-trip so changes to secondary
+// search_path entries also advance contextVersion and invalidate stale high-risk confirmations.
+type LiveSearchPathInspector interface {
+	CurrentSearchPathLive(ctx context.Context) (currentSchema string, effectivePath string, err error)
+}
+
+// RollbackCounter is an optional interface implemented by drivers (such as SQLite via sqlite3_rollback_hook)
+// that expose an engine-level monotonic counter of full-transaction rollbacks, allowing session management
+// to distinguish implicit transaction-ending rollbacks (e.g. INSERT OR ROLLBACK, ON CONFLICT ROLLBACK)
+// from statement-level ABORT errors that leave the transaction open.
+type RollbackCounter interface {
+	RollbackCount() uint64
 }
 
 // MetaInspector is consumed by SchemaService to inspect metadata and compute TableEditability.
@@ -128,9 +202,329 @@ type TableBrowser interface {
 	BrowseTable(ctx context.Context, req dto.BrowseTableRequest, editability dto.TableEditability) (*dto.BrowseTableResponse, error)
 }
 
+// AtomicTableBrowser is an optional interface implemented by drivers (e.g. PostgreSQL) that read table
+// structure, editability, physical TableIdentity, and the live page together inside one consistent read
+// transaction so writable editability and TableIdentity always refer to the exact same confirmed relation.
+type AtomicTableBrowser interface {
+	BrowseTableAtomic(ctx context.Context, req dto.BrowseTableRequest, clientReadOnly bool) (*dto.BrowseTableResponse, error)
+}
+
 // SequenceInspector is an optional capability interface implemented only by drivers supporting sequences (PG, MariaDB).
 type SequenceInspector interface {
 	ListSequences(ctx context.Context, db, schema string) ([]dto.ObjectSummary, error)
+}
+
+// ViewDependency is one dependency between two views or materialized views in the same schema: Dependent,
+// or an object dropped together with it, depends on Referenced or on an object dropped together with it, so
+// under RESTRICT Dependent must be dropped first or in the same statement.
+type ViewDependency struct {
+	Dependent  string
+	Referenced string
+}
+
+// RelationIdentity is the catalog identity of one relation: its OID and the kind of object it is. Kind is
+// empty for relation kinds cleanup never drops (an index, a composite type, a foreign table, ...).
+type RelationIdentity struct {
+	OID  int64
+	Kind dto.ObjectKind
+}
+
+// DropEvidence is read in one catalog snapshot before step 0 of a DROP batch. Every step checks its targets
+// against Targets before its DROP, and a later step that finds its target already gone can be told apart from
+// a target that was missing, renamed or dropped by another session.
+type DropEvidence struct {
+	// Targets maps every target that exists before step 0 to its identity.
+	Targets map[string]RelationIdentity
+	// Removes[k] lists the targets of later steps that dropping the targets of step k removes as well:
+	// objects depending on them automatically or internally (owned sequences, partitions, ...) and, under
+	// CASCADE, also through normal dependencies, directly or via other objects. Targets are matched by OID.
+	Removes [][]string
+}
+
+// DropEvidenceInspector is an optional interface implemented by drivers whose DROP can remove other
+// relations implicitly (PostgreSQL). Cleanup reads the evidence on the operation lease connection before
+// dispatching step 0 and checks the original OIDs again when a later step reports its target missing.
+type DropEvidenceInspector interface {
+	ReadDropEvidence(ctx context.Context, schema string, cascade bool, stepTargets [][]string) (DropEvidence, error)
+	// ExistingRelations reports which of oids still exist.
+	ExistingRelations(ctx context.Context, oids []int64) (map[int64]bool, error)
+}
+
+// RelationGuard is the identity a target of a guarded DROP must still have when its step runs. OID is 0 for a
+// target that did not exist when the batch read its drop evidence.
+type RelationGuard struct {
+	Name string
+	Kind dto.ObjectKind
+	OID  int64
+}
+
+// GuardedDropExecutor is an optional interface implemented by drivers with transactional DDL (PostgreSQL).
+// ExecGuardedDrop runs stmt in a transaction of its own: it rejects an empty guards list before opening the
+// transaction, reads the schema before taking any lock (stopping if it no longer exists), locks every guarded
+// relation and then every candidate so each name stays bound to its relation until the transaction ends, checks
+// in one read that each name still is the guarded or candidate relation and that the schema is the one read
+// before the locks, sends stmt, and before committing checks that the guarded relations are gone and that the
+// schema name still belongs to the schema checked before stmt.
+//
+// Candidates are selected targets of later steps that stmt is expected to remove along with the guarded ones
+// (owned sequences, partitions, dependents under CASCADE). A candidate whose name no longer resolves to it stops
+// the step before stmt, because stmt could then remove an object nobody checked. After stmt, a candidate whose
+// OID is gone in the same transaction is reported in GuardedDropResult.Cascaded; one still there is left for its
+// own step. The result counts only when the error is nil, i.e. the server confirmed COMMIT. Every lock wait in
+// the transaction is capped before the first lock is taken (see GuardedDropError.LockTimedOut). A failure is
+// reported as *GuardedDropError.
+type GuardedDropExecutor interface {
+	ExecGuardedDrop(ctx context.Context, schema string, guards, candidates []RelationGuard, stmt BoundStatement) (GuardedDropResult, error)
+}
+
+// GuardedDropResult is what a committed guarded DROP proved besides removing its guarded relations.
+type GuardedDropResult struct {
+	// Cascaded lists the candidates the transaction locked and checked before the DROP and found gone after it.
+	Cascaded []RelationGuard
+}
+
+// GuardedDropPhase tells how far a failed guarded DROP got.
+type GuardedDropPhase int
+
+const (
+	// GuardedDropBeforeDrop means BEGIN, the schema read, a lock or the identity check failed, the schema was
+	// missing or changed during locking, or the DROP failed before reaching the wire: the DROP was not sent.
+	GuardedDropBeforeDrop GuardedDropPhase = iota
+	// GuardedDropInDrop means the DROP statement failed after it was sent. COMMIT was not sent, so nothing
+	// took effect.
+	GuardedDropInDrop
+	// GuardedDropAfterDrop means the DROP ran but the check before COMMIT failed or found that it removed
+	// something else than the guarded relations. COMMIT was not sent, so nothing took effect.
+	GuardedDropAfterDrop
+	// GuardedDropInCommit means COMMIT failed; CommitSent tells whether it reached the wire.
+	GuardedDropInCommit
+)
+
+// GuardedDropError reports a failed guarded DROP. Nothing can have taken effect before the commit phase.
+type GuardedDropError struct {
+	Phase GuardedDropPhase
+	// Err is the error of the failing statement. It is nil when Changed, SchemaChanged or SchemaMissing is set.
+	Err error
+	// Changed names a guarded target whose name now resolves to Current instead of the guarded relation
+	// (before the DROP), or that still exists after the DROP (Current then is the guarded identity). A zero
+	// Current before the DROP means the name resolves to nothing.
+	Changed string
+	Current RelationIdentity
+	// Candidate reports that Changed or LockFailed names a candidate, a selected target of a later step the DROP
+	// was expected to remove, rather than a target of this step. Only set in GuardedDropBeforeDrop.
+	Candidate bool
+	// SchemaChanged reports that the schema name no longer belongs to the schema the step checked, keyed by
+	// Phase. In GuardedDropBeforeDrop the pg_namespace row read before the first lock differs from the one the
+	// identity read returned, so the schema name moved during locking and a lock may have landed on another
+	// schema's relation; no DROP was sent. In GuardedDropAfterDrop the row changed across the DROP, so the DROP
+	// may have resolved its names in another schema; the step rolled back.
+	SchemaChanged bool
+	// SchemaMissing reports that the target schema did not exist when the step read it before taking any lock,
+	// so no DROP was sent. It is distinct from SchemaChanged so the failure is attributed to a missing schema
+	// rather than a lock or relation error. Only set in GuardedDropBeforeDrop.
+	SchemaMissing bool
+	// LockFailed names the guarded target whose lock could not be taken; Err tells why. LockNeedsPrivilege
+	// reports that the target can only be locked with LOCK TABLE, which needs a privilege on it: its
+	// definition or a row security policy reaches it again, so it cannot even be parsed.
+	LockFailed         string
+	LockNeedsPrivilege bool
+	// CommitSent reports, in the commit phase, whether COMMIT reached the wire.
+	CommitSent bool
+	// RolledBack reports, in the commit phase, that the server answered COMMIT by rolling back.
+	RolledBack bool
+	// RollbackErr is set when ROLLBACK failed while the connection stayed open, so the end of the
+	// transaction is not confirmed and nothing else may be sent on this connection.
+	RollbackErr error
+	// LockTimedOut reports that Err is the server ending a lock wait at the transaction's lock wait cap,
+	// LockWaitCap, in any phase: COMMIT too waits for locks when it runs deferred work such as a deferred
+	// constraint check, and the server then rejects it. Any other "lock not available" error, a NOWAIT refusal
+	// say, leaves it false. LockWaitCap is the cap in force once it was set, whatever the error.
+	LockTimedOut bool
+	LockWaitCap  time.Duration
+}
+
+// LockCappedExecutor is an optional interface implemented by drivers with transactional DDL (PostgreSQL).
+// ExecLockCapped runs stmt alone in a transaction of its own, with every lock wait capped the way the guarded
+// DROP caps it, and commits it: a failure before COMMIT leaves nothing applied, and only a COMMIT sent without a
+// definitive answer leaves the outcome unknown. A failure is reported as *CappedTxError.
+type LockCappedExecutor interface {
+	ExecLockCapped(ctx context.Context, stmt BoundStatement) error
+}
+
+// CappedTxPhase tells how far a failed ExecLockCapped got.
+type CappedTxPhase int
+
+const (
+	// CappedTxBeforeStmt means BEGIN or the lock wait cap failed, or stmt failed before reaching the wire:
+	// stmt was not sent.
+	CappedTxBeforeStmt CappedTxPhase = iota
+	// CappedTxInStmt means stmt failed after it was sent. COMMIT was not sent, so nothing took effect.
+	CappedTxInStmt
+	// CappedTxInCommit means COMMIT failed; CommitSent tells whether it reached the wire.
+	CappedTxInCommit
+)
+
+// CappedTxError reports a failed ExecLockCapped. The fields mean what they mean on GuardedDropError.
+type CappedTxError struct {
+	Phase        CappedTxPhase
+	Err          error
+	CommitSent   bool
+	RolledBack   bool
+	RollbackErr  error
+	LockTimedOut bool
+	LockWaitCap  time.Duration
+}
+
+func (e *CappedTxError) Error() string {
+	if e.Err != nil {
+		return e.Err.Error()
+	}
+	return "lock-capped statement failed"
+}
+
+func (e *CappedTxError) Unwrap() error { return e.Err }
+
+func (e *GuardedDropError) Error() string {
+	switch {
+	case e.SchemaMissing:
+		return "guarded drop: the target schema did not exist before the DROP"
+	case e.SchemaChanged && e.Phase == GuardedDropBeforeDrop:
+		return "guarded drop: the schema name moved during locking, before the DROP"
+	case e.SchemaChanged:
+		return "guarded drop: the schema name was moved to another schema during the DROP"
+	case e.Changed != "" && e.Phase == GuardedDropAfterDrop:
+		return fmt.Sprintf("guarded drop: %q (relation %d) still exists after the DROP", e.Changed, e.Current.OID)
+	case e.Changed != "" && e.Candidate && e.Current.OID == 0:
+		return fmt.Sprintf("guarded drop: %q, which the DROP was expected to remove, no longer exists under its name", e.Changed)
+	case e.Changed != "" && e.Candidate:
+		return fmt.Sprintf("guarded drop: %q, which the DROP was expected to remove, now resolves to relation %d of kind %q", e.Changed, e.Current.OID, e.Current.Kind)
+	case e.Changed != "":
+		return fmt.Sprintf("guarded drop: %q now resolves to relation %d of kind %q", e.Changed, e.Current.OID, e.Current.Kind)
+	case e.Err != nil:
+		return e.Err.Error()
+	default:
+		return "guarded drop failed"
+	}
+}
+
+func (e *GuardedDropError) Unwrap() error { return e.Err }
+
+// TableRowChecker is an optional interface for the read-only check, after a TRUNCATE whose outcome is unknown, of
+// whether a table still has a row the account can see. CheckTableRows works in a read-only transaction of its
+// own on the given connection and always ends it. Inside it the name is first bound to one object so nobody can
+// drop, rename or replace that object until the transaction ends, then that object is confirmed to be a table,
+// and only then is at most one constant row read from it: never a business column, never through a view or any
+// other object that took the name. Every statement is bound to ctx, so canceling ctx (a disconnect, say) ends a
+// wait at once, a lock wait included.
+//
+// What the check found is returned with a nil error, including a missing name or a table the account may not
+// read. A non-nil error means the check could not be completed; it is a *TableRowCheckError when the end of the
+// transaction is not confirmed, after which nothing else may be sent on the connection.
+type TableRowChecker interface {
+	CheckTableRows(ctx context.Context, db, schema, table string) (TableRowCheck, error)
+}
+
+// TableRowFinding is what CheckTableRows found under a name.
+type TableRowFinding string
+
+const (
+	// TableHasRows: the name is a table, and reading it returned a row.
+	TableHasRows TableRowFinding = "has_rows"
+	// TableNoRows: the name is a table, and reading it returned no row.
+	TableNoRows TableRowFinding = "no_rows"
+	// TableMissing: nothing has the name.
+	TableMissing TableRowFinding = "missing"
+	// TableOtherKind: the name belongs to another kind of object, TableRowCheck.Kind; no row of it was read.
+	TableOtherKind TableRowFinding = "other_kind"
+	// TableKindUnconfirmed: the catalog does not show the name to the account (MySQL and MariaDB list only what an
+	// account may access), so it cannot be confirmed to be a table; nothing under it was read.
+	TableKindUnconfirmed TableRowFinding = "kind_unconfirmed"
+	// TableNoPrivilege: the account may not check the target, whichever step refused it (resolving the name,
+	// reading the catalog or the object); TableRowCheck.Err is the server's error.
+	TableNoPrivilege TableRowFinding = "no_privilege"
+	// TableSchemaChanged: the schema name was renamed or replaced while the check ran (PostgreSQL). Relation locks
+	// do not pin a schema name, so the check cannot tell which object it bound; nothing was read.
+	TableSchemaChanged TableRowFinding = "schema_changed"
+)
+
+// TableRowCheck is what CheckTableRows found.
+type TableRowCheck struct {
+	Finding TableRowFinding
+	// Kind is the kind of object the name belongs to for TableOtherKind, "" for a kind cleanup does not handle.
+	Kind dto.ObjectKind
+	// Err is the server's error behind TableNoPrivilege, and behind a TableMissing that a statement reported.
+	Err error
+}
+
+// TableRowCheckError reports a check that could not be completed and whose transaction could not be ended
+// either: RollbackErr failed while the connection stayed open.
+type TableRowCheckError struct {
+	Err         error
+	RollbackErr error
+}
+
+func (e *TableRowCheckError) Error() string {
+	if e.Err != nil {
+		return fmt.Sprintf("%v; ROLLBACK failed: %v", e.Err, e.RollbackErr)
+	}
+	return fmt.Sprintf("ROLLBACK failed: %v", e.RollbackErr)
+}
+
+func (e *TableRowCheckError) Unwrap() error {
+	if e.Err != nil {
+		return e.Err
+	}
+	return e.RollbackErr
+}
+
+// CatalogObjectFinding is what CheckCatalogObjects found in the catalog for one target name.
+type CatalogObjectFinding string
+
+const (
+	// CatalogObjectVisible: an object under the name is currently visible in the catalog (Kind tells its kind,
+	// or "" for a kind outside cleanup's supported object kinds).
+	CatalogObjectVisible CatalogObjectFinding = "visible"
+	// CatalogObjectNotFound: no object under the name is visible in the catalog to the current account.
+	CatalogObjectNotFound CatalogObjectFinding = "not_found"
+)
+
+// CatalogObjectCheck is the catalog lookup result for one target name.
+type CatalogObjectCheck struct {
+	Finding CatalogObjectFinding
+	Kind    dto.ObjectKind
+}
+
+// CatalogObjectBatchResult reports the outcome of CheckCatalogObjects across the requested names in order.
+// Checked holds ONLY targets whose catalog lookup completed with an explicit CatalogObjectVisible or
+// CatalogObjectNotFound finding before any error. When Err != nil:
+//   - Any target present in Checked with an explicit finding is preserved in the service report (including when
+//     every lookup completed and only read-only transaction teardown such as ROLLBACK failed with FailedIndex < 0).
+//   - FailedIndex >= 0 (and < len(names)) identifies the target index where a per-target driver loop stopped
+//     (MySQL / MariaDB / SQLite): names[FailedIndex] is the failing or interrupted target, and
+//     names[FailedIndex+1:] were never dispatched.
+//   - FailedIndex < 0 indicates a batch-level failure (such as a single-query PG catalog read leaving Checked
+//     nil/empty, a pre-loop context / BEGIN error, or a post-lookup ROLLBACK error where Checked holds all items).
+type CatalogObjectBatchResult struct {
+	Checked     map[string]CatalogObjectCheck
+	FailedIndex int
+	Err         error
+}
+
+// CatalogObjectChecker is an optional interface for the snapshot-pinned read-only check, after a DROP whose
+// outcome is unknown, of whether each requested target name is currently visible in the catalog and its kind.
+// Every query is bound to ctx, reads only catalog metadata on the given connection, and preserves completed
+// lookups if a per-target driver fails mid-batch.
+type CatalogObjectChecker interface {
+	CheckCatalogObjects(ctx context.Context, db, schema string, names []string) CatalogObjectBatchResult
+}
+
+// ViewDependencyInspector is an optional interface implemented by drivers whose views and materialized
+// views can depend on each other in either direction (PostgreSQL). Cleanup uses it on the operation lease
+// connection to order per-object DROP ... RESTRICT steps before dispatching any of them.
+type ViewDependencyInspector interface {
+	// ListViewDependencies returns the dependencies among the named views and materialized views of schema
+	// that RESTRICT enforces. Edges involving relations outside names are omitted.
+	ListViewDependencies(ctx context.Context, schema string, names []string) ([]ViewDependency, error)
 }
 
 // WriteTarget identifies the concrete table targeted by a transactional grid write operation.
@@ -197,12 +591,19 @@ type WriteSchema struct {
 	Database        string
 	Schema          string
 	Table           string
+	Identity        *dto.TableIdentity
 	StorageEngine   string
 	WithoutRowID    bool   // SQLite PRAGMA table_list wr == 1
 	Strict          bool   // SQLite PRAGMA table_list strict == 1
 	TableDefinition string // Canonical table DDL when catalog column metadata omits expressions (e.g. SQLite sqlite_schema.sql)
 	Editability     dto.TableEditability
 	Columns         []WriteColumn
+}
+
+// SchemaMetadataInspector is an optional capability for drivers that expose engine-level schema OIDs
+// alongside schema names (e.g. PostgreSQL pg_namespace.oid) to detect external drop-and-recreate.
+type SchemaMetadataInspector interface {
+	ListSchemaInfos(ctx context.Context, db string) ([]dto.SchemaInfo, error)
 }
 
 // CommitOutcome is the driver-authoritative tri-state result of TableWriteTx.Commit.

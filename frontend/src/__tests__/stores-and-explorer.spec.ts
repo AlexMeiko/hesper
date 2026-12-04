@@ -14,6 +14,7 @@ import {
   makeConn,
   makeConnectResult,
   makeQueryTab,
+  makeSchemaInfos,
   makeSqliteConn,
   makeSqliteConnectResult,
   mockVirtualViewport,
@@ -53,7 +54,7 @@ describe('schemaStore request deduplication & stale-write protection', () => {
     const schemaStore = useSchemaStore()
     connStore.activeMap['conn-1'] = makeConnectResult({ connectionId: 'conn-1' })
 
-    const schemasSpy = vi.spyOn(api, 'listSchemas').mockResolvedValue(['public', 'analytics'])
+    const schemasSpy = vi.spyOn(api, 'listSchemaInfos').mockResolvedValue(makeSchemaInfos(['public', 'analytics']))
     const catSpy = vi.spyOn(api, 'fetchCompletionCatalog').mockResolvedValue({
       database: 'app_db',
       schema: 'public',
@@ -85,10 +86,10 @@ describe('schemaStore request deduplication & stale-write protection', () => {
     let resolveOld!: (v: string[]) => void
     let resolveNew!: (v: string[]) => void
     let callNum = 0
-    vi.spyOn(api, 'listSchemas').mockImplementation(() => {
+    vi.spyOn(api, 'listSchemaInfos').mockImplementation(() => {
       callNum++
-      if (callNum === 1) return new Promise<string[]>((r) => (resolveOld = r))
-      return new Promise<string[]>((r) => (resolveNew = r))
+      if (callNum === 1) return new Promise((r) => (resolveOld = (v) => r(makeSchemaInfos(v))))
+      return new Promise((r) => (resolveNew = (v) => r(makeSchemaInfos(v))))
     })
 
     const pOld = schemaStore.loadSchemas('conn-1', 'race_db', true)
@@ -108,7 +109,9 @@ describe('schemaStore request deduplication & stale-write protection', () => {
     // 1. Direct return-value contract: late loadSchemas() after clearConnectionCache MUST resolve to null
     connStore.activeMap['conn-1'] = makeConnectResult({ connectionId: 'conn-1' })
     let resolveLate!: (v: string[]) => void
-    vi.spyOn(api, 'listSchemas').mockImplementation(() => new Promise<string[]>((r) => (resolveLate = r)))
+    vi.spyOn(api, 'listSchemaInfos').mockImplementation(
+      () => new Promise((r) => (resolveLate = (v) => r(makeSchemaInfos(v)))),
+    )
     const pLate = schemaStore.loadSchemas('conn-1', 'disc_db', true)
     schemaStore.clearConnectionCache('conn-1')
     resolveLate(['ghost_schema'])
@@ -121,7 +124,9 @@ describe('schemaStore request deduplication & stale-write protection', () => {
     schemaStore.setDatabases('pg-race', [{ name: 'app_db', isSystem: false }])
 
     let resolveSidebarSchemas!: (v: string[]) => void
-    vi.spyOn(api, 'listSchemas').mockImplementation(() => new Promise<string[]>((r) => (resolveSidebarSchemas = r)))
+    vi.spyOn(api, 'listSchemaInfos').mockImplementation(
+      () => new Promise((r) => (resolveSidebarSchemas = (v) => r(makeSchemaInfos(v)))),
+    )
     const listTablesSpy = vi.spyOn(api, 'listTables').mockResolvedValue([
       { database: 'app_db', name: 'ghost_tbl', engine: '', estimatedRows: 0 },
     ])
@@ -216,13 +221,15 @@ describe('Connection lifecycle serialization, disconnect races & ExplorerSidebar
       tabId: 'tab-x',
       connectionId: 'pg-shared',
       currentDb: 'app_db',
+      currentDbKnown: true,
       currentSchema: 'public',
+      currentSchemaKnown: true,
       sessionState: SessionState.SessionAliveIdle,
       serverConnId: '88',
       readOnly: false,
     })
     vi.spyOn(api, 'closeTab').mockResolvedValue()
-    vi.spyOn(api, 'listSchemas').mockResolvedValue(['public'])
+    vi.spyOn(api, 'listSchemaInfos').mockResolvedValue(makeSchemaInfos(['public']))
     vi.spyOn(api, 'fetchCompletionCatalog').mockResolvedValue({
       database: 'app_db',
       schema: 'public',
@@ -338,7 +345,9 @@ describe('Connection lifecycle serialization, disconnect races & ExplorerSidebar
       tabId: openingId!,
       connectionId: 'pg-orphan',
       currentDb: 'app_db',
+      currentDbKnown: true,
       currentSchema: 'public',
+      currentSchemaKnown: true,
       sessionState: SessionState.SessionAliveIdle,
       serverConnId: '99',
       readOnly: false,
@@ -480,7 +489,7 @@ describe('Connection lifecycle serialization, disconnect races & ExplorerSidebar
       loaded: true,
     }
 
-    vi.spyOn(api, 'listSchemas').mockResolvedValue(['analytics'])
+    vi.spyOn(api, 'listSchemaInfos').mockResolvedValue(makeSchemaInfos(['analytics']))
     vi.spyOn(api, 'listTables').mockResolvedValue([
       { database: 'db_b', schema: 'analytics', name: 'events', estimatedRows: 20 },
     ])
@@ -628,7 +637,9 @@ describe('Connection lifecycle serialization, disconnect races & ExplorerSidebar
       tabId: 'q-ddl',
       execId: 'e1',
       currentDb: 'postgres',
+      currentDbKnown: true,
       currentSchema: 'public',
+      currentSchemaKnown: true,
       sessionState: SessionState.SessionAliveIdle,
       sessionEpoch: 2,
       statements: [{ index: 0, sql: 'DROP DATABASE blue_m2;', startLine: 1, isResultSet: false, affectedRows: 0, durationMs: 8 }],
@@ -663,7 +674,9 @@ describe('Connection lifecycle serialization, disconnect races & ExplorerSidebar
       tabId: 'q-ddl',
       execId: 'e2',
       currentDb: 'postgres',
+      currentDbKnown: true,
       currentSchema: 'public',
+      currentSchemaKnown: true,
       sessionState: SessionState.SessionAliveIdle,
       sessionEpoch: 2,
       statements: [{ index: 0, sql: 'CREATE TABLE new_tbl (id int);', startLine: 1, isResultSet: false, affectedRows: 0, durationMs: 3 }],
@@ -705,7 +718,9 @@ describe('Connection lifecycle serialization, disconnect races & ExplorerSidebar
       tabId: 'q-drop',
       execId: 'e1',
       currentDb: 'postgres',
+      currentDbKnown: true,
       currentSchema: 'public',
+      currentSchemaKnown: true,
       sessionState: SessionState.SessionAliveIdle,
       sessionEpoch: 2,
       statements: [],

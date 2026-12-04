@@ -166,6 +166,11 @@ function makeBrowseResp(
       storageEngine: 'InnoDB',
       reasons: [],
     },
+    tableIdentity: {
+      databaseOid: 16384,
+      schemaOid: 2200,
+      relationOid: 24576,
+    },
     ...overrides,
   }
 }
@@ -1035,7 +1040,9 @@ describe('Grid Inline Editing & Transactional Change Plan', () => {
       tabId: 'q-drop',
       connectionId: 'c-1',
       currentDb: 'app_db',
+      currentDbKnown: true,
       currentSchema: '',
+      currentSchemaKnown: true,
       sessionState: SessionState.SessionAliveIdle,
       sessionEpoch: 1,
       readOnly: false,
@@ -1044,14 +1051,16 @@ describe('Grid Inline Editing & Transactional Change Plan', () => {
       tabId: req.tabId,
       execId: 'exec-drop',
       currentDb: '',
+      currentDbKnown: true,
       currentSchema: '',
+      currentSchemaKnown: true,
       sessionState: SessionState.SessionAliveIdle,
       sessionEpoch: 2,
       totalMs: 4,
       statements: [],
       schemaChanges: { droppedDatabases: ['app_db'] },
     }))
-    vi.spyOn(api, 'listSchemas').mockResolvedValue([])
+    vi.spyOn(api, 'listSchemaInfos').mockResolvedValue([])
     vi.spyOn(api, 'listDatabases').mockResolvedValue([])
     vi.spyOn(api, 'fetchCompletionCatalog').mockResolvedValue(null)
     vi.spyOn(api, 'listHistory').mockResolvedValue([])
@@ -1069,11 +1078,11 @@ describe('Grid Inline Editing & Transactional Change Plan', () => {
     expect(tab.droppedNotice).toContain('app_db')
     expect(wsStore.isBrowseTabStale(tab)).toBe(true)
 
-    // Mount TableBrowseView + ChangePlanModal -> editing & preview MUST be blocked
+    // Mount TableBrowseView + ChangePlanModal + ConfirmDialog -> editing & preview MUST be blocked
     const wrapper = mount({
-      components: { TableBrowseView, ChangePlanModal },
+      components: { TableBrowseView, ChangePlanModal, ConfirmDialog },
       setup: () => ({ tab }),
-      template: '<div><TableBrowseView :tab="tab" /><ChangePlanModal /></div>',
+      template: '<div><TableBrowseView :tab="tab" /><ChangePlanModal /><ConfirmDialog /></div>',
     })
     expect((wrapper.find('[data-testid="browse-add-row-btn"]').element as HTMLButtonElement).disabled).toBe(true)
     expect((wrapper.find('[data-testid="browse-preview-commit-btn"]').element as HTMLButtonElement).disabled).toBe(true)
@@ -1085,10 +1094,14 @@ describe('Grid Inline Editing & Transactional Change Plan', () => {
     expect(wrapper.find('[data-testid="change-plan-stale-banner"]').exists()).toBe(true)
     uiStore.closeChangePlanModal()
 
-    // Only a fresh post-drop reload restores write capability (and discards old drafts)
+    // Reloading with drafts MUST ask for draft-discard confirmation; only after user confirms and reload succeeds
+    // are old drafts discarded and write capability restored.
     browseSpy.mockResolvedValueOnce(makeBrowseResp())
     detailSpy.mockResolvedValueOnce(makeTableDetail())
     await wrapper.find('[data-testid="browse-dropped-reload-btn"]').trigger('click')
+    await nextTick()
+    expect(wrapper.find('[data-testid="confirm-dialog-confirm-btn"]').exists()).toBe(true)
+    await wrapper.find('[data-testid="confirm-dialog-confirm-btn"]').trigger('click')
     await flushPromises()
     expect(tab.droppedNotice).toBe('')
     expect(wsStore.isBrowseTabStale(tab)).toBe(false)
@@ -1586,12 +1599,14 @@ describe('Grid Inline Editing & Transactional Change Plan', () => {
       tabId: 'q-drop-2',
       connectionId: 'c-1',
       currentDb: 'app_db',
+      currentDbKnown: true,
       currentSchema: '',
+      currentSchemaKnown: true,
       sessionState: SessionState.SessionAliveIdle,
       sessionEpoch: 1,
       readOnly: false,
     })
-    vi.spyOn(api, 'listSchemas').mockResolvedValue([])
+    vi.spyOn(api, 'listSchemaInfos').mockResolvedValue([])
     vi.spyOn(api, 'listDatabases').mockResolvedValue([])
     vi.spyOn(api, 'fetchCompletionCatalog').mockResolvedValue(null)
     vi.spyOn(api, 'listHistory').mockResolvedValue([])
@@ -1599,7 +1614,9 @@ describe('Grid Inline Editing & Transactional Change Plan', () => {
       tabId: req.tabId,
       execId: 'exec-drop-2',
       currentDb: '',
+      currentDbKnown: true,
       currentSchema: '',
+      currentSchemaKnown: true,
       sessionState: SessionState.SessionAliveIdle,
       sessionEpoch: 2,
       totalMs: 3,
@@ -2516,12 +2533,14 @@ describe('Grid Inline Editing & Transactional Change Plan', () => {
         tabId: 'q-f5-bg',
         connectionId: 'c-f5-modal',
         currentDb: 'app_db',
+        currentDbKnown: true,
         currentSchema: '',
+        currentSchemaKnown: true,
         sessionState: SessionState.SessionAliveIdle,
         sessionEpoch: 1,
         readOnly: false,
       })
-      vi.spyOn(api, 'listSchemas').mockResolvedValue([])
+      vi.spyOn(api, 'listSchemaInfos').mockResolvedValue([])
       vi.spyOn(api, 'listDatabases').mockResolvedValue([])
       vi.spyOn(api, 'fetchCompletionCatalog').mockResolvedValue(null)
       vi.spyOn(api, 'listHistory').mockResolvedValue([])
@@ -2650,7 +2669,7 @@ describe('Grid Inline Editing & Transactional Change Plan', () => {
     vi.spyOn(api, 'browseTable').mockResolvedValue(makeBrowseResp())
     vi.spyOn(api, 'getTableDetail').mockResolvedValue(makeTableDetail())
     vi.spyOn(api, 'listDatabases').mockResolvedValue([])
-    vi.spyOn(api, 'listSchemas').mockResolvedValue([])
+    vi.spyOn(api, 'listSchemaInfos').mockResolvedValue([])
     vi.spyOn(api, 'listTables').mockResolvedValue([])
     vi.spyOn(api, 'listViews').mockResolvedValue([])
     vi.spyOn(api, 'listSequences').mockResolvedValue([])
@@ -3240,14 +3259,16 @@ describe('Grid Inline Editing & Transactional Change Plan', () => {
       tabId: 'q-running-drawer-check',
       connectionId: 'c-drawer-safe',
       currentDb: 'app_db',
+      currentDbKnown: true,
       currentSchema: 'public',
+      currentSchemaKnown: true,
       sessionState: SessionState.SessionAliveIdle,
       sessionEpoch: 1,
       serverConnId: 'srv-1',
       readOnly: false,
     })
     vi.spyOn(api, 'listHistory').mockResolvedValue([])
-    vi.spyOn(api, 'listSchemas').mockResolvedValue(['public'])
+    vi.spyOn(api, 'listSchemaInfos').mockResolvedValue([{ name: 'public' }])
     vi.spyOn(api, 'fetchCompletionCatalog').mockResolvedValue({ database: 'app_db', schema: 'public', tables: {} })
     const cancelSpy = vi.spyOn(wsStore, 'cancelQuery').mockResolvedValue()
 
@@ -3645,14 +3666,16 @@ describe('Grid Inline Editing & Transactional Change Plan', () => {
       tabId: 'q-switch-target',
       connectionId: 'c-drawer-r2',
       currentDb: 'app_db',
+      currentDbKnown: true,
       currentSchema: 'public',
+      currentSchemaKnown: true,
       sessionState: SessionState.SessionAliveIdle,
       sessionEpoch: 1,
       serverConnId: 'srv-2',
       readOnly: false,
     })
     vi.spyOn(api, 'listHistory').mockResolvedValue([])
-    vi.spyOn(api, 'listSchemas').mockResolvedValue(['public'])
+    vi.spyOn(api, 'listSchemaInfos').mockResolvedValue([{ name: 'public' }])
     vi.spyOn(api, 'fetchCompletionCatalog').mockResolvedValue({ database: 'app_db', schema: 'public', tables: {} })
 
     const browseTab = await wsStore.openTableBrowse('c-drawer-r2', 'app_db', 'public', 'users')

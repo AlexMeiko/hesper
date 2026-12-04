@@ -50,13 +50,14 @@ type GridRowInsert struct {
 
 // PreviewGridChangesRequest requests building and storing an immutable parameterized ChangePlan.
 type PreviewGridChangesRequest struct {
-	ConnectionID string          `json:"connectionId"`
-	Database     string          `json:"database"`
-	Schema       string          `json:"schema,omitempty"`
-	Table        string          `json:"table"`
-	Deletes      []GridRowDelete `json:"deletes,omitempty"`
-	Updates      []GridRowUpdate `json:"updates,omitempty"`
-	Inserts      []GridRowInsert `json:"inserts,omitempty"`
+	ConnectionID  string          `json:"connectionId"`
+	Database      string          `json:"database"`
+	Schema        string          `json:"schema,omitempty"`
+	Table         string          `json:"table"`
+	TableIdentity *TableIdentity  `json:"tableIdentity,omitempty"`
+	Deletes       []GridRowDelete `json:"deletes,omitempty"`
+	Updates       []GridRowUpdate `json:"updates,omitempty"`
+	Inserts       []GridRowInsert `json:"inserts,omitempty"`
 }
 
 // ChangeStepPreview displays one parameterized statement in the exact execution order

@@ -11,9 +11,12 @@ import { useWorkspaceStore, type WorkspaceTab } from '@/stores/workspace'
 import { envColorHex } from '@/utils/format'
 import { formatTablePath } from '@/utils/tableMeta'
 import ChangePlanModal from './components/ChangePlanModal.vue'
+import CleanupConfirmModal from './components/CleanupConfirmModal.vue'
 import CommandPalette from './components/CommandPalette.vue'
 import ConfirmDialog from './components/ConfirmDialog.vue'
 import ConnectionModal from './components/ConnectionModal.vue'
+import DatabaseOverviewView from './components/DatabaseOverviewView.vue'
+import DDLReportModal from './components/DDLReportModal.vue'
 import ExplorerSidebar from './components/ExplorerSidebar.vue'
 import QueryTabView from './components/QueryTabView.vue'
 import SettingsModal from './components/SettingsModal.vue'
@@ -50,6 +53,10 @@ function tabTooltip(tab: WorkspaceTab): string {
   if (tab.kind === 'browse') {
     const active = connStore.getActive(tab.connectionId)
     return formatTablePath(tab.database, tab.schema, tab.table, active?.capabilities.hasDatabases !== false)
+  }
+  if (tab.kind === 'overview') {
+    const c = connStore.getConnection(tab.connectionId)
+    return `库管理总览 · ${c?.name || tab.connectionId} · ${tab.title}`
   }
   return tab.title
 }
@@ -94,40 +101,53 @@ onUnmounted(() => {
         <!-- Open Tabs Bar -->
         <div
           v-if="wsStore.tabs.length > 0"
-          class="h-10 px-2 border-b border-border bg-surface flex items-center gap-1.5 overflow-x-auto shrink-0 select-none"
+          role="tablist"
+          aria-label="工作区标签页"
+          class="h-10 px-2 border-b border-border bg-surface flex items-center gap-1 overflow-x-auto shrink-0 select-none"
         >
           <div
             v-for="tab in wsStore.tabs"
             :key="tab.id"
             :title="tabTooltip(tab)"
-            class="group relative h-8 px-2.5 rounded-md flex items-center gap-1.5 text-[13px] cursor-pointer max-w-[240px] shrink-0 border transition-colors"
+            class="group relative h-8 pl-1 pr-1.5 rounded-md flex items-center gap-1 text-[13px] max-w-[240px] shrink-0 border transition-colors"
             :class="
               wsStore.activeTabId === tab.id
                 ? 'bg-canvas border-border-strong text-ink'
                 : 'bg-transparent border-transparent text-ink-secondary hover:bg-subtle'
             "
-            @click="wsStore.setActiveTab(tab.id)"
             @mousedown.middle.prevent="wsStore.closeTab(tab.id, { confirmDirty: true })"
           >
-            <!-- Environment Color Indicator -->
-            <span class="w-1.5 h-3.5 rounded-full shrink-0" :style="{ background: tabEnvColor(tab.connectionId) }" />
+            <button
+              :id="`workspace-tab-${tab.id}`"
+              type="button"
+              role="tab"
+              :aria-selected="wsStore.activeTabId === tab.id"
+              :aria-controls="`workspace-tabpanel-${tab.id}`"
+              class="min-w-0 flex-1 h-full px-1.5 flex items-center gap-1.5 border-0 bg-transparent text-inherit cursor-pointer rounded text-left"
+              @click="wsStore.setActiveTab(tab.id)"
+            >
+              <!-- Environment Color Indicator -->
+              <span class="w-1.5 h-3.5 rounded-full shrink-0" :style="{ background: tabEnvColor(tab.connectionId) }" />
 
-            <Loader2 v-if="tab.kind === 'query' && tab.running" class="w-3.5 h-3.5 shrink-0 animate-spin text-accent" />
-            <Table2 v-else-if="tab.kind === 'browse'" class="w-3.5 h-3.5 shrink-0 text-success" />
-            <TerminalSquare v-else class="w-3.5 h-3.5 shrink-0 text-accent" />
+              <Loader2 v-if="tab.kind === 'query' && tab.running" class="w-3.5 h-3.5 shrink-0 animate-spin text-accent" />
+              <Table2 v-else-if="tab.kind === 'browse'" class="w-3.5 h-3.5 shrink-0 text-success" />
+              <Database v-else-if="tab.kind === 'overview'" class="w-3.5 h-3.5 shrink-0 text-accent" />
+              <TerminalSquare v-else class="w-3.5 h-3.5 shrink-0 text-accent" />
 
-            <span class="truncate font-medium">{{ tab.title }}</span>
+              <span class="truncate font-medium">{{ tab.title }}</span>
 
-            <span
-              v-if="tab.kind === 'browse' && wsStore.isBrowseTabDirty(tab)"
-              data-testid="browse-tab-dirty-dot"
-              class="w-2 h-2 rounded-full bg-warning shrink-0"
-              title="存在未提交或待核对的表格草稿"
-            />
+              <span
+                v-if="tab.kind === 'browse' && wsStore.isBrowseTabDirty(tab)"
+                data-testid="browse-tab-dirty-dot"
+                class="w-2 h-2 rounded-full bg-warning shrink-0"
+                title="存在未提交或待核对的表格草稿"
+              />
+            </button>
 
             <button
               type="button"
-              class="ml-0.5 w-4 h-4 rounded flex items-center justify-center border-0 bg-transparent text-ink-secondary cursor-pointer opacity-60 hover:opacity-100 hover:bg-hover"
+              class="w-4 h-4 rounded flex items-center justify-center border-0 bg-transparent text-ink-secondary cursor-pointer opacity-60 hover:opacity-100 hover:bg-hover shrink-0"
+              :aria-label="`关闭标签页 ${tab.title}`"
               title="关闭标签页 (同步释放该标签物理连接与快照缓存)"
               @click.stop="wsStore.closeTab(tab.id, { confirmDirty: true })"
             >
@@ -142,11 +162,15 @@ onUnmounted(() => {
             <template v-if="wsStore.tabs.length > 0">
               <div
                 v-for="tab in wsStore.tabs"
+                :id="`workspace-tabpanel-${tab.id}`"
                 :key="tab.id"
                 v-show="wsStore.activeTabId === tab.id"
+                role="tabpanel"
+                :aria-labelledby="`workspace-tab-${tab.id}`"
                 class="flex-1 min-h-0 flex flex-col overflow-hidden"
               >
                 <TableBrowseView v-if="tab.kind === 'browse'" :tab="tab" :active="wsStore.activeTabId === tab.id" />
+                <DatabaseOverviewView v-else-if="tab.kind === 'overview'" :tab="tab" :active="wsStore.activeTabId === tab.id" />
                 <QueryTabView v-else :tab="tab" :active="wsStore.activeTabId === tab.id" />
               </div>
             </template>
@@ -194,6 +218,8 @@ onUnmounted(() => {
     <TableDdlModal />
     <CommandPalette />
     <ChangePlanModal />
+    <CleanupConfirmModal />
+    <DDLReportModal />
     <ValueInspector />
     <ConfirmDialog />
     <SSHSecretModal />

@@ -69,6 +69,30 @@ func ExecutePlan(
 		}
 	}
 
+	if plan.Source.Target.Engine == dto.EnginePostgres {
+		if !isCompleteTableIdentity(plan.ExpectedIdentity) || !isCompleteTableIdentity(liveSchema.Identity) || !sameTableIdentity(plan.ExpectedIdentity, liveSchema.Identity) {
+			rollbackWithTimeout(tx)
+			return ExecuteResult{
+				Outcome: dto.GridApplyNotCommitted,
+				Err: dto.NewAppError(
+					dto.ErrSchemaChanged,
+					"目标表物理对象标识缺失或已在预览后发生变化，为防止草稿写入同名新表已拒绝提交并回滚事务，请重新读取表数据",
+					fmt.Sprintf("expected=%+v live=%+v", plan.ExpectedIdentity, liveSchema.Identity),
+				),
+			}
+		}
+	} else if hasTableIdentity(plan.ExpectedIdentity) && !sameTableIdentity(plan.ExpectedIdentity, liveSchema.Identity) {
+		rollbackWithTimeout(tx)
+		return ExecuteResult{
+			Outcome: dto.GridApplyNotCommitted,
+			Err: dto.NewAppError(
+				dto.ErrSchemaChanged,
+				"目标表在预览后已被删除或重建 (物理对象标识已变化)，为防止草稿写入同名新表已拒绝提交并回滚事务，请重新读取表数据",
+				fmt.Sprintf("expected=%+v live=%+v", plan.ExpectedIdentity, liveSchema.Identity),
+			),
+		}
+	}
+
 	liveFP := ComputeSchemaFingerprint(liveSchema)
 	if liveFP != plan.SchemaFingerprint {
 		rollbackWithTimeout(tx)

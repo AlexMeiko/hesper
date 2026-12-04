@@ -24,6 +24,10 @@ func (b *SchemaBinding) ListSchemas(ctx context.Context, connID, db string) ([]s
 	return b.svc.ListSchemas(ctx, connID, db)
 }
 
+func (b *SchemaBinding) ListSchemaInfos(ctx context.Context, connID, db string) ([]dto.SchemaInfo, error) {
+	return b.svc.ListSchemaInfos(ctx, connID, db)
+}
+
 func (b *SchemaBinding) ListTables(ctx context.Context, connID, db, schema string) ([]dto.TableSummary, error) {
 	return b.svc.ListTables(ctx, connID, db, schema)
 }
@@ -46,4 +50,60 @@ func (b *SchemaBinding) GetTableDDL(ctx context.Context, connID, db, schema, tab
 
 func (b *SchemaBinding) FetchCompletionCatalog(ctx context.Context, connID, db, schema string) (*dto.CompletionCatalog, error) {
 	return b.svc.FetchCompletionCatalog(ctx, connID, db, schema)
+}
+
+func (b *SchemaBinding) PreviewCleanup(ctx context.Context, req dto.CleanupPreviewRequest) (dto.CleanupPreview, error) {
+	return b.svc.PreviewCleanup(ctx, req)
+}
+
+func (b *SchemaBinding) TruncateTables(ctx context.Context, req dto.TruncateTablesRequest) (dto.MigrationReport, error) {
+	return b.svc.TruncateTables(ctx, req)
+}
+
+func (b *SchemaBinding) TruncateTablesWithSSHSecret(
+	ctx context.Context,
+	req dto.TruncateTablesRequest,
+	sshSecret string,
+	saveSecret bool,
+) (dto.MigrationReport, error) {
+	return b.svc.TruncateTablesWithSSHSecret(ctx, req, sshSecret, saveSecret)
+}
+
+func (b *SchemaBinding) DropObjects(ctx context.Context, req dto.DropObjectsRequest) (dto.MigrationReport, error) {
+	return b.svc.DropObjects(ctx, req)
+}
+
+func (b *SchemaBinding) DropObjectsWithSSHSecret(
+	ctx context.Context,
+	req dto.DropObjectsRequest,
+	sshSecret string,
+	saveSecret bool,
+) (dto.MigrationReport, error) {
+	return b.svc.DropObjectsWithSSHSecret(ctx, req, sshSecret, saveSecret)
+}
+
+func (b *SchemaBinding) VerifyCleanupTargets(ctx context.Context, req dto.CleanupVerifyRequest) (dto.CleanupVerifyResult, error) {
+	return b.svc.VerifyCleanupTargets(ctx, req)
+}
+
+func (b *SchemaBinding) VerifyCleanupTargetsWithSSHSecret(
+	ctx context.Context,
+	req dto.CleanupVerifyRequest,
+	sshSecret string,
+	saveSecret bool,
+) (dto.CleanupVerifyResult, error) {
+	return b.svc.VerifyCleanupTargetsWithSSHSecret(ctx, req, sshSecret, saveSecret)
+}
+
+func (b *SchemaBinding) VerifyDropTargets(ctx context.Context, req dto.DropVerifyRequest) (dto.DropVerifyResult, error) {
+	return b.svc.VerifyDropTargets(ctx, req)
+}
+
+func (b *SchemaBinding) VerifyDropTargetsWithSSHSecret(
+	ctx context.Context,
+	req dto.DropVerifyRequest,
+	sshSecret string,
+	saveSecret bool,
+) (dto.DropVerifyResult, error) {
+	return b.svc.VerifyDropTargetsWithSSHSecret(ctx, req, sshSecret, saveSecret)
 }

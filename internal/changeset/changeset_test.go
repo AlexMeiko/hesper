@@ -999,11 +999,13 @@ func TestExecutePlanWithFakeFaultInjection(t *testing.T) {
 }
 
 func TestPostgreSQLNonDeterministicBPCharPredicate(t *testing.T) {
+	pgID := &dto.TableIdentity{DatabaseOID: 16384, SchemaOID: 2200, RelationOID: 24576}
 	ws := driver.WriteSchema{
 		Dialect:  dto.EnginePostgres,
 		Database: "sqlm_demo",
 		Schema:   "public",
 		Table:    "t_bp",
+		Identity: pgID,
 		Editability: dto.TableEditability{
 			CanWrite:           true,
 			RowIdentity:        dto.RowIdentityPrimaryKey,
@@ -1041,6 +1043,7 @@ func TestPostgreSQLNonDeterministicBPCharPredicate(t *testing.T) {
 
 	plan, _, err := changeset.BuildChangePlan(src, ws, dto.PreviewGridChangesRequest{
 		ConnectionID: "pg-1", Database: "sqlm_demo", Schema: "public", Table: "t_bp",
+		TableIdentity: pgID,
 		Updates: []dto.GridRowUpdate{{
 			RowKey:    "bp-1",
 			KeyValues: map[string]dto.OriginalCellValue{"k_bp": {Kind: dto.KindString, Text: "K1  "}},
@@ -1290,4 +1293,161 @@ func TestSchemaFingerprintDetectsTableDefinitionAndGenerationExpressionChanges(t
 	if changeset.ComputeSchemaFingerprint(my1) == changeset.ComputeSchemaFingerprint(my2) {
 		t.Fatalf("expected SchemaFingerprint to change when MySQL GenerationExpression changes")
 	}
+}
+
+func TestPostgreSQLRequiresCompleteTableIdentityInPlanAndExecute(t *testing.T) {
+	fullID := &dto.TableIdentity{DatabaseOID: 100, SchemaOID: 200, RelationOID: 300}
+	src := changeset.SourceRef{
+		ConnectionID:   "pg-1",
+		ConfigVersion:  1,
+		LifecycleEpoch: 0,
+		Target: changeset.ResolvedTarget{
+			Engine:   dto.EnginePostgres,
+			Host:     "127.0.0.1",
+			Port:     5432,
+			Database: "app",
+			Schema:   "public",
+			Table:    "items",
+		},
+	}
+	ws := driver.WriteSchema{
+		Dialect:  dto.EnginePostgres,
+		Database: "app",
+		Schema:   "public",
+		Table:    "items",
+		Identity: fullID,
+		Editability: dto.TableEditability{
+			CanWrite:           true,
+			RowIdentity:        dto.RowIdentityPrimaryKey,
+			KeyColumns:         []string{"id"},
+			BatchTransactional: true,
+		},
+		Columns: []driver.WriteColumn{
+			{
+				Detail: dto.ColumnDetail{
+					Name: "id", DataType: "integer", ColumnType: "integer",
+					IsPrimaryKey: true, Insertable: true, Updatable: true, OrdinalPos: 1,
+				},
+				NativeType: "int4",
+			},
+			{
+				Detail: dto.ColumnDetail{
+					Name: "name", DataType: "text", ColumnType: "text",
+					Insertable: true, Updatable: true, OrdinalPos: 2,
+				},
+				NativeType: "text",
+			},
+		},
+	}
+
+	makeReq := func(id *dto.TableIdentity) dto.PreviewGridChangesRequest {
+		return dto.PreviewGridChangesRequest{
+			ConnectionID:  "pg-1",
+			Database:      "app",
+			Schema:        "public",
+			Table:         "items",
+			TableIdentity: id,
+			Inserts: []dto.GridRowInsert{{
+				RowKey: "ins-1",
+				Values: map[string]dto.NewCellValue{
+					"id":   {Mode: dto.CellInputLiteral, Text: "1"},
+					"name": {Mode: dto.CellInputLiteral, Text: "alpha"},
+				},
+			}},
+		}
+	}
+
+	// 1. Missing or partial request TableIdentity must fail on PG even for pure INSERT drafts.
+	badIDs := []*dto.TableIdentity{
+		nil,
+		{DatabaseOID: 0, SchemaOID: 200, RelationOID: 300},
+		{DatabaseOID: 100, SchemaOID: 0, RelationOID: 300},
+		{DatabaseOID: 100, SchemaOID: 200, RelationOID: 0},
+		{DatabaseOID: 100, SchemaOID: 200, RelationOID: 999},
+	}
+	for i, badID := range badIDs {
+		if _, _, err := changeset.BuildChangePlan(src, ws, makeReq(badID)); err == nil {
+			t.Fatalf("case %d (%+v): expected ErrSchemaChanged, got nil", i, badID)
+		} else {
+			assertAppErrorCode(t, err, dto.ErrSchemaChanged)
+		}
+	}
+
+	// 2. Partial live WriteSchema.Identity (even when matching partial req.TableIdentity) must also be rejected during BuildChangePlan.
+	partialID := &dto.TableIdentity{DatabaseOID: 100, SchemaOID: 200, RelationOID: 0}
+	wsPartial := ws
+	wsPartial.Identity = partialID
+	if _, _, err := changeset.BuildChangePlan(src, wsPartial, makeReq(fullID)); err == nil {
+		t.Fatalf("expected ErrSchemaChanged when live WriteSchema.Identity is incomplete")
+	} else {
+		assertAppErrorCode(t, err, dto.ErrSchemaChanged)
+	}
+	if _, _, err := changeset.BuildChangePlan(src, wsPartial, makeReq(partialID)); err == nil {
+		t.Fatalf("expected ErrSchemaChanged when both req and live TableIdentity are identically incomplete")
+	} else {
+		assertAppErrorCode(t, err, dto.ErrSchemaChanged)
+	}
+
+	// 3. Complete matching identity builds a valid plan carrying ExpectedIdentity.
+	plan, _, err := changeset.BuildChangePlan(src, ws, makeReq(fullID))
+	if err != nil {
+		t.Fatalf("expected valid PG plan with complete identity, got %v", err)
+	}
+	if plan.ExpectedIdentity == nil || *plan.ExpectedIdentity != *fullID {
+		t.Fatalf("expected ExpectedIdentity=%+v, got %+v", fullID, plan.ExpectedIdentity)
+	}
+
+	// 4. ExecutePlan must reject missing/partial ExpectedIdentity or live Identity before executing any statement.
+	checkExecReject := func(name string, p *changeset.ChangePlan, liveWS driver.WriteSchema) {
+		t.Helper()
+		opener := fake.NewOpener(fake.FaultBehavior{
+			WriteSchema:      &liveWS,
+			ExecAffectedRows: []int64{1},
+		})
+		conn, err := opener.Open(context.Background(), driver.ResolvedConfig{})
+		if err != nil {
+			t.Fatalf("%s: open fake conn: %v", name, err)
+		}
+		tx, err := conn.(driver.TableWriteStarter).BeginTableWrite(context.Background(), driver.WriteTarget{Database: "app", Schema: "public", Table: "items"}, false)
+		if err != nil {
+			t.Fatalf("%s: BeginTableWrite: %v", name, err)
+		}
+		marked := false
+		res := changeset.ExecutePlan(context.Background(), tx, p, func() error {
+			marked = true
+			return nil
+		})
+		if res.Outcome != dto.GridApplyNotCommitted {
+			t.Fatalf("%s: expected GridApplyNotCommitted, got outcome=%s err=%v", name, res.Outcome, res.Err)
+		}
+		assertAppErrorCode(t, res.Err, dto.ErrSchemaChanged)
+		if marked || res.Summary.AppliedCount != 0 {
+			t.Fatalf("%s: expected abort before execution, marked=%v applied=%d", name, marked, res.Summary.AppliedCount)
+		}
+		if stmts := opener.ExecutedStatements(); len(stmts) != 0 {
+			t.Fatalf("%s: expected 0 SQL statements executed on fake opener, got %d", name, len(stmts))
+		}
+	}
+
+	planNilID := *plan
+	planNilID.ExpectedIdentity = nil
+	checkExecReject("plan nil ExpectedIdentity", &planNilID, ws)
+
+	planPartialID := *plan
+	planPartialID.ExpectedIdentity = &dto.TableIdentity{DatabaseOID: 100, SchemaOID: 0, RelationOID: 300}
+	checkExecReject("plan partial ExpectedIdentity", &planPartialID, ws)
+
+	// Align plan.SchemaFingerprint with each live WriteSchema so fingerprint comparison passes and
+	// ONLY the dedicated TableIdentity check is isolated and exercised.
+	wsNilID := ws
+	wsNilID.Identity = nil
+	planForNilLiveID := *plan
+	planForNilLiveID.SchemaFingerprint = changeset.ComputeSchemaFingerprint(wsNilID)
+	checkExecReject("live nil Identity", &planForNilLiveID, wsNilID)
+
+	wsMismatchedID := ws
+	wsMismatchedID.Identity = &dto.TableIdentity{DatabaseOID: 100, SchemaOID: 200, RelationOID: 301}
+	planForMismatchLiveID := *plan
+	planForMismatchLiveID.SchemaFingerprint = changeset.ComputeSchemaFingerprint(wsMismatchedID)
+	checkExecReject("live mismatched Identity", &planForMismatchLiveID, wsMismatchedID)
 }

@@ -111,3 +111,43 @@ func TestCloseDatabaseMetaPoolMatchesExplicitAndDefaultDB(t *testing.T) {
 		t.Fatalf("expected 2 physical conns closed (other_db must remain warm), got %d", opener.Closed.Load())
 	}
 }
+
+func TestMetaPoolRecreatedForNewConnectionLifecycle(t *testing.T) {
+	ctx := context.Background()
+	reg := driver.NewRegistry()
+	opener := fake.NewOpener(fake.FaultBehavior{})
+	reg.Register(opener)
+
+	mgr := session.NewManager(reg, func(_ context.Context, connID, db string) (driver.ResolvedConfig, error) {
+		return driver.ResolvedConfig{
+			ConnectionID: connID,
+			Engine:       dto.EngineFake,
+			Database:     db,
+		}, nil
+	})
+	defer mgr.CloseAll()
+
+	if err := mgr.WithMetaConn(ctx, "c1", "db1", func(_ driver.Conn) error { return nil }); err != nil {
+		t.Fatalf("initial WithMetaConn: %v", err)
+	}
+	if opener.Opened.Load() != 1 {
+		t.Fatalf("expected one initial metadata connection, got %d", opener.Opened.Load())
+	}
+
+	lifecycle := mgr.AdvanceConnectionLifecycle("c1")
+	if err := mgr.WithMetaConn(ctx, "c1", "db1", func(_ driver.Conn) error { return nil }); err != nil {
+		t.Fatalf("WithMetaConn after lifecycle advance: %v", err)
+	}
+	if opener.Opened.Load() != 2 || opener.Closed.Load() != 1 {
+		t.Fatalf("expected stale pool replacement, opened=%d closed=%d", opener.Opened.Load(), opener.Closed.Load())
+	}
+
+	// Delayed teardown for the old pool must preserve the pool created at the new lifecycle.
+	mgr.TeardownConnectionForLifecycle("c1", lifecycle)
+	if err := mgr.WithMetaConn(ctx, "c1", "db1", func(_ driver.Conn) error { return nil }); err != nil {
+		t.Fatalf("WithMetaConn after lifecycle teardown: %v", err)
+	}
+	if opener.Opened.Load() != 2 {
+		t.Fatalf("teardown removed the new-lifecycle metadata pool, opened=%d", opener.Opened.Load())
+	}
+}
