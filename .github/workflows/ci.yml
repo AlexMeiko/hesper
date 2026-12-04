@@ -93,7 +93,7 @@ jobs:
       - name: Run Go unit, SQLite, and real DB integration tests (-race)
         env:
           HESPER_REQUIRE_REAL_DB: "1"
-        run: go test -v -race -count=1 ./internal/...
+        run: go test -tags server -v -race -count=1 ./internal/...
 
       - name: Run Gate 2 real 4-engine frontend -> Wails -> DB E2E
         run: bash scripts/run-gate2-e2e.sh
@@ -146,26 +146,32 @@ jobs:
           echo "Waiting for Oracle Free PDB readiness..."
           ready=0
           for i in $(seq 1 90); do
-            status="$(docker inspect -f '{{.State.Health.Status}}' hesper-oracle-free 2>/dev/null || echo starting)"
-            if [ "${status}" = "healthy" ]; then
+            if docker exec -e SYS_PW="${SYS_PW}" hesper-oracle-free bash -c '
+              printf "SET HEADING OFF FEEDBACK OFF PAGESIZE 0\nSELECT '\''HESPER_READY'\'' FROM SYS.DUAL;\nEXIT;\n" \
+                | sqlplus -s -L "sys/${SYS_PW}@//localhost:1521/FREEPDB1 as sysdba" 2>/dev/null \
+                | grep -Eq "^[[:space:]]*HESPER_READY[[:space:]]*$"
+            '; then
               ready=1
               break
             fi
-            sleep 5
+            sleep 3
           done
           if [ "${ready}" -ne 1 ]; then
-            echo "Oracle Free did not become healthy in time"
+            echo "Oracle Free did not become ready in time"
             docker logs --tail=200 hesper-oracle-free || true
             exit 1
           fi
 
           docker cp test/oracle/init_fixture.sql hesper-oracle-free:/tmp/init_fixture.sql
+          docker exec -u 0 hesper-oracle-free chmod 644 /tmp/init_fixture.sql
           docker exec \
             -e NLS_LANG=AMERICAN_AMERICA.AL32UTF8 \
             -e SYS_PW="${SYS_PW}" -e OWNER_PW="${OWNER_PW}" -e OWNER2_PW="${OWNER2_PW}" -e QA_PW="${QA_PW}" \
             hesper-oracle-free bash -ceu '
-              sqlplus -s "sys/${SYS_PW}@//localhost:1521/FREEPDB1 as sysdba" @/tmp/init_fixture.sql "${OWNER_PW}" "${OWNER2_PW}" "${QA_PW}"
-              echo "SELECT 1 FROM SYS.DUAL;" | sqlplus -s "HESPER_QA/${QA_PW}@//localhost:1521/FREEPDB1" >/dev/null
+              sqlplus -s -L "sys/${SYS_PW}@//localhost:1521/FREEPDB1 as sysdba" @/tmp/init_fixture.sql "${OWNER_PW}" "${OWNER2_PW}" "${QA_PW}"
+              printf "SET HEADING OFF FEEDBACK OFF PAGESIZE 0\nSELECT 1 FROM SYS.DUAL;\nEXIT;\n" \
+                | sqlplus -s -L "HESPER_QA/${QA_PW}@//localhost:1521/FREEPDB1" \
+                | grep -Eq "^[[:space:]]*1[[:space:]]*$"
             '
 
           {
@@ -189,7 +195,7 @@ jobs:
           HESPER_ORACLE_EXPECT_KIND: "query_text"
           HESPER_ORACLE_INVISIBLE_VIEW: "SECRET_UNGRANTED_VIEW"
         run: |
-          go test -v -race -count=1 ./internal/driver/oracle ./internal/sqlsplit ./internal/session ./internal/service
+          go test -tags server -v -race -count=1 ./internal/driver/oracle ./internal/sqlsplit ./internal/session ./internal/service
 
       - name: Verify Oracle owner full GET_DDL view declaration (-race)
         env:
@@ -201,7 +207,7 @@ jobs:
           HESPER_ORACLE_TEST_VIEW: "V_ORDERS_SHORT"
           HESPER_ORACLE_EXPECT_KIND: "ddl"
         run: |
-          go test -v -race -count=1 ./internal/driver/oracle -run TestOracleRealViewDefinition
+          go test -tags server -v -race -count=1 ./internal/driver/oracle -run TestOracleRealViewDefinition
 
       - name: Dump Oracle container logs on failure
         if: failure()
