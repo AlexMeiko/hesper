@@ -1767,7 +1767,7 @@ func (ts *TabSession) connectFresh(ctx context.Context, db, schema string) error
 		return err
 	}
 	if cfg.Engine == dto.EngineOracle {
-		return dto.NewAppError(dto.ErrUnsupported, "此 Oracle 连接目前只提供视图声明浏览", "")
+		cfg.ReadOnly = true
 	}
 	c, err := ts.mgr.OpenTransient(dialCtx, cfg)
 	if err != nil {
@@ -1900,10 +1900,15 @@ func (ts *TabSession) SwitchDatabase(ctx context.Context, targetDB string) error
 	conn := ts.conn
 	st := ts.state
 	ep := ts.sessionEpoch
+	dialect := ts.dialect
 	curDB := ts.currentDB
 	curDBKnown := ts.currentDBKnown
 	schema := ts.currentSchema
 	ts.stateMu.Unlock()
+
+	if dialect == dto.EngineOracle && curDB != "" && targetDB != curDB {
+		return dto.NewAppError(dto.ErrInvalidArgument, "此连接仅可访问已配置的 Oracle service", "")
+	}
 
 	protoOK := true
 	if conn != nil {
@@ -2488,6 +2493,43 @@ func (ts *TabSession) ExecuteStatement(
 		}
 	}
 
+	// Oracle Read-Only Query Edition boundary: enforce full-token restricted SELECT before dispatch,
+	// regardless of whether a caller attempted to clear ReadOnly.
+	if dialect == dto.EngineOracle {
+		if _, parseErr := sqlsplit.ParseOracleRestrictedSelect(stmt.Text); parseErr != nil {
+			st, ep := ts.snapshotState()
+			return StatementOutcome{
+				SessionState:  st,
+				SessionEpoch:  ep,
+				CurrentDB:     curDB,
+				CurrentSchema: curSchema,
+				Error: &dto.AppError{
+					Code:         dto.ErrUnsupported,
+					Message:      parseErr.Error(),
+					Detail:       stmt.Text,
+					Session:      st,
+					SessionEpoch: ep,
+				},
+			}
+		}
+		if stmt.MutatesData || stmt.Kind != sqlsplit.KindQuery || !stmt.ReturnsRows {
+			st, ep := ts.snapshotState()
+			return StatementOutcome{
+				SessionState:  st,
+				SessionEpoch:  ep,
+				CurrentDB:     curDB,
+				CurrentSchema: curSchema,
+				Error: &dto.AppError{
+					Code:         dto.ErrReadOnlyDenied,
+					Message:      "Oracle 当前版本仅支持受限只读 SELECT 查询，已拦截写入或修改操作",
+					Detail:       "oracle read-only guardrail blocked statement: " + stmt.FirstWord,
+					Session:      st,
+					SessionEpoch: ep,
+				},
+			}
+		}
+	}
+
 	// Client read-only guardrail (in addition to real DB privileges & session read-only mode)
 	if readOnly {
 		splitDialect := toSplitDialect(dialect)
@@ -2545,7 +2587,7 @@ func (ts *TabSession) ExecuteStatement(
 		if ts.conn != conn || ts.state == dto.SessionLost || ts.state == dto.SessionCommitUnknown {
 			return
 		}
-		canChangeDBInPlace := ts.caps.HasDatabases && !ts.caps.SwitchDBReconnects
+		canChangeDBInPlace := ts.caps.HasDatabases && !ts.caps.SwitchDBReconnects && ts.dialect != dto.EngineOracle
 		if pdt, hasProto := conn.(driver.ProtocolDatabaseTracker); hasProto {
 			pstate := pdt.ProtocolDatabaseState()
 			if !pstate.Trusted || !pstate.Known {
@@ -3530,6 +3572,8 @@ func toSplitDialect(engine dto.EngineType) sqlsplit.Dialect {
 		return sqlsplit.DialectPostgres
 	case dto.EngineSQLite:
 		return sqlsplit.DialectSQLite
+	case dto.EngineOracle:
+		return sqlsplit.DialectOracle
 	default:
 		return sqlsplit.DialectMySQL
 	}

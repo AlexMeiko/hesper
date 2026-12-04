@@ -68,8 +68,13 @@ func TestOracleRealIdentity(t *testing.T) {
 	if id.Instance == other.Instance && id.SID == other.SID {
 		t.Fatal("two live physical connections have the same Oracle session ID")
 	}
-	if _, ok := any(a).(driver.QueryExecutor); ok {
-		t.Fatal("connection diagnostic exposes user SQL execution")
+	if _, ok := any(a).(driver.QueryExecutor); !ok {
+		t.Fatal("Oracle connection must implement driver.QueryExecutor for restricted read-only queries")
+	}
+	if _, err := a.Exec(t.Context(), driver.BoundStatement{SQL: "DELETE FROM dual"}); err == nil {
+		t.Fatal("Oracle Exec must always fail closed")
+	} else {
+		requireCode(t, err, dto.ErrReadOnlyDenied)
 	}
 	if err := a.Close(); err != nil {
 		t.Fatal(err)
@@ -208,8 +213,14 @@ func TestOracleRealViewDefinition(t *testing.T) {
 	if err := c.Ping(ctx); err != nil {
 		t.Fatalf("an object-level failure interrupted the catalog session: %v", err)
 	}
-	if _, ok := any(c).(driver.TableBrowser); ok {
-		t.Fatal("Oracle view catalog exposes row browsing")
+	if _, ok := any(c).(driver.TableBrowser); !ok {
+		t.Fatal("Oracle connection must implement driver.TableBrowser")
+	}
+	// Views are not browsed as ordinary tables in Read-Only Query Edition.
+	if _, err := c.BrowseTableAtomic(ctx, dto.BrowseTableRequest{Database: cfg.Database, Schema: owner, Table: view}, true); err == nil {
+		t.Fatal("BrowseTableAtomic must reject viewing a view directly as an ordinary table")
+	} else {
+		requireCode(t, err, dto.ErrUnsupported)
 	}
 	t.Logf("%s.%s: %s (%d UTF-8 bytes)", owner, view, def.Kind, len(def.Text))
 }
@@ -298,6 +309,476 @@ func TestOracleRealInterrupt(t *testing.T) {
 				t.Fatal("active Oracle operation did not leave its read")
 			}
 			requireCode(t, c.Ping(t.Context()), dto.ErrSessionLost)
+		})
+	}
+}
+
+func oracleFixtureEnv(t *testing.T) (owner, owner2 string) {
+	t.Helper()
+	owner = os.Getenv("HESPER_ORACLE_FIXTURE_OWNER")
+	owner2 = os.Getenv("HESPER_ORACLE_FIXTURE_OWNER2")
+	if owner == "" || owner2 == "" {
+		if os.Getenv("HESPER_REQUIRE_ORACLE") == "1" {
+			t.Fatal("HESPER_REQUIRE_ORACLE=1 requires HESPER_ORACLE_FIXTURE_OWNER and HESPER_ORACLE_FIXTURE_OWNER2")
+		}
+		t.Skip("set HESPER_ORACLE_FIXTURE_OWNER and HESPER_ORACLE_FIXTURE_OWNER2 to run full Oracle catalog/browse/query tests")
+	}
+	return owner, owner2
+}
+
+func ownerConfigOptional(t *testing.T, base driver.ResolvedConfig) (driver.ResolvedConfig, bool) {
+	t.Helper()
+	u := os.Getenv("ORACLE_OWNER_USER")
+	p := os.Getenv("ORACLE_OWNER_PASSWORD")
+	if u == "" || p == "" {
+		return driver.ResolvedConfig{}, false
+	}
+	cfg := base
+	cfg.Username = u
+	cfg.Password = p
+	return cfg, true
+}
+
+func TestOracleRealCatalogAndStructure(t *testing.T) {
+	cfg := realConfig(t)
+	owner, owner2 := oracleFixtureEnv(t)
+	c := openReal(t, NewOpener(), cfg)
+	ctx := t.Context()
+
+	// ListSchemas prioritizes current schema and includes visible business owners.
+	schemas, err := c.ListSchemas(ctx, cfg.Database)
+	if err != nil {
+		t.Fatalf("ListSchemas: %v", err)
+	}
+	if len(schemas) == 0 || schemas[0] != c.Identity().Schema {
+		t.Fatalf("expected current schema %q first in %v", c.Identity().Schema, schemas)
+	}
+	if !slices.Contains(schemas, owner) || !slices.Contains(schemas, owner2) {
+		t.Fatalf("expected visible owners %q and %q in %v", owner, owner2, schemas)
+	}
+
+	// ListTables returns ordinary tables (including quoted names) and excludes MV containers & ungranted tables.
+	tables, err := c.ListTables(ctx, cfg.Database, owner)
+	if err != nil {
+		t.Fatalf("ListTables(%s): %v", owner, err)
+	}
+	names := make([]string, len(tables))
+	for i, tbl := range tables {
+		names[i] = tbl.Name
+	}
+	for _, want := range []string{"ORDERS", "Sales.Orders", "Mixed Case", "KEYLESS_LOGS", "TYPE_MATRIX", "WITH_LOB_AND_VIRT"} {
+		if !slices.Contains(names, want) {
+			t.Fatalf("missing table %q in %v", want, names)
+		}
+	}
+	for _, forbidden := range []string{"MV_ORDERS", "SECRET_UNGRANTED_TBL"} {
+		if slices.Contains(names, forbidden) {
+			t.Fatalf("ListTables must not include %q: %v", forbidden, names)
+		}
+	}
+
+	// Ungranted table lookup returns ErrNotFound.
+	if _, err := c.GetTableDetail(ctx, cfg.Database, owner, "SECRET_UNGRANTED_TBL"); err == nil {
+		t.Fatal("ungranted table must return ErrNotFound")
+	} else {
+		requireCode(t, err, dto.ErrNotFound)
+	}
+
+	// Composite PK ordered by POSITION + function-based index + read-only columns/editability.
+	detail, err := c.GetTableDetail(ctx, cfg.Database, owner, "ORDERS")
+	if err != nil {
+		t.Fatalf("GetTableDetail(ORDERS): %v", err)
+	}
+	if detail.Editability.CanWrite || detail.Editability.RowIdentity != dto.RowIdentityPrimaryKey ||
+		!slices.Equal(detail.Editability.KeyColumns, []string{"ORDER_ID", "LINE_NO"}) {
+		t.Fatalf("unexpected ORDERS editability: %+v", detail.Editability)
+	}
+	for _, col := range detail.Columns {
+		if col.Insertable || col.Updatable || col.ReadOnlyReason == "" {
+			t.Fatalf("Oracle column must report Insertable=false, Updatable=false, ReadOnlyReason: %+v", col)
+		}
+	}
+	hasExprIdx := slices.ContainsFunc(detail.Indexes, func(idx dto.IndexDetail) bool {
+		return strings.Contains(strings.ToUpper(idx.IndexType), "FUNCTION") && slices.Contains(idx.Columns, "<expression>")
+	})
+	if !hasExprIdx {
+		t.Fatalf("expected function-based expression index in ORDERS indexes: %+v", detail.Indexes)
+	}
+
+	// Unique NOT NULL key vs nullable UNIQUE key on quoted table "Mixed Case".
+	mixedDetail, err := c.GetTableDetail(ctx, cfg.Database, owner, "Mixed Case")
+	if err != nil {
+		t.Fatalf("GetTableDetail(Mixed Case): %v", err)
+	}
+	if mixedDetail.Editability.RowIdentity != dto.RowIdentityUniqueNotNull ||
+		!slices.Equal(mixedDetail.Editability.KeyColumns, []string{"CODE"}) {
+		t.Fatalf("expected RowIdentityUniqueNotNull on [CODE], got %+v", mixedDetail.Editability)
+	}
+
+	// Keyless table reports RowIdentityNone.
+	keylessDetail, err := c.GetTableDetail(ctx, cfg.Database, owner, "KEYLESS_LOGS")
+	if err != nil {
+		t.Fatalf("GetTableDetail(KEYLESS_LOGS): %v", err)
+	}
+	if keylessDetail.Editability.RowIdentity != dto.RowIdentityNone || len(keylessDetail.Editability.KeyColumns) != 0 {
+		t.Fatalf("expected RowIdentityNone on KEYLESS_LOGS, got %+v", keylessDetail.Editability)
+	}
+
+	// FetchCompletionCatalog includes visible ordinary tables and views.
+	cat, err := c.FetchCompletionCatalog(ctx, cfg.Database, owner)
+	if err != nil {
+		t.Fatalf("FetchCompletionCatalog: %v", err)
+	}
+	if len(cat.Tables["ORDERS"]) < 5 || len(cat.Tables["Sales.Orders"]) < 1 {
+		t.Fatalf("incomplete completion catalog: %+v", cat.Tables)
+	}
+
+	// SwitchSchema validates owner, runs ALTER SESSION SET CURRENT_SCHEMA, and updates live schema.
+	if err := c.SwitchSchema(ctx, owner2); err != nil {
+		t.Fatalf("SwitchSchema(%s): %v", owner2, err)
+	}
+	live, err := c.CurrentSchemaLive(ctx)
+	if err != nil || live != owner2 || c.Identity().Schema != owner2 {
+		t.Fatalf("unexpected live schema after switch: live=%q id=%q err=%v", live, c.Identity().Schema, err)
+	}
+	if err := c.SwitchSchema(ctx, "HESPER_ABSENT_OWNER_XYZ"); err == nil {
+		t.Fatal("SwitchSchema to missing owner must fail")
+	} else {
+		requireCode(t, err, dto.ErrNotFound)
+	}
+	// Failed SwitchSchema leaves active schema unchanged.
+	if live2, err := c.CurrentSchemaLive(ctx); err != nil || live2 != owner2 {
+		t.Fatalf("failed SwitchSchema mutated schema: live=%q err=%v", live2, err)
+	}
+
+	// Owner connection can fetch bounded TABLE DDL via GetTableDDL.
+	if ownerCfg, ok := ownerConfigOptional(t, cfg); ok {
+		oc := openReal(t, NewOpener(), ownerCfg)
+		tableDDL, err := oc.GetTableDDL(ctx, ownerCfg.Database, owner, "ORDERS")
+		if err != nil || !strings.Contains(strings.ToUpper(tableDDL), "CREATE TABLE") || !strings.Contains(tableDDL, `"ORDERS"`) {
+			t.Fatalf("GetTableDDL(ORDERS) as owner failed: err=%v ddl=%q", err, tableDDL)
+		}
+	}
+}
+
+func TestOracleRealBrowseAndTypeMatrix(t *testing.T) {
+	cfg := realConfig(t)
+	owner, _ := oracleFixtureEnv(t)
+	c := openReal(t, NewOpener(), cfg)
+	ctx := t.Context()
+
+	// Paginated browse on PK table ORDERS with FilterWhere and stable order.
+	p1, err := c.BrowseTableAtomic(ctx, dto.BrowseTableRequest{
+		Database: cfg.Database, Schema: owner, Table: "ORDERS",
+		Page: 1, PageSize: 2, SortColumn: "TOTAL", SortDir: "desc",
+		FilterWhere: `"STATE" = 'OPEN' AND "TOTAL" >= 100`,
+	}, true)
+	if err != nil {
+		t.Fatalf("BrowseTableAtomic ORDERS p1: %v", err)
+	}
+	if p1.Editability.CanWrite || !p1.StableOrderUsed || len(p1.Rows) != 2 || !p1.HasMore {
+		t.Fatalf("unexpected ORDERS page 1: canWrite=%v stable=%v rows=%d hasMore=%v", p1.Editability.CanWrite, p1.StableOrderUsed, len(p1.Rows), p1.HasMore)
+	}
+	p2, err := c.BrowseTableAtomic(ctx, dto.BrowseTableRequest{
+		Database: cfg.Database, Schema: owner, Table: "ORDERS",
+		Page: 2, PageSize: 2, SortColumn: "TOTAL", SortDir: "desc",
+		FilterWhere: `"STATE" = 'OPEN' AND "TOTAL" >= 100`,
+	}, true)
+	if err != nil || len(p2.Rows) != 1 || p2.HasMore {
+		t.Fatalf("unexpected ORDERS page 2: rows=%d hasMore=%v err=%v", len(p2.Rows), p2.HasMore, err)
+	}
+
+	// Keyless table reports StableOrderUsed=false.
+	kl, err := c.BrowseTableAtomic(ctx, dto.BrowseTableRequest{
+		Database: cfg.Database, Schema: owner, Table: "KEYLESS_LOGS", Page: 1, PageSize: 10,
+	}, true)
+	if err != nil || kl.StableOrderUsed || len(kl.Rows) == 0 {
+		t.Fatalf("unexpected KEYLESS_LOGS browse: stable=%v rows=%d err=%v", kl.StableOrderUsed, len(kl.Rows), err)
+	}
+
+	// Quoted table name with dot.
+	dotted, err := c.BrowseTableAtomic(ctx, dto.BrowseTableRequest{
+		Database: cfg.Database, Schema: owner, Table: "Sales.Orders", Page: 1, PageSize: 10,
+	}, true)
+	if err != nil || !dotted.StableOrderUsed || len(dotted.Rows) == 0 {
+		t.Fatalf("unexpected Sales.Orders browse: stable=%v rows=%d err=%v", dotted.StableOrderUsed, len(dotted.Rows), err)
+	}
+
+	// Unsafe FilterWhere rejected upfront.
+	if _, err := c.BrowseTableAtomic(ctx, dto.BrowseTableRequest{
+		Database: cfg.Database, Schema: owner, Table: "ORDERS",
+		FilterWhere: `1 = 1 OR (SELECT 1 FROM DUAL) = 1`,
+	}, true); err == nil {
+		t.Fatal("unsafe FilterWhere must be rejected")
+	} else {
+		requireCode(t, err, dto.ErrUnsupported)
+	}
+
+	// Table containing CLOB, BLOB, and VIRTUAL column is rejected upfront on BrowseTableAtomic & SELECT *,
+	// while explicit scalar projection succeeds.
+	if _, err := c.BrowseTableAtomic(ctx, dto.BrowseTableRequest{
+		Database: cfg.Database, Schema: owner, Table: "WITH_LOB_AND_VIRT", Page: 1, PageSize: 10,
+	}, true); err == nil {
+		t.Fatal("BrowseTableAtomic must reject table containing LOB/virtual columns")
+	} else {
+		ae := requireCode(t, err, dto.ErrUnsupported)
+		if !strings.Contains(ae.Message, "DOC") || !strings.Contains(ae.Message, "BIN_DATA") || !strings.Contains(ae.Message, "VIRT_COL") {
+			t.Fatalf("rejection message must name offending columns: %v", ae)
+		}
+	}
+	stream, err := c.Query(ctx, driver.BoundStatement{
+		SQL: `SELECT "ID", "LABEL" FROM "` + owner + `"."WITH_LOB_AND_VIRT" ORDER BY "ID"`,
+	})
+	if err != nil {
+		t.Fatalf("explicit scalar SELECT on WITH_LOB_AND_VIRT should succeed: %v", err)
+	}
+	row, ok, err := stream.Next(nil)
+	if closeErr := stream.Close(); closeErr != nil {
+		t.Fatalf("stream.Close: %v", closeErr)
+	}
+	if err != nil || !ok || len(row) != 2 || row[0].Text != "1" {
+		t.Fatalf("unexpected scalar row: row=%+v ok=%v err=%v", row, ok, err)
+	}
+
+	// Verify full lossless scalar type matrix under default AND non-default NLS/session timezone!
+	verifyTypeMatrix := func(t *testing.T, conn *Conn, expectSessionTZ string) {
+		t.Helper()
+		resp, err := conn.BrowseTableAtomic(ctx, dto.BrowseTableRequest{
+			Database: cfg.Database, Schema: owner, Table: "TYPE_MATRIX", Page: 1, PageSize: 10,
+		}, true)
+		if err != nil {
+			t.Fatalf("BrowseTableAtomic(TYPE_MATRIX): %v", err)
+		}
+		if len(resp.Rows) < 3 {
+			t.Fatalf("expected >= 3 rows in TYPE_MATRIX, got %d", len(resp.Rows))
+		}
+		colIdx := make(map[string]int, len(resp.Columns))
+		for i, cm := range resp.Columns {
+			colIdx[cm.Name] = i
+		}
+		cell := func(rowIdx int, name string) dto.CellValue {
+			idx, ok := colIdx[name]
+			if !ok {
+				t.Fatalf("missing column %q in TYPE_MATRIX", name)
+			}
+			return resp.Rows[rowIdx][idx]
+		}
+
+		// Row 0: positive 38-digit NUMBER, negative decimal, negative scale, CHAR trailing spaces, UTF-8, AD DATE, TS9, fixed-offset TSTZ, TSLTZ, RAW, BOOL true
+		if got := cell(0, "BIG_NUM").Text; got != "12345678901234567890123456789012345678" {
+			t.Fatalf("38-digit positive NUMBER corrupted: %q", got)
+		}
+		if got := cell(0, "DEC_NUM").Text; got != "-0.005" {
+			t.Fatalf("DEC_NUM = %q, want -0.005", got)
+		}
+		if got := cell(0, "NEG_SCALE").Text; got != "12300" {
+			t.Fatalf("NEG_SCALE = %q, want 12300", got)
+		}
+		if got := cell(0, "CHAR_COL").Text; got != "AB    " {
+			t.Fatalf("CHAR trailing spaces lost: %q", got)
+		}
+		if got := cell(0, "VCHAR_COL").Text; got != "你好 Oracle 世界" {
+			t.Fatalf("UTF-8 VARCHAR2 corrupted: %q", got)
+		}
+		if got := cell(0, "DT_COL").Text; got != "2026-12-04 19:30:45" {
+			t.Fatalf("DATE = %q, want 2026-12-04 19:30:45", got)
+		}
+		if got := cell(0, "TS0_COL").Text; got != "2026-06-15 08:09:10" {
+			t.Fatalf("TIMESTAMP(0) = %q", got)
+		}
+		if got := cell(0, "TS9_COL").Text; got != "2026-06-15 08:09:10.123456789" {
+			t.Fatalf("TIMESTAMP(9) = %q", got)
+		}
+		if got := cell(0, "TSTZ_COL").Text; got != "2026-07-01 10:00:00.123456 +05:30" {
+			t.Fatalf("fixed-offset TSTZ = %q", got)
+		}
+		if got := cell(0, "TSLTZ_COL").Text; expectSessionTZ != "" && !strings.HasSuffix(got, " "+expectSessionTZ) {
+			t.Fatalf("TSLTZ %q missing session timezone %q", got, expectSessionTZ)
+		}
+		if got := cell(0, "RAW_COL"); got.Kind != dto.KindBinary || got.Text != "0xDEADBEEF0102" || got.ByteLength != 6 {
+			t.Fatalf("RAW_COL = %+v", got)
+		}
+		if got := cell(0, "BOOL_COL"); got.Kind != dto.KindBool || got.Text != "true" {
+			t.Fatalf("BOOL_COL row 0 = %+v", got)
+		}
+
+		// Row 1: negative 38-digit NUMBER, NULL empty string, BC DATE, DST summer America/New_York (-04:00), BOOL false
+		if got := cell(1, "BIG_NUM").Text; got != "-12345678901234567890123456789012345678" {
+			t.Fatalf("38-digit negative NUMBER corrupted: %q", got)
+		}
+		if got := cell(1, "VCHAR_COL"); got.Kind != dto.KindNull {
+			t.Fatalf("Oracle empty VARCHAR2 must decode as KindNull, got %+v", got)
+		}
+		if got := cell(1, "DT_COL").Text; got != "-0044-03-15 12:34:56" {
+			t.Fatalf("BC DATE = %q, want -0044-03-15 12:34:56", got)
+		}
+		if got := cell(1, "TSTZ_COL").Text; !strings.EqualFold(got, "2026-07-01 10:00:00.000000 -04:00 America/New_York") {
+			t.Fatalf("DST summer TSTZ = %q", got)
+		}
+		if got := cell(1, "BOOL_COL"); got.Kind != dto.KindBool || got.Text != "false" {
+			t.Fatalf("BOOL_COL row 1 = %+v", got)
+		}
+
+		// Row 2: >2^53 NUMBER, DST winter America/New_York (-05:00), BOOL null
+		if got := cell(2, "BIG_NUM").Text; got != "9007199254740993" {
+			t.Fatalf(">2^53 NUMBER corrupted: %q", got)
+		}
+		if got := cell(2, "TSTZ_COL").Text; !strings.EqualFold(got, "2026-01-15 10:00:00.000000 -05:00 America/New_York") {
+			t.Fatalf("DST winter TSTZ = %q", got)
+		}
+		if got := cell(2, "BOOL_COL"); got.Kind != dto.KindNull {
+			t.Fatalf("BOOL_COL row 2 = %+v", got)
+		}
+	}
+
+	t.Run("default NLS", func(t *testing.T) {
+		verifyTypeMatrix(t, c, "")
+	})
+
+	t.Run("non-default NLS_NUMERIC_CHARACTERS and TIME_ZONE", func(t *testing.T) {
+		nlsConn := openReal(t, NewOpener(), cfg)
+		if _, err := nlsConn.session.ExecContext(ctx, `ALTER SESSION SET NLS_NUMERIC_CHARACTERS = ',.' TIME_ZONE = '+05:30' NLS_DATE_FORMAT = 'DD-MON-RR'`); err != nil {
+			t.Fatalf("ALTER SESSION NLS: %v", err)
+		}
+		verifyTypeMatrix(t, nlsConn, "+05:30")
+
+		// Verify decimal bind parameter in WHERE still matches -0.005 and -12345678901234567890123456789012345678 under European decimal comma!
+		s, err := nlsConn.Query(ctx, driver.BoundStatement{
+			SQL: `SELECT "ID", "BIG_NUM" FROM "` + owner + `"."TYPE_MATRIX" WHERE "DEC_NUM" = -0.005 OR "BIG_NUM" = -12345678901234567890123456789012345678 ORDER BY "ID"`,
+		})
+		if err != nil {
+			t.Fatalf("restricted query under non-default NLS failed: %v", err)
+		}
+		defer s.Close()
+		var ids []string
+		for {
+			row, ok, err := s.Next(nil)
+			if err != nil {
+				t.Fatalf("stream.Next: %v", err)
+			}
+			if !ok {
+				break
+			}
+			ids = append(ids, row[0].Text)
+		}
+		if !slices.Equal(ids, []string{"1", "2"}) {
+			t.Fatalf("NLS-independent NUMBER bind returned ids=%v, want [1 2]", ids)
+		}
+	})
+}
+
+func TestOracleRealRestrictedQueryAndIsolation(t *testing.T) {
+	cfg := realConfig(t)
+	owner, _ := oracleFixtureEnv(t)
+
+	runSuite := func(t *testing.T, roleCfg driver.ResolvedConfig) {
+		t.Helper()
+		c := openReal(t, NewOpener(), roleCfg)
+		ctx := t.Context()
+
+		countOrders := func() string {
+			t.Helper()
+			st, err := c.Query(ctx, driver.BoundStatement{SQL: `SELECT COUNT(*) AS cnt FROM "` + owner + `"."ORDERS"`})
+			if err != nil {
+				t.Fatalf("COUNT(*): %v", err)
+			}
+			defer st.Close()
+			row, ok, err := st.Next(nil)
+			if err != nil || !ok || len(row) != 1 {
+				t.Fatalf("COUNT(*) row: row=%+v ok=%v err=%v", row, ok, err)
+			}
+			return row[0].Text
+		}
+
+		beforeCount := countOrders()
+
+		// Section 5.4 reference query
+		st, err := c.Query(ctx, driver.BoundStatement{SQL: `
+			SELECT "ORDER_ID", "TOTAL"
+			FROM "` + owner + `"."ORDERS"
+			WHERE "STATE" = 'OPEN' AND "TOTAL" >= 100
+			ORDER BY "TOTAL" DESC, "ORDER_ID"
+			FETCH FIRST 50 ROWS ONLY
+		`})
+		if err != nil {
+			t.Fatalf("section 5.4 query failed: %v", err)
+		}
+		var totals []string
+		for {
+			row, ok, err := st.Next(nil)
+			if err != nil {
+				_ = st.Close()
+				t.Fatalf("Next: %v", err)
+			}
+			if !ok {
+				break
+			}
+			totals = append(totals, row[1].Text)
+		}
+		if err := st.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if !slices.Equal(totals, []string{"999.99", "250.5", "100"}) {
+			t.Fatalf("unexpected totals from section 5.4 query: %v", totals)
+		}
+
+		// SELECT 1 FROM DUAL + early stream close + consecutive query proving SET TRANSACTION READ ONLY resets cleanly!
+		stDual, err := c.Query(ctx, driver.BoundStatement{SQL: `SELECT 1 AS ok FROM DUAL`})
+		if err != nil {
+			t.Fatalf("SELECT 1 FROM DUAL: %v", err)
+		}
+		row, ok, err := stDual.Next(nil)
+		if closeErr := stDual.Close(); closeErr != nil {
+			t.Fatalf("dual Close: %v", closeErr)
+		}
+		if err != nil || !ok || row[0].Text != "1" {
+			t.Fatalf("unexpected dual row: %+v ok=%v err=%v", row, ok, err)
+		}
+
+		// Early close after reading 1 of 5 rows must roll back read-only tx cleanly so the next query succeeds!
+		stEarly, err := c.Query(ctx, driver.BoundStatement{SQL: `SELECT "ORDER_ID" FROM "` + owner + `"."ORDERS" ORDER BY "ORDER_ID"`})
+		if err != nil {
+			t.Fatalf("early close query: %v", err)
+		}
+		if _, ok, err := stEarly.Next(nil); err != nil || !ok {
+			t.Fatalf("early Next: ok=%v err=%v", ok, err)
+		}
+		if err := stEarly.Close(); err != nil {
+			t.Fatalf("early Close: %v", err)
+		}
+
+		// Blocked DML/DDL/PLSQL/function/sequence/FOR UPDATE must fail without mutating ORDERS!
+		for _, bad := range []string{
+			`DELETE FROM "` + owner + `"."ORDERS"`,
+			`UPDATE "` + owner + `"."ORDERS" SET "TOTAL" = 0 WHERE "ORDER_ID" = 1`,
+			`INSERT INTO "` + owner + `"."ORDERS"("ORDER_ID","LINE_NO","STATE","TOTAL") VALUES (99,1,'OPEN',1)`,
+			`DROP TABLE "` + owner + `"."ORDERS"`,
+			`BEGIN DELETE FROM "` + owner + `"."ORDERS"; COMMIT; END;`,
+			`SELECT "` + owner + `"."FN_SIDE_EFFECT"(1) FROM DUAL`,
+			`SELECT "` + owner + `"."SEQ_TEST".NEXTVAL FROM DUAL`,
+			`SELECT * FROM "` + owner + `"."ORDERS" FOR UPDATE`,
+			`SET TRANSACTION READ WRITE`,
+		} {
+			if _, err := c.Query(ctx, driver.BoundStatement{SQL: bad}); err == nil {
+				t.Fatalf("disallowed SQL unexpectedly succeeded: %s", bad)
+			} else {
+				requireCode(t, err, dto.ErrUnsupported)
+			}
+		}
+
+		// Session remains healthy and ORDERS row count is unchanged!
+		afterCount := countOrders()
+		if afterCount != beforeCount {
+			t.Fatalf("ORDERS row count changed from %s to %s after blocked statements!", beforeCount, afterCount)
+		}
+	}
+
+	t.Run("restricted reader", func(t *testing.T) {
+		runSuite(t, cfg)
+	})
+	if ownerCfg, ok := ownerConfigOptional(t, cfg); ok {
+		t.Run("privileged owner still blocked by Hesper backend", func(t *testing.T) {
+			runSuite(t, ownerCfg)
 		})
 	}
 }

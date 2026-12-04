@@ -1,0 +1,508 @@
+package service_test
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	_ "modernc.org/sqlite"
+
+	"hesper/internal/changeset"
+	"hesper/internal/driver"
+	"hesper/internal/dto"
+	"hesper/internal/repository"
+	"hesper/internal/resultbuf"
+	"hesper/internal/secret"
+	"hesper/internal/service"
+	"hesper/internal/session"
+	"hesper/internal/sqlsplit"
+)
+
+type fakeOracleOpener struct {
+	mu    sync.Mutex
+	conns []*fakeOracleConn
+	onNew func(*fakeOracleConn)
+}
+
+func (o *fakeOracleOpener) Type() dto.EngineType { return dto.EngineOracle }
+
+func (o *fakeOracleOpener) Open(_ context.Context, cfg driver.ResolvedConfig) (driver.Conn, error) {
+	c := &fakeOracleConn{
+		route:         cfg.Database,
+		currentSchema: strings.ToUpper(cfg.Username),
+	}
+	if o.onNew != nil {
+		o.onNew(c)
+	}
+	o.mu.Lock()
+	o.conns = append(o.conns, c)
+	o.mu.Unlock()
+	return c, nil
+}
+
+type fakeOracleConn struct {
+	mu            sync.Mutex
+	route         string
+	currentSchema string
+	closed        atomic.Bool
+	queryCalls    atomic.Int64
+	execCalls     atomic.Int64
+	browseCalls   atomic.Int64
+	blockNextCh   chan struct{}
+	unblockCh     chan struct{}
+}
+
+func (c *fakeOracleConn) Ping(context.Context) error {
+	if c.closed.Load() {
+		return dto.NewAppError(dto.ErrSessionLost, "closed", "")
+	}
+	return nil
+}
+
+func (c *fakeOracleConn) Close() error {
+	c.closed.Store(true)
+	c.mu.Lock()
+	ch := c.unblockCh
+	c.mu.Unlock()
+	if ch != nil {
+		select {
+		case <-ch:
+		default:
+			close(ch)
+		}
+	}
+	return nil
+}
+
+func (c *fakeOracleConn) ServerFact(context.Context) (driver.ServerFact, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return driver.ServerFact{
+		DetectedType:  dto.EngineOracle,
+		ServerVersion: "23.26.4.0.0",
+		CurrentDB:     c.route,
+		CurrentSchema: c.currentSchema,
+		ServerConnID:  "1/42",
+	}, nil
+}
+
+func (c *fakeOracleConn) Capabilities(string) dto.Capabilities {
+	return dto.Capabilities{
+		HasDatabases:        true,
+		HasSchemas:          true,
+		SupportsViews:       true,
+		ViewDefinitionsOnly: true,
+	}
+}
+
+func (c *fakeOracleConn) Dialect() dto.EngineType        { return dto.EngineOracle }
+func (c *fakeOracleConn) WriteSent() bool                { return false }
+func (c *fakeOracleConn) WriteSentWithoutResponse() bool { return false }
+func (c *fakeOracleConn) ResetWireTracker()              {}
+func (c *fakeOracleConn) ClassifyError(err error, _ bool) *dto.AppError {
+	var ae *dto.AppError
+	if errors.As(err, &ae) {
+		return ae
+	}
+	return dto.NewAppError(dto.ErrInternal, err.Error(), "")
+}
+
+func (c *fakeOracleConn) SwitchSchema(_ context.Context, schema string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if schema == "NO_SUCH_OWNER" {
+		return dto.NewAppError(dto.ErrNotFound, "schema not found", "")
+	}
+	c.currentSchema = schema
+	return nil
+}
+
+func (c *fakeOracleConn) CurrentSchemaLive(context.Context) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.currentSchema, nil
+}
+
+func (c *fakeOracleConn) ListDatabases(context.Context) ([]dto.DatabaseInfo, error) {
+	return []dto.DatabaseInfo{{Name: c.route}}, nil
+}
+
+func (c *fakeOracleConn) ListSchemas(context.Context, string) ([]string, error) {
+	return []string{"APP_USER", "SALES"}, nil
+}
+
+func (c *fakeOracleConn) ListTables(_ context.Context, db, schema string) ([]dto.TableSummary, error) {
+	return []dto.TableSummary{{
+		Database:      db,
+		Schema:        schema,
+		Name:          "ORDERS",
+		Engine:        "Heap",
+		EstimatedRows: 3,
+	}}, nil
+}
+
+func (c *fakeOracleConn) ListViews(_ context.Context, db, schema string) ([]dto.ObjectSummary, error) {
+	return []dto.ObjectSummary{{Database: db, Schema: schema, Name: "V_ORDERS", Kind: "view"}}, nil
+}
+
+func (c *fakeOracleConn) GetTableDetail(_ context.Context, db, schema, table string) (*dto.TableDetail, error) {
+	return &dto.TableDetail{
+		Database: db,
+		Schema:   schema,
+		Name:     table,
+		Engine:   "Heap",
+		Columns: []dto.ColumnDetail{
+			{Name: "ORDER_ID", DataType: "NUMBER", ColumnType: "NUMBER(18)", IsPrimaryKey: true, Insertable: false, Updatable: false, ReadOnlyReason: "read-only"},
+			{Name: "TOTAL", DataType: "NUMBER", ColumnType: "NUMBER(20,2)", Insertable: false, Updatable: false, ReadOnlyReason: "read-only"},
+		},
+		Editability: dto.TableEditability{
+			CanWrite:    false,
+			RowIdentity: dto.RowIdentityPrimaryKey,
+			KeyColumns:  []string{"ORDER_ID"},
+			Reasons:     []string{"Oracle read-only"},
+		},
+	}, nil
+}
+
+func (c *fakeOracleConn) GetTableDDL(_ context.Context, _, owner, name string) (string, error) {
+	return `CREATE TABLE "` + owner + `"."` + name + `" ("ORDER_ID" NUMBER(18))`, nil
+}
+
+func (c *fakeOracleConn) InspectTableEditability(context.Context, string, string, string, bool) (dto.TableEditability, error) {
+	return dto.TableEditability{
+		CanWrite:    false,
+		RowIdentity: dto.RowIdentityPrimaryKey,
+		KeyColumns:  []string{"ORDER_ID"},
+		Reasons:     []string{"Oracle read-only"},
+	}, nil
+}
+
+func (c *fakeOracleConn) FetchCompletionCatalog(_ context.Context, db, schema string) (*dto.CompletionCatalog, error) {
+	return &dto.CompletionCatalog{
+		Database: db,
+		Schema:   schema,
+		Tables:   map[string][]string{"ORDERS": {"ORDER_ID", "TOTAL"}},
+	}, nil
+}
+
+func (c *fakeOracleConn) BrowseTable(ctx context.Context, req dto.BrowseTableRequest, _ dto.TableEditability) (*dto.BrowseTableResponse, error) {
+	return c.BrowseTableAtomic(ctx, req, true)
+}
+
+func (c *fakeOracleConn) BrowseTableAtomic(_ context.Context, req dto.BrowseTableRequest, _ bool) (*dto.BrowseTableResponse, error) {
+	if req.Database != "" && req.Database != c.route {
+		return nil, dto.NewAppError(dto.ErrInvalidArgument, "wrong service", "")
+	}
+	if strings.TrimSpace(req.FilterWhere) != "" {
+		if _, err := sqlsplit.ParseOracleRestrictedWhere(req.FilterWhere); err != nil {
+			return nil, dto.NewAppError(dto.ErrUnsupported, err.Error(), "")
+		}
+	}
+	c.browseCalls.Add(1)
+	return &dto.BrowseTableResponse{
+		Columns: []dto.ColumnMeta{
+			{Name: "ORDER_ID", DatabaseType: "NUMBER(18)", Kind: dto.KindBigInt, IsPrimaryKey: true},
+			{Name: "TOTAL", DatabaseType: "NUMBER(20,2)", Kind: dto.KindDecimal},
+		},
+		Rows: [][]dto.CellValue{
+			{{Kind: dto.KindBigInt, Text: "1"}, {Kind: dto.KindDecimal, Text: "123.45"}},
+		},
+		Page:            1,
+		PageSize:        200,
+		StableOrderUsed: true,
+		OrderColumns:    []string{"ORDER_ID"},
+		Editability: dto.TableEditability{
+			CanWrite:    false,
+			RowIdentity: dto.RowIdentityPrimaryKey,
+			KeyColumns:  []string{"ORDER_ID"},
+		},
+	}, nil
+}
+
+func (c *fakeOracleConn) Exec(context.Context, driver.BoundStatement) (driver.ExecFact, error) {
+	c.execCalls.Add(1)
+	return driver.ExecFact{}, dto.NewAppError(dto.ErrReadOnlyDenied, "oracle exec blocked", "")
+}
+
+func (c *fakeOracleConn) Query(_ context.Context, stmt driver.BoundStatement) (driver.RowStream, error) {
+	if _, err := sqlsplit.ParseOracleRestrictedSelect(stmt.SQL); err != nil {
+		return nil, dto.NewAppError(dto.ErrUnsupported, err.Error(), "")
+	}
+	c.queryCalls.Add(1)
+	c.mu.Lock()
+	blockCh := c.blockNextCh
+	unblockCh := c.unblockCh
+	c.mu.Unlock()
+	if blockCh != nil {
+		select {
+		case blockCh <- struct{}{}:
+		default:
+		}
+		<-unblockCh
+		return nil, dto.NewAppError(dto.ErrSessionLost, "aborted", "")
+	}
+	return &fakeOracleRowStream{
+		cols: []dto.ColumnMeta{
+			{Name: "ORDER_ID", DatabaseType: "NUMBER(18)", Kind: dto.KindBigInt},
+			{Name: "TOTAL", DatabaseType: "NUMBER(20,2)", Kind: dto.KindDecimal},
+		},
+		rows: [][]dto.CellValue{
+			{{Kind: dto.KindBigInt, Text: "1"}, {Kind: dto.KindDecimal, Text: "100.50"}},
+			{{Kind: dto.KindBigInt, Text: "2"}, {Kind: dto.KindDecimal, Text: "200.75"}},
+			{{Kind: dto.KindBigInt, Text: "3"}, {Kind: dto.KindDecimal, Text: "300.00"}},
+		},
+	}, nil
+}
+
+type fakeOracleRowStream struct {
+	cols []dto.ColumnMeta
+	rows [][]dto.CellValue
+	idx  int
+}
+
+func (s *fakeOracleRowStream) Columns() []dto.ColumnMeta { return s.cols }
+func (s *fakeOracleRowStream) Close() error              { return nil }
+func (s *fakeOracleRowStream) Next(driver.BlobRegistrar) ([]dto.CellValue, bool, error) {
+	if s.idx >= len(s.rows) {
+		return nil, false, nil
+	}
+	row := s.rows[s.idx]
+	s.idx++
+	return row, true, nil
+}
+
+func TestOracleServiceReadOnlyQueryBrowseAndGuards(t *testing.T) {
+	ctx := t.Context()
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "app.db")
+	repo, err := repository.OpenLocalDB(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repo.Close() })
+
+	opener := &fakeOracleOpener{}
+	reg := driver.NewRegistry()
+	reg.Register(opener)
+
+	resMgr := resultbuf.NewManager(resultbuf.Options{SpillDir: filepath.Join(tmp, "spool")})
+	t.Cleanup(resMgr.CloseAll)
+
+	connSvc := service.NewConnectionService(repo, secret.NewFileOnlyStore(tmp), nil, resMgr)
+	mgr := session.NewManager(reg, connSvc.ResolveConfig)
+	t.Cleanup(mgr.CloseAll)
+	connSvc.SetSessionManager(mgr)
+
+	querySvc := service.NewQueryService(mgr, resMgr, repo)
+	schemaSvc := service.NewSchemaService(mgr)
+	schemaSvc.SetTargetSnapshotInspector(connSvc.InspectTargetSnapshot)
+	changeSvc := service.NewChangeService(mgr, repo, changeset.NewPlanStore(changeset.PlanStoreOptions{}))
+
+	saved, err := connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+		Name:           "Oracle PDB",
+		Driver:         dto.EngineOracle,
+		EnvColor:       "red",
+		ReadOnly:       false, // Must be forced true for Oracle
+		Params:         dto.ConnectionParams{Host: "127.0.0.1", Port: 1521, Username: "app_user", DefaultDatabase: "FREEPDB1"},
+		Password:       "fixture-pass",
+		UpdatePassword: true,
+	})
+	if err != nil {
+		t.Fatalf("SaveConnection: %v", err)
+	}
+	if !saved.ReadOnly {
+		t.Fatal("Oracle connection must be forced ReadOnly=true")
+	}
+
+	// Simulate a legacy persisted record with read_only=0; InspectTargetSnapshot and ResolveConfig must still force ReadOnly=true.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `UPDATE connections SET read_only = 0 WHERE id = ?`, saved.ID); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("update raw read_only: %v", err)
+	}
+	_ = rawDB.Close()
+
+	snap, err := connSvc.InspectTargetSnapshot(ctx, saved.ID, "FREEPDB1", "APP_USER")
+	if err != nil || !snap.Snapshot.ReadOnly {
+		t.Fatalf("InspectTargetSnapshot should force ReadOnly=true on legacy Oracle record: snap=%+v err=%v", snap, err)
+	}
+	var ae *dto.AppError
+	if _, err := connSvc.InspectTargetSnapshot(ctx, saved.ID, "OTHER_SVC", "APP_USER"); !errors.As(err, &ae) || ae.Code != dto.ErrInvalidArgument {
+		t.Fatalf("InspectTargetSnapshot must reject cross-service override, got %v", err)
+	}
+
+	// SchemaService catalog calls succeed cleanly.
+	tables, err := schemaSvc.ListTables(ctx, saved.ID, "FREEPDB1", "SALES")
+	if err != nil || len(tables) != 1 || tables[0].Name != "ORDERS" {
+		t.Fatalf("ListTables: tables=%+v err=%v", tables, err)
+	}
+	detail, err := schemaSvc.GetTableDetail(ctx, saved.ID, "FREEPDB1", "SALES", "ORDERS")
+	if err != nil || detail.Editability.CanWrite {
+		t.Fatalf("GetTableDetail: detail=%+v err=%v", detail, err)
+	}
+	cat, err := schemaSvc.FetchCompletionCatalog(ctx, saved.ID, "FREEPDB1", "SALES")
+	if err != nil || len(cat.Tables["ORDERS"]) != 2 {
+		t.Fatalf("FetchCompletionCatalog: cat=%+v err=%v", cat, err)
+	}
+
+	// BrowseTable succeeds for valid FilterWhere, rejects unsafe FilterWhere and wrong service.
+	browseResp, err := querySvc.BrowseTable(ctx, dto.BrowseTableRequest{
+		ConnectionID: saved.ID, Database: "FREEPDB1", Schema: "SALES", Table: "ORDERS",
+		FilterWhere: `"TOTAL" >= 100`,
+	})
+	if err != nil || browseResp.Editability.CanWrite || !browseResp.StableOrderUsed || len(browseResp.Rows) != 1 {
+		t.Fatalf("BrowseTable valid: resp=%+v err=%v", browseResp, err)
+	}
+	if _, err := querySvc.BrowseTable(ctx, dto.BrowseTableRequest{
+		ConnectionID: saved.ID, Database: "FREEPDB1", Schema: "SALES", Table: "ORDERS",
+		FilterWhere: `1 = 1 OR (SELECT 1 FROM DUAL) = 1`,
+	}); !errors.As(err, &ae) || ae.Code != dto.ErrUnsupported {
+		t.Fatalf("BrowseTable unsafe filter should fail with ErrUnsupported, got %v", err)
+	}
+
+	// Open Oracle tab session and verify SwitchTabSchema + cross-service SwitchTabDatabase block.
+	tabInfo, err := querySvc.OpenTabSession(ctx, "tab-1", saved.ID, "FREEPDB1", "SALES")
+	if err != nil || !tabInfo.ReadOnly || tabInfo.CurrentDB != "FREEPDB1" || tabInfo.CurrentSchema != "SALES" {
+		t.Fatalf("OpenTabSession: info=%+v err=%v", tabInfo, err)
+	}
+	if _, err := querySvc.SwitchTabDatabase(ctx, "tab-1", "OTHER_SVC"); !errors.As(err, &ae) || ae.Code != dto.ErrInvalidArgument {
+		t.Fatalf("SwitchTabDatabase cross-service must fail with ErrInvalidArgument, got %v", err)
+	}
+	switched, err := querySvc.SwitchTabSchema(ctx, "tab-1", "APP_USER")
+	if err != nil || switched.CurrentSchema != "APP_USER" || switched.ContextVersion <= tabInfo.ContextVersion {
+		t.Fatalf("SwitchTabSchema: info=%+v err=%v", switched, err)
+	}
+
+	// ExecuteSQL routes through DialectOracle: handles backslash & q'...' and Execute-Once pagination!
+	execResp, err := querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		TabID:        "tab-1",
+		ConnectionID: saved.ID,
+		Database:     "FREEPDB1",
+		Schema:       "APP_USER",
+		SQL:          `SELECT "ORDER_ID", "TOTAL" FROM "SALES"."ORDERS" WHERE "STATE" = q'[OPEN;1]' AND "NOTE" != 'a\' FETCH FIRST 50 ROWS ONLY;`,
+		RunMode:      "all",
+		PageSize:     2,
+	})
+	if err != nil || execResp.Error != nil || len(execResp.Statements) != 1 || !execResp.Statements[0].IsResultSet {
+		t.Fatalf("ExecuteSQL valid Oracle SELECT failed: resp=%+v err=%v", execResp, err)
+	}
+	if len(execResp.Statements[0].Rows) != 2 || !execResp.Statements[0].HasMorePages {
+		t.Fatalf("expected page 1 of 2 rows with HasMorePages=true: %+v", execResp.Statements[0])
+	}
+	page2, err := querySvc.FetchResultPage(dto.FetchResultPageRequest{
+		ResultID: execResp.Statements[0].ResultID,
+		Page:     2,
+		PageSize: 2,
+	})
+	if err != nil || len(page2.Rows) != 1 || page2.Rows[0][0].Text != "3" {
+		t.Fatalf("FetchResultPage page 2 failed: page=%+v err=%v", page2, err)
+	}
+
+	// Verify Execute-Once: Query was dispatched exactly once on the tab connection.
+	opener.mu.Lock()
+	var tabConn *fakeOracleConn
+	for _, c := range opener.conns {
+		if c.queryCalls.Load() > 0 {
+			tabConn = c
+		}
+	}
+	opener.mu.Unlock()
+	if tabConn == nil || tabConn.queryCalls.Load() != 1 || tabConn.execCalls.Load() != 0 {
+		t.Fatalf("expected exactly 1 Query and 0 Exec calls, got tabConn=%+v", tabConn)
+	}
+
+	// Multi-statement script, PL/SQL, DML, DDL, WITH FUNCTION, FOR UPDATE must ALL be rejected upfront with 0 driver calls!
+	blockedScripts := []struct {
+		name string
+		sql  string
+		want string
+	}{
+		{"multi-statement", "SELECT 1 FROM DUAL;\nSELECT 1 FROM DUAL;", "第 2 行"},
+		{"plsql block", "BEGIN\nDELETE FROM orders;\nCOMMIT;\nEND;", "PL/SQL"},
+		{"with function", "WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END; SELECT f() FROM DUAL;", "PL/SQL"},
+		{"delete", "\n\nDELETE FROM orders WHERE id = 1", "第 3 行"},
+		{"for update", "SELECT * FROM orders FOR UPDATE", "FOR UPDATE"},
+		{"set read write", "SET TRANSACTION READ WRITE", "事务控制"},
+	}
+	for _, tc := range blockedScripts {
+		t.Run(tc.name, func(t *testing.T) {
+			beforeQ := tabConn.queryCalls.Load()
+			beforeE := tabConn.execCalls.Load()
+			resp, err := querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID:        "tab-1",
+				ConnectionID: saved.ID,
+				Database:     "FREEPDB1",
+				Schema:       "APP_USER",
+				SQL:          tc.sql,
+				RunMode:      "all",
+			})
+			if err != nil {
+				t.Fatalf("unexpected transport error: %v", err)
+			}
+			if resp.Error == nil || resp.Error.Code != dto.ErrUnsupported {
+				t.Fatalf("want ErrUnsupported for %s, got %+v", tc.name, resp.Error)
+			}
+			if !strings.Contains(resp.Error.Message, tc.want) {
+				t.Fatalf("error message %q missing %q", resp.Error.Message, tc.want)
+			}
+			if tabConn.queryCalls.Load() != beforeQ || tabConn.execCalls.Load() != beforeE {
+				t.Fatalf("blocked script %s dispatched to driver!", tc.name)
+			}
+		})
+	}
+
+	// Grid writes and cleanup must fail closed on Oracle.
+	if _, err := changeSvc.PreviewGridChanges(ctx, dto.PreviewGridChangesRequest{
+		ConnectionID: saved.ID, Database: "FREEPDB1", Schema: "SALES", Table: "ORDERS",
+	}); !errors.As(err, &ae) || ae.Code != dto.ErrUnsupported {
+		t.Fatalf("PreviewGridChanges must fail with ErrUnsupported on Oracle, got %v", err)
+	}
+	if _, err := schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action:       dto.CleanupActionTruncate,
+		ConnectionID: saved.ID, Database: "FREEPDB1", Schema: "SALES",
+		Tables: []string{"ORDERS"},
+	}); !errors.As(err, &ae) || ae.Code != dto.ErrReadOnlyDenied {
+		t.Fatalf("PreviewCleanup must fail closed with ErrReadOnlyDenied on Oracle, got %v", err)
+	}
+
+	// ForceAbortSession isolates tab-1 without disturbing sibling tab-2.
+	if _, err := querySvc.OpenTabSession(ctx, "tab-2", saved.ID, "FREEPDB1", "SALES"); err != nil {
+		t.Fatalf("open sibling tab-2: %v", err)
+	}
+	tabConn.mu.Lock()
+	tabConn.blockNextCh = make(chan struct{}, 1)
+	tabConn.unblockCh = make(chan struct{})
+	tabConn.mu.Unlock()
+
+	doneExec := make(chan *dto.ExecuteSQLResponse, 1)
+	go func() {
+		r, _ := querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+			TabID: "tab-1", ConnectionID: saved.ID, Database: "FREEPDB1", Schema: "APP_USER",
+			SQL: "SELECT 1 FROM DUAL", RunMode: "all",
+		})
+		doneExec <- r
+	}()
+	<-tabConn.blockNextCh
+	abortedInfo := querySvc.ForceAbortSession("tab-1")
+	if abortedInfo.SessionState != dto.SessionLost || abortedInfo.SessionEpoch <= switched.SessionEpoch {
+		t.Fatalf("ForceAbortSession did not transition tab-1 to SessionLost: %+v", abortedInfo)
+	}
+	<-doneExec
+
+	// Sibling tab-2 still executes cleanly.
+	sibResp, err := querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		TabID: "tab-2", ConnectionID: saved.ID, Database: "FREEPDB1", Schema: "SALES",
+		SQL: "SELECT 1 FROM DUAL", RunMode: "all",
+	})
+	if err != nil || sibResp.Error != nil || len(sibResp.Statements) != 1 || !sibResp.Statements[0].IsResultSet {
+		t.Fatalf("sibling tab-2 affected by tab-1 ForceAbort: resp=%+v err=%v", sibResp, err)
+	}
+}

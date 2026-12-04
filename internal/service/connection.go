@@ -214,6 +214,16 @@ func (s *ConnectionService) InspectTargetSnapshot(
 		effectiveDialect = detected
 	}
 
+	if cfgEngine == dto.EngineOracle {
+		if err := driver.NormalizeOracleParams(&params); err != nil {
+			return TargetSnapshotInfo{}, err
+		}
+		if overrideDB != "" && overrideDB != params.DefaultDatabase {
+			return TargetSnapshotInfo{}, dto.NewAppError(dto.ErrInvalidArgument, "此连接仅可访问已配置的 Oracle service", "")
+		}
+		ent.ReadOnly = true
+	}
+
 	db := overrideDB
 	if db == "" {
 		db = params.DefaultDatabase

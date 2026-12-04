@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -284,6 +285,8 @@ func (s *QueryService) ExecuteSQL(ctx context.Context, req dto.ExecuteSQLRequest
 		dialect = sqlsplit.DialectPostgres
 	case dto.EngineSQLite:
 		dialect = sqlsplit.DialectSQLite
+	case dto.EngineOracle:
+		dialect = sqlsplit.DialectOracle
 	}
 
 	allStmts := sqlsplit.Split(req.SQL, dialect)
@@ -318,6 +321,10 @@ func (s *QueryService) ExecuteSQL(ctx context.Context, req dto.ExecuteSQLRequest
 	for _, st := range stmts {
 		if st.SplitError != "" {
 			info := ts.Info()
+			errCode := dto.ErrInvalidArgument
+			if ts.Dialect() == dto.EngineOracle {
+				errCode = dto.ErrUnsupported
+			}
 			return &dto.ExecuteSQLResponse{
 				TabID:              req.TabID,
 				ExecID:             execID,
@@ -328,8 +335,45 @@ func (s *QueryService) ExecuteSQL(ctx context.Context, req dto.ExecuteSQLRequest
 				ContextVersion:     info.ContextVersion,
 				SessionState:       info.SessionState,
 				SessionEpoch:       info.SessionEpoch,
-				Error:              dto.NewAppError(dto.ErrInvalidArgument, st.SplitError, st.Text),
+				Error:              dto.NewAppError(errCode, st.SplitError, st.Text),
 			}, nil
+		}
+	}
+
+	// Oracle Read-Only Query Edition boundary (dev_roadmap §5.4):
+	// Reject multi-statement scripts and non-restricted statements BEFORE dispatching anything,
+	// reporting the exact 1-based editor line number instead of silently running a prefix.
+	if ts.Dialect() == dto.EngineOracle {
+		failOracle := func(msg string) *dto.ExecuteSQLResponse {
+			info := ts.Info()
+			return &dto.ExecuteSQLResponse{
+				TabID:              req.TabID,
+				ExecID:             execID,
+				CurrentDB:          info.CurrentDB,
+				CurrentDBKnown:     info.CurrentDBKnown,
+				CurrentSchema:      info.CurrentSchema,
+				CurrentSchemaKnown: info.CurrentSchemaKnown,
+				ContextVersion:     info.ContextVersion,
+				SessionState:       info.SessionState,
+				SessionEpoch:       info.SessionEpoch,
+				Error:              dto.NewAppError(dto.ErrUnsupported, msg, ""),
+			}
+		}
+		if req.RunMode != "selection" && len(allStmts) > 1 {
+			return failOracle(fmt.Sprintf("第 %d 行起存在多条语句: Oracle 受限只读模式每次仅支持执行单条完整 SELECT 查询，请选中单条语句后重新执行", allStmts[1].StartLine)), nil
+		}
+		if len(stmts) > 1 {
+			return failOracle(fmt.Sprintf("第 %d 行起存在多条语句: Oracle 受限只读模式每次仅支持执行单条完整 SELECT 查询", stmts[1].StartLine)), nil
+		}
+		if _, parseErr := sqlsplit.ParseOracleRestrictedSelect(stmts[0].Text); parseErr != nil {
+			msg := parseErr.Error()
+			var pe *sqlsplit.OracleParseError
+			if errors.As(parseErr, &pe) && stmts[0].StartLine > 1 && pe.Line > 0 {
+				adjusted := *pe
+				adjusted.Line = stmts[0].StartLine + pe.Line - 1
+				msg = adjusted.Error()
+			}
+			return failOracle(msg), nil
 		}
 	}
 

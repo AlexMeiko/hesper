@@ -116,14 +116,14 @@ func TestOracleProfileAndQueryTab(t *testing.T) {
 	if _, err := svc.ResolveConfig(ctx, saved.ID, "OTHER_SERVICE"); !errors.As(err, &ae) || ae.Code != dto.ErrInvalidArgument {
 		t.Fatalf("cross-service resolve: %v", err)
 	}
-	// An empty registry proves the request is rejected before any driver opens.
+	// An empty registry fails cleanly when opening a tab session and leaves no dangling session.
 	mgr := session.NewManager(driver.NewRegistry(), svc.ResolveConfig)
 	query := service.NewQueryService(mgr, nil, nil)
 	if _, err := query.OpenTabSession(ctx, "query", saved.ID, cfg.Database, "app_user"); !errors.As(err, &ae) ||
-		ae.Code != dto.ErrUnsupported || ae.Message != "此 Oracle 连接目前只提供视图声明浏览" {
-		t.Fatalf("user query tab: %v", err)
+		ae.Code != dto.ErrUnsupported {
+		t.Fatalf("user query tab with empty registry: %v", err)
 	}
 	if _, ok := mgr.GetTabSession("query"); ok {
-		t.Fatal("rejected Oracle tab retained an open session")
+		t.Fatal("failed Oracle tab retained an open session")
 	}
 }
