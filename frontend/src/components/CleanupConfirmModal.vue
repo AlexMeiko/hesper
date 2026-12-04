@@ -224,6 +224,30 @@ function invalidateCurrentModal(reason: string) {
   typedConfirm.value = ''
 }
 
+function hasObservedMissingOrReplacedTargetInLoadedCatalog(targetReq: NonNullable<typeof req.value>): boolean {
+  const effectiveDb = initialEffectiveDb.value
+  const oKey = schemaStore.objKey(targetReq.connectionId, effectiveDb, targetReq.schema)
+  const objEntry = schemaStore.objectsMap[oKey]
+  if (!objEntry || !objEntry.loaded || objEntry.loading || objEntry.error) {
+    return false
+  }
+  const isPostgres = effectiveEngine.value === EngineType.EnginePostgres
+  for (const target of initialTargets.value) {
+    const found = schemaStore.findCatalogObject(
+      targetReq.connectionId,
+      effectiveDb,
+      targetReq.schema,
+      target.kind,
+      target.name,
+    )
+    if (!found.exists) return true
+    if (isPostgres && target.initialOid !== undefined && found.oid !== target.initialOid) {
+      return true
+    }
+  }
+  return false
+}
+
 const catalogEval = computed<CleanupTargetEvaluation>(() => evaluateCurrentTargets())
 const isCatalogRefreshing = computed(() => catalogEval.value.status === 'refreshing')
 const catalogFailedReason = computed(() =>
@@ -389,10 +413,14 @@ function captureInitialTargetRefs(next: NonNullable<typeof req.value>) {
 
 function acknowledgeUncertainCleanup() {
   const cur = req.value
-  if (!cur || uiStore.cleanupExecuting) return
-  if (!uncertainScopeValid.value || !isOriginalScopeStillCurrent(cur)) {
+  if (!cur || uiStore.cleanupExecuting || catalogInvalidatedReason.value) return
+  if (
+    !uncertainScopeValid.value ||
+    !isOriginalScopeStillCurrent(cur) ||
+    hasObservedMissingOrReplacedTargetInLoadedCatalog(cur)
+  ) {
     invalidateCurrentModal(
-      '原清理目标所属连接、数据库或 Schema 已变化或被重建；当前确认已作废，请关闭弹窗并从最新对象列表重新选择。',
+      '原清理目标所属连接、数据库、Schema 或对象状态已变化或被重建；当前确认已作废，请关闭弹窗并从最新对象列表重新选择。',
     )
     return
   }
@@ -442,7 +470,19 @@ watch(
       }
       return
     }
-    if (activeUncertainReason.value) return
+    if (activeUncertainReason.value) {
+      // Ignore unloaded/refreshing caches evicted by markScopeCleanupUncertain, but if a
+      // successfully loaded catalog observes any originally selected target absent (or
+      // kind/OID replaced), invalidate this old dialog immediately so acknowledgment can
+      // never rebind it to a later same-name replacement table.
+      if (hasObservedMissingOrReplacedTargetInLoadedCatalog(cur)) {
+        invalidateCurrentModal(
+          evalRes.reason ||
+            '核对期间已观测到原目标对象缺失、类型变化或已被重建；当前确认已作废，请关闭弹窗并从最新对象列表重新选择。',
+        )
+      }
+      return
+    }
     invalidateCurrentModal(
       evalRes.reason || '目标目录状态已失效，当前清理确认已作废，请关闭后从最新对象列表重新选择。',
     )
@@ -692,16 +732,19 @@ async function handleExecute() {
         // When the scope is already obsolete (reset/reconnect, DB eviction, or PG schema replacement),
         // never overwrite new-lifetime state and never offer acknowledgment in this obsolete dialog:
         // invalidate the modal so the user must close and make a fresh selection.
-        if (isTargetScopeStillCurrent() && !pendingExecInvalidationReason.value) {
+        if (isTargetScopeStillCurrent()) {
           const reason =
             '清理请求可能已派发但未收到明确执行报告，当前预览已作废。请刷新对象列表并核对目标实际状态，确认后再解除警告，切勿直接重复执行。'
-          execUncertainReason.value = reason
-          uncertainBoundScope.value = {
-            connEpoch: capturedConnEpoch,
-            effectiveDb: capturedEffectiveDb,
-            dbEvictSeq: capturedDbEvictSeq,
-            schemaInvalidationVer: capturedSchemaInvalidationVer,
-            schemaOid: capturedSchemaOid,
+          const hadPendingInvalidation = pendingExecInvalidationReason.value
+          if (!hadPendingInvalidation) {
+            execUncertainReason.value = reason
+            uncertainBoundScope.value = {
+              connEpoch: capturedConnEpoch,
+              effectiveDb: capturedEffectiveDb,
+              dbEvictSeq: capturedDbEvictSeq,
+              schemaInvalidationVer: capturedSchemaInvalidationVer,
+              schemaOid: capturedSchemaOid,
+            }
           }
           schemaStore.markScopeCleanupUncertain(
             currentReq.connectionId,
@@ -727,9 +770,21 @@ async function handleExecute() {
             targetsForBlock,
             mayAffectOther,
           )
+          if (hadPendingInvalidation) {
+            invalidateCurrentModal(hadPendingInvalidation)
+            return
+          }
         } else {
-          if (currentReq.action === CleanupAction.CleanupActionDrop && mayAffectOther && isConnAndDbStillCurrent()) {
-            schemaStore.invalidateDatabaseOtherSchemas(currentReq.connectionId, capturedEffectiveDb, currentReq.schema)
+          if (mayAffectOther && isConnAndDbStillCurrent()) {
+            if (currentReq.action === CleanupAction.CleanupActionDrop) {
+              schemaStore.invalidateDatabaseOtherSchemas(currentReq.connectionId, capturedEffectiveDb, currentReq.schema)
+            }
+            wsStore.markOtherSchemaBrowseTabsStaleForCleanup(
+              currentReq.connectionId,
+              capturedEffectiveDb,
+              currentReq.schema,
+              '同库执行了可能波及其他表的清理操作且未收到明确报告，当前页数据可能已变化，已保留本地草稿，请重新读取表数据。',
+            )
           }
           invalidateCurrentModal(
             '旧清理请求未收到明确执行报告，且期间连接状态、目标数据库或 Schema 已变化；当前确认已作废，请关闭弹窗并核对最新对象后重新选择。',
@@ -760,8 +815,16 @@ async function handleExecute() {
       const anyAppliedOrUnknown = (report.stepResults ?? []).some(
         (step) => step.outcome === StepOutcome.StepApplied || step.outcome === StepOutcome.StepOutcomeUnknown,
       )
-      if (anyAppliedOrUnknown && report.action === CleanupAction.CleanupActionDrop && report.mayAffectOtherTables) {
-        schemaStore.invalidateDatabaseOtherSchemas(currentReq.connectionId, capturedEffectiveDb, currentReq.schema)
+      if (anyAppliedOrUnknown && report.mayAffectOtherTables) {
+        if (report.action === CleanupAction.CleanupActionDrop) {
+          schemaStore.invalidateDatabaseOtherSchemas(currentReq.connectionId, capturedEffectiveDb, currentReq.schema)
+        }
+        wsStore.markOtherSchemaBrowseTabsStaleForCleanup(
+          currentReq.connectionId,
+          capturedEffectiveDb,
+          currentReq.schema,
+          '同库执行了可能波及其他表的清理操作，当前页数据可能已变化，已保留本地草稿，请重新读取表数据。',
+        )
       }
     }
 
@@ -866,7 +929,7 @@ async function notifyCatalogRefresh(refresh: Promise<SchemaRefreshResult> | null
 
       <!-- Catalog Invalidated / Failed / Refreshing Notice -->
       <div
-        v-if="!activeUncertainReason && (catalogInvalidatedReason || catalogEval.status === 'invalidated')"
+        v-if="catalogInvalidatedReason || (!activeUncertainReason && catalogEval.status === 'invalidated')"
         data-testid="cleanup-catalog-invalidated-banner"
         class="rounded-lg border border-danger bg-danger-soft text-danger px-3 py-2 flex items-start gap-2"
       >
@@ -874,7 +937,7 @@ async function notifyCatalogRefresh(refresh: Promise<SchemaRefreshResult> | null
         <span>{{ catalogInvalidatedReason || catalogEval.reason }}</span>
       </div>
       <div
-        v-else-if="!activeUncertainReason && catalogFailedReason"
+        v-else-if="!catalogInvalidatedReason && !activeUncertainReason && catalogFailedReason"
         data-testid="cleanup-catalog-failed-banner"
         class="rounded-lg border border-danger bg-danger-soft text-danger px-3 py-2 flex items-start gap-2"
       >
@@ -882,7 +945,7 @@ async function notifyCatalogRefresh(refresh: Promise<SchemaRefreshResult> | null
         <span>{{ catalogFailedReason }}</span>
       </div>
       <div
-        v-else-if="!activeUncertainReason && isCatalogRefreshing"
+        v-else-if="!catalogInvalidatedReason && !activeUncertainReason && isCatalogRefreshing"
         data-testid="cleanup-catalog-refreshing-banner"
         class="rounded-lg border border-warning bg-warning-soft text-warning px-3 py-2 flex items-center gap-2"
       >
@@ -1081,7 +1144,7 @@ async function notifyCatalogRefresh(refresh: Promise<SchemaRefreshResult> | null
 
       <!-- Uncertain Execution Outcome Banner (persists across modal close/reopen until acknowledged) -->
       <div
-        v-if="activeUncertainReason"
+        v-if="activeUncertainReason && !catalogInvalidatedReason"
         data-testid="cleanup-exec-uncertain-banner"
         class="rounded-lg border border-danger bg-danger-soft text-danger px-3 py-2.5 space-y-2"
       >

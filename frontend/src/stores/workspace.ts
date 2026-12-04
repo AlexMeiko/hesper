@@ -2493,6 +2493,27 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
   }
 
+  /**
+   * Marks open browse tabs in sibling schemas of the same database stale (excluding excludeSchema)
+   * when a cleanup with mayAffectOtherTables completes or rejects ambiguously after the initiating
+   * schema itself was replaced, preserving refresh-before-edit protection on sibling schemas
+   * without touching tabs opened against the replacement schema.
+   */
+  function markOtherSchemaBrowseTabsStaleForCleanup(
+    connectionId: string,
+    database: string,
+    excludeSchema: string,
+    notice: string,
+  ) {
+    if (!connectionId || !excludeSchema) return
+    for (const tab of tabs.value) {
+      if (tab.kind !== 'browse') continue
+      if (!isSameDatabaseBrowseTab(tab, connectionId, database)) continue
+      if (tab.schema === excludeSchema || tab.droppedNotice) continue
+      markBrowseTabStale(tab.id, notice)
+    }
+  }
+
   async function closeTabsByConnection(connectionId: string) {
     const toClose = tabs.value.filter((t) => t.connectionId === connectionId).map((t) => t.id)
     for (const id of toClose) {
@@ -2698,6 +2719,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     findBlockingBrowseTabsForCleanup,
     applyCleanupReport,
     markBrowseTabsUncertainForCleanup,
+    markOtherSchemaBrowseTabsStaleForCleanup,
     refreshBrowseTab,
     refreshBrowseForUnknownVerify,
     setBrowseFilterInput,
