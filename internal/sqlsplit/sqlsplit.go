@@ -13,6 +13,7 @@ const (
 	DialectMySQL    Dialect = "mysql"
 	DialectPostgres Dialect = "postgres"
 	DialectSQLite   Dialect = "sqlite"
+	DialectOracle   Dialect = "oracle"
 )
 
 // StatementKind is a coarse classification of a SQL statement used for session state,
@@ -96,7 +97,7 @@ func Split(src string, dialect Dialect) []Statement {
 		if dialect == DialectMySQL && splitErr == "" && isMySQLUnsupportedAnonBlockRaw(trimmed) {
 			splitErr = errMariaDBAnonBlockUnsupported
 		}
-		if splitErr == errMariaDBAnonBlockUnsupported {
+		if splitErr == errMariaDBAnonBlockUnsupported || splitErr == errOracleUnsupportedPLSQL {
 			kind = KindOther
 			mutates = true
 			returnsRows = false
@@ -312,7 +313,7 @@ func Split(src string, dialect Dialect) []Statement {
 		}
 
 		// Backtick identifier (MySQL / SQLite)
-		if ch == '`' && dialect != DialectPostgres {
+		if ch == '`' && dialect != DialectPostgres && dialect != DialectOracle {
 			if delimiter == ";" {
 				tracker.onLiteralOrQuotedIdent()
 			}
@@ -594,7 +595,7 @@ func tokenizeSQL(s string, dialect Dialect) []sqlToken {
 		}
 
 		// Backtick identifier (MySQL / SQLite)
-		if ch == '`' && dialect != DialectPostgres {
+		if ch == '`' && dialect != DialectPostgres && dialect != DialectOracle {
 			i++
 			for i < n {
 				if s[i] == '`' {
@@ -1068,12 +1069,24 @@ func classifyTokensDetail(tokens []sqlToken, baseDepth int, stmt string, dialect
 
 	switch first {
 	case "SELECT", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "VALUES", "TABLE", "PRAGMA":
+		// Oracle EXPLAIN PLAN writes to PLAN_TABLE; reject as mutating in read-only mode.
+		if dialect == DialectOracle && first == "EXPLAIN" {
+			return KindOther, first, true, false, false
+		}
+		// Oracle SELECT ... FOR UPDATE acquires row locks and starts a write transaction.
+		if dialect == DialectOracle && first == "SELECT" && hasTopLevelForUpdate(tokens, baseDepth) {
+			return KindQuery, first, true, true, false
+		}
 		// PRAGMA with '=' in SQLite can mutate settings
 		if first == "PRAGMA" && strings.Contains(stmt, "=") {
 			return KindSet, first, false, false, false
 		}
 		return KindQuery, first, false, true, false
 	case "WITH":
+		// Oracle 12c+ WITH FUNCTION / WITH PROCEDURE declares PL/SQL code inside SQL.
+		if dialect == DialectOracle && (second == "FUNCTION" || second == "PROCEDURE") {
+			return KindOther, first, true, false, false
+		}
 		// Inspect CTE bodies and trailing main statement structurally so "WITH ... SELECT ... FOR UPDATE"
 		// stays KindQuery, while data-modifying CTEs (INSERT/UPDATE/DELETE/MERGE) are classified as KindWrite.
 		// If CTE parsing fails on unrecognized syntax, fall back conservatively to keyword scanning.
@@ -1100,10 +1113,19 @@ func classifyTokensDetail(tokens []sqlToken, baseDepth int, stmt string, dialect
 		}
 		return KindQuery, first, false, true, false
 	case "BEGIN":
+		if dialect == DialectOracle {
+			// Oracle BEGIN starts a PL/SQL block, never a SQL transaction.
+			return KindOther, first, true, false, false
+		}
 		if baseDepth == 0 && dialect == DialectMySQL && isMySQLUnsupportedAnonBlockRaw(stmt) {
 			return KindOther, first, true, false, false
 		}
 		return KindBegin, first, false, false, false
+	case "DECLARE":
+		if dialect == DialectOracle {
+			return KindOther, first, true, false, false
+		}
+		return KindOther, first, false, false, false
 	case "START":
 		if second == "TRANSACTION" {
 			return KindBegin, first, false, false, false
@@ -1151,6 +1173,11 @@ func classifyTokensDetail(tokens []sqlToken, baseDepth int, stmt string, dialect
 		return KindWrite, first, true, returnsRows, false
 	case "CREATE", "ALTER", "DROP", "TRUNCATE", "RENAME", "GRANT", "REVOKE", "LOCK", "ANALYZE", "OPTIMIZE", "VACUUM":
 		return KindDDL, first, true, false, false
+	case "EXEC", "EXECUTE", "PURGE", "FLASHBACK", "COMMENT", "AUDIT", "NOAUDIT":
+		if dialect == DialectOracle {
+			return KindWrite, first, true, false, false
+		}
+		return KindOther, first, false, false, false
 	default:
 		if baseDepth == 0 && dialect == DialectMySQL && isMySQLUnsupportedAnonBlockRaw(stmt) {
 			return KindOther, first, true, false, false
@@ -1203,6 +1230,9 @@ func parsePGEndCommit(words []string) (isCommit bool, startsNextTx bool) {
 // IsReadOnlyEscapeSet detects SET or SQLite PRAGMA statements trying to disable session read-only mode.
 func IsReadOnlyEscapeSet(stmt string, dialect Dialect) bool {
 	upper := strings.Join(strings.Fields(strings.ToUpper(stripCommentsAndStrings(stmt, dialect))), " ")
+	if dialect == DialectOracle {
+		return strings.HasPrefix(upper, "SET ") || upper == "SET" || strings.HasPrefix(upper, "ALTER ")
+	}
 	if dialect == DialectSQLite && strings.HasPrefix(upper, "PRAGMA") {
 		return strings.Contains(upper, "QUERY_ONLY") || strings.Contains(upper, "WRITABLE_SCHEMA")
 	}
@@ -1356,7 +1386,7 @@ func stripCommentsAndStrings(s string, dialect Dialect) string {
 		}
 		// Preserve backtick-quoted identifiers verbatim (MySQL / SQLite) so comment markers
 		// such as '--' or '#' inside quoted labels/identifiers are never stripped as comments.
-		if ch == '`' && dialect != DialectPostgres {
+		if ch == '`' && dialect != DialectPostgres && dialect != DialectOracle {
 			start := i
 			i++
 			for i < n {
@@ -1397,6 +1427,9 @@ func scanSingleQuotedString(s string, start int, dialect Dialect, prevWasIdent b
 	n := len(s)
 	if start >= n {
 		return start, 0, false
+	}
+	if dialect == DialectOracle {
+		return scanOracleQuotedString(s, start, prevWasIdent)
 	}
 	ch := s[start]
 	isPGEscape := dialect == DialectPostgres && !prevWasIdent && (ch == 'E' || ch == 'e') && start+1 < n && s[start+1] == '\''
