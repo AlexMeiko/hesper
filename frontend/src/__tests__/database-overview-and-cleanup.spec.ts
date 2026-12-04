@@ -9165,4 +9165,337 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
       modal.unmount()
     }
   })
+
+  it('CodeRabbit r8 #1: post-rejection PG schema replacement invalidates local uncertain banner and hides acknowledgment button', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const uiStore = useUiStore()
+    const connId = 'pg-r8-1'
+
+    connStore.connections = [makeConn({ id: connId, name: 'PG R8 #1', driver: EngineType.EnginePostgres, envColor: 'green' })]
+    connStore.activeMap[connId] = makeConnectResult({ connectionId: connId, currentDb: 'app_db' })
+    vi.spyOn(api, 'listSchemaInfos').mockResolvedValueOnce(
+      makeSchemaInfos(['public', 'analytics'], { public: 3101, analytics: 3100 }),
+    )
+    await schemaStore.loadSchemas(connId, 'app_db', true)
+    const anaKey = schemaStore.objKey(connId, 'app_db', 'analytics')
+    schemaStore.objectsMap[anaKey] = {
+      tables: [{ database: 'app_db', name: 't1', comment: '', estimatedRows: 0, oid: 7001 }],
+      views: [],
+      sequences: [],
+      loaded: true,
+      loading: false,
+    }
+
+    vi.spyOn(api, 'previewCleanup').mockResolvedValue({
+      action: CleanupAction.CleanupActionTruncate,
+      engine: EngineType.EnginePostgres,
+      targetSnapshot: makeSnapshot({ connectionId: connId, database: 'app_db', schema: 'analytics' }),
+      planAtomicity: DDLAtomicity.AtomicityTransactional,
+      steps: [{ index: 0, targets: ['t1'], title: '清空 t1', sql: 'TRUNCATE TABLE "analytics"."t1"' }],
+      confirmTarget: 'app_db',
+    })
+    const truncSpy = vi.spyOn(api, 'truncateTables').mockRejectedValueOnce({
+      code: ErrorCode.ErrInternal,
+      message: 'transport lost before schema replaced',
+      retrySafe: false,
+    })
+
+    const modal = mount(CleanupConfirmModal, { global: { stubs: { teleport: true } } })
+    try {
+      uiStore.openCleanupModal({
+        action: CleanupAction.CleanupActionTruncate,
+        connectionId: connId,
+        database: 'app_db',
+        schema: 'analytics',
+        tables: ['t1'],
+      })
+      await flushPromises()
+
+      // 1. Cleanup rejects BEFORE analytics is replaced -> local uncertain banner + ack button shown.
+      await modal.find('[data-testid="cleanup-confirm-btn"]').trigger('click')
+      await flushPromises()
+      await nextTick()
+      expect(truncSpy).toHaveBeenCalledTimes(1)
+      expect(modal.find('[data-testid="cleanup-exec-uncertain-banner"]').exists()).toBe(true)
+      expect(modal.find('[data-testid="cleanup-ack-uncertain-btn"]').exists()).toBe(true)
+
+      // 2. Now analytics is dropped & recreated with a new OID (3199) and replacement t1 (oid 9001).
+      vi.spyOn(api, 'listSchemaInfos').mockResolvedValueOnce(
+        makeSchemaInfos(['public', 'analytics'], { public: 3101, analytics: 3199 }),
+      )
+      await schemaStore.loadSchemas(connId, 'app_db', true)
+      schemaStore.objectsMap[anaKey] = {
+        tables: [{ database: 'app_db', name: 't1', comment: '', estimatedRows: 0, oid: 9001 }],
+        views: [],
+        sequences: [],
+        loaded: true,
+        loading: false,
+      }
+      await flushPromises()
+      await nextTick()
+
+      // Local uncertain banner & ack button MUST vanish, replaced by catalog-invalidated banner,
+      // and confirm MUST stay disabled so the old dialog cannot adopt replacement entities.
+      expect(modal.find('[data-testid="cleanup-ack-uncertain-btn"]').exists()).toBe(false)
+      expect(modal.find('[data-testid="cleanup-exec-uncertain-banner"]').exists()).toBe(false)
+      expect(modal.find('[data-testid="cleanup-catalog-invalidated-banner"]').exists()).toBe(true)
+      expect((modal.find('[data-testid="cleanup-confirm-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+    } finally {
+      uiStore.closeCleanupModal()
+      modal.unmount()
+    }
+  })
+
+  it('CodeRabbit r8 #2: MySQL table replacement during SSH prompt invalidates preview on cancel so next Confirm issues no RPC', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const uiStore = useUiStore()
+    const connId = 'my-r8-2'
+
+    connStore.connections = [makeConn({ id: connId, name: 'MySQL R8 #2', driver: EngineType.EngineMySQL, envColor: 'green' })]
+    connStore.activeMap[connId] = makeConnectResult({
+      connectionId: connId,
+      detectedType: EngineType.EngineMySQL,
+      currentDb: 'app_db',
+      capabilities: {
+        ...makeConnectResult().capabilities,
+        hasDatabases: true,
+        hasSchemas: false,
+        switchDbReconnects: false,
+        ddlTransactional: false,
+      },
+    })
+    const objKey = schemaStore.objKey(connId, 'app_db', '')
+    schemaStore.objectsMap[objKey] = {
+      tables: [{ database: 'app_db', name: 't1', comment: '', estimatedRows: 0 }],
+      views: [],
+      sequences: [],
+      loaded: true,
+      loading: false,
+    }
+
+    vi.spyOn(api, 'previewCleanup').mockResolvedValue({
+      action: CleanupAction.CleanupActionTruncate,
+      engine: EngineType.EngineMySQL,
+      targetSnapshot: makeSnapshot({ connectionId: connId, engine: EngineType.EngineMySQL, database: 'app_db', schema: '' }),
+      planAtomicity: DDLAtomicity.AtomicitySingleStmt,
+      steps: [{ index: 0, targets: ['t1'], title: '清空 t1', sql: 'TRUNCATE TABLE `app_db`.`t1`' }],
+      confirmTarget: 'app_db',
+    })
+    const truncSpy = vi.spyOn(api, 'truncateTables').mockRejectedValue({
+      code: ErrorCode.ErrAuthFailed,
+      message: '需要 SSH 密码',
+      retrySafe: true,
+      sshAuthPrompt: { connectionId: connId, hostPort: '127.0.0.1:22', username: 'ops', authMethod: 'password' },
+    })
+    const truncSshSpy = vi.spyOn(api, 'truncateTablesWithSSHSecret')
+
+    const modal = mount(CleanupConfirmModal, { global: { stubs: { teleport: true } } })
+    try {
+      // Sub-case A: Table t1 is dropped (disappears from objectsMap) and recreated while SSH prompt is open
+      // without evicting the entire database; user cancels SSH prompt and clicks Confirm without reopening.
+      uiStore.openCleanupModal({
+        action: CleanupAction.CleanupActionTruncate,
+        connectionId: connId,
+        database: 'app_db',
+        schema: '',
+        tables: ['t1'],
+      })
+      await flushPromises()
+
+      await modal.find('[data-testid="cleanup-confirm-btn"]').trigger('click')
+      await flushPromises()
+      await nextTick()
+      expect(truncSpy).toHaveBeenCalledTimes(1)
+      expect(uiStore.cleanupExecuting).toBe(true)
+      expect(uiStore.sshSecretPrompt).not.toBeNull()
+
+      // Replace t1 while SSH prompt is open (first absent, then recreated with same name & kind).
+      schemaStore.objectsMap[objKey] = {
+        tables: [],
+        views: [],
+        sequences: [],
+        loaded: true,
+        loading: false,
+      }
+      await nextTick()
+      schemaStore.objectsMap[objKey] = {
+        tables: [{ database: 'app_db', name: 't1', comment: 'recreated', estimatedRows: 0 }],
+        views: [],
+        sequences: [],
+        loaded: true,
+        loading: false,
+      }
+      await nextTick()
+
+      // Cancel SSH prompt.
+      uiStore.resolveSSHSecret(null)
+      await flushPromises()
+      await nextTick()
+
+      expect(uiStore.cleanupExecuting).toBe(false)
+      expect(modal.find('[data-testid="cleanup-catalog-invalidated-banner"]').exists()).toBe(true)
+      expect((modal.find('[data-testid="cleanup-confirm-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+      await modal.find('[data-testid="cleanup-confirm-btn"]').trigger('click')
+      await flushPromises()
+      expect(truncSpy).toHaveBeenCalledTimes(1)
+      expect(truncSshSpy).not.toHaveBeenCalled()
+
+      // Sub-case B: Database evicted & recreated with same table during SSH prompt, then SSH canceled.
+      uiStore.closeCleanupModal()
+      await nextTick()
+      uiStore.openCleanupModal({
+        action: CleanupAction.CleanupActionTruncate,
+        connectionId: connId,
+        database: 'app_db',
+        schema: '',
+        tables: ['t1'],
+      })
+      await flushPromises()
+
+      await modal.find('[data-testid="cleanup-confirm-btn"]').trigger('click')
+      await flushPromises()
+      await nextTick()
+      expect(truncSpy).toHaveBeenCalledTimes(2)
+      expect(uiStore.sshSecretPrompt).not.toBeNull()
+
+      schemaStore.evictDatabaseCache(connId, 'app_db')
+      schemaStore.objectsMap[objKey] = {
+        tables: [{ database: 'app_db', name: 't1', comment: 'db-recreated', estimatedRows: 0 }],
+        views: [],
+        sequences: [],
+        loaded: true,
+        loading: false,
+      }
+      await nextTick()
+
+      uiStore.resolveSSHSecret(null)
+      await flushPromises()
+      await nextTick()
+
+      expect(modal.find('[data-testid="cleanup-catalog-invalidated-banner"]').exists()).toBe(true)
+      expect((modal.find('[data-testid="cleanup-confirm-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+      await modal.find('[data-testid="cleanup-confirm-btn"]').trigger('click')
+      await flushPromises()
+      expect(truncSpy).toHaveBeenCalledTimes(2)
+      expect(truncSshSpy).not.toHaveBeenCalled()
+    } finally {
+      uiStore.resolveSSHSecret(null)
+      uiStore.closeCleanupModal()
+      modal.unmount()
+    }
+  })
+
+  it('CodeRabbit r8 #3: successful DROP CASCADE still invalidates sibling schema caches when target schema was replaced in flight', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const uiStore = useUiStore()
+    const connId = 'pg-r8-3'
+
+    connStore.connections = [makeConn({ id: connId, name: 'PG R8 #3', driver: EngineType.EnginePostgres, envColor: 'green' })]
+    connStore.activeMap[connId] = makeConnectResult({ connectionId: connId, currentDb: 'app_db' })
+    vi.spyOn(api, 'listSchemaInfos').mockResolvedValueOnce(
+      makeSchemaInfos(['public', 'analytics'], { public: 4101, analytics: 4100 }),
+    )
+    await schemaStore.loadSchemas(connId, 'app_db', true)
+    const anaKey = schemaStore.objKey(connId, 'app_db', 'analytics')
+    const pubKey = schemaStore.objKey(connId, 'app_db', 'public')
+    schemaStore.objectsMap[anaKey] = {
+      tables: [{ database: 'app_db', name: 't1', comment: '', estimatedRows: 0, oid: 7101 }],
+      views: [],
+      sequences: [],
+      loaded: true,
+      loading: false,
+    }
+    schemaStore.objectsMap[pubKey] = {
+      tables: [],
+      views: [{ database: 'app_db', name: 'v', kind: 'view', comment: '', oid: 7102 }],
+      sequences: [],
+      loaded: true,
+      loading: false,
+    }
+    schemaStore.catalogMap[pubKey] = { database: 'app_db', schema: 'public', tables: { v: ['id'] } }
+
+    vi.spyOn(api, 'previewCleanup').mockResolvedValue({
+      action: CleanupAction.CleanupActionDrop,
+      engine: EngineType.EnginePostgres,
+      targetSnapshot: makeSnapshot({ connectionId: connId, database: 'app_db', schema: 'analytics' }),
+      planAtomicity: DDLAtomicity.AtomicityTransactional,
+      mayAffectOtherTables: true,
+      steps: [{ index: 0, targets: ['t1'], title: '删除 t1', sql: 'DROP TABLE "analytics"."t1" CASCADE' }],
+      confirmTarget: 'app_db',
+    })
+
+    let resolveDrop!: (report: MigrationReport) => void
+    vi.spyOn(api, 'dropObjects').mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveDrop = resolve
+        }),
+    )
+
+    const modal = mount(CleanupConfirmModal, { global: { stubs: { teleport: true } } })
+    try {
+      uiStore.openCleanupModal({
+        action: CleanupAction.CleanupActionDrop,
+        connectionId: connId,
+        database: 'app_db',
+        schema: 'analytics',
+        objects: [{ kind: ObjectKind.ObjectTable, name: 't1' }],
+      })
+      await flushPromises()
+
+      await modal.find('[data-testid="cleanup-confirm-btn"]').trigger('click')
+      await nextTick()
+
+      // Target schema analytics is replaced (OID 4100 -> 4199) while DROP CASCADE is in flight;
+      // connEpoch and dbEvictSeq stay unchanged. Replacement analytics caches are loaded.
+      vi.spyOn(api, 'listSchemaInfos').mockResolvedValueOnce(
+        makeSchemaInfos(['public', 'analytics'], { public: 4101, analytics: 4199 }),
+      )
+      await schemaStore.loadSchemas(connId, 'app_db', true)
+      schemaStore.objectsMap[anaKey] = {
+        tables: [{ database: 'app_db', name: 't1', comment: 'new-schema', estimatedRows: 0, oid: 8199 }],
+        views: [],
+        sequences: [],
+        loaded: true,
+        loading: false,
+      }
+      schemaStore.catalogMap[anaKey] = { database: 'app_db', schema: 'analytics', tables: { t1: ['id'] } }
+
+      // DROP CASCADE report arrives as succeeded with mayAffectOtherTables=true.
+      resolveDrop({
+        action: CleanupAction.CleanupActionDrop,
+        planAtomicity: DDLAtomicity.AtomicityTransactional,
+        overallStatus: 'succeeded',
+        requireInspectDdl: false,
+        succeededCount: 1,
+        failedCount: 0,
+        unknownCount: 0,
+        mayAffectOtherTables: true,
+        stepResults: [
+          {
+            index: 0,
+            title: '删除 t1',
+            targets: ['t1'],
+            sql: 'DROP TABLE "analytics"."t1" CASCADE',
+            outcome: StepOutcome.StepApplied,
+          },
+        ],
+      })
+      await flushPromises()
+      await nextTick()
+
+      // Sibling public caches MUST be invalidated so dropped dependent public.v does not linger,
+      // while replacement analytics caches remain completely intact.
+      expect(schemaStore.objectsMap[pubKey]).toBeUndefined()
+      expect(schemaStore.catalogMap[pubKey]).toBeUndefined()
+      expect(schemaStore.objectsMap[anaKey]?.tables[0]?.oid).toBe(8199)
+      expect(schemaStore.catalogMap[anaKey]).toBeDefined()
+    } finally {
+      uiStore.closeCleanupModal()
+      modal.unmount()
+    }
+  })
 })

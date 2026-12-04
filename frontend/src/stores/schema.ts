@@ -296,7 +296,9 @@ export const useSchemaStore = defineStore('schema', () => {
     database: string
     schema: string
     targets: CleanupTargetRef[]
+    initialDbEvictSeq?: number
     initialSchemaInvalidationVer?: number
+    initialSchemaOid?: number
   }): CleanupTargetEvaluation {
     void schemaLoadStateVer.value
     const connStore = useConnectionsStore()
@@ -313,12 +315,12 @@ export const useSchemaStore = defineStore('schema', () => {
     void objectsLoadVer[oKey]
 
     if (
-      (hasSchemas && effectiveDb && isSchemasLoading(params.connectionId, effectiveDb)) ||
-      Boolean(objEntry?.loading)
+      params.initialDbEvictSeq !== undefined &&
+      getDatabaseEvictSeq(params.connectionId, effectiveDb) !== params.initialDbEvictSeq
     ) {
       return {
-        status: 'refreshing',
-        reason: '对象或 Schema 目录正在刷新中，请等待刷新完成后再执行清理操作。',
+        status: 'invalidated',
+        reason: `数据库「${effectiveDb}」缓存已失效或库已被重建，当前清理确认已失效，请关闭后从最新对象列表重新选择。`,
       }
     }
 
@@ -333,6 +335,28 @@ export const useSchemaStore = defineStore('schema', () => {
           reason: `Schema「${params.schema}」已从目录中消失或已被重建，当前清理确认已失效，请关闭后从最新对象列表重新选择。`,
         }
       }
+      if (
+        params.initialSchemaOid !== undefined &&
+        getSchemaOid(params.connectionId, effectiveDb, params.schema) !== params.initialSchemaOid
+      ) {
+        return {
+          status: 'invalidated',
+          reason: `Schema「${params.schema}」物理 OID 已变化或已被重建，当前清理确认已失效，请关闭后从最新对象列表重新选择。`,
+        }
+      }
+    }
+
+    if (
+      (hasSchemas && effectiveDb && isSchemasLoading(params.connectionId, effectiveDb)) ||
+      Boolean(objEntry?.loading)
+    ) {
+      return {
+        status: 'refreshing',
+        reason: '对象或 Schema 目录正在刷新中，请等待刷新完成后再执行清理操作。',
+      }
+    }
+
+    if (hasSchemas && effectiveDb && params.schema) {
       if (hasFreshSchemas(params.connectionId, effectiveDb)) {
         const fresh = schemasMap.value[dbKey(params.connectionId, effectiveDb)] ?? []
         if (!fresh.includes(params.schema)) {
@@ -390,7 +414,15 @@ export const useSchemaStore = defineStore('schema', () => {
   }
 
   function getDatabaseEvictSeq(connId: string, db: string): number {
+    void schemaLoadStateVer.value
     return dbEvictSeqs.get(dbKey(connId, db)) ?? 0
+  }
+
+  function getSchemaOid(connId: string, db: string, schema: string): number | undefined {
+    void schemaLoadStateVer.value
+    if (!connId || !schema) return undefined
+    const effectiveDb = resolveEffectiveDatabase(connId, db)
+    return schemaOidsMap.get(dbKey(connId, effectiveDb))?.get(schema)
   }
 
   function getSchemaSeq(connId: string, db: string): number {
@@ -722,10 +754,11 @@ export const useSchemaStore = defineStore('schema', () => {
       run: async (checkCurrent, seq, epoch) => {
         // A forced reload marks any pre-existing cached schema list stale immediately using this request's
         // sequence number so waiting callers cannot fall back to a pre-DDL list if this reload fails.
+        // Do not bump schemaLoadStateVer until runDeduped registers inflightSchemas synchronously right
+        // after opts.run() starts; otherwise sync watchers observe stale-without-inflight as invalidated.
         schemaLatestFailure.delete(key)
         if (force && schemasMap.value[key] !== undefined) {
           schemaStaleAfterSeq.set(key, seq)
-          schemaLoadStateVer.value++
         }
         try {
           const infos = await api.listSchemaInfos(connId, db)
@@ -1392,6 +1425,7 @@ export const useSchemaStore = defineStore('schema', () => {
     waitForSchemaSettle,
     awaitSchemaLoad,
     getDatabaseEvictSeq,
+    getSchemaOid,
     getSchemaSeq,
     getSchemaInvalidationVer,
     getObjectsLoadVer,
