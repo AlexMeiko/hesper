@@ -90,8 +90,29 @@ function viewDefinitionsOnly(connId: string): boolean {
   return Boolean(connStore.getActive(connId)?.capabilities.viewDefinitionsOnly)
 }
 
+function viewsDefinitionOnly(connId: string): boolean {
+  const caps = connStore.getActive(connId)?.capabilities
+  return Boolean(caps?.viewDefinitionsOnly || caps?.viewsDefinitionOnly)
+}
+
+function isFixedDatabase(connId: string): boolean {
+  return Boolean(connStore.getActive(connId)?.capabilities.fixedDatabase)
+}
+
+function formatActiveEndpointTooltip(conn: ConnectionDTO, active?: ConnectResult): string {
+  if (conn.driver === 'sqlite') return conn.params.filePath || conn.name
+  const base = connectionEndpointSummary(conn)
+  if (!active) return base
+  const parts = [base]
+  if (active.serverPdb) parts.push(`PDB: ${active.serverPdb}`)
+  if (active.serverService) parts.push(`Service: ${active.serverService}`)
+  if (active.currentSchema) parts.push(`Owner: ${active.currentSchema}`)
+  if (active.transportMode) parts.push(`传输: ${active.transportMode}`)
+  return parts.join(' · ')
+}
+
 function openView(node: Extract<TreeNode, { kind: 'view' }>) {
-  if (viewDefinitionsOnly(node.connId)) {
+  if (viewsDefinitionOnly(node.connId)) {
     uiStore.openTableDdl({
       kind: 'view',
       connectionId: node.connId,
@@ -666,9 +687,12 @@ async function copyTableName(schema: string, table: string) {
   closeContextMenu()
 }
 
-const ctxMenuReadOnly = computed(() =>
-  ctxMenu.value ? Boolean(connStore.getConnection(ctxMenu.value.connId)?.readOnly) : false,
-)
+const ctxMenuReadOnly = computed(() => {
+  if (!ctxMenu.value) return false
+  const conn = connStore.getConnection(ctxMenu.value.connId)
+  const active = connStore.getActive(ctxMenu.value.connId)
+  return Boolean(conn?.readOnly || active?.capabilities.restrictedReadOnlyQuery)
+})
 
 function evaluateContextMenuTarget(target: NonNullable<typeof ctxMenu.value>) {
   return schemaStore.evaluateCleanupTargets({
@@ -819,15 +843,22 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
                 <Shield
                   v-if="node.conn.readOnly"
                   class="w-3.5 h-3.5 shrink-0 text-warning"
-                  :title="node.conn.driver === 'sqlite' ? 'SQLite 引擎级只读模式 (mode=ro)' : '已开启客户端只读保护'"
+                  :title="
+                    node.conn.driver === 'sqlite'
+                      ? 'SQLite 引擎级只读模式 (mode=ro)'
+                      : node.conn.driver === 'oracle'
+                        ? 'Oracle 受限只读模式，数据库权限由账号决定'
+                        : '已开启客户端只读保护'
+                  "
                 />
               </div>
               <div
                 class="text-[11px] font-mono-tabular truncate text-ink-faint leading-tight"
-                :title="node.conn.driver === 'sqlite' ? node.conn.params.filePath : connectionEndpointSummary(node.conn)"
+                :title="formatActiveEndpointTooltip(node.conn, node.active)"
               >
                 {{ engineLabel(node.conn.driver) }} · {{ connectionEndpointSummary(node.conn) }}
                 <template v-if="node.active">
+                  <template v-if="node.active.transportMode"> · {{ node.active.transportMode }}</template>
                   · <span class="text-success">已连接</span>
                 </template>
               </div>
@@ -836,7 +867,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
             <!-- Hover Quick Actions -->
             <div class="hidden group-hover:flex items-center gap-0.5 shrink-0" @click.stop>
               <button
-                v-if="node.conn.driver !== 'oracle'"
+                v-if="!viewDefinitionsOnly(node.conn.id)"
                 type="button"
                 class="btn btn-ghost btn-icon-xs"
                 title="新建 SQL 查询"
@@ -914,6 +945,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
             <button
               type="button"
               class="min-w-0 flex-1 h-full flex items-center gap-1.5 text-left border-0 bg-transparent p-0 cursor-pointer"
+              :title="isFixedDatabase(node.connId) ? `固定 Oracle Service: ${node.db.name} (不可切换，如需切换请新建连接)` : node.db.name"
               @click.stop="openDatabaseNode(node.connId, node.db.name)"
             >
               <Database class="w-3.5 h-3.5 shrink-0 text-accent" />
@@ -1060,7 +1092,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
             class="w-full h-full flex items-center gap-1.5 pr-2 rounded-md cursor-pointer transition-colors"
             :class="isActiveBrowseNode(node) ? 'bg-accent-soft text-accent-text font-medium' : 'hover:bg-subtle'"
             :style="{ paddingLeft: `${indentPx(node.depth)}px` }"
-            :title="viewDefinitionsOnly(node.connId) ? `${node.view.name} - 双击查看视图声明` : `${node.view.name} - 双击实时浏览视图`"
+            :title="viewsDefinitionOnly(node.connId) ? `${node.view.name} - 双击查看视图声明` : `${node.view.name} - 双击实时浏览视图`"
             @dblclick="openView(node)"
           >
             <Eye class="w-3.5 h-3.5 shrink-0 text-accent-text" />
@@ -1068,7 +1100,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
               {{ node.view.name }}
             </span>
             <button
-              v-if="viewDefinitionsOnly(node.connId)"
+              v-if="viewsDefinitionOnly(node.connId)"
               type="button"
               class="btn btn-ghost btn-icon-xs shrink-0"
               title="查看视图声明"

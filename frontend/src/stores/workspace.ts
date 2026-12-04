@@ -98,6 +98,9 @@ export interface QueryTab {
   /** True once a backend Track B TabSession has been created for this tab.id. */
   sessionEstablished: boolean
   serverConnId: string
+  serverService?: string
+  serverPdb?: string
+  transportMode?: string
   readOnly: boolean
   running: boolean
   activeExecId: string
@@ -1011,6 +1014,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
           tab.contextVersion = info.contextVersion
         }
         tab.serverConnId = info.serverConnId || ''
+        tab.serverService = info.serverService || active.serverService || ''
+        tab.serverPdb = info.serverPdb || active.serverPdb || ''
+        tab.transportMode = info.transportMode || active.transportMode || ''
         tab.readOnly = info.readOnly
 
         if (hasSchemas && tab.database) {
@@ -1436,21 +1442,50 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   async function cancelQuery(tabId: string) {
     const tab = findQueryTab(tabId)
     if (!tab || !tab.running || !tab.activeExecId) return
+    const connStore = useConnectionsStore()
     const uiStore = useUiStore()
+    const supportsGracefulCancel = connStore.getActive(tab.connectionId)?.capabilities.supportsCancel !== false
     tab.cancelPending = true
     try {
       const res = await api.cancelExecution(tab.id, tab.activeExecId)
+      if (res.status === 'session_lost') {
+        const isUnknown = res.sessionState === SessionState.SessionCommitUnknown
+        const banner: AppError = {
+          code: isUnknown ? ErrorCode.ErrCommitOutcomeUnknown : ErrorCode.ErrSessionLost,
+          message:
+            res.message ||
+            (supportsGracefulCancel
+              ? '取消未获确认，原会话已标记结束，请重新连接'
+              : '已中断当前语句并断开该标签物理会话，请显式重新连接'),
+          retrySafe: false,
+          sessionState: res.sessionState || SessionState.SessionLost,
+          sessionEpoch: res.sessionEpoch,
+        }
+        applySessionState(tab, res.sessionState || SessionState.SessionLost, res.sessionEpoch, {
+          sessionBannerError: banner,
+        })
+        tab.running = false
+        tab.activeExecId = ''
+        tab.cancelPending = false
+        tab.noticeMessage = ''
+        uiStore.notify(
+          'warning',
+          supportsGracefulCancel ? '取消未获确认，原会话已标记结束' : '已中断查询并断开该标签会话',
+          res.message,
+        )
+        return
+      }
       if (res.sessionState) {
         applySessionState(tab, res.sessionState, res.sessionEpoch)
       }
       tab.noticeMessage = res.message
-      if (res.status === 'session_lost') {
-        uiStore.notify('warning', '取消未获确认，原会话已标记结束', res.message)
+      if (res.status === 'noop') {
+        tab.cancelPending = false
       }
     } catch (err) {
       const appErr = parseAppError(err)
       tab.cancelPending = false
-      uiStore.notify('error', '发送取消指令失败', appErr.message)
+      uiStore.notify('error', supportsGracefulCancel ? '发送取消指令失败' : '中断查询失败', appErr.message)
     }
   }
 
@@ -1591,6 +1626,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         }
         tab.readOnly = info.readOnly
         tab.serverConnId = info.serverConnId || ''
+        tab.serverService = info.serverService || active?.serverService || ''
+        tab.serverPdb = info.serverPdb || active?.serverPdb || ''
+        tab.transportMode = info.transportMode || active?.transportMode || ''
         tab.noticeMessage = '已建立全新物理会话'
         if (hasSchemas && tab.database) {
           void loadSchemaOptionsForTab(tab, hasSchemas, connEpoch)
@@ -1634,6 +1672,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const tab = findQueryTab(tabId)
     if (!tab || !targetDb || !isQueryTabReady(tab)) return
     const connStore = useConnectionsStore()
+    if (connStore.getActive(tab.connectionId)?.capabilities.fixedDatabase) return
     const schemaStore = useSchemaStore()
     const uiStore = useUiStore()
     const connEpoch = connStore.getConnectionEpoch(tab.connectionId)

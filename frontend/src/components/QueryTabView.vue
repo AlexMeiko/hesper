@@ -77,8 +77,19 @@ onBeforeUnmount(() => {
 const conn = computed(() => connStore.getConnection(props.tab.connectionId))
 const activeConn = computed(() => connStore.getActive(props.tab.connectionId))
 const capabilities = computed(() => activeConn.value?.capabilities)
+const isFixedDatabase = computed(() => Boolean(capabilities.value?.fixedDatabase))
+const isRestrictedReadOnly = computed(() => Boolean(capabilities.value?.restrictedReadOnlyQuery))
+const supportsGracefulCancel = computed(() => capabilities.value?.supportsCancel !== false)
+const serverPdb = computed(() => props.tab.serverPdb || activeConn.value?.serverPdb || '')
+const serverService = computed(() => props.tab.serverService || activeConn.value?.serverService || '')
+const transportMode = computed(() => props.tab.transportMode || activeConn.value?.transportMode || '')
 const dialect = computed<EngineType>(
   () => activeConn.value?.detectedType ?? conn.value?.driver ?? EngineType.EngineMySQL,
+)
+const editorPlaceholder = computed(() =>
+  isRestrictedReadOnly.value
+    ? '-- Oracle 受限只读查询: 单条 SELECT (例如 SELECT * FROM "OWNER"."TABLE" FETCH FIRST 50 ROWS ONLY)，按 Ctrl+Enter 运行当前语句或选区...'
+    : '-- 输入 SQL，按 Ctrl+Enter 运行光标所在语句或选中片段，Ctrl+Shift+Enter 运行全部...',
 )
 
 const databases = computed(() => schemaStore.databasesMap[props.tab.connectionId] ?? [])
@@ -227,6 +238,7 @@ function onGridCopied(notice: GridCopyNotice) {
 
         <template v-else>
           <button
+            v-if="supportsGracefulCancel"
             type="button"
             class="btn btn-danger"
             :disabled="tab.cancelPending"
@@ -238,14 +250,28 @@ function onGridCopied(notice: GridCopyNotice) {
           </button>
 
           <button
+            v-else
+            type="button"
+            data-testid="query-interrupt-disconnect-btn"
+            class="btn btn-danger"
+            :disabled="tab.cancelPending"
+            title="Oracle 当前版本不支持保留连接的优雅取消；点击将立即中断正在执行的查询并断开本标签页物理会话 (Esc / Ctrl+.)"
+            @click="wsStore.cancelQuery(tab.id)"
+          >
+            <ZapOff class="w-3.5 h-3.5" />
+            {{ tab.cancelPending ? '正在中断并断开...' : '中断并断开该标签 (Esc)' }}
+          </button>
+
+          <button
             v-if="tab.cancelPending"
             type="button"
+            data-testid="query-force-abort-btn"
             class="btn border-danger text-danger"
             title="强制关闭当前标签页物理连接 (原事务与临时表将失效)"
             @click="wsStore.forceAbortQuery(tab.id)"
           >
             <ZapOff class="w-3.5 h-3.5" />
-            强制中断会话
+            {{ supportsGracefulCancel ? '强制中断会话' : '强制断开连接' }}
           </button>
 
           <span class="inline-flex items-center gap-1 text-xs font-mono-tabular px-2 text-accent-text">
@@ -259,7 +285,23 @@ function onGridCopied(notice: GridCopyNotice) {
 
       <!-- Target Database & Schema Switchers -->
       <div class="flex items-center gap-1.5">
-        <div v-if="capabilities?.hasDatabases !== false" class="flex items-center gap-1 text-xs text-ink-muted">
+        <div
+          v-if="capabilities?.hasDatabases !== false && isFixedDatabase"
+          data-testid="query-fixed-db-badge"
+          class="flex items-center gap-1.5 text-xs px-2 py-0.5 rounded-md border border-border bg-canvas text-ink-secondary"
+          :title="[
+            `固定 Oracle Service: ${tab.database || conn?.params.defaultDatabase || ''}`,
+            serverPdb ? `PDB: ${serverPdb}` : '',
+            serverService ? `服务端 Service: ${serverService}` : '',
+            transportMode ? `传输: ${transportMode}` : '',
+            '不可在当前连接内切换 service',
+          ].filter(Boolean).join(' · ')"
+        >
+          <Database class="w-3.5 h-3.5 shrink-0 text-accent" />
+          <span class="font-mono-tabular truncate max-w-[180px]">{{ tab.database || conn?.params.defaultDatabase }}</span>
+        </div>
+
+        <div v-else-if="capabilities?.hasDatabases !== false" class="flex items-center gap-1 text-xs text-ink-muted">
           <Database class="w-3.5 h-3.5" />
           <select
             data-testid="query-db-select"
@@ -296,7 +338,11 @@ function onGridCopied(notice: GridCopyNotice) {
             :value="schemaSelectValue"
             class="input-field select-sm max-w-[150px]"
             :disabled="!queryReady"
-            title="切换当前会话的 Schema (search_path)"
+            :title="
+              dialect === EngineType.EngineOracle
+                ? '切换当前会话的默认 Owner (ALTER SESSION SET CURRENT_SCHEMA)'
+                : '切换当前会话的 Schema (search_path)'
+            "
             @change="wsStore.switchQuerySchema(tab.id, ($event.target as HTMLSelectElement).value)"
           >
             <option
@@ -333,7 +379,31 @@ function onGridCopied(notice: GridCopyNotice) {
         </span>
 
         <span
-          v-if="tab.readOnly"
+          v-if="serverPdb || transportMode"
+          data-testid="query-oracle-identity-pill"
+          class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-mono-tabular bg-subtle text-ink-secondary"
+          :title="[
+            serverPdb ? `PDB: ${serverPdb}` : '',
+            serverService ? `Service: ${serverService}` : '',
+            activeConn?.serverVersion ? `版本: ${activeConn.serverVersion}` : '',
+            transportMode ? `传输: ${transportMode}` : '',
+          ].filter(Boolean).join(' · ')"
+        >
+          {{ [serverPdb ? `PDB ${serverPdb}` : '', transportMode].filter(Boolean).join(' · ') }}
+        </span>
+
+        <span
+          v-if="isRestrictedReadOnly"
+          data-testid="query-restricted-ro-badge"
+          class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-warning-soft text-warning"
+          title="受限查询，数据库权限由账号决定 (仅支持单条受限 SELECT，禁止写入/DDL/PLSQL)"
+        >
+          <Shield class="w-3 h-3" />
+          受限只读查询
+        </span>
+
+        <span
+          v-else-if="tab.readOnly"
           class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-warning-soft text-warning"
           :title="
             capabilities?.hasDatabases === false
@@ -390,6 +460,7 @@ function onGridCopied(notice: GridCopyNotice) {
           :catalog="completionCatalog"
           :theme="settings.theme"
           :active="active"
+          :placeholder-text="editorPlaceholder"
           @update:model-value="(val) => wsStore.setQuerySql(tab.id, val)"
           @run-current="runCurrentFromEditor"
           @run-all="runAll"
@@ -492,7 +563,12 @@ function onGridCopied(notice: GridCopyNotice) {
           class="px-3 py-1.5 border-b border-warning bg-warning-soft text-warning text-xs flex items-center gap-2 shrink-0"
         >
           <AlertTriangle class="w-3.5 h-3.5 shrink-0" />
-          <span>{{ activeStatement.limitReason || '结果已达到单次快照缓存上限并截断，建议加上 LIMIT 或导出。' }}</span>
+          <span>{{
+            activeStatement.limitReason ||
+            (dialect === EngineType.EngineOracle
+              ? '结果已达到单次快照缓存上限并截断，建议加上 FETCH FIRST 或缩小筛选范围。'
+              : '结果已达到单次快照缓存上限并截断，建议加上 LIMIT 或导出。')
+          }}</span>
         </div>
 
         <!-- Result Grid OR Non-ResultSet Summary OR Execution Log -->
@@ -531,6 +607,7 @@ function onGridCopied(notice: GridCopyNotice) {
             :row-number-offset="((activeStatement.page ?? 1) - 1) * (activeStatement.pageSize ?? 200)"
             :sortable="false"
             :dialect="dialect"
+            :allow-insert-copy="!isRestrictedReadOnly"
             :loading="Boolean(activeStatement.pagingLoading)"
             :active="active"
             @inspect="(p) => uiStore.inspectCell(p.column, p.cell, p.rowIndex)"
@@ -554,10 +631,17 @@ function onGridCopied(notice: GridCopyNotice) {
           <div class="flex-1 flex flex-col items-center justify-center gap-1.5 p-6 text-xs text-ink-muted">
             <div v-if="tab.running" class="flex items-center gap-2">
               <RefreshCw class="w-4 h-4 animate-spin text-accent" />
-              <span>正在独立物理会话中执行 SQL，按 Esc 可随时取消...</span>
+              <span>{{
+                supportsGracefulCancel
+                  ? '正在独立物理会话中执行 SQL，按 Esc 可随时取消...'
+                  : '正在独立物理会话中执行受限只读 SQL，按 Esc 可中断并断开该标签...'
+              }}</span>
             </div>
             <template v-else>
-              <div>准备就绪 · 每个查询标签页独占一条物理连接</div>
+              <div v-if="isRestrictedReadOnly" data-testid="query-restricted-notice">
+                受限查询，数据库权限由账号决定 · 每个查询标签页独占一条只读物理连接
+              </div>
+              <div v-else>准备就绪 · 每个查询标签页独占一条物理连接</div>
               <div class="opacity-80">
                 按 <kbd class="px-1.5 py-0.5 rounded border border-border-strong text-[11px]">Ctrl+Enter</kbd> 运行当前语句，翻页只读快照绝不重跑 SQL
               </div>

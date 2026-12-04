@@ -812,7 +812,7 @@ const envColors = ['default', 'green', 'amber', 'red'] as const
         <div class="space-y-0.5 text-xs">
           <div class="font-medium text-ink flex items-center gap-1.5">
             <Shield class="w-3.5 h-3.5 text-warning" />
-            <template v-if="isOracle">只读视图目录</template>
+            <template v-if="isOracle">Oracle 受限只读查询模式</template>
             <template v-else-if="isSQLite">
               以只读模式打开文件 (引擎级 mode=ro + query_only=ON)
             </template>
@@ -821,7 +821,7 @@ const envColors = ['default', 'green', 'amber', 'red'] as const
             </template>
           </div>
           <div class="text-[11px] leading-relaxed text-ink-muted">
-            <template v-if="isOracle">通过 TCP 连接指定 service，浏览和复制账号有权查看的视图声明。</template>
+            <template v-if="isOracle">通过直连 TCP 访问指定 service，支持对象目录、表数据浏览、视图声明查看与受限只读 SELECT 查询；数据权限始终由数据库账号权限决定。</template>
             <template v-else-if="isSQLite">
               SQLite 引擎将以只读权限打开文件并启用 query_only，从底层拦截所有写入与 DDL 操作。
             </template>
@@ -847,6 +847,22 @@ const envColors = ['default', 'green', 'amber', 'red'] as const
         <div class="min-w-0">
           <div v-if="testResult.success" class="font-medium">
             连接成功 · {{ engineLabel(testResult.detectedType) }} {{ testResult.serverVersion }} ({{ testResult.latencyMs }} ms)
+          </div>
+          <div
+            v-if="testResult.success && (testResult.serverPdb || testResult.serverService || testResult.currentSchema || testResult.transportMode)"
+            data-testid="test-connection-identity"
+            class="font-mono-tabular text-[11px] opacity-90 mt-0.5 break-all"
+          >
+            {{
+              [
+                testResult.serverPdb ? `PDB: ${testResult.serverPdb}` : '',
+                testResult.serverService ? `Service: ${testResult.serverService}` : '',
+                testResult.currentSchema ? `Owner: ${testResult.currentSchema}` : '',
+                testResult.transportMode ? `传输: ${testResult.transportMode}` : '',
+              ]
+                .filter(Boolean)
+                .join(' · ')
+            }}
           </div>
           <template v-else>
             <div class="font-medium">{{ testResult.error?.message || '连接测试失败' }}</div>
