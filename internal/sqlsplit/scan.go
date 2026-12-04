@@ -115,7 +115,7 @@ type streamScanner struct {
 	pgSQSawNewline    bool
 	pgSQInLineComment bool
 	dollarTag         string
-	oracleQCloseDelim byte
+	oracleQCloseDelim rune
 	inWord            bool
 	wordBuf           strings.Builder
 }
@@ -750,9 +750,9 @@ func (s *streamScanner) stepNormal() error {
 	}
 	s.atLineStart = false
 
-	// Oracle q'...' / Q'...' / nq'...' / NQ'...' quoting
+	// Oracle q'...' / Q'...' / nq'...' / NQ'...' quoting (full UTF-8 rune delimiters)
 	if s.dialect == DialectOracle && (ch == 'q' || ch == 'Q' || ch == 'n' || ch == 'N') {
-		if err := s.ensure(4); err != nil {
+		if err := s.ensure(3 + utf8.UTFMax); err != nil {
 			return err
 		}
 		qIdx := s.pos
@@ -760,13 +760,14 @@ func (s *streamScanner) stepNormal() error {
 			qIdx++
 		}
 		if (s.buf[qIdx] == 'q' || s.buf[qIdx] == 'Q') && qIdx+2 < len(s.buf) && s.buf[qIdx+1] == '\'' {
-			openDelim := s.buf[qIdx+2]
-			if openDelim != ' ' && openDelim != '\t' && openDelim != '\r' && openDelim != '\n' {
+			openDelim, delimSize := utf8.DecodeRune(s.buf[qIdx+2:])
+			if !(openDelim == utf8.RuneError && delimSize == 1) &&
+				openDelim != ' ' && openDelim != '\t' && openDelim != '\r' && openDelim != '\n' {
 				if s.delimiter == ";" {
 					s.tracker.onLiteralOrQuotedIdent()
 				}
-				s.oracleQCloseDelim = oracleQClosingByte(openDelim)
-				s.pos = qIdx + 3
+				s.oracleQCloseDelim = oracleAltQuoteClose(openDelim)
+				s.pos = qIdx + 2 + delimSize
 				s.mode = lexOracleQQuote
 				return s.markNonSpace(s.pos, s.line)
 			}
@@ -922,21 +923,6 @@ func (s *streamScanner) stepNormal() error {
 
 	s.pos++
 	return s.markNonSpace(s.pos, s.line)
-}
-
-func oracleQClosingByte(open byte) byte {
-	switch open {
-	case '[':
-		return ']'
-	case '{':
-		return '}'
-	case '(':
-		return ')'
-	case '<':
-		return '>'
-	default:
-		return open
-	}
 }
 
 func (s *streamScanner) matchOracleStandaloneSlash() (matched bool, consumeLen int, sawNewline bool, err error) {
@@ -1598,21 +1584,31 @@ func (s *streamScanner) stepDollarQuote() error {
 
 func (s *streamScanner) stepOracleQQuote() error {
 	for s.pos < len(s.buf) {
-		ch := s.buf[s.pos]
-		if ch == s.oracleQCloseDelim {
-			if err := s.ensure(2); err != nil {
+		if s.buf[s.pos] == '\n' {
+			s.line++
+			s.pos++
+			if err := s.markNonSpace(s.pos, s.line); err != nil {
 				return err
 			}
-			if s.pos+1 < len(s.buf) && s.buf[s.pos+1] == '\'' {
-				s.pos += 2
+			continue
+		}
+		if len(s.buf)-s.pos < utf8.UTFMax && !s.eof {
+			if err := s.ensure(utf8.UTFMax); err != nil {
+				return err
+			}
+		}
+		r, size := utf8.DecodeRune(s.buf[s.pos:])
+		if r == s.oracleQCloseDelim {
+			if err := s.ensure(size + 1); err != nil {
+				return err
+			}
+			if s.pos+size < len(s.buf) && s.buf[s.pos+size] == '\'' {
+				s.pos += size + 1
 				s.mode = lexNormal
 				return s.markNonSpace(s.pos, s.line)
 			}
 		}
-		if ch == '\n' {
-			s.line++
-		}
-		s.pos++
+		s.pos += size
 		if err := s.markNonSpace(s.pos, s.line); err != nil {
 			return err
 		}

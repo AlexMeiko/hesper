@@ -40,6 +40,7 @@ type catalogScript struct {
 	mu            sync.Mutex
 	queryFn       func(query string, args []sqldriver.NamedValue) (sqldriver.Rows, error)
 	execFn        func(query string, args []sqldriver.NamedValue) (sqldriver.Result, error)
+	onRollback    func(rollbackCount int)
 	executed      []string
 	txBeginCount  int
 	txRollbackCnt int
@@ -102,7 +103,12 @@ func (t *catalogScriptTx) Rollback() error {
 	if t.script != nil {
 		t.script.mu.Lock()
 		t.script.txRollbackCnt++
+		cnt := t.script.txRollbackCnt
+		cb := t.script.onRollback
 		t.script.mu.Unlock()
+		if cb != nil {
+			cb(cnt)
+		}
 	}
 	return nil
 }
@@ -896,13 +902,20 @@ func TestBrowseTableAtomicORA01466MultiRetryRecoveryAndExhaustion(t *testing.T) 
 	})
 
 	t.Run("canceled_context_aborts_retry_wait", func(t *testing.T) {
-		oracleReadOnlyRetryDelay = 2 * time.Second
+		oracleReadOnlyRetryDelay = 5 * time.Second
 		t.Cleanup(func() { oracleReadOnlyRetryDelay = 0 })
 		attempts := 0
 		script := newBrowseScript(100, network.NewOracleError(1466), &attempts)
-		c, _ := newScriptedCatalogOracleConn(t, "HESPER_OWNER", false, script)
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
+		// Cancel deterministically once attempt 1 fails with ORA-01466 and rolls back its tx,
+		// eliminating timing races on loaded CI runners while proving retry wait honors ctx.Done().
+		script.onRollback = func(rollbackCount int) {
+			if rollbackCount == 1 {
+				cancel()
+			}
+		}
+		c, _ := newScriptedCatalogOracleConn(t, "HESPER_OWNER", false, script)
 		start := time.Now()
 		_, err := c.BrowseTableAtomic(ctx, dto.BrowseTableRequest{
 			Database: "FREEPDB1",
@@ -914,8 +927,8 @@ func TestBrowseTableAtomicORA01466MultiRetryRecoveryAndExhaustion(t *testing.T) 
 		if err == nil {
 			t.Fatal("expected cancellation error during ORA-01466 retry wait")
 		}
-		if elapsed := time.Since(start); elapsed >= time.Second {
-			t.Fatalf("retry wait did not respect ctx.Done(): elapsed=%v", elapsed)
+		if elapsed := time.Since(start); elapsed >= 2*time.Second {
+			t.Fatalf("retry wait did not abort promptly on ctx cancellation: elapsed=%v", elapsed)
 		}
 		if attempts != 1 {
 			t.Fatalf("canceled retry wait must stop after attempt 1, got attempts=%d", attempts)

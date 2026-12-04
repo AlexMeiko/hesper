@@ -631,10 +631,18 @@ func advanceTxStateAfterSuccess(
 				inTx = true
 				hadImplicitCommit = false
 			} else {
-				first := firstOracleStmtWord(stmt.Text)
-				if first == "DECLARE" || first == "BEGIN" || first == "LOCK" {
-					inTx = true
-					hadImplicitCommit = false
+				words := firstOracleStmtWords(stmt.Text, 2)
+				if len(words) > 0 {
+					switch words[0] {
+					case "DECLARE", "BEGIN", "LOCK", "SAVEPOINT":
+						inTx = true
+						hadImplicitCommit = false
+					case "SET":
+						if len(words) >= 2 && (words[1] == "TRANSACTION" || words[1] == "CONSTRAINT" || words[1] == "CONSTRAINTS") {
+							inTx = true
+							hadImplicitCommit = false
+						}
+					}
 				}
 			}
 		} else if dialect == dto.EngineSQLite {
@@ -1105,34 +1113,35 @@ func checkOracleDisallowedInOpenTx(stmt sqlsplit.Statement) string {
 func scanOracleQQuoteLiteral(s string, i int) (int, bool) {
 	n := len(s)
 	var delimIdx int
-	if i+3 < n && (s[i] == 'q' || s[i] == 'Q') && s[i+1] == '\'' {
+	if i+2 < n && (s[i] == 'q' || s[i] == 'Q') && s[i+1] == '\'' {
 		delimIdx = i + 2
-	} else if i+4 < n && (s[i] == 'n' || s[i] == 'N') && (s[i+1] == 'q' || s[i+1] == 'Q') && s[i+2] == '\'' {
+	} else if i+3 < n && (s[i] == 'n' || s[i] == 'N') && (s[i+1] == 'q' || s[i+1] == 'Q') && s[i+2] == '\'' {
 		delimIdx = i + 3
 	} else {
 		return i, false
 	}
-	openDelim := s[delimIdx]
-	if openDelim == ' ' || openDelim == '\t' || openDelim == '\r' || openDelim == '\n' {
+	openRune, openSize := utf8.DecodeRuneInString(s[delimIdx:])
+	if openSize == 0 || (openRune == utf8.RuneError && openSize == 1) {
 		return i, false
 	}
-	closeDelim := openDelim
-	switch openDelim {
-	case '[':
-		closeDelim = ']'
-	case '{':
-		closeDelim = '}'
-	case '<':
-		closeDelim = '>'
-	case '(':
-		closeDelim = ')'
+	if openRune == ' ' || openRune == '\t' || openRune == '\r' || openRune == '\n' {
+		return i, false
 	}
-	j := delimIdx + 1
-	for j+1 < n {
-		if s[j] == closeDelim && s[j+1] == '\'' {
-			return j + 2, true
-		}
-		j++
+	closeRune := openRune
+	switch openRune {
+	case '[':
+		closeRune = ']'
+	case '{':
+		closeRune = '}'
+	case '<':
+		closeRune = '>'
+	case '(':
+		closeRune = ')'
+	}
+	closeSeq := string(closeRune) + "'"
+	j := delimIdx + openSize
+	if end := strings.Index(s[j:], closeSeq); end >= 0 {
+		return j + end + len(closeSeq), true
 	}
 	return n, true
 }
@@ -1149,19 +1158,30 @@ func skipOracleBlockLabels(toks []importTok, idx int) int {
 }
 
 func firstOracleStmtWord(sqlText string) string {
+	words := firstOracleStmtWords(sqlText, 1)
+	if len(words) == 0 {
+		return ""
+	}
+	return words[0]
+}
+
+func firstOracleStmtWords(sqlText string, count int) []string {
+	if count <= 0 {
+		return nil
+	}
 	toks := extractImportWordsLimit(sqlText, dto.EngineOracle, 32)
 	idx := skipOracleBlockLabels(toks, 0)
-	if idx < len(toks) {
-		return toks[idx].upper
+	if idx+count > len(toks) && len(toks) == 32 {
+		toks = extractImportWords(sqlText, dto.EngineOracle)
+		idx = skipOracleBlockLabels(toks, 0)
 	}
-	if len(toks) == 32 {
-		full := extractImportWords(sqlText, dto.EngineOracle)
-		idx = skipOracleBlockLabels(full, 0)
-		if idx < len(full) {
-			return full[idx].upper
+	out := make([]string, 0, count)
+	for i := idx; i < len(toks) && len(out) < count; i++ {
+		if toks[i].isWord {
+			out = append(out, toks[i].upper)
 		}
 	}
-	return ""
+	return out
 }
 
 // verifyOracleSafePLSQLInOpenTx structurally verifies that an anonymous PL/SQL block executed
@@ -1174,7 +1194,7 @@ func verifyOracleSafePLSQLInOpenTx(toks []importTok) string {
 		return "Oracle 未提交事务内仅允许执行经校验的纯数据/临时 LOB 匿名 PL/SQL 块，已于发送前拦截"
 	}
 
-	// Reject forbidden transaction/DDL/dynamic-SQL/pragma keywords and unsafe packages anywhere in block.
+	// Reject forbidden transaction/DDL/dynamic-SQL/pragma keywords and unsafe package references anywhere in block.
 	for i := idx; i < len(toks); i++ {
 		t := toks[i]
 		if !t.isWord {
@@ -1189,11 +1209,15 @@ func verifyOracleSafePLSQLInOpenTx(toks []importTok) string {
 				return fmt.Sprintf("Oracle 未提交事务内的 PL/SQL 块包含不安全语句或关键字 (%s)，已于发送前拦截", t.upper)
 			}
 		}
-		switch t.upper {
-		case "DBMS_SQL", "DBMS_DDL", "DBMS_UTILITY", "DBMS_TRANSACTION", "DBMS_SESSION",
-			"DBMS_LOCK", "DBMS_SCHEDULER", "DBMS_JOB", "UTL_FILE", "UTL_HTTP",
-			"UTL_TCP", "UTL_SMTP", "UTL_INADDR", "CTX_DDL", "OWA_UTIL":
-			return fmt.Sprintf("Oracle 未提交事务内的 PL/SQL 块禁止调用系统包 (%s)，已于发送前拦截", t.upper)
+		// Enforce disallowed system package check only on package targets (followed by '.'), so
+		// quoted table or column identifiers named "DBMS_SQL" etc. are never false-positived.
+		if i+1 < len(toks) && toks[i+1].isPunct && toks[i+1].upper == "." {
+			switch t.upper {
+			case "DBMS_SQL", "DBMS_DDL", "DBMS_UTILITY", "DBMS_TRANSACTION", "DBMS_SESSION",
+				"DBMS_LOCK", "DBMS_SCHEDULER", "DBMS_JOB", "UTL_FILE", "UTL_HTTP",
+				"UTL_TCP", "UTL_SMTP", "UTL_INADDR", "CTX_DDL", "OWA_UTIL":
+				return fmt.Sprintf("Oracle 未提交事务内的 PL/SQL 块禁止调用系统包 (%s)，已于发送前拦截", t.upper)
+			}
 		}
 	}
 
@@ -1576,10 +1600,11 @@ func verifyOracleSafePLSQLStatement(stmtToks []importTok, vars map[string]bool) 
 		}
 		return "Oracle 未提交事务内的 PL/SQL RAISE 语句格式无效，已于发送前拦截"
 	case "INSERT", "UPDATE", "DELETE", "MERGE":
-		return ""
+		return verifyOracleSafePLSQLDML(stmtToks, vars)
 	}
 
-	// Allow strictly verified temporary-LOB management calls: [SYS.]DBMS_LOB.{CREATETEMPORARY,WRITEAPPEND,APPEND,FREETEMPORARY}(...).
+	// Allow strictly schema-qualified temporary-LOB management calls:
+	// SYS.DBMS_LOB.{CREATETEMPORARY,WRITEAPPEND,APPEND,FREETEMPORARY}(...).
 	safeLOBProcs := map[string]bool{
 		"CREATETEMPORARY": true,
 		"WRITEAPPEND":     true,
@@ -1593,23 +1618,212 @@ func verifyOracleSafePLSQLStatement(stmtToks []importTok, vars map[string]bool) 
 				return ""
 			}
 		}
-		return "Oracle 未提交事务内的 DBMS_LOB 调用参数包含未校验表达式，已于发送前拦截"
+		return "Oracle 未提交事务内的 SYS.DBMS_LOB 调用参数包含未校验表达式，已于发送前拦截"
 	}
 
 	return fmt.Sprintf("Oracle 未提交事务内的 PL/SQL 块禁止调用未校验过程或语句 (%s)，已于发送前拦截", head.upper)
 }
 
-func matchOracleSafeDBMSLOBCallPrefix(toks []importTok, start int, allowedMethods map[string]bool) (int, bool) {
-	i := start
-	if i+2 < len(toks) && toks[i].isWord && toks[i].upper == "SYS" && toks[i+1].isPunct && toks[i+1].upper == "." {
-		i += 2
+func isOracleAllowedDMLFunc(upper string) bool {
+	switch upper {
+	case "TO_CLOB", "TO_NCLOB", "TO_BLOB", "HEXTORAW", "CHR", "EMPTY_CLOB", "EMPTY_BLOB",
+		"TO_DATE", "TO_TIMESTAMP", "TO_TIMESTAMP_TZ", "TO_YMINTERVAL", "TO_DSINTERVAL", "CAST":
+		return true
+	default:
+		return false
 	}
-	if i+2 >= len(toks) || !toks[i].isWord || toks[i].upper != "DBMS_LOB" ||
-		!toks[i+1].isPunct || toks[i+1].upper != "." ||
-		!toks[i+2].isWord || !allowedMethods[toks[i+2].upper] {
+}
+
+func isOracleNumericToken(s string) bool {
+	if s == "" || s[0] < '0' || s[0] > '9' {
+		return false
+	}
+	sawE := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= '0' && c <= '9' {
+			continue
+		}
+		if (c == 'e' || c == 'E') && !sawE && i > 0 {
+			sawE = true
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// verifyOracleSafePLSQLDML structurally validates DML statements inside an open-tx PL/SQL block,
+// rejecting subqueries (SELECT/WITH) and arbitrary function/package calls while permitting literals,
+// declared variables, column/table identifiers, SQL operators, and allowlisted pure conversions.
+func verifyOracleSafePLSQLDML(stmtToks []importTok, vars map[string]bool) string {
+	// Reject subqueries and CTEs inside open-tx PL/SQL DML.
+	for _, t := range stmtToks {
+		if t.isWord && !t.isQuoted && (t.upper == "SELECT" || t.upper == "WITH") {
+			return fmt.Sprintf("Oracle 未提交事务内的 PL/SQL DML 禁止包含子查询 (%s)，已于发送前拦截", t.upper)
+		}
+	}
+
+	// INSERT INTO [owner.]tbl [(cols...)] VALUES (...): strictly validate target + VALUES expression list.
+	if stmtToks[0].upper == "INSERT" {
+		return verifyOracleSafePLSQLInsert(stmtToks, vars)
+	}
+
+	// UPDATE / DELETE / MERGE: allow only allowlisted unqualified pure conversion function calls;
+	// reject all arbitrary function calls (e.g. app_fn(1) or pkg.fn(1)).
+	for i := 0; i < len(stmtToks); i++ {
+		t := stmtToks[i]
+		if !t.isWord {
+			continue
+		}
+		if i+1 < len(stmtToks) && stmtToks[i+1].isPunct && stmtToks[i+1].upper == "(" {
+			// Skip SQL clause keywords that legitimately precede a parenthesized expression/list.
+			if !t.isQuoted {
+				switch t.upper {
+				case "VALUES", "IN", "NOT", "AND", "OR", "ON", "USING", "WHERE", "WHEN", "SET":
+					continue
+				case "TIMESTAMP", "VARCHAR2", "NVARCHAR2", "CHAR", "NCHAR", "NUMBER", "RAW", "FLOAT", "YEAR", "DAY", "SECOND":
+					// Allow type precision inside CAST(... AS TIMESTAMP(6) ...).
+					continue
+				}
+			}
+			// Never allow schema/package-qualified calls (e.g. pkg.to_date(...) or app.fn(...)).
+			if i > 0 && stmtToks[i-1].isPunct && stmtToks[i-1].upper == "." {
+				return fmt.Sprintf("Oracle 未提交事务内的 PL/SQL DML 禁止调用限定函数 (%s)，已于发送前拦截", t.upper)
+			}
+			if t.isQuoted || !isOracleAllowedDMLFunc(t.upper) {
+				return fmt.Sprintf("Oracle 未提交事务内的 PL/SQL DML 禁止调用未校验函数 (%s)，已于发送前拦截", t.upper)
+			}
+		}
+	}
+	return ""
+}
+
+func verifyOracleSafePLSQLInsert(stmtToks []importTok, vars map[string]bool) string {
+	// Require: INSERT INTO [owner.]table [(col1, ...)] VALUES (<safe exprs>)
+	if len(stmtToks) < 5 || !stmtToks[1].isWord || stmtToks[1].isQuoted || stmtToks[1].upper != "INTO" {
+		return "Oracle 未提交事务内的 PL/SQL INSERT 语法未通过安全校验，已于发送前拦截"
+	}
+	pos := 2
+	if pos >= len(stmtToks) || !stmtToks[pos].isWord {
+		return "Oracle 未提交事务内的 PL/SQL INSERT 缺少有效表名，已于发送前拦截"
+	}
+	pos++
+	if pos+1 < len(stmtToks) && stmtToks[pos].isPunct && stmtToks[pos].upper == "." && stmtToks[pos+1].isWord {
+		pos += 2
+	}
+	// Optional column list: (col1, col2, ...)
+	if pos < len(stmtToks) && stmtToks[pos].isPunct && stmtToks[pos].upper == "(" {
+		closeCol := findMatchingParen(stmtToks, pos)
+		if closeCol < 0 {
+			return "Oracle 未提交事务内的 PL/SQL INSERT 列清单括号未闭合，已于发送前拦截"
+		}
+		expectCol := true
+		for k := pos + 1; k < closeCol; k++ {
+			if expectCol {
+				if !stmtToks[k].isWord {
+					return "Oracle 未提交事务内的 PL/SQL INSERT 列清单包含非法项，已于发送前拦截"
+				}
+				expectCol = false
+			} else {
+				if !stmtToks[k].isPunct || stmtToks[k].upper != "," {
+					return "Oracle 未提交事务内的 PL/SQL INSERT 列清单分隔符无效，已于发送前拦截"
+				}
+				expectCol = true
+			}
+		}
+		if expectCol {
+			return "Oracle 未提交事务内的 PL/SQL INSERT 列清单为空或尾随逗号，已于发送前拦截"
+		}
+		pos = closeCol + 1
+	}
+	if pos >= len(stmtToks) || !stmtToks[pos].isWord || stmtToks[pos].isQuoted || stmtToks[pos].upper != "VALUES" {
+		return "Oracle 未提交事务内的 PL/SQL INSERT 仅允许 VALUES 形式，已于发送前拦截"
+	}
+	pos++
+	if pos >= len(stmtToks) || !stmtToks[pos].isPunct || stmtToks[pos].upper != "(" {
+		return "Oracle 未提交事务内的 PL/SQL INSERT VALUES 缺少括号，已于发送前拦截"
+	}
+	closeVal := findMatchingParen(stmtToks, pos)
+	if closeVal != len(stmtToks)-1 {
+		return "Oracle 未提交事务内的 PL/SQL INSERT VALUES 包含未校验尾随子句，已于发送前拦截"
+	}
+	if !verifyOracleSafeInsertValueExprs(stmtToks[pos+1:closeVal], vars) {
+		return "Oracle 未提交事务内的 PL/SQL INSERT VALUES 包含未校验函数或表达式，已于发送前拦截"
+	}
+	return ""
+}
+
+func verifyOracleSafeInsertValueExprs(exprs []importTok, vars map[string]bool) bool {
+	if len(exprs) == 0 {
+		return false
+	}
+	for i := 0; i < len(exprs); i++ {
+		t := exprs[i]
+		if t.raw == "'...'" {
+			continue
+		}
+		if t.isPunct {
+			switch t.upper {
+			case ",", "(", ")":
+				continue
+			case ".":
+				// Allow decimal point only between numeric tokens (e.g., 123.45).
+				if i > 0 && i+1 < len(exprs) && exprs[i-1].isWord && isASCIIIntLiteral(exprs[i-1].raw) &&
+					exprs[i+1].isWord && isOracleNumericToken(exprs[i+1].raw) {
+					continue
+				}
+				return false
+			default:
+				return false
+			}
+		}
+		if !t.isWord {
+			return false
+		}
+		if !t.isQuoted && isOracleNumericToken(t.raw) {
+			continue
+		}
+		// Allowlisted unqualified pure conversion functions.
+		if i+1 < len(exprs) && exprs[i+1].isPunct && exprs[i+1].upper == "(" {
+			if !t.isQuoted && isOracleAllowedDMLFunc(t.upper) {
+				continue
+			}
+			// Allow precision inside CAST(... AS TIMESTAMP(6) ...).
+			if !t.isQuoted {
+				switch t.upper {
+				case "TIMESTAMP", "VARCHAR2", "NVARCHAR2", "CHAR", "NCHAR", "NUMBER", "RAW", "FLOAT", "YEAR", "DAY", "SECOND":
+					continue
+				}
+			}
+			return false
+		}
+		if !t.isQuoted {
+			switch t.upper {
+			case "NULL", "TRUE", "FALSE", "DEFAULT",
+				"BINARY_FLOAT_NAN", "BINARY_DOUBLE_NAN", "BINARY_FLOAT_INFINITY", "BINARY_DOUBLE_INFINITY",
+				"AS", "TIMESTAMP", "DATE", "WITH", "LOCAL", "TIME", "ZONE", "INTERVAL", "YEAR", "TO", "MONTH", "DAY", "SECOND":
+				continue
+			}
+		}
+		if vars[t.upper] {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func matchOracleSafeDBMSLOBCallPrefix(toks []importTok, start int, allowedMethods map[string]bool) (int, bool) {
+	if start+4 >= len(toks) ||
+		!toks[start].isWord || toks[start].upper != "SYS" ||
+		!toks[start+1].isPunct || toks[start+1].upper != "." ||
+		!toks[start+2].isWord || toks[start+2].upper != "DBMS_LOB" ||
+		!toks[start+3].isPunct || toks[start+3].upper != "." ||
+		!toks[start+4].isWord || !allowedMethods[toks[start+4].upper] {
 		return start, false
 	}
-	return i + 3, true
+	return start + 5, true
 }
 
 func verifyOracleSafeDBMSLOBArgs(args []importTok, vars map[string]bool) bool {

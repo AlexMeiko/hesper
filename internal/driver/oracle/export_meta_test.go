@@ -445,7 +445,7 @@ func TestOracleImportExecutorClassificationAndGuards(t *testing.T) {
 }
 
 func TestInspectTableForExportORA01466MultiRetryRecoveryAndExhaustion(t *testing.T) {
-	// Direct classify check for ORA-01466.
+	// Direct classify check for ORA-01466 and split duplicate-object vs duplicate-definition errors.
 	clsErr := classify(network.NewOracleError(1466), false)
 	if clsErr.Code != dto.ErrConcurrencyConflict || clsErr.Detail != "ORA-01466" || !strings.Contains(clsErr.Message, "ORA-01466") {
 		t.Fatalf("classify(ORA-01466) = %+v, want ErrConcurrencyConflict with ORA-01466", clsErr)
@@ -453,6 +453,18 @@ func TestInspectTableForExportORA01466MultiRetryRecoveryAndExhaustion(t *testing
 	var oraCause *network.OracleError
 	if !errors.As(clsErr, &oraCause) || oraCause.ErrCode != 1466 {
 		t.Fatalf("classify(ORA-01466) lost OracleError(1466) cause: %v", clsErr)
+	}
+	for _, code := range []int{955, 2260, 2261, 2264} {
+		ae := classify(network.NewOracleError(code), false)
+		if ae.Code != dto.ErrInvalidArgument || !strings.Contains(ae.Message, "名称已存在") {
+			t.Fatalf("classify(ORA-%05d) = %+v, want duplicate-name ErrInvalidArgument", code, ae)
+		}
+	}
+	for _, code := range []int{1408, 2275} {
+		ae := classify(network.NewOracleError(code), false)
+		if ae.Code != dto.ErrInvalidArgument || !strings.Contains(ae.Message, "目标列组合上的索引或引用约束定义已存在") {
+			t.Fatalf("classify(ORA-%05d) = %+v, want duplicate-column-definition ErrInvalidArgument", code, ae)
+		}
 	}
 
 	newExportScript := func(failLimit int, probeAttempts *int) *catalogScript {

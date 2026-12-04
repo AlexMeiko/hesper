@@ -1377,11 +1377,11 @@ func TestOracleSQLFormatExportAndImport(t *testing.T) {
 		}
 		for _, want := range []string{
 			"DECLARE\n  v_lob_0 BLOB;\n  v_lob_1 CLOB;\nBEGIN\n",
-			"DBMS_LOB.CREATETEMPORARY(v_lob_0, TRUE, DBMS_LOB.CALL);",
-			"DBMS_LOB.WRITEAPPEND(v_lob_0, 1500, HEXTORAW('",
-			"DBMS_LOB.APPEND(v_lob_1, TO_CLOB('",
+			"SYS.DBMS_LOB.CREATETEMPORARY(v_lob_0, TRUE, SYS.DBMS_LOB.CALL);",
+			"SYS.DBMS_LOB.WRITEAPPEND(v_lob_0, 1500, HEXTORAW('",
+			"SYS.DBMS_LOB.APPEND(v_lob_1, TO_CLOB('",
 			`INSERT INTO "APP"."FILES" ("ID", "PAYLOAD", "BODY") VALUES (1, v_lob_0, v_lob_1);`,
-			"DBMS_LOB.FREETEMPORARY(v_lob_0);",
+			"SYS.DBMS_LOB.FREETEMPORARY(v_lob_0);",
 			"EXCEPTION\n  WHEN OTHERS THEN\n",
 			"\nEND;\n/\n",
 		} {
@@ -1472,7 +1472,7 @@ func TestOracleSQLFormatExportAndImport(t *testing.T) {
 			`CREATE TABLE "APP"."PARENT"`,
 			`CREATE UNIQUE INDEX "APP"."UQ_PARENT_ID"`,
 			`CREATE TABLE "APP"."CHILD"`,
-			"DBMS_LOB.WRITEAPPEND(v_lob_0, 1500, HEXTORAW('",
+			"SYS.DBMS_LOB.WRITEAPPEND(v_lob_0, 1500, HEXTORAW('",
 			"END;\n/\n",
 			`INSERT INTO "APP"."CHILD" ("ID", "PARENT_ID") VALUES (100, 10);`,
 			"COMMIT;\n",
@@ -1646,10 +1646,10 @@ func TestOracleSQLFormatExportAndImport(t *testing.T) {
 			`DECLARE`,
 			`  v_lob_0 BLOB;`,
 			`BEGIN`,
-			`  DBMS_LOB.CREATETEMPORARY(v_lob_0, TRUE, DBMS_LOB.CALL);`,
-			`  DBMS_LOB.WRITEAPPEND(v_lob_0, 2, HEXTORAW('ABCD'));`,
+			`  SYS.DBMS_LOB.CREATETEMPORARY(v_lob_0, TRUE, SYS.DBMS_LOB.CALL);`,
+			`  SYS.DBMS_LOB.WRITEAPPEND(v_lob_0, 2, HEXTORAW('ABCD'));`,
 			`  INSERT INTO "APP"."PARENT" ("ID", "PAYLOAD") VALUES (1, v_lob_0);`,
-			`  DBMS_LOB.FREETEMPORARY(v_lob_0);`,
+			`  SYS.DBMS_LOB.FREETEMPORARY(v_lob_0);`,
 			`END;`,
 			`/`,
 			`COMMIT;`,
@@ -1736,7 +1736,7 @@ func TestOracleSQLFormatExportAndImport(t *testing.T) {
 			},
 			{
 				name:   "chained_labels_update_set_and_qquote",
-				script: "INSERT INTO t VALUES (q'[COMMIT]');\n<<outer>> <<inner>> BEGIN UPDATE t SET v = q'[DROP TABLE]'; NULL; END outer;\n/\nCOMMIT;\n",
+				script: "INSERT INTO t VALUES (q'[COMMIT]');\n<<outer>> <<inner>> BEGIN UPDATE t SET v = q'[DROP TABLE]'; UPDATE t SET v = q'§COMMIT; EXECUTE IMMEDIATE§'; NULL; END outer;\n/\nCOMMIT;\n",
 				wantOK: 3,
 			},
 			{
@@ -1764,6 +1764,43 @@ func TestOracleSQLFormatExportAndImport(t *testing.T) {
 			}
 		}
 
+		// 1b. Full export -> import round-trip of small BLOB row followed by large BLOB row in a column named "DBMS_SQL".
+		expConn := newMockOracleTransferConn()
+		expConn.specs["LOB_DOCS"] = &driver.ExportTableSpec{
+			Database: "FREEPDB1", Schema: "APP", Table: "LOB_DOCS", IsTransactional: true,
+			CreateTableSQL: `CREATE TABLE "APP"."LOB_DOCS" ("ID" NUMBER PRIMARY KEY, "DBMS_SQL" BLOB)`,
+			Columns: []driver.ExportColumnSpec{
+				{Name: "ID", DatabaseType: "NUMBER", Kind: dto.KindInt},
+				{Name: "DBMS_SQL", DatabaseType: "BLOB", Kind: dto.KindBinary},
+			},
+		}
+		expConn.streams["LOB_DOCS"] = &mockTransferRowStream{
+			cols: []dto.ColumnMeta{{Name: "ID", DatabaseType: "NUMBER"}, {Name: "DBMS_SQL", DatabaseType: "BLOB"}},
+			rows: [][]dto.CellValue{
+				{{Kind: dto.KindInt, Text: "1"}, {Kind: dto.KindBinary}},
+				{{Kind: dto.KindInt, Text: "2"}, {Kind: dto.KindBinary}},
+			},
+			blobs: map[int]map[int][]byte{
+				0: {1: []byte{0x01, 0x02, 0x03}},
+				1: {1: bytes.Repeat([]byte{0x7A}, 2048)},
+			},
+		}
+		dbmsColSQL := filepath.Join(tmp, "ora_dbms_sql_col.sql")
+		expRes, err := ExportTablesSQL(context.Background(), expConn, ExportOptions{
+			TaskID: "ora-exp-dbms-col", Dialect: dto.EngineOracle, Database: "FREEPDB1", Schema: "APP",
+			Tables: []string{"LOB_DOCS"}, FilePath: dbmsColSQL, IncludeDDL: true, IncludeData: true,
+		})
+		if err != nil || expRes.Status != dto.TransferStatusSucceeded {
+			t.Fatalf("export column named DBMS_SQL failed: res=%+v err=%v", expRes, err)
+		}
+		impDBMSConn := newMockOracleTransferConn()
+		impDBMSRes, err := ImportSQLFile(context.Background(), impDBMSConn, ImportOptions{
+			TaskID: "ora-imp-dbms-col", Dialect: dto.EngineOracle, Schema: "APP", FilePath: dbmsColSQL,
+		})
+		if err != nil || impDBMSRes.Status != dto.TransferStatusSucceeded || impDBMSRes.ExecutedSucceededStmts != 4 {
+			t.Fatalf("import column named DBMS_SQL (CREATE + small BLOB + large BLOB PL/SQL + COMMIT) must succeed, got res=%+v err=%v", impDBMSRes, err)
+		}
+
 		// 2. Unsafe PL/SQL blocks inside open tx rejected BEFORE dispatch + open tx rolled back.
 		unsafeCases := []struct {
 			name  string
@@ -1776,6 +1813,13 @@ func TestOracleSQLFormatExportAndImport(t *testing.T) {
 			{"pragma_autonomous", "DECLARE PRAGMA AUTONOMOUS_TRANSACTION; BEGIN NULL; END;\n/"},
 			{"set_transaction_in_block", "BEGIN SET TRANSACTION READ WRITE; END;\n/"},
 			{"dbms_sql_call", "BEGIN DBMS_SQL.PARSE(1, 'DROP TABLE t', 1); END;\n/"},
+			{"insert_arbitrary_func", "BEGIN INSERT INTO t (id) VALUES (app_fn(1)); END;\n/"},
+			{"insert_zero_arg_func", "BEGIN INSERT INTO t (id) VALUES (evil_zero_arg_fn); END;\n/"},
+			{"insert_subquery", "BEGIN INSERT INTO t (id) SELECT 1 FROM DUAL; END;\n/"},
+			{"update_arbitrary_func", "BEGIN UPDATE t SET v = app_fn(1); END;\n/"},
+			{"delete_subquery", "BEGIN DELETE FROM t WHERE id IN (SELECT id FROM s); END;\n/"},
+			{"unqualified_dbms_lob", "DECLARE v_lob_0 BLOB; BEGIN DBMS_LOB.CREATETEMPORARY(v_lob_0, TRUE, SYS.DBMS_LOB.CALL); SYS.DBMS_LOB.FREETEMPORARY(v_lob_0); END;\n/"},
+			{"unqualified_dbms_lob_duration", "DECLARE v_lob_0 BLOB; BEGIN SYS.DBMS_LOB.CREATETEMPORARY(v_lob_0, TRUE, DBMS_LOB.CALL); SYS.DBMS_LOB.FREETEMPORARY(v_lob_0); END;\n/"},
 		}
 		for _, tc := range unsafeCases {
 			conn := newMockOracleTransferConn()
@@ -1796,25 +1840,37 @@ func TestOracleSQLFormatExportAndImport(t *testing.T) {
 			}
 		}
 
-		// 3. Labeled PL/SQL block at top-level marks inTx=true (even without TxStateInspector) so following DDL is pre-rejected.
-		connLabeled := newMockOracleTransferConn()
-		connLabeled.importExecFn = func(sql string) (driver.ExecFact, bool, error) {
-			// Intentionally leave txState=ConnTxUnknown to verify advanceTxStateAfterSuccess skips <<lbl>>.
-			connLabeled.mu.Lock()
-			connLabeled.txState = driver.ConnTxUnknown
-			connLabeled.mu.Unlock()
-			return driver.ExecFact{AffectedRows: 1}, true, nil
+		// 3. Labeled PL/SQL block, SAVEPOINT, SET TRANSACTION, and SET CONSTRAINTS mark inTx=true
+		// even when InspectTxState returns ConnTxUnknown, pre-rejecting subsequent DDL.
+		fallbackCases := []struct {
+			name     string
+			script   string
+			wantLine int
+		}{
+			{"labeled_plsql", "<<lbl>>\nBEGIN\n  INSERT INTO t VALUES (1);\nEND;\n/\nCREATE TABLE leak (id NUMBER);\n", 6},
+			{"savepoint", "SAVEPOINT sp1;\nCREATE TABLE leak (id NUMBER);\n", 2},
+			{"set_transaction", "SET TRANSACTION READ WRITE;\nCREATE TABLE leak (id NUMBER);\n", 2},
+			{"set_constraints", "SET CONSTRAINTS ALL DEFERRED;\nCREATE TABLE leak (id NUMBER);\n", 2},
 		}
-		resLbl, err := ImportSQLFile(context.Background(), connLabeled, ImportOptions{
-			TaskID: "ora-labeled-intx", Dialect: dto.EngineOracle, Schema: "APP",
-			FilePath: writeFile("ora_labeled_intx.sql", "<<lbl>>\nBEGIN\n  INSERT INTO t VALUES (1);\nEND;\n/\nCREATE TABLE leak (id NUMBER);\n"),
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if resLbl.Status != dto.TransferStatusFailed || len(resLbl.Errors) != 1 ||
-			resLbl.Errors[0].ErrorCode != dto.ErrUnsupported || resLbl.Errors[0].Line != 6 || len(connLabeled.importExecuted) != 1 {
-			t.Fatalf("labeled PL/SQL block must set inTx=true and pre-reject DDL at line 6, got res=%+v exec=%v", resLbl, connLabeled.importExecuted)
+		for _, tc := range fallbackCases {
+			connFb := newMockOracleTransferConn()
+			connFb.importExecFn = func(sql string) (driver.ExecFact, bool, error) {
+				connFb.mu.Lock()
+				connFb.txState = driver.ConnTxUnknown
+				connFb.mu.Unlock()
+				return driver.ExecFact{AffectedRows: 1}, true, nil
+			}
+			resFb, err := ImportSQLFile(context.Background(), connFb, ImportOptions{
+				TaskID: "ora-fb-" + tc.name, Dialect: dto.EngineOracle, Schema: "APP",
+				FilePath: writeFile("ora_fb_"+tc.name+".sql", tc.script),
+			})
+			if err != nil {
+				t.Fatalf("%s transport error: %v", tc.name, err)
+			}
+			if resFb.Status != dto.TransferStatusFailed || len(resFb.Errors) != 1 ||
+				resFb.Errors[0].ErrorCode != dto.ErrUnsupported || resFb.Errors[0].Line != tc.wantLine || len(connFb.importExecuted) != 1 {
+				t.Fatalf("%s must set inTx=true fallback and pre-reject DDL at line %d, got res=%+v exec=%v", tc.name, tc.wantLine, resFb, connFb.importExecuted)
+			}
 		}
 	})
 }

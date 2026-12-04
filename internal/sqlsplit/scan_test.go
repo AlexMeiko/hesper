@@ -478,6 +478,51 @@ func TestScanOracleRejectsSQLPlusAndStraySlashAndSubstVars(t *testing.T) {
 	}
 }
 
+func TestScanOracleQQuoteMultibyteAndPairedDelimiters(t *testing.T) {
+	// Test both multibyte UTF-8 rune delimiters (q'§...§', nq'§...§') and paired ASCII
+	// delimiters (q'[...]', nq'<...>') containing semicolons, standalone '/' lines,
+	// embedded delimiter characters not followed by "'", and unquoted-looking '&var'.
+	script := strings.Join([]string{
+		"INSERT INTO t VALUES (q'§hello; §still-inside\n/\n&not_a_var§', nq'§wide; §ok§');",
+		"INSERT INTO t VALUES (q'[paired; ]still-inside\n/\n&also_not_a_var]', nq'<angle; >ok>');",
+		"BEGIN",
+		"  INSERT INTO t VALUES (q'§plsql;\n/\n&safe§');",
+		"  INSERT INTO t VALUES (q'[plsql2;\n/\n&safe2]');",
+		"END;",
+		"/",
+	}, "\n")
+
+	for _, cs := range []int{1, 2, 3, 5, 7, 16, 64, 65536} {
+		stmts, err := collectScan(t, script, DialectOracle, ScanOptions{ChunkSize: cs})
+		if err != nil {
+			t.Fatalf("Oracle q-quote multibyte/paired (chunk=%d) failed: %v", cs, err)
+		}
+		if len(stmts) != 3 {
+			t.Fatalf("Oracle q-quote multibyte/paired (chunk=%d): got %d stmts, want 3: %#v", cs, len(stmts), stmts)
+		}
+		if !strings.Contains(stmts[0].Text, "q'§hello; §still-inside\n/\n&not_a_var§'") || !strings.Contains(stmts[0].Text, "nq'§wide; §ok§'") {
+			t.Fatalf("chunk=%d stmt[0] mismatch: %q", cs, stmts[0].Text)
+		}
+		if !strings.Contains(stmts[1].Text, "q'[paired; ]still-inside\n/\n&also_not_a_var]'") || !strings.Contains(stmts[1].Text, "nq'<angle; >ok>'") {
+			t.Fatalf("chunk=%d stmt[1] mismatch: %q", cs, stmts[1].Text)
+		}
+		if stmts[2].SplitError != "" || !strings.HasPrefix(stmts[2].Text, "BEGIN") || !strings.HasSuffix(stmts[2].Text, "END;") {
+			t.Fatalf("chunk=%d stmt[2] PL/SQL block mismatch: %+v", cs, stmts[2])
+		}
+	}
+
+	// Verify Split (SQL Editor) parity on the normal SQL statements with multibyte '§' and '[...]' delimiters.
+	normalSQL := "INSERT INTO t VALUES (q'§hello; §ok§', q'[a; ]b]');\nSELECT 1 FROM DUAL;"
+	want := Split(normalSQL, DialectOracle)
+	for _, cs := range []int{1, 2, 3, 7, 64} {
+		got, err := collectScan(t, normalSQL, DialectOracle, ScanOptions{ChunkSize: cs})
+		if err != nil {
+			t.Fatalf("parity chunk=%d: %v", cs, err)
+		}
+		assertStmtParity(t, "Oracle multibyte/paired q-quote", got, want)
+	}
+}
+
 func TestScanPropagatesCallbackAndReaderErrors(t *testing.T) {
 	stopErr := errors.New("stop after first")
 	calls := 0

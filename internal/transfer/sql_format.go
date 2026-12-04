@@ -795,7 +795,7 @@ func formatOracleRowStatement(
 	}
 	sb.WriteString("BEGIN\n")
 	for _, lv := range lobVars {
-		fmt.Fprintf(&sb, "  DBMS_LOB.CREATETEMPORARY(%s, TRUE, DBMS_LOB.CALL);\n", lv.varName)
+		fmt.Fprintf(&sb, "  SYS.DBMS_LOB.CREATETEMPORARY(%s, TRUE, SYS.DBMS_LOB.CALL);\n", lv.varName)
 		if lv.isBLOB {
 			for off := 0; off < len(lv.raw); off += oracleMaxRawChunkBytes {
 				end := off + oracleMaxRawChunkBytes
@@ -803,7 +803,7 @@ func formatOracleRowStatement(
 					end = len(lv.raw)
 				}
 				chunk := lv.raw[off:end]
-				fmt.Fprintf(&sb, "  DBMS_LOB.WRITEAPPEND(%s, %d, HEXTORAW('%s'));\n",
+				fmt.Fprintf(&sb, "  SYS.DBMS_LOB.WRITEAPPEND(%s, %d, HEXTORAW('%s'));\n",
 					lv.varName, len(chunk), strings.ToUpper(hex.EncodeToString(chunk)))
 			}
 		} else {
@@ -812,17 +812,17 @@ func formatOracleRowStatement(
 				fn = "TO_NCLOB"
 			}
 			for _, ch := range splitOracleUTF8Chunks(lv.text, oracleMaxStrChunkBytes) {
-				fmt.Fprintf(&sb, "  DBMS_LOB.APPEND(%s, %s(%s));\n", lv.varName, fn, formatOracleVarcharLiteral(ch))
+				fmt.Fprintf(&sb, "  SYS.DBMS_LOB.APPEND(%s, %s(%s));\n", lv.varName, fn, formatOracleVarcharLiteral(ch))
 			}
 		}
 	}
 	fmt.Fprintf(&sb, "  %s\n", insertStmt)
 	for _, lv := range lobVars {
-		fmt.Fprintf(&sb, "  DBMS_LOB.FREETEMPORARY(%s);\n", lv.varName)
+		fmt.Fprintf(&sb, "  SYS.DBMS_LOB.FREETEMPORARY(%s);\n", lv.varName)
 	}
 	sb.WriteString("EXCEPTION\n  WHEN OTHERS THEN\n")
 	for _, lv := range lobVars {
-		fmt.Fprintf(&sb, "    IF %s IS NOT NULL AND DBMS_LOB.ISTEMPORARY(%s) = 1 THEN DBMS_LOB.FREETEMPORARY(%s); END IF;\n", lv.varName, lv.varName, lv.varName)
+		fmt.Fprintf(&sb, "    IF %s IS NOT NULL AND SYS.DBMS_LOB.ISTEMPORARY(%s) = 1 THEN SYS.DBMS_LOB.FREETEMPORARY(%s); END IF;\n", lv.varName, lv.varName, lv.varName)
 	}
 	sb.WriteString("    RAISE;\nEND;\n/\n")
 	return sb.String(), nil
