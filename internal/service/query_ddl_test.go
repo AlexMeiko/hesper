@@ -2000,6 +2000,53 @@ func TestExecuteSQL_PGMultiSchemaSearchPathMarksUnqualifiedObjectDDLUnknown(t *t
 		t.Fatalf("unprobed tx CTAS + next_report MUST emit wildcard Schema: \"\" (never stale archive), got %+v", rTxCTAS.SchemaChanges)
 	}
 
+	// 6d. CodeRabbit r8 #4: CTAS with '$' inside an unquoted PostgreSQL identifier (report$tag$)
+	// must NOT be misparsed as a dollar-quoted string; AS is still detected and cached search_path invalidated.
+	sc.mu.Lock()
+	sc.curSchema = "archive"
+	sc.pathSig = `schemas=["pg_catalog","archive"]|raw=7:archive`
+	sc.mu.Unlock()
+	if rSetArch3, err := qSvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		TabID:        "tab-sp",
+		ExecID:       "e-set-archive-3",
+		ConnectionID: "pg-sp",
+		Database:     "app_db",
+		Schema:       "public",
+		SQL:          "SET search_path TO archive;",
+		RunMode:      "all",
+	}); err != nil || rSetArch3.Error != nil {
+		t.Fatalf("SET search_path archive #3 failed: err=%v respErr=%+v", err, rSetArch3.Error)
+	}
+	sc.mu.Lock()
+	sc.onExec = func(sql string) {
+		if strings.Contains(sql, "set_config") {
+			sc.mu.Lock()
+			sc.curSchema = "public"
+			sc.pathSig = `schemas=["pg_catalog","public"]|raw=6:public`
+			sc.mu.Unlock()
+		}
+	}
+	sc.mu.Unlock()
+	rTxDollarCTAS, err := qSvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		TabID:        "tab-sp",
+		ExecID:       "e-tx-ctas-dollar-ident",
+		ConnectionID: "pg-sp",
+		Database:     "app_db",
+		Schema:       "archive",
+		SQL:          "BEGIN; CREATE TABLE report$tag$ AS SELECT set_config('search_path', 'public', false); CREATE TABLE next_report (id int); COMMIT;",
+		RunMode:      "all",
+	})
+	sc.mu.Lock()
+	sc.onExec = nil
+	sc.mu.Unlock()
+	if err != nil || rTxDollarCTAS.Error != nil {
+		t.Fatalf("tx CTAS report$tag$ failed: err=%v respErr=%+v", err, rTxDollarCTAS.Error)
+	}
+	if rTxDollarCTAS.SchemaChanges == nil || len(rTxDollarCTAS.SchemaChanges.ChangedObjects) != 1 ||
+		rTxDollarCTAS.SchemaChanges.ChangedObjects[0].Schema != "" {
+		t.Fatalf("unprobed tx CTAS report$tag$ + next_report MUST emit wildcard Schema: \"\" (never stale archive), got %+v", rTxDollarCTAS.SchemaChanges)
+	}
+
 	// 7. Missing search_path signature on a LiveSearchPathInspector connection fails closed to Schema: "".
 	sc.mu.Lock()
 	sc.pathSig = ""

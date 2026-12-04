@@ -3003,115 +3003,6 @@ func pgStatementDefinitelyTakesSnapshot(stmt sqlsplit.Statement) bool {
 	}
 }
 
-// pgHasTopLevelKeyword reports whether sqlText contains keyword (upper-case ASCII) at
-// parenthesis depth 0 outside comments, single/double quotes, and PostgreSQL dollar quotes.
-func pgHasTopLevelKeyword(sqlText, keyword string) bool {
-	n := len(sqlText)
-	depth := 0
-	for i := 0; i < n; {
-		ch := sqlText[i]
-		// Line comment --
-		if ch == '-' && i+1 < n && sqlText[i+1] == '-' {
-			i += 2
-			for i < n && sqlText[i] != '\n' {
-				i++
-			}
-			continue
-		}
-		// Nested block comment /* ... */
-		if ch == '/' && i+1 < n && sqlText[i+1] == '*' {
-			cdepth := 1
-			i += 2
-			for i < n && cdepth > 0 {
-				if sqlText[i] == '/' && i+1 < n && sqlText[i+1] == '*' {
-					cdepth++
-					i += 2
-				} else if sqlText[i] == '*' && i+1 < n && sqlText[i+1] == '/' {
-					cdepth--
-					i += 2
-				} else {
-					i++
-				}
-			}
-			continue
-		}
-		// Single-quoted string literal
-		if ch == '\'' {
-			i++
-			for i < n {
-				if sqlText[i] == '\'' {
-					if i+1 < n && sqlText[i+1] == '\'' {
-						i += 2
-						continue
-					}
-					i++
-					break
-				}
-				i++
-			}
-			continue
-		}
-		// Double-quoted identifier
-		if ch == '"' {
-			i++
-			for i < n {
-				if sqlText[i] == '"' {
-					if i+1 < n && sqlText[i+1] == '"' {
-						i += 2
-						continue
-					}
-					i++
-					break
-				}
-				i++
-			}
-			continue
-		}
-		// Dollar-quoted string $tag$...$tag$
-		if ch == '$' {
-			j := i + 1
-			for j < n && ((sqlText[j] >= 'a' && sqlText[j] <= 'z') || (sqlText[j] >= 'A' && sqlText[j] <= 'Z') || (sqlText[j] >= '0' && sqlText[j] <= '9') || sqlText[j] == '_') {
-				j++
-			}
-			if j < n && sqlText[j] == '$' {
-				tag := sqlText[i : j+1]
-				i = j + 1
-				if endIdx := strings.Index(sqlText[i:], tag); endIdx >= 0 {
-					i += endIdx + len(tag)
-				} else {
-					return false
-				}
-				continue
-			}
-		}
-		if ch == '(' {
-			depth++
-			i++
-			continue
-		}
-		if ch == ')' {
-			if depth > 0 {
-				depth--
-			}
-			i++
-			continue
-		}
-		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' {
-			start := i
-			i++
-			for i < n && ((sqlText[i] >= 'a' && sqlText[i] <= 'z') || (sqlText[i] >= 'A' && sqlText[i] <= 'Z') || (sqlText[i] >= '0' && sqlText[i] <= '9') || sqlText[i] == '_') {
-				i++
-			}
-			if depth == 0 && strings.EqualFold(sqlText[start:i], keyword) {
-				return true
-			}
-			continue
-		}
-		i++
-	}
-	return false
-}
-
 // pgPreSnapshotPreservesSearchPath reports whether a deferred (not proven snapshot-taking) PostgreSQL
 // statement is guaranteed not to alter current_schema() or search_path. Statements outside this allowlist
 // clear currentSchemaKnown to false (and advance contextVersion) while STILL deferring the schema probe.
@@ -3142,7 +3033,9 @@ func pgPreSnapshotPreservesSearchPath(stmt sqlsplit.Statement, spAction sqlsplit
 		}
 		// CREATE ... AS <query> (e.g. CTAS / materialized view) can execute arbitrary expressions
 		// such as set_config('search_path', ...) and alter live search_path while unprobed.
-		if kw[0] == "CREATE" && pgHasTopLevelKeyword(stmt.Text, "AS") {
+		// Reuse sqlsplit's PostgreSQL lexical scanner so '$' inside identifiers (report$tag$)
+		// is consumed as part of the identifier rather than misread as a dollar-quoted string.
+		if kw[0] == "CREATE" && sqlsplit.HasTopLevelKeyword(stmt.Text, sqlsplit.DialectPostgres, "AS") {
 			return false
 		}
 		return true
