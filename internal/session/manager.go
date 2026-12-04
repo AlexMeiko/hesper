@@ -2452,7 +2452,19 @@ func (ts *TabSession) ExecuteStatement(
 	dialect := ts.dialect
 	curDB := ts.currentDB
 	curSchema := ts.currentSchema
+	ts.activeExecID = execID
+	ts.cancelSent = false
+	ts.cancelConfirmed = false
+	ts.cancelFailed = false
+	ts.inFlightMayCommit = false
 	ts.stateMu.Unlock()
+
+	interruptedByCancel := false
+	// Guarantee activeExecID is cleared AND any in-flight cancel fence has fully drained BEFORE execMu unlocks!
+	defer func() {
+		ts.finishExecutionAndDrainCancelFence(execID, interruptedByCancel)
+		outcome.SessionState, outcome.SessionEpoch = ts.snapshotState()
+	}()
 
 	if stmt.SplitError != "" {
 		st, ep := ts.snapshotState()
@@ -2579,11 +2591,12 @@ func (ts *TabSession) ExecuteStatement(
 		}
 	}
 
-	// Dispatch-boundary lifecycle & liveness fence: re-verify connection lifecycle and session
-	// identity immediately before driver dispatch, atomically publishing activeExecID and
-	// inFlightMayCommit under stateMu. Any AdvanceConnectionLifecycle or teardown ordered before
-	// this lock rejects the statement without calling executor.Query/Exec (and without falsely
-	// marking SessionCommitUnknown); any teardown ordered after sees inFlightMayCommit cleanly.
+	// Dispatch-boundary lifecycle, liveness & cancel fence: re-verify connection lifecycle, session
+	// identity, and pre-dispatch cancellation immediately before driver dispatch, atomically
+	// publishing inFlightMayCommit under stateMu. Any AdvanceConnectionLifecycle, teardown, or
+	// CancelExecution ordered before this lock rejects dispatch without calling executor.Query/Exec
+	// (and without falsely marking SessionCommitUnknown); any teardown ordered after sees
+	// inFlightMayCommit == mayCommitOnServer cleanly.
 	ts.stateMu.Lock()
 	if stale, staleInfo, staleErr := ts.invalidateIfLifecycleStaleLocked(); stale {
 		return StatementOutcome{
@@ -2621,19 +2634,27 @@ func (ts *TabSession) ExecuteStatement(
 			},
 		}
 	}
-	ts.activeExecID = execID
-	ts.cancelSent = false
-	ts.cancelConfirmed = false
-	ts.cancelFailed = false
+	if ts.cancelSent {
+		info := ts.infoLocked()
+		ts.stateMu.Unlock()
+		return StatementOutcome{
+			SessionState:       info.SessionState,
+			SessionEpoch:       info.SessionEpoch,
+			ContextVersion:     info.ContextVersion,
+			CurrentDB:          info.CurrentDB,
+			CurrentDBKnown:     info.CurrentDBKnown,
+			CurrentSchema:      info.CurrentSchema,
+			CurrentSchemaKnown: info.CurrentSchemaKnown,
+			Error: &dto.AppError{
+				Code:         dto.ErrStatementCanceled,
+				Message:      "语句在派发前已被取消",
+				Session:      info.SessionState,
+				SessionEpoch: info.SessionEpoch,
+			},
+		}
+	}
 	ts.inFlightMayCommit = mayCommitOnServer
 	ts.stateMu.Unlock()
-
-	interruptedByCancel := false
-	// Guarantee activeExecID is cleared AND any in-flight cancel fence has fully drained BEFORE execMu unlocks!
-	defer func() {
-		ts.finishExecutionAndDrainCancelFence(execID, interruptedByCancel)
-		outcome.SessionState, outcome.SessionEpoch = ts.snapshotState()
-	}()
 
 	start := time.Now()
 
@@ -3057,6 +3078,9 @@ func (ts *TabSession) applyPostStatementLocked(
 	dialect := ts.dialect
 	caps := ts.caps
 	prevState := ts.state
+	preSchema := ts.currentSchema
+	preSchemaKnown := ts.currentSchemaKnown
+	preSearchPath := ts.currentSearchPath
 	splitDialect := toSplitDialect(dialect)
 	ddl := sqlsplit.InspectDDL(stmt.Text, splitDialect)
 	spAction, spName := sqlsplit.ExtractSavepointAction(stmt.Text, splitDialect)
@@ -3264,20 +3288,28 @@ func (ts *TabSession) applyPostStatementLocked(
 		ts.syncLiveSchemaLocked(ctx, execConn)
 	}
 
-	// Scope and record/publish DDL atomically under execMu using post-probe live DB/Schema.
+	// Scope and record/publish DDL atomically under execMu. Never rely solely on post-DDL
+	// search_path to attribute an unqualified target (a DDL such as CREATE TABLE report AS SELECT
+	// set_config('search_path', 'public', false) resolves its target under the pre-DDL path while
+	// leaving a different post-DDL path). Require pre-DDL single-schema proof AND no search_path
+	// change across the statement; otherwise mark SchemaUnknown=true for database-wide refresh.
 	if ddl.Scope != sqlsplit.DDLScopeNone {
 		ts.stateMu.Lock()
 		if ts.conn == execConn && ts.state != dto.SessionLost && ts.state != dto.SessionCommitUnknown {
 			scoped := ddl
 			_, hasPathInspector := execConn.(driver.LiveSearchPathInspector)
-			singleSchemaOK := dialect == dto.EnginePostgres &&
-				pgUnqualifiedDDLSchemaUnambiguous(ts.currentSchema, ts.currentSchemaKnown, ts.currentSearchPath, hasPathInspector)
+			preSingleSchemaOK := dialect == dto.EnginePostgres &&
+				pgUnqualifiedDDLSchemaUnambiguous(preSchema, preSchemaKnown, preSearchPath, hasPathInspector)
+			singleSchemaOK := preSingleSchemaOK &&
+				ts.currentSchemaKnown &&
+				ts.currentSchema == preSchema &&
+				ts.currentSearchPath == preSearchPath
 			if scoped.TargetDB == "" {
 				scoped.TargetDB = ts.currentDB
 			}
 			if scoped.TargetSchema == "" && dialect == dto.EnginePostgres {
 				if singleSchemaOK {
-					scoped.TargetSchema = ts.currentSchema
+					scoped.TargetSchema = preSchema
 				} else if scoped.Scope == sqlsplit.DDLScopeObject {
 					scoped.SchemaUnknown = true
 				}
@@ -3291,7 +3323,7 @@ func (ts *TabSession) applyPostStatementLocked(
 					}
 					if extras[i].Schema == "" && dialect == dto.EnginePostgres {
 						if singleSchemaOK {
-							extras[i].Schema = ts.currentSchema
+							extras[i].Schema = preSchema
 						} else if scoped.Scope == sqlsplit.DDLScopeObject {
 							extras[i].SchemaUnknown = true
 						}

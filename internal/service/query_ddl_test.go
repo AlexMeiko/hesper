@@ -1258,9 +1258,17 @@ type dispatchFenceConn struct {
 	driver.Conn
 	onResetWire func()
 	onExec      func(ctx context.Context, stmt driver.BoundStatement) (driver.ExecFact, error)
+	onCancel    func() (bool, error)
 	execCalls   atomic.Int32
 	closed      atomic.Bool
 	writeSent   atomic.Bool
+}
+
+func (c *dispatchFenceConn) CancelInFlight(_ context.Context, _ driver.Conn) (bool, error) {
+	if c.onCancel != nil {
+		return c.onCancel()
+	}
+	return true, nil
 }
 
 func (c *dispatchFenceConn) Close() error {
@@ -1466,6 +1474,13 @@ func TestExecuteStatementDispatchBoundaryLifecycleFence(t *testing.T) {
 
 		execEntered := make(chan struct{})
 		releaseExec := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() {
+			releaseOnce.Do(func() {
+				close(releaseExec)
+			})
+		}
+		defer release()
 		op.mu.Lock()
 		wrapped := op.last
 		op.mu.Unlock()
@@ -1510,7 +1525,7 @@ func TestExecuteStatementDispatchBoundaryLifecycleFence(t *testing.T) {
 			t.Fatal("InvalidateConnectionForConfigChange blocked behind running Exec")
 		}
 
-		close(releaseExec)
+		release()
 		var resp *dto.ExecuteSQLResponse
 		select {
 		case resp = <-respCh:
@@ -1521,6 +1536,65 @@ func TestExecuteStatementDispatchBoundaryLifecycleFence(t *testing.T) {
 			t.Fatalf("expected SessionCommitUnknown for write already dispatched before config edit, got %+v", resp)
 		}
 	})
+
+	t.Run("cancel_during_pre_dispatch_stops_exec_and_never_returns_noop", func(t *testing.T) {
+		var op *dispatchFenceOpener
+		st := newCleanupTestStack(t, fake.FaultBehavior{DetectedType: dto.EnginePostgres}, func(base *fake.Opener) driver.Opener {
+			op = &dispatchFenceOpener{inner: base}
+			return op
+		})
+		qSvc := service.NewQueryService(st.sessMgr, resultbuf.NewManager(resultbuf.Options{}), st.repo)
+		conn, err := st.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+			Name:   "df-conn-4",
+			Driver: dto.EngineFake,
+			Params: dto.ConnectionParams{Host: "127.0.0.1", Port: 5432, DefaultDatabase: "app_db", Username: "u1"},
+		})
+		if err != nil {
+			t.Fatalf("SaveConnection: %v", err)
+		}
+		openInfo, err := qSvc.OpenTabSession(ctx, "tab-df-4", conn.ID, "app_db", "public")
+		if err != nil {
+			t.Fatalf("OpenTabSession: %v", err)
+		}
+
+		ts, ok := st.sessMgr.GetTabSession("tab-df-4")
+		if !ok {
+			t.Fatal("expected TabSession")
+		}
+		op.mu.Lock()
+		wrapped := op.last
+		op.mu.Unlock()
+		var cancelResp dto.CancelExecutionResponse
+		var once sync.Once
+		wrapped.onResetWire = func() {
+			once.Do(func() {
+				cancelResp = ts.CancelExecution(ctx, "exec-df-4")
+			})
+		}
+
+		resp, err := qSvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+			TabID:                  "tab-df-4",
+			ExecID:                 "exec-df-4",
+			ConnectionID:           conn.ID,
+			Database:               "app_db",
+			Schema:                 "public",
+			ExpectedContextVersion: openInfo.ContextVersion,
+			SQL:                    "DELETE FROM orders;",
+			RunMode:                "all",
+		})
+		if err != nil {
+			t.Fatalf("ExecuteSQL transport err: %v", err)
+		}
+		if cancelResp.Status == "noop" {
+			t.Fatalf("CancelExecution before ResetWireTracker/dispatch MUST NOT return noop, got %+v", cancelResp)
+		}
+		if resp.Error == nil || resp.Error.Code != dto.ErrStatementCanceled {
+			t.Fatalf("expected ErrStatementCanceled when canceled before dispatch, got %+v", resp)
+		}
+		if wrapped.execCalls.Load() != 0 {
+			t.Fatalf("driver Exec MUST NOT run after pre-dispatch cancel, got %d calls", wrapped.execCalls.Load())
+		}
+	})
 }
 
 type pgSearchPathSimConn struct {
@@ -1528,6 +1602,17 @@ type pgSearchPathSimConn struct {
 	mu        sync.Mutex
 	curSchema string
 	pathSig   string
+	onExec    func(sql string)
+}
+
+func (c *pgSearchPathSimConn) Exec(ctx context.Context, stmt driver.BoundStatement) (driver.ExecFact, error) {
+	c.mu.Lock()
+	fn := c.onExec
+	c.mu.Unlock()
+	if fn != nil {
+		fn(stmt.SQL)
+	}
+	return c.pgSimConn.Exec(ctx, stmt)
 }
 
 func (c *pgSearchPathSimConn) ServerFact(ctx context.Context) (driver.ServerFact, error) {
@@ -1702,7 +1787,8 @@ func TestExecuteSQL_PGMultiSchemaSearchPathMarksUnqualifiedObjectDDLUnknown(t *t
 		t.Fatalf("expected Schema: \"\" on COMMIT for multi-schema tx DDL, got %+v", rTx.SchemaChanges)
 	}
 
-	// 5. Single user schema in search_path (pg_catalog + public only) still narrows attribution to "public".
+	// 5. Single user schema in search_path (pg_catalog + public only) still narrows attribution to "public"
+	// once the session's pre-DDL search_path is already synced to that single schema.
 	pathOpener.mu.Lock()
 	sc := pathOpener.lastConn
 	pathOpener.mu.Unlock()
@@ -1710,6 +1796,17 @@ func TestExecuteSQL_PGMultiSchemaSearchPathMarksUnqualifiedObjectDDLUnknown(t *t
 	sc.curSchema = "public"
 	sc.pathSig = `schemas=["pg_catalog","public"]|raw=6:public`
 	sc.mu.Unlock()
+	if rSet, err := qSvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		TabID:        "tab-sp",
+		ExecID:       "e-set-single",
+		ConnectionID: "pg-sp",
+		Database:     "app_db",
+		Schema:       "public",
+		SQL:          "SET search_path TO public;",
+		RunMode:      "all",
+	}); err != nil || rSet.Error != nil {
+		t.Fatalf("SET search_path failed: err=%v respErr=%+v", err, rSet.Error)
+	}
 
 	rSingle, err := qSvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
 		TabID:        "tab-sp",
@@ -1728,7 +1825,59 @@ func TestExecuteSQL_PGMultiSchemaSearchPathMarksUnqualifiedObjectDDLUnknown(t *t
 		t.Fatalf("expected exact public scope when search_path has only public, got %+v", rSingle.SchemaChanges)
 	}
 
-	// 6. Missing search_path signature on a LiveSearchPathInspector connection fails closed to Schema: "".
+	// 6. DDL that mutates search_path during execution (e.g. CREATE TABLE report AS SELECT
+	// set_config('search_path', 'public', false) starting from archive) MUST NOT attribute the
+	// created table solely to the post-DDL schema ("public"): emit Schema: "" while updating
+	// CurrentSchema to "public" for subsequent SQL.
+	sc.mu.Lock()
+	sc.curSchema = "archive"
+	sc.pathSig = `schemas=["pg_catalog","archive"]|raw=7:archive`
+	sc.mu.Unlock()
+	if rSetArch, err := qSvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		TabID:        "tab-sp",
+		ExecID:       "e-set-archive",
+		ConnectionID: "pg-sp",
+		Database:     "app_db",
+		Schema:       "public",
+		SQL:          "SET search_path TO archive;",
+		RunMode:      "all",
+	}); err != nil || rSetArch.Error != nil {
+		t.Fatalf("SET search_path archive failed: err=%v respErr=%+v", err, rSetArch.Error)
+	}
+	sc.mu.Lock()
+	sc.onExec = func(sql string) {
+		if strings.Contains(sql, "set_config") {
+			sc.mu.Lock()
+			sc.curSchema = "public"
+			sc.pathSig = `schemas=["pg_catalog","public"]|raw=6:public`
+			sc.mu.Unlock()
+		}
+	}
+	sc.mu.Unlock()
+	rMutPath, err := qSvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		TabID:        "tab-sp",
+		ExecID:       "e-ctas-set-config",
+		ConnectionID: "pg-sp",
+		Database:     "app_db",
+		Schema:       "archive",
+		SQL:          "CREATE TABLE report AS SELECT set_config('search_path', 'public', false);",
+		RunMode:      "all",
+	})
+	sc.mu.Lock()
+	sc.onExec = nil
+	sc.mu.Unlock()
+	if err != nil || rMutPath.Error != nil {
+		t.Fatalf("CTAS set_config failed: err=%v respErr=%+v", err, rMutPath.Error)
+	}
+	if rMutPath.CurrentSchema != "public" {
+		t.Fatalf("post-DDL CurrentSchema must still advance to public, got %q", rMutPath.CurrentSchema)
+	}
+	if rMutPath.SchemaChanges == nil || len(rMutPath.SchemaChanges.ChangedObjects) != 1 ||
+		rMutPath.SchemaChanges.ChangedObjects[0].Schema != "" {
+		t.Fatalf("DDL mutating search_path must emit Schema: \"\" rather than post-DDL public, got %+v", rMutPath.SchemaChanges)
+	}
+
+	// 7. Missing search_path signature on a LiveSearchPathInspector connection fails closed to Schema: "".
 	sc.mu.Lock()
 	sc.pathSig = ""
 	sc.mu.Unlock()
