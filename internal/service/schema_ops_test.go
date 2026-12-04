@@ -3931,3 +3931,325 @@ func TestCleanup_RejectsConcurrentCleanupOnSameDatabaseWithConflict(t *testing.T
 		t.Fatalf("expected sequential cleanup after completion to succeed, got rep=%+v err=%v", res2, err)
 	}
 }
+
+type mockOracleCleanupStepOutcome struct {
+	writeSent bool
+	err       error
+}
+
+type mockOracleCleanupOpener struct {
+	riskMayAffect bool
+	riskWarnings  []string
+	riskErr       error
+	stepFn        func(stepIdx int, action dto.CleanupAction, kind dto.ObjectKind, owner, name string) mockOracleCleanupStepOutcome
+	rowChecks     map[string]driver.TableRowCheck
+	rowCheckErrs  map[string]error
+	catBatch      driver.CatalogObjectBatchResult
+
+	openCount atomic.Int64
+	stepCount atomic.Int64
+	execCalls atomic.Int64
+}
+
+func (o *mockOracleCleanupOpener) Type() dto.EngineType { return dto.EngineOracle }
+
+func (o *mockOracleCleanupOpener) Open(_ context.Context, cfg driver.ResolvedConfig) (driver.Conn, error) {
+	o.openCount.Add(1)
+	return &mockOracleCleanupConn{
+		parent:   o,
+		route:    cfg.Database,
+		readOnly: cfg.ReadOnly,
+	}, nil
+}
+
+type mockOracleCleanupConn struct {
+	parent   *mockOracleCleanupOpener
+	route    string
+	readOnly bool
+}
+
+func (c *mockOracleCleanupConn) Ping(context.Context) error { return nil }
+func (c *mockOracleCleanupConn) Close() error               { return nil }
+func (c *mockOracleCleanupConn) Dialect() dto.EngineType    { return dto.EngineOracle }
+func (c *mockOracleCleanupConn) ServerFact(context.Context) (driver.ServerFact, error) {
+	return driver.ServerFact{
+		DetectedType:  dto.EngineOracle,
+		ServerVersion: "23.26.4.0.0",
+		CurrentDB:     c.route,
+		CurrentSchema: "SALES",
+		ServerService: "freepdb1",
+		ServerPDB:     "FREEPDB1",
+		TransportMode: "TCP",
+	}, nil
+}
+func (c *mockOracleCleanupConn) Capabilities(string) dto.Capabilities {
+	return dto.Capabilities{
+		FixedDatabase:           true,
+		ViewsDefinitionOnly:     true,
+		RestrictedReadOnlyQuery: true,
+		HasDatabases:            true,
+		HasSchemas:              true,
+		SupportsViews:           true,
+		SupportsMatViews:        true,
+		SupportsSequences:       true,
+	}
+}
+func (c *mockOracleCleanupConn) WriteSent() bool                { return false }
+func (c *mockOracleCleanupConn) WriteSentWithoutResponse() bool { return false }
+func (c *mockOracleCleanupConn) ResetWireTracker()              {}
+func (c *mockOracleCleanupConn) ClassifyError(err error, _ bool) *dto.AppError {
+	var ae *dto.AppError
+	if errors.As(err, &ae) {
+		return ae
+	}
+	return dto.NewAppError(dto.ErrInternal, err.Error(), "")
+}
+func (c *mockOracleCleanupConn) Query(context.Context, driver.BoundStatement) (driver.RowStream, error) {
+	return nil, dto.NewAppError(dto.ErrUnsupported, "mock query unused", "")
+}
+func (c *mockOracleCleanupConn) Exec(context.Context, driver.BoundStatement) (driver.ExecFact, error) {
+	c.parent.execCalls.Add(1)
+	return driver.ExecFact{}, dto.NewAppError(dto.ErrReadOnlyDenied, "Conn.Exec must remain blocked for Oracle", "")
+}
+
+func (c *mockOracleCleanupConn) InspectOracleCleanupRisks(
+	_ context.Context, _, _ string, _ dto.CleanupAction, _ []dto.ObjectRef,
+) (bool, []string, error) {
+	return c.parent.riskMayAffect, append([]string(nil), c.parent.riskWarnings...), c.parent.riskErr
+}
+
+func (c *mockOracleCleanupConn) ExecOracleCleanupStep(
+	_ context.Context, _, owner string, action dto.CleanupAction, kind dto.ObjectKind, name string,
+) (bool, error) {
+	if c.readOnly {
+		return false, dto.NewAppError(dto.ErrReadOnlyDenied, "oracle cleanup blocked on read-only conn", "")
+	}
+	idx := int(c.parent.stepCount.Add(1) - 1)
+	if c.parent.stepFn != nil {
+		out := c.parent.stepFn(idx, action, kind, owner, name)
+		return out.writeSent, out.err
+	}
+	return true, nil
+}
+
+func (c *mockOracleCleanupConn) CheckTableRows(_ context.Context, _, _, table string) (driver.TableRowCheck, error) {
+	if err, ok := c.parent.rowCheckErrs[table]; ok {
+		return driver.TableRowCheck{}, err
+	}
+	if chk, ok := c.parent.rowChecks[table]; ok {
+		return chk, nil
+	}
+	return driver.TableRowCheck{Finding: driver.TableNoRows}, nil
+}
+
+func (c *mockOracleCleanupConn) CheckCatalogObjects(_ context.Context, _, _ string, _ []string) driver.CatalogObjectBatchResult {
+	return c.parent.catBatch
+}
+
+func TestOracleCleanupPreviewExecutionRisksAndUnknownOutcome(t *testing.T) {
+	ctx := context.Background()
+	oraOp := &mockOracleCleanupOpener{
+		riskMayAffect: true,
+		riskWarnings: []string{
+			"表 PARENT 存在启用的入向外键引用 (SALES.CHILD (FK_CHILD_PARENT))：不带 CASCADE 的 TRUNCATE TABLE 将被数据库拒绝 (ORA-02266)",
+		},
+	}
+	st := newCleanupTestStack(t, fake.FaultBehavior{}, func(*fake.Opener) driver.Opener { return oraOp })
+
+	roConn := saveTestConn(t, st.connSvc, dto.SaveConnectionRequest{
+		Name:     "oracle-ro-cleanup",
+		Driver:   dto.EngineOracle,
+		ReadOnly: true,
+		Params:   dto.ConnectionParams{Host: "127.0.0.1", Port: 1521, Username: "HESPER_OWNER", DefaultDatabase: "FREEPDB1"},
+		Password: "secret", UpdatePassword: true,
+	})
+	rwConn := saveTestConn(t, st.connSvc, dto.SaveConnectionRequest{
+		Name:     "oracle-rw-cleanup",
+		Driver:   dto.EngineOracle,
+		EnvColor: "red",
+		ReadOnly: false,
+		Params:   dto.ConnectionParams{Host: "127.0.0.1", Port: 1521, Username: "HESPER_OWNER", DefaultDatabase: "FREEPDB1"},
+		Password: "secret", UpdatePassword: true,
+	})
+
+	// 1. ReadOnly=true fails closed on PreviewCleanup without opening any DB connection.
+	_, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action: dto.CleanupActionTruncate, ConnectionID: roConn.ID, Database: "FREEPDB1", Schema: "SALES", Tables: []string{"PARENT"},
+	})
+	assertAppErrorCode(t, err, dto.ErrReadOnlyDenied)
+
+	// 1b. Offline Oracle SSH connection with SaveCredential=false: PreviewCleanup MUST succeed
+	// without reading secrets, dialing SSH, or opening any DB connection.
+	sshOraConn := saveTestConn(t, st.connSvc, dto.SaveConnectionRequest{
+		Name:     "oracle-ssh-no-dial-preview",
+		Driver:   dto.EngineOracle,
+		ReadOnly: false,
+		Params: dto.ConnectionParams{
+			Host:            "127.0.0.1",
+			Port:            1521,
+			Username:        "HESPER_OWNER",
+			DefaultDatabase: "FREEPDB1",
+			SSH: &dto.SSHConfig{
+				Enabled:        true,
+				Host:           "192.0.2.1",
+				Port:           22,
+				Username:       "bastion",
+				AuthMethod:     "password",
+				SaveCredential: false,
+			},
+		},
+		Password: "secret", UpdatePassword: true,
+	})
+	sshPrev, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action: dto.CleanupActionTruncate, ConnectionID: sshOraConn.ID, Database: "FREEPDB1", Schema: "SALES",
+		Tables: []string{"PARENT"},
+	})
+	if err != nil {
+		t.Fatalf("Oracle SSH PreviewCleanup must succeed offline without dialing SSH: %v", err)
+	}
+	if oraOp.openCount.Load() != 0 {
+		t.Fatalf("offline Oracle PreviewCleanup must open 0 DB connections, got %d", oraOp.openCount.Load())
+	}
+	if len(sshPrev.Steps) != 1 || sshPrev.Steps[0].SQL != `TRUNCATE TABLE "SALES"."PARENT"` || sshPrev.MayAffectOtherTables {
+		t.Fatalf("unexpected offline Oracle SSH preview: %+v", sshPrev)
+	}
+
+	// 2. Reject missing owner, CASCADE, and RESTART IDENTITY on Oracle.
+	_, err = st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action: dto.CleanupActionTruncate, ConnectionID: rwConn.ID, Database: "FREEPDB1", Tables: []string{"PARENT"},
+	})
+	assertAppErrorCode(t, err, dto.ErrInvalidArgument)
+	_, err = st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action: dto.CleanupActionTruncate, ConnectionID: rwConn.ID, Database: "FREEPDB1", Schema: "SALES", Tables: []string{"PARENT"}, Cascade: true,
+	})
+	assertAppErrorCode(t, err, dto.ErrUnsupported)
+	_, err = st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action: dto.CleanupActionTruncate, ConnectionID: rwConn.ID, Database: "FREEPDB1", Schema: "SALES", Tables: []string{"PARENT"}, RestartIdentity: true,
+	})
+	assertAppErrorCode(t, err, dto.ErrUnsupported)
+	_, err = st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action: dto.CleanupActionDrop, ConnectionID: rwConn.ID, Database: "FREEPDB1", Schema: "SALES",
+		Objects: []dto.ObjectRef{{Kind: dto.ObjectTable, Name: "PARENT"}}, Cascade: true,
+	})
+	assertAppErrorCode(t, err, dto.ErrUnsupported)
+
+	// 3. Warm Track A idle meta connection (like live UI/Overview), then PreviewCleanup TRUNCATE
+	// reuses that idle connection with 0 new opens and surfaces live FK risk + MayAffectOtherTables=true.
+	if err := st.sessMgr.WithMetaConn(ctx, rwConn.ID, "FREEPDB1", func(driver.Conn) error { return nil }); err != nil {
+		t.Fatalf("warm Track A meta pool: %v", err)
+	}
+	opensAfterWarm := oraOp.openCount.Load()
+	truncPrev, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action: dto.CleanupActionTruncate, ConnectionID: rwConn.ID, Database: "FREEPDB1", Schema: "SALES",
+		Tables: []string{"PARENT"},
+	})
+	if err != nil {
+		t.Fatalf("Oracle PreviewCleanup TRUNCATE: %v", err)
+	}
+	if oraOp.openCount.Load() != opensAfterWarm {
+		t.Fatalf("PreviewCleanup must reuse idle meta conn without dialing: before=%d after=%d", opensAfterWarm, oraOp.openCount.Load())
+	}
+	if truncPrev.PlanAtomicity != dto.AtomicitySingleStmt || !truncPrev.MayAffectOtherTables || truncPrev.ConfirmTarget != "PARENT" {
+		t.Fatalf("unexpected Oracle TRUNCATE preview: %+v", truncPrev)
+	}
+	if len(truncPrev.Steps) != 1 || truncPrev.Steps[0].SQL != `TRUNCATE TABLE "SALES"."PARENT"` {
+		t.Fatalf("unexpected Oracle TRUNCATE SQL: %+v", truncPrev.Steps)
+	}
+	if !strings.Contains(strings.Join(truncPrev.Warnings, "\n"), "FK_CHILD_PARENT") {
+		t.Fatalf("expected inbound FK warning, got %v", truncPrev.Warnings)
+	}
+
+	// 4. PreviewCleanup DROP across all 4 Oracle kinds -> non_atomic, exact double-quoted SQL, production confirm target.
+	dropObjs := []dto.ObjectRef{
+		{Kind: dto.ObjectView, Name: "V_A"},
+		{Kind: dto.ObjectMatView, Name: "MV_B"},
+		{Kind: dto.ObjectTable, Name: `T"C`},
+		{Kind: dto.ObjectSequence, Name: "SEQ_D"},
+	}
+	dropPrev, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action: dto.CleanupActionDrop, ConnectionID: rwConn.ID, Database: "FREEPDB1", Schema: "SALES",
+		Objects: dropObjs,
+	})
+	if err != nil {
+		t.Fatalf("Oracle PreviewCleanup DROP: %v", err)
+	}
+	if dropPrev.PlanAtomicity != dto.AtomicityNonAtomic || dropPrev.ConfirmTarget != "FREEPDB1" || len(dropPrev.Steps) != 4 {
+		t.Fatalf("unexpected Oracle DROP preview: %+v", dropPrev)
+	}
+	wantSQL := []string{
+		`DROP VIEW "SALES"."V_A"`,
+		`DROP MATERIALIZED VIEW "SALES"."MV_B"`,
+		`DROP TABLE "SALES"."T""C"`,
+		`DROP SEQUENCE "SALES"."SEQ_D"`,
+	}
+	for i, want := range wantSQL {
+		if dropPrev.Steps[i].SQL != want {
+			t.Fatalf("step %d SQL = %q, want %q", i, dropPrev.Steps[i].SQL, want)
+		}
+	}
+
+	// 5. Production red connection requires exact confirmText.
+	_, err = st.schemaSvc.DropObjects(ctx, dto.DropObjectsRequest{
+		ConnectionID: rwConn.ID, Database: "FREEPDB1", Schema: "SALES",
+		Objects: dropObjs, TargetSnapshot: dropPrev.TargetSnapshot, ConfirmText: "WRONG",
+	})
+	assertAppErrorCode(t, err, dto.ErrInvalidArgument)
+
+	// 6. Definitive Oracle ORA-02449 server rejection on step 1 -> StepFailed (NOT outcome_unknown!),
+	// stops batch with ContinueOnError=false -> OverallStatus="partial_applied" and Conn.Exec never touched.
+	oraOp.stepCount.Store(0)
+	oraOp.stepFn = func(stepIdx int, _ dto.CleanupAction, _ dto.ObjectKind, _, _ string) mockOracleCleanupStepOutcome {
+		if stepIdx == 1 {
+			return mockOracleCleanupStepOutcome{
+				writeSent: true,
+				err:       dto.NewAppError(dto.ErrInternal, "unique/primary keys in table referenced by foreign keys", "ORA-02449"),
+			}
+		}
+		return mockOracleCleanupStepOutcome{writeSent: true, err: nil}
+	}
+	repFail, err := st.schemaSvc.DropObjects(ctx, dto.DropObjectsRequest{
+		ConnectionID: rwConn.ID, Database: "FREEPDB1", Schema: "SALES",
+		Objects: dropObjs, TargetSnapshot: dropPrev.TargetSnapshot, ConfirmText: "FREEPDB1",
+	})
+	if err != nil {
+		t.Fatalf("DropObjects returned transport err: %v", err)
+	}
+	if repFail.OverallStatus != "partial_applied" || repFail.SucceededCount != 1 || repFail.FailedCount != 1 || repFail.UnknownCount != 0 ||
+		repFail.StepResults[0].Outcome != dto.StepApplied ||
+		repFail.StepResults[1].Outcome != dto.StepFailed ||
+		repFail.StepResults[2].Outcome != dto.StepNotRun ||
+		repFail.StepResults[3].Outcome != dto.StepNotRun ||
+		!repFail.MayAffectOtherTables {
+		t.Fatalf("unexpected partial_applied report on definitive ORA-02449: %+v", repFail)
+	}
+	if oraOp.execCalls.Load() != 0 {
+		t.Fatalf("Oracle cleanup must bypass Conn.Exec and use ExecOracleCleanupStep; execCalls=%d", oraOp.execCalls.Load())
+	}
+
+	// 7. Wire-write + session-lost disconnect on step 1 -> StepOutcomeUnknown + stops batch even with ContinueOnError=true!
+	oraOp.stepCount.Store(0)
+	oraOp.stepFn = func(stepIdx int, _ dto.CleanupAction, _ dto.ObjectKind, _, _ string) mockOracleCleanupStepOutcome {
+		if stepIdx == 1 {
+			return mockOracleCleanupStepOutcome{
+				writeSent: true,
+				err:       dto.NewAppError(dto.ErrSessionLost, "Oracle 物理会话已断开", "ORA-03113"),
+			}
+		}
+		return mockOracleCleanupStepOutcome{writeSent: true, err: nil}
+	}
+	repUnk, err := st.schemaSvc.DropObjects(ctx, dto.DropObjectsRequest{
+		ConnectionID: rwConn.ID, Database: "FREEPDB1", Schema: "SALES",
+		Objects: dropObjs, ContinueOnError: true, TargetSnapshot: dropPrev.TargetSnapshot, ConfirmText: "FREEPDB1",
+	})
+	if err != nil {
+		t.Fatalf("DropObjects unknown returned transport err: %v", err)
+	}
+	if repUnk.OverallStatus != "outcome_unknown" || !repUnk.RequireInspectDDL || repUnk.UnknownCount != 1 ||
+		repUnk.StepResults[0].Outcome != dto.StepApplied ||
+		repUnk.StepResults[1].Outcome != dto.StepOutcomeUnknown ||
+		repUnk.StepResults[1].RecoveryFact != "verify_object_exists" ||
+		repUnk.StepResults[2].Outcome != dto.StepNotRun ||
+		repUnk.StepResults[3].Outcome != dto.StepNotRun {
+		t.Fatalf("unexpected outcome_unknown report: %+v", repUnk)
+	}
+}

@@ -144,6 +144,44 @@ func (m *Manager) WithMetaConn(ctx context.Context, connID, db string, fn func(c
 	return err
 }
 
+// TryWithIdleMetaConn borrows an already-idle open connection from Track A's metaPool
+// for (connID, db) without resolving config, reading secrets, dialing SSH, or opening any
+// new DB connection. Returns (false, nil) immediately when no current idle connection exists.
+// If fn returns an error, the borrowed connection is closed/discarded without dialing a replacement.
+func (m *Manager) TryWithIdleMetaConn(ctx context.Context, connID, db string, fn func(conn driver.Conn) error) (bool, error) {
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	key := connID + "\x00" + db
+	m.mu.Lock()
+	lifecycle := m.connLifecycle[connID]
+	p := m.metaPools[key]
+	if p != nil && p.lifecycle != lifecycle {
+		p = nil
+	}
+	var defPool *metaPool
+	if p == nil && db != "" {
+		if dp := m.metaPools[connID+"\x00"]; dp != nil && dp.lifecycle == lifecycle {
+			defPool = dp
+		}
+	}
+	m.mu.Unlock()
+
+	if p == nil && defPool != nil && defPool.matchesDatabase(db) {
+		p = defPool
+	}
+	if p == nil {
+		return false, nil
+	}
+	conn, gen, borrowed := p.tryAcquireIdle(ctx)
+	if !borrowed {
+		return false, nil
+	}
+	err := fn(conn)
+	p.release(conn, gen, err != nil)
+	return true, err
+}
+
 // AcquireBypassControlConn borrows an independent connection for sending server-side cancel commands (e.g. MySQL KILL QUERY).
 func (m *Manager) AcquireBypassControlConn(ctx context.Context, connID, db string) (driver.Conn, func(broken bool), error) {
 	pool, err := m.getOrCreateMetaPool(ctx, connID, db)
@@ -526,6 +564,68 @@ func (p *metaPool) matchesDatabase(targetDB string) bool {
 		return true
 	}
 	return false
+}
+
+func (p *metaPool) tryAcquireIdle(ctx context.Context) (driver.Conn, uint64, bool) {
+	if !p.lifecycleCurrent() {
+		return nil, 0, false
+	}
+	select {
+	case p.sem <- struct{}{}:
+	default:
+		return nil, 0, false
+	}
+	if !p.lifecycleCurrent() {
+		<-p.sem
+		return nil, 0, false
+	}
+
+	p.mu.Lock()
+	if p.closed || !p.lifecycleCurrent() {
+		p.mu.Unlock()
+		<-p.sem
+		return nil, 0, false
+	}
+	for len(p.idle) > 0 {
+		pc := p.idle[len(p.idle)-1]
+		p.idle = p.idle[:len(p.idle)-1]
+		expired := p.idleTTL > 0 && !pc.returnedAt.IsZero() && time.Since(pc.returnedAt) >= p.idleTTL
+		p.mu.Unlock()
+
+		if expired || p.mgr.isTunnelGenLost(p.connID, pc.tunnelGen) {
+			_ = pc.conn.Close()
+			p.mu.Lock()
+			if p.closed || !p.lifecycleCurrent() {
+				p.mu.Unlock()
+				<-p.sem
+				return nil, 0, false
+			}
+			continue
+		}
+
+		if err := pc.conn.Ping(ctx); err == nil {
+			p.mu.Lock()
+			if p.closed || !p.lifecycleCurrent() || p.mgr.isTunnelGenLost(p.connID, pc.tunnelGen) {
+				p.mu.Unlock()
+				_ = pc.conn.Close()
+				<-p.sem
+				return nil, 0, false
+			}
+			p.inUse[pc.conn] = pc.tunnelGen
+			p.mu.Unlock()
+			return pc.conn, pc.tunnelGen, true
+		}
+		_ = pc.conn.Close()
+		p.mu.Lock()
+		if p.closed || !p.lifecycleCurrent() {
+			p.mu.Unlock()
+			<-p.sem
+			return nil, 0, false
+		}
+	}
+	p.mu.Unlock()
+	<-p.sem
+	return nil, 0, false
 }
 
 func (p *metaPool) acquire(ctx context.Context) (driver.Conn, uint64, error) {

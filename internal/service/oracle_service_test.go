@@ -2,7 +2,6 @@ package service_test
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"path/filepath"
 	"strings"
@@ -350,7 +349,7 @@ func TestOracleServiceReadOnlyQueryBrowseAndGuards(t *testing.T) {
 		Name:           "Oracle PDB",
 		Driver:         dto.EngineOracle,
 		EnvColor:       "red",
-		ReadOnly:       false, // Must be forced true for Oracle
+		ReadOnly:       true,
 		Params:         dto.ConnectionParams{Host: "127.0.0.1", Port: 1521, Username: "app_user", DefaultDatabase: "FREEPDB1"},
 		Password:       "fixture-pass",
 		UpdatePassword: true,
@@ -359,23 +358,12 @@ func TestOracleServiceReadOnlyQueryBrowseAndGuards(t *testing.T) {
 		t.Fatalf("SaveConnection: %v", err)
 	}
 	if !saved.ReadOnly {
-		t.Fatal("Oracle connection must be forced ReadOnly=true")
+		t.Fatal("Oracle read-only connection must preserve ReadOnly=true")
 	}
-
-	// Simulate a legacy persisted record with read_only=0; InspectTargetSnapshot and ResolveConfig must still force ReadOnly=true.
-	rawDB, err := sql.Open("sqlite", dbPath)
-	if err != nil {
-		t.Fatalf("open raw sqlite: %v", err)
-	}
-	if _, err := rawDB.ExecContext(ctx, `UPDATE connections SET read_only = 0 WHERE id = ?`, saved.ID); err != nil {
-		_ = rawDB.Close()
-		t.Fatalf("update raw read_only: %v", err)
-	}
-	_ = rawDB.Close()
 
 	snap, err := connSvc.InspectTargetSnapshot(ctx, saved.ID, "FREEPDB1", "APP_USER")
 	if err != nil || !snap.Snapshot.ReadOnly {
-		t.Fatalf("InspectTargetSnapshot should force ReadOnly=true on legacy Oracle record: snap=%+v err=%v", snap, err)
+		t.Fatalf("InspectTargetSnapshot should preserve ReadOnly=true on Oracle read-only record: snap=%+v err=%v", snap, err)
 	}
 	var ae *dto.AppError
 	if _, err := connSvc.InspectTargetSnapshot(ctx, saved.ID, "OTHER_SVC", "APP_USER"); !errors.As(err, &ae) || ae.Code != dto.ErrInvalidArgument {
@@ -793,5 +781,55 @@ func TestOracleServiceReadOnlyQueryBrowseAndGuards(t *testing.T) {
 	}
 	if leaked := resMgr.ReleaseByTab("tab-2"); leaked != 0 {
 		t.Fatalf("finalized snapshot leaked after stream.Close failure: %d remaining", leaked)
+	}
+
+	// Writable opt-in (ReadOnly: false) persists on Oracle while free-form SQL Editor remains restricted read-only.
+	writable, err := connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+		Name:           "Oracle Writable Opt-In",
+		Driver:         dto.EngineOracle,
+		EnvColor:       "blue",
+		ReadOnly:       false,
+		Params:         dto.ConnectionParams{Host: "127.0.0.1", Port: 1521, Username: "app_user", DefaultDatabase: "FREEPDB1"},
+		Password:       "fixture-pass",
+		UpdatePassword: true,
+	})
+	if err != nil {
+		t.Fatalf("SaveConnection(writable): %v", err)
+	}
+	if writable.ReadOnly {
+		t.Fatal("explicit Oracle ReadOnly=false opt-in must be preserved")
+	}
+	rwSnap, err := connSvc.InspectTargetSnapshot(ctx, writable.ID, "FREEPDB1", "SALES")
+	if err != nil || rwSnap.Snapshot.ReadOnly {
+		t.Fatalf("InspectTargetSnapshot(writable): snap=%+v err=%v", rwSnap, err)
+	}
+	rwCleanupPrev, err := schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action:       dto.CleanupActionTruncate,
+		ConnectionID: writable.ID,
+		Database:     "FREEPDB1",
+		Schema:       "SALES",
+		Tables:       []string{"ORDERS"},
+	})
+	if err != nil || rwCleanupPrev.PlanAtomicity != dto.AtomicitySingleStmt ||
+		len(rwCleanupPrev.Steps) != 1 || rwCleanupPrev.Steps[0].SQL != `TRUNCATE TABLE "SALES"."ORDERS"` {
+		t.Fatalf("PreviewCleanup(writable Oracle) failed: prev=%+v err=%v", rwCleanupPrev, err)
+	}
+	rwTab, err := querySvc.OpenTabSession(ctx, "rw-tab", writable.ID, "FREEPDB1", "SALES")
+	if err != nil || !rwTab.ReadOnly {
+		t.Fatalf("OpenTabSession(writable) must keep SQL workbench tab read-only: info=%+v err=%v", rwTab, err)
+	}
+	for _, blockedSQL := range []string{
+		`DELETE FROM "SALES"."ORDERS"`,
+		`UPDATE "SALES"."ORDERS" SET "TOTAL" = 0`,
+		`DROP TABLE "SALES"."ORDERS"`,
+		`BEGIN NULL; END;`,
+	} {
+		resp, err := querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+			TabID: "rw-tab", ConnectionID: writable.ID, Database: "FREEPDB1", Schema: "SALES",
+			SQL: blockedSQL, RunMode: "all",
+		})
+		if err != nil || resp.Error == nil || resp.Error.Code != dto.ErrUnsupported {
+			t.Fatalf("SQL editor must remain restricted read-only even on writable Oracle profile for %q: resp=%+v err=%v", blockedSQL, resp, err)
+		}
 	}
 }

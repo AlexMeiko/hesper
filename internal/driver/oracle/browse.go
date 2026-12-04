@@ -15,7 +15,7 @@ import (
 // metadata verification, column type checks, and row retrieval always share one
 // SET TRANSACTION READ ONLY snapshot.
 func (c *Conn) BrowseTable(ctx context.Context, req dto.BrowseTableRequest, _ dto.TableEditability) (*dto.BrowseTableResponse, error) {
-	return c.BrowseTableAtomic(ctx, req, true)
+	return c.BrowseTableAtomic(ctx, req, c.readOnly)
 }
 
 // BrowseTableAtomic reads verified ordinary table metadata, checks every column's
@@ -69,7 +69,15 @@ func (c *Conn) BrowseTableAtomic(ctx context.Context, req dto.BrowseTableRequest
 			_ = c.rollbackReadOnlyTx(tx)
 		}()
 
-		meta, err := c.loadTableMeta(ctx, tx, owner, req.Table, clientReadOnly, false)
+		effectiveRO := clientReadOnly || c.readOnly
+		meta, err := c.loadTableMeta(ctx, tx, owner, req.Table, effectiveRO, false)
+		if err != nil {
+			return err
+		}
+		if err := c.applyOracleWriteEditability(ctx, tx, meta, effectiveRO); err != nil {
+			return err
+		}
+		identity, err := c.buildOracleTableIdentity(ctx, tx, meta)
 		if err != nil {
 			return err
 		}
@@ -213,11 +221,6 @@ func (c *Conn) BrowseTableAtomic(ctx context.Context, req dto.BrowseTableRequest
 		}
 		if err := c.rollbackReadOnlyTx(tx); err != nil {
 			return err
-		}
-
-		var identity *dto.TableIdentity
-		if meta.ObjectID > 0 {
-			identity = &dto.TableIdentity{RelationOID: meta.ObjectID}
 		}
 
 		stableOrderUsed := meta.Editability.RowIdentity != dto.RowIdentityNone && len(meta.Editability.KeyColumns) > 0
