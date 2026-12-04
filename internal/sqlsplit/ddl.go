@@ -215,30 +215,48 @@ func InspectDDL(stmt string, dialect Dialect) DDLAction {
 		return act
 
 	case "TABLE", "VIEW", "SEQUENCE":
-		parts, next := parseQualifiedIdent(tokens, idx, dialect)
+		// MySQL multi-table DROP lists can span multiple databases past the 128-token prefix limit;
+		// HasCascade only triggers cross-schema invalidation on PG, so rescan the complete flat list
+		// on MySQL to preserve every dropped database scope without losing trailing qualifiers.
+		if verb == "DROP" && dialect == DialectMySQL && truncated {
+			tokens, truncated = scanDDLTokensWithLimit(stmt, dialect, 0)
+		}
+		parts, opaqueMask, next := parseDDLObjectIdent(tokens, idx, dialect)
 		act := DDLAction{
 			Scope: DDLScopeObject,
 			Verb:  verb,
 		}
-		assignQualifiedObjectTarget(&act, parts, dialect)
+		assignDDLObjectTarget(&act, parts, opaqueMask, dialect)
 		if verb == "DROP" {
+			seenExtra := make(map[DDLObjectTarget]struct{})
 			cur := next
 			for cur < len(tokens) && tokens[cur].depth == 0 && tokens[cur].kind == ddlTokOther && tokens[cur].raw == "," {
 				cur++
-				extraParts, after := parseQualifiedIdent(tokens, cur, dialect)
+				extraParts, extraOpaque, after := parseDDLObjectIdent(tokens, cur, dialect)
 				if len(extraParts) == 0 {
 					break
 				}
 				var tmp DDLAction
-				assignQualifiedObjectTarget(&tmp, extraParts, dialect)
-				act.ExtraObjects = append(act.ExtraObjects, DDLObjectTarget{
-					DB:     tmp.TargetDB,
-					Schema: tmp.TargetSchema,
-				})
+				assignDDLObjectTarget(&tmp, extraParts, extraOpaque, dialect)
+				tgt := DDLObjectTarget{
+					DB:            tmp.TargetDB,
+					Schema:        tmp.TargetSchema,
+					SchemaUnknown: tmp.SchemaUnknown,
+				}
+				if _, dup := seenExtra[tgt]; !dup {
+					seenExtra[tgt] = struct{}{}
+					act.ExtraObjects = append(act.ExtraObjects, tgt)
+				}
 				cur = after
 			}
+			// If unexpected tokens stopped DROP target parsing before reaching the end or a trailing
+			// CASCADE/RESTRICT modifier, conservatively request cross-schema invalidation.
+			unparsedTail := cur < len(tokens) && !isDropModifierTail(tokens[cur:])
 			// Missing the modifier in a truncated prefix is ambiguous, so invalidate conservatively.
-			act.HasCascade = truncated || hasTopLevelKeyword(tokens[cur:], "CASCADE")
+			act.HasCascade = truncated || unparsedTail || hasTopLevelKeyword(tokens[cur:], "CASCADE")
+			if unparsedTail && dialect == DialectPostgres {
+				act.SchemaUnknown = true
+			}
 		}
 		if verb == "RENAME" && objKind == "TABLE" {
 			parseRenameTableExtraTargets(tokens, next, dialect, &act)
@@ -521,10 +539,102 @@ func parseQualifiedIdent(tokens []ddlToken, idx int, dialect Dialect) ([]string,
 	return parts, idx
 }
 
+// parsePGUnicodeEscapedIdent consumes a PostgreSQL Unicode-escaped identifier U&"..." with an
+// optional trailing UESCAPE '<char>' clause so comma-separated DROP target lists continue cleanly.
+func parsePGUnicodeEscapedIdent(tokens []ddlToken, idx int) (int, bool) {
+	if idx+2 >= len(tokens) {
+		return idx, false
+	}
+	if tokens[idx].kind != ddlTokWord || tokens[idx].upper != "U" {
+		return idx, false
+	}
+	if tokens[idx+1].kind != ddlTokOther || tokens[idx+1].raw != "&" {
+		return idx, false
+	}
+	if tokens[idx+2].kind != ddlTokQuotedIdent || tokens[idx+2].quote != '"' || !tokens[idx+2].closed {
+		return idx, false
+	}
+	next := idx + 3
+	if next+1 < len(tokens) &&
+		tokens[next].kind == ddlTokWord && tokens[next].upper == "UESCAPE" &&
+		tokens[next+1].kind == ddlTokString && tokens[next+1].closed {
+		next += 2
+	}
+	return next, true
+}
+
+func parseDDLObjectIdent(tokens []ddlToken, idx int, dialect Dialect) ([]string, uint8, int) {
+	var parts []string
+	var opaqueMask uint8
+	for idx < len(tokens) {
+		if dialect == DialectPostgres {
+			if next, ok := parsePGUnicodeEscapedIdent(tokens, idx); ok {
+				if len(parts) < 8 {
+					opaqueMask |= 1 << uint(len(parts))
+				}
+				parts = append(parts, "")
+				idx = next
+				if idx < len(tokens) && tokens[idx].kind == ddlTokDot {
+					idx++
+					continue
+				}
+				break
+			}
+		}
+		if tokens[idx].kind != ddlTokWord && !(tokens[idx].kind == ddlTokQuotedIdent && tokens[idx].closed) {
+			break
+		}
+		parts = append(parts, normalizeIdent(tokens[idx], dialect))
+		idx++
+		if idx < len(tokens) && tokens[idx].kind == ddlTokDot {
+			idx++
+			continue
+		}
+		break
+	}
+	return parts, opaqueMask, idx
+}
+
+func assignDDLObjectTarget(act *DDLAction, parts []string, opaqueMask uint8, dialect Dialect) {
+	assignQualifiedObjectTarget(act, parts, dialect)
+	if dialect != DialectPostgres || opaqueMask == 0 {
+		return
+	}
+	switch len(parts) {
+	case 2:
+		// schema.object: only an opaque schema qualifier prevents exact schema attribution.
+		if opaqueMask&(1<<0) != 0 {
+			act.TargetSchema = ""
+			act.SchemaUnknown = true
+		}
+	default:
+		if len(parts) >= 3 && (opaqueMask&(1<<0) != 0 || opaqueMask&(1<<1) != 0) {
+			if opaqueMask&(1<<0) != 0 {
+				act.TargetDB = ""
+			}
+			if opaqueMask&(1<<1) != 0 {
+				act.TargetSchema = ""
+			}
+			act.SchemaUnknown = true
+		}
+	}
+}
+
+func isDropModifierTail(rest []ddlToken) bool {
+	if len(rest) == 0 {
+		return true
+	}
+	return len(rest) == 1 && rest[0].depth == 0 && rest[0].kind == ddlTokWord &&
+		(rest[0].upper == "CASCADE" || rest[0].upper == "RESTRICT")
+}
+
 // scanDDLTokens tokenizes the leading portion of a SQL statement while skipping comments/strings
 // and decoding double-quoted, backtick-quoted, and SQLite bracket-quoted identifiers.
 func scanDDLTokens(s string, dialect Dialect) ([]ddlToken, bool) {
-	const maxTokens = 128
+	return scanDDLTokensWithLimit(s, dialect, 128)
+}
+
+func scanDDLTokensWithLimit(s string, dialect Dialect, maxTokens int) ([]ddlToken, bool) {
 	out := make([]ddlToken, 0, 12)
 	n := len(s)
 	depth := 0
@@ -591,7 +701,7 @@ func scanDDLTokens(s string, dialect Dialect) ([]ddlToken, bool) {
 			continue
 		}
 
-		if len(out) >= maxTokens {
+		if maxTokens > 0 && len(out) >= maxTokens {
 			return out, true
 		}
 

@@ -373,6 +373,51 @@ func TestClassifyPGSchemaDDLTargets(t *testing.T) {
 	if got := InspectDDL(longDropSchemaCascade, DialectPostgres); !got.HasCascade || got.TargetName != "sch_0" {
 		t.Fatalf("long DROP SCHEMA ... CASCADE (>128 tokens): HasCascade=%v TargetName=%q, want true and sch_0", got.HasCascade, got.TargetName)
 	}
+
+	// PG Unicode-escaped identifiers (with optional UESCAPE) must be consumed completely so
+	// subsequent comma-separated DROP targets are not missed.
+	uniObj := InspectDDL(`DROP TABLE public.U&"ord\0065rs", archive.backlog RESTRICT;`, DialectPostgres)
+	if uniObj.TargetSchema != "public" || uniObj.SchemaUnknown || uniObj.HasCascade {
+		t.Fatalf("unicode object target should keep exact public schema without cascade: %+v", uniObj)
+	}
+	if len(uniObj.ExtraObjects) != 1 || uniObj.ExtraObjects[0].Schema != "archive" {
+		t.Fatalf("expected archive in ExtraObjects after U& object ident, got %+v", uniObj.ExtraObjects)
+	}
+
+	uniEsc := InspectDDL(`DROP TABLE public.U&"ord!0065rs" UESCAPE '!', archive.backlog RESTRICT;`, DialectPostgres)
+	if uniEsc.TargetSchema != "public" || len(uniEsc.ExtraObjects) != 1 || uniEsc.ExtraObjects[0].Schema != "archive" || uniEsc.HasCascade {
+		t.Fatalf("expected UESCAPE target to continue parsing archive.backlog, got %+v", uniEsc)
+	}
+
+	uniSch := InspectDDL(`DROP TABLE U&"arch\0069ve".backlog, public.t1 RESTRICT;`, DialectPostgres)
+	if !uniSch.SchemaUnknown || uniSch.TargetSchema != "" {
+		t.Fatalf("unicode schema qualifier must fail closed to SchemaUnknown=true, got %+v", uniSch)
+	}
+	if len(uniSch.ExtraObjects) != 1 || uniSch.ExtraObjects[0].Schema != "public" {
+		t.Fatalf("expected public in ExtraObjects after U& schema ident, got %+v", uniSch.ExtraObjects)
+	}
+
+	// Long MySQL cross-DB DROP TABLE (>128 tokens) must preserve trailing database scopes.
+	var mysqlTargets []string
+	for i := 0; i < 40; i++ {
+		mysqlTargets = append(mysqlTargets, fmt.Sprintf("live_db.t_%d", i))
+	}
+	mysqlTargets = append(mysqlTargets, "archive.old_orders")
+	longMySQLDrop := "DROP TABLE " + strings.Join(mysqlTargets, ", ") + ";"
+	gotMy := InspectDDL(longMySQLDrop, DialectMySQL)
+	if gotMy.Scope != DDLScopeObject || gotMy.TargetDB != "live_db" {
+		t.Fatalf("long MySQL DROP expected TargetDB=live_db, got %+v", gotMy)
+	}
+	foundArchive := false
+	for _, extra := range gotMy.ExtraObjects {
+		if extra.DB == "archive" {
+			foundArchive = true
+			break
+		}
+	}
+	if !foundArchive {
+		t.Fatalf("long MySQL DROP (>128 tokens) MUST preserve trailing archive DB in ExtraObjects, got %+v", gotMy.ExtraObjects)
+	}
 }
 
 func TestExtractSavepointAction(t *testing.T) {
