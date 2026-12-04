@@ -63,6 +63,7 @@ const uncertainBoundScope = ref<{
   schemaOid?: number
 } | null>(null)
 const pendingExecInvalidationReason = ref('')
+const uncertainRefreshing = ref(false)
 
 // Structured backend error codes guaranteed to be rejected BEFORE any cleanup SQL is dispatched.
 // After step 0 begins executing, executeCleanupInternal always returns a MigrationReport rather than
@@ -261,6 +262,35 @@ const persistentUncertain = computed(() => {
 })
 const activeUncertainReason = computed(() => execUncertainReason.value || persistentUncertain.value?.reason || '')
 
+const isOriginalCatalogReadyForAck = computed(() => {
+  const cur = req.value
+  if (!cur || initializedForReq.value !== cur || catalogInvalidatedReason.value) return false
+  if (!uncertainScopeValid.value || !isOriginalScopeStillCurrent(cur)) return false
+  const oKey = schemaStore.objKey(cur.connectionId, initialEffectiveDb.value, cur.schema)
+  const objEntry = schemaStore.objectsMap[oKey]
+  if (!objEntry || !objEntry.loaded || objEntry.loading || objEntry.error) return false
+  return catalogEval.value.status === 'valid'
+})
+
+const uncertainAckBlockHint = computed(() => {
+  if (isOriginalCatalogReadyForAck.value) return ''
+  if (uncertainRefreshing.value || isCatalogRefreshing.value) {
+    return '正在刷新对象列表以核对目标最新状态，请稍候...'
+  }
+  if (catalogFailedReason.value) {
+    return '对象列表刷新失败，请先重新刷新并确认目标现状后再解除警告。'
+  }
+  const cur = req.value
+  if (cur) {
+    const oKey = schemaStore.objKey(cur.connectionId, initialEffectiveDb.value, cur.schema)
+    const objEntry = schemaStore.objectsMap[oKey]
+    if (objEntry?.loaded && !objEntry.loading && !objEntry.error && catalogEval.value.status === 'invalidated') {
+      return '对象列表已刷新，但当前弹窗缺少原对象物理标识；请关闭弹窗并从最新对象列表重新选择以核对后再解除警告。'
+    }
+  }
+  return '请先点击“刷新对象列表”并核对目标实际状态，确认无误后再解除警告。'
+})
+
 const canExecute = computed(() => {
   return Boolean(
     req.value &&
@@ -364,6 +394,7 @@ watch(
     execUncertainReason.value = ''
     uncertainBoundScope.value = null
     pendingExecInvalidationReason.value = ''
+    uncertainRefreshing.value = false
     invalidatedNotice.value = ''
     catalogInvalidatedReason.value = ''
     typedConfirm.value = ''
@@ -411,6 +442,30 @@ function captureInitialTargetRefs(next: NonNullable<typeof req.value>) {
   }))
 }
 
+async function refreshCatalogForUncertain() {
+  const cur = req.value
+  if (!cur || uiStore.cleanupExecuting || uncertainRefreshing.value || catalogInvalidatedReason.value) return
+  const effectiveDb = initialEffectiveDb.value
+  uncertainRefreshing.value = true
+  try {
+    const active = connStore.getActive(cur.connectionId)
+    if (
+      active?.capabilities.hasSchemas &&
+      effectiveDb &&
+      cur.schema &&
+      !schemaStore.hasFreshSchemas(cur.connectionId, effectiveDb)
+    ) {
+      await schemaStore.loadSchemas(cur.connectionId, effectiveDb, true)
+    }
+    if (req.value !== cur || catalogInvalidatedReason.value || !isOriginalScopeStillCurrent(cur)) return
+    await schemaStore.loadObjects(cur.connectionId, effectiveDb, cur.schema, true)
+  } catch {
+    // Store loaders already record the failure state and surface a toast; keep uncertain warning active.
+  } finally {
+    uncertainRefreshing.value = false
+  }
+}
+
 function acknowledgeUncertainCleanup() {
   const cur = req.value
   if (!cur || uiStore.cleanupExecuting || catalogInvalidatedReason.value) return
@@ -422,6 +477,10 @@ function acknowledgeUncertainCleanup() {
     invalidateCurrentModal(
       '原清理目标所属连接、数据库、Schema 或对象状态已变化或被重建；当前确认已作废，请关闭弹窗并从最新对象列表重新选择。',
     )
+    return
+  }
+  // Never clear persisted uncertainty until a valid, loaded object list for the original scope confirms the targets.
+  if (!isOriginalCatalogReadyForAck.value) {
     return
   }
   schemaStore.clearScopeCleanupUncertain(cur.connectionId, cur.database, cur.schema)
@@ -1155,14 +1214,31 @@ async function notifyCatalogRefresh(refresh: Promise<SchemaRefreshResult> | null
             <div v-if="persistentUncertain?.targets?.length" class="text-[11px] opacity-90">
               上次未确认目标：{{ persistentUncertain.targets.join(', ') }}
             </div>
+            <div
+              v-if="uncertainAckBlockHint"
+              data-testid="cleanup-uncertain-refresh-hint"
+              class="text-[11px] font-medium"
+            >
+              {{ uncertainAckBlockHint }}
+            </div>
           </div>
         </div>
-        <div class="flex justify-end">
+        <div class="flex items-center justify-end gap-2">
+          <button
+            type="button"
+            data-testid="cleanup-refresh-uncertain-btn"
+            class="btn btn-xs"
+            :disabled="uiStore.cleanupExecuting || uncertainRefreshing || isCatalogRefreshing"
+            @click="refreshCatalogForUncertain"
+          >
+            <RefreshCw class="w-3 h-3" :class="uncertainRefreshing || isCatalogRefreshing ? 'animate-spin' : ''" />
+            刷新对象列表
+          </button>
           <button
             type="button"
             data-testid="cleanup-ack-uncertain-btn"
             class="btn btn-xs"
-            :disabled="uiStore.cleanupExecuting"
+            :disabled="uiStore.cleanupExecuting || !isOriginalCatalogReadyForAck"
             @click="acknowledgeUncertainCleanup"
           >
             我已刷新并核对状态，解除警告

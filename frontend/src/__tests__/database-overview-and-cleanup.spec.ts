@@ -8252,24 +8252,19 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
       expect(modal.find('[data-testid="cleanup-exec-uncertain-banner"]').exists()).toBe(true)
       expect((modal.find('[data-testid="cleanup-confirm-btn"]').element as HTMLButtonElement).disabled).toBe(true)
 
-      // Explicitly acknowledging clears the persistent gate and loads preview, yet confirm stays disabled
-      // until the evicted object list is freshly reloaded from the DB!
-      previewSpy.mockResolvedValueOnce({
-        action: CleanupAction.CleanupActionTruncate,
-        engine: EngineType.EnginePostgres,
-        targetSnapshot: makeSnapshot({ connectionId: connId }),
-        planAtomicity: DDLAtomicity.AtomicityTransactional,
-        steps: [{ index: 0, targets: ['t1'], title: '清空 t1', sql: 'TRUNCATE TABLE "public"."t1"' }],
-        confirmTarget: 'app_db',
-      })
+      // While the evicted object list is still missing, acknowledgment MUST stay disabled and never clear
+      // the persisted warning (nor trigger preview) before a fresh loaded object list confirms the targets.
+      expect((modal.find('[data-testid="cleanup-ack-uncertain-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+      expect(modal.find('[data-testid="cleanup-refresh-uncertain-btn"]').exists()).toBe(true)
       await modal.find('[data-testid="cleanup-ack-uncertain-btn"]').trigger('click')
       await flushPromises()
       await nextTick()
-      expect(schemaStore.getScopeCleanupUncertain(connId, 'app_db', 'public')).toBeNull()
-      expect(modal.find('[data-testid="cleanup-exec-uncertain-banner"]').exists()).toBe(false)
+      expect(schemaStore.getScopeCleanupUncertain(connId, 'app_db', 'public')).not.toBeNull()
+      expect(modal.find('[data-testid="cleanup-exec-uncertain-banner"]').exists()).toBe(true)
       expect((modal.find('[data-testid="cleanup-confirm-btn"]').element as HTMLButtonElement).disabled).toBe(true)
 
-      // After refreshing the object list and re-opening with live OID, confirm re-enables cleanly.
+      // After refreshing the object list and re-opening with live OID, acknowledgment becomes enabled,
+      // clears the persisted gate, loads preview, and re-enables confirm cleanly.
       seedPgCatalogScope(schemaStore, connId, 'app_db', 'public', { tables: [{ name: 't1', oid: 1001 }] })
       uiStore.closeCleanupModal()
       await nextTick()
@@ -8290,6 +8285,13 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
       })
       await flushPromises()
       await nextTick()
+      expect(modal.find('[data-testid="cleanup-exec-uncertain-banner"]').exists()).toBe(true)
+      expect((modal.find('[data-testid="cleanup-ack-uncertain-btn"]').element as HTMLButtonElement).disabled).toBe(false)
+      await modal.find('[data-testid="cleanup-ack-uncertain-btn"]').trigger('click')
+      await flushPromises()
+      await nextTick()
+      expect(schemaStore.getScopeCleanupUncertain(connId, 'app_db', 'public')).toBeNull()
+      expect(modal.find('[data-testid="cleanup-exec-uncertain-banner"]').exists()).toBe(false)
       expect((modal.find('[data-testid="cleanup-confirm-btn"]').element as HTMLButtonElement).disabled).toBe(false)
     } finally {
       uiStore.closeCleanupModal()
@@ -9761,15 +9763,22 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
       error: null,
     })
 
-    vi.spyOn(api, 'previewCleanup').mockResolvedValue({
+    vi.spyOn(api, 'previewCleanup').mockImplementation(async (req) => ({
       action: CleanupAction.CleanupActionTruncate,
       engine: EngineType.EnginePostgres,
       targetSnapshot: makeSnapshot({ connectionId: connId, database: 'app_db', schema: 'analytics' }),
       planAtomicity: DDLAtomicity.AtomicityTransactional,
-      mayAffectOtherTables: true,
-      steps: [{ index: 0, targets: ['t1'], title: '清空 t1', sql: 'TRUNCATE TABLE "analytics"."t1" CASCADE' }],
+      mayAffectOtherTables: Boolean(req.cascade),
+      steps: [
+        {
+          index: 0,
+          targets: ['t1'],
+          title: '清空 t1',
+          sql: req.cascade ? 'TRUNCATE TABLE "analytics"."t1" CASCADE' : 'TRUNCATE TABLE "analytics"."t1" RESTRICT',
+        },
+      ],
       confirmTarget: 'app_db',
-    })
+    }))
 
     const modal = mount(CleanupConfirmModal, { global: { stubs: { teleport: true } } })
     try {
@@ -9787,7 +9796,7 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
       }
 
       let resolveTrunc!: (report: MigrationReport) => void
-      vi.spyOn(api, 'truncateTables').mockImplementationOnce(
+      const truncSpy = vi.spyOn(api, 'truncateTables').mockImplementationOnce(
         () =>
           new Promise((resolve) => {
             resolveTrunc = resolve
@@ -9802,8 +9811,13 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
         tables: ['t1'],
       })
       await flushPromises()
+      await modal.find('[data-testid="cleanup-opt-cascade"]').setValue(true)
+      await flushPromises()
+      await nextTick()
       await modal.find('[data-testid="cleanup-confirm-btn"]').trigger('click')
       await nextTick()
+      expect(truncSpy).toHaveBeenCalledTimes(1)
+      expect(truncSpy).toHaveBeenLastCalledWith(expect.objectContaining({ cascade: true }))
 
       // Replace analytics schema (6100 -> 6199) while TRUNCATE is in flight.
       vi.spyOn(api, 'listSchemaInfos').mockResolvedValueOnce(
@@ -9849,7 +9863,7 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
         loading: false,
       }
       let rejectTrunc!: (err: unknown) => void
-      vi.spyOn(api, 'truncateTables').mockImplementationOnce(
+      truncSpy.mockImplementationOnce(
         () =>
           new Promise((_resolve, reject) => {
             rejectTrunc = reject
@@ -9864,8 +9878,13 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
         tables: ['t1'],
       })
       await flushPromises()
+      await modal.find('[data-testid="cleanup-opt-cascade"]').setValue(true)
+      await flushPromises()
+      await nextTick()
       await modal.find('[data-testid="cleanup-confirm-btn"]').trigger('click')
       await nextTick()
+      expect(truncSpy).toHaveBeenCalledTimes(2)
+      expect(truncSpy).toHaveBeenLastCalledWith(expect.objectContaining({ cascade: true }))
 
       vi.spyOn(api, 'listSchemaInfos').mockResolvedValueOnce(
         makeSchemaInfos(['public', 'analytics'], { public: 6101, analytics: 6299 }),
@@ -9881,6 +9900,118 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
 
       expect(siblingTab2.staleConnectionNotice).not.toBe('')
       expect(replacementTab2.staleConnectionNotice).toBe('')
+    } finally {
+      uiStore.closeCleanupModal()
+      modal.unmount()
+    }
+  })
+
+  it('CodeRabbit r10 #1: blocks uncertain acknowledgment while object list is missing, loading, or failed, and enables it after in-banner refresh confirms targets', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const uiStore = useUiStore()
+    const connId = 'pg-r10-1'
+
+    connStore.connections = [makeConn({ id: connId, name: 'PG R10 #1', driver: EngineType.EnginePostgres, envColor: 'green' })]
+    connStore.activeMap[connId] = makeConnectResult({ connectionId: connId, currentDb: 'app_db' })
+    vi.spyOn(api, 'listSchemaInfos').mockResolvedValueOnce(
+      makeSchemaInfos(['public', 'analytics'], { public: 7101, analytics: 7100 }),
+    )
+    await schemaStore.loadSchemas(connId, 'app_db', true)
+    const anaKey = schemaStore.objKey(connId, 'app_db', 'analytics')
+    schemaStore.objectsMap[anaKey] = {
+      tables: [{ database: 'app_db', name: 't1', comment: '', estimatedRows: 0, oid: 7701 }],
+      views: [],
+      sequences: [],
+      loaded: true,
+      loading: false,
+    }
+
+    vi.spyOn(api, 'previewCleanup').mockResolvedValue({
+      action: CleanupAction.CleanupActionTruncate,
+      engine: EngineType.EnginePostgres,
+      targetSnapshot: makeSnapshot({ connectionId: connId, database: 'app_db', schema: 'analytics' }),
+      planAtomicity: DDLAtomicity.AtomicityTransactional,
+      steps: [{ index: 0, targets: ['t1'], title: '清空 t1', sql: 'TRUNCATE TABLE "analytics"."t1"' }],
+      confirmTarget: 'app_db',
+    })
+    vi.spyOn(api, 'truncateTables').mockRejectedValueOnce({
+      code: ErrorCode.ErrInternal,
+      message: 'transport dropped',
+      retrySafe: false,
+    })
+
+    const modal = mount(CleanupConfirmModal, { global: { stubs: { teleport: true } } })
+    try {
+      uiStore.openCleanupModal({
+        action: CleanupAction.CleanupActionTruncate,
+        connectionId: connId,
+        database: 'app_db',
+        schema: 'analytics',
+        tables: ['t1'],
+      })
+      await flushPromises()
+
+      await modal.find('[data-testid="cleanup-confirm-btn"]').trigger('click')
+      await flushPromises()
+      await nextTick()
+
+      // 1. Missing (evicted) object list: ack button MUST be disabled and warning MUST persist.
+      expect(schemaStore.objectsMap[anaKey]).toBeUndefined()
+      expect(modal.find('[data-testid="cleanup-exec-uncertain-banner"]').exists()).toBe(true)
+      expect((modal.find('[data-testid="cleanup-ack-uncertain-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+      expect(modal.find('[data-testid="cleanup-uncertain-refresh-hint"]').exists()).toBe(true)
+      await modal.find('[data-testid="cleanup-ack-uncertain-btn"]').trigger('click')
+      await flushPromises()
+      expect(schemaStore.getScopeCleanupUncertain(connId, 'app_db', 'analytics')).not.toBeNull()
+
+      // 2. Loading object list: ack button MUST stay disabled while refresh is in flight.
+      let resolveTables!: (list: Array<{ database: string; name: string; comment: string; estimatedRows: number; oid: number }>) => void
+      let rejectTables!: (err: unknown) => void
+      const listTablesSpy = vi.spyOn(api, 'listTables').mockImplementationOnce(
+        () =>
+          new Promise((resolve, reject) => {
+            resolveTables = resolve
+            rejectTables = reject
+          }),
+      )
+      vi.spyOn(api, 'listViews').mockResolvedValue([])
+      vi.spyOn(api, 'listSequences').mockResolvedValue([])
+
+      await modal.find('[data-testid="cleanup-refresh-uncertain-btn"]').trigger('click')
+      await nextTick()
+      expect(schemaStore.objectsMap[anaKey]?.loading).toBe(true)
+      expect((modal.find('[data-testid="cleanup-ack-uncertain-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+
+      // 3. Failed object list load: ack button MUST stay disabled and warning MUST remain visible.
+      rejectTables(new Error('network blip during refresh'))
+      await flushPromises()
+      await nextTick()
+      expect(schemaStore.objectsMap[anaKey]?.error).toBeTruthy()
+      expect((modal.find('[data-testid="cleanup-ack-uncertain-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+      expect(modal.find('[data-testid="cleanup-exec-uncertain-banner"]').exists()).toBe(true)
+      expect(schemaStore.getScopeCleanupUncertain(connId, 'app_db', 'analytics')).not.toBeNull()
+
+      // 4. Successful in-banner refresh confirming original OID 7701 enables acknowledgment cleanly.
+      listTablesSpy.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveTables = resolve
+          }),
+      )
+      await modal.find('[data-testid="cleanup-refresh-uncertain-btn"]').trigger('click')
+      await nextTick()
+      resolveTables([{ database: 'app_db', name: 't1', comment: '', estimatedRows: 0, oid: 7701 }])
+      await flushPromises()
+      await nextTick()
+
+      expect((modal.find('[data-testid="cleanup-ack-uncertain-btn"]').element as HTMLButtonElement).disabled).toBe(false)
+      await modal.find('[data-testid="cleanup-ack-uncertain-btn"]').trigger('click')
+      await flushPromises()
+      await nextTick()
+      expect(schemaStore.getScopeCleanupUncertain(connId, 'app_db', 'analytics')).toBeNull()
+      expect(modal.find('[data-testid="cleanup-exec-uncertain-banner"]').exists()).toBe(false)
+      expect((modal.find('[data-testid="cleanup-confirm-btn"]').element as HTMLButtonElement).disabled).toBe(false)
     } finally {
       uiStore.closeCleanupModal()
       modal.unmount()
