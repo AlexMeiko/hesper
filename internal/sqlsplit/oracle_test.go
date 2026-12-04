@@ -42,6 +42,19 @@ func TestOracleSplitLexicalRules(t *testing.T) {
 		}
 	})
 
+	t.Run("read-only CTE classifies as non-mutating query while FOR UPDATE in CTE mutates", func(t *testing.T) {
+		cteSQL := `WITH recent AS (SELECT order_id, total FROM orders WHERE state = 'OPEN') SELECT order_id, total FROM recent`
+		stmts := Split(cteSQL, DialectOracle)
+		if len(stmts) != 1 || stmts[0].SplitError != "" || stmts[0].Kind != KindQuery || stmts[0].MutatesData || !stmts[0].ReturnsRows {
+			t.Fatalf("unexpected read-only CTE split/classification: %#v", stmts)
+		}
+		lockCTE := `WITH recent AS (SELECT order_id FROM orders) SELECT order_id FROM recent FOR UPDATE`
+		_, _, mutates := Classify(lockCTE, DialectOracle)
+		if !mutates {
+			t.Fatalf("expected mutates=true for CTE with FOR UPDATE")
+		}
+	})
+
 	t.Run("PLSQL blocks and WITH FUNCTION fail closed without splitting inner semicolons", func(t *testing.T) {
 		cases := []string{
 			`BEGIN DELETE FROM orders; COMMIT; END;`,
@@ -52,6 +65,7 @@ func TestOracleSplitLexicalRules(t *testing.T) {
 			`CREATE TRIGGER trg_t BEFORE INSERT ON t FOR EACH ROW BEGIN NULL; END;`,
 			`CREATE PACKAGE pkg_a AS PROCEDURE p; END;`,
 			`WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END; SELECT f() FROM DUAL;`,
+			`WITH PROCEDURE p IS BEGIN NULL; END; SELECT 1 FROM DUAL;`,
 		}
 		for _, tc := range cases {
 			stmts := Split(tc, DialectOracle)
@@ -125,11 +139,12 @@ FETCH FIRST 50 ROWS ONLY
 		}
 	})
 
-	t.Run("dual constant probes", func(t *testing.T) {
+	t.Run("dual constant probes and scalar expressions", func(t *testing.T) {
 		for _, sql := range []string{
 			`SELECT 1 FROM DUAL`,
 			`SELECT 1 FROM SYS.DUAL;`,
 			`SELECT 1 AS ok, 'hello' msg, -42.5 num, NULL n FROM dual FETCH FIRST 1 ROW ONLY`,
+			`SELECT (1 + 2) * 3 - 4 / 2 AS calc, CASE WHEN 1 < 2 THEN 'Y' ELSE 'N' END AS flag FROM DUAL`,
 		} {
 			ast, err := ParseOracleRestrictedSelect(sql)
 			if err != nil {
@@ -188,6 +203,104 @@ OFFSET 20 ROWS FETCH NEXT 100 ROWS ONLY;
 			t.Fatalf("unexpected star AST: %+v", ast2.Items)
 		}
 	})
+
+	t.Run("table aliases with optional AS and all supported JOIN kinds", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			sql       string
+			wantJoins []OracleJoinType
+		}{
+			{
+				name:      "INNER JOIN with AS aliases",
+				sql:       `SELECT o.order_id, oi.sku FROM "SALES"."ORDERS" AS o INNER JOIN "SALES"."ORDER_ITEMS" AS oi ON o.order_id = oi.order_id AND oi.qty > 0`,
+				wantJoins: []OracleJoinType{OracleJoinInner},
+			},
+			{
+				name:      "bare JOIN",
+				sql:       `SELECT a.id, b.name FROM a JOIN b ON a.id = b.id`,
+				wantJoins: []OracleJoinType{OracleJoinInner},
+			},
+			{
+				name:      "LEFT OUTER and RIGHT OUTER and FULL OUTER and CROSS JOIN",
+				sql:       `SELECT o.*, oi.sku FROM orders o LEFT OUTER JOIN order_items oi ON o.order_id = oi.order_id RIGHT JOIN regions r ON o.region_id = r.id FULL OUTER JOIN notes n ON n.order_id = o.order_id CROSS JOIN flags f`,
+				wantJoins: []OracleJoinType{OracleJoinLeft, OracleJoinRight, OracleJoinFull, OracleJoinCross},
+			},
+			{
+				name:      "self join with distinct aliases",
+				sql:       `SELECT a.order_id, b.order_id AS prev_id FROM orders a LEFT JOIN orders b ON a.order_id = b.order_id + 1`,
+				wantJoins: []OracleJoinType{OracleJoinLeft},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				ast, err := ParseOracleRestrictedSelect(tc.sql)
+				if err != nil {
+					t.Fatalf("unexpected parse error: %v", err)
+				}
+				if len(ast.Joins) != len(tc.wantJoins) {
+					t.Fatalf("got %d joins, want %d", len(ast.Joins), len(tc.wantJoins))
+				}
+				for i, want := range tc.wantJoins {
+					if ast.Joins[i].Type != want {
+						t.Fatalf("join[%d].Type = %s, want %s", i, ast.Joins[i].Type, want)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("non-recursive CTEs including explicit column lists and chained CTEs", func(t *testing.T) {
+		sql := `
+WITH order_lines (oid, state, amt) AS (
+	SELECT o."ORDER_ID", o."STATE", oi."QTY" * oi."UNIT_PRICE"
+	FROM "SALES"."ORDERS" AS o
+	INNER JOIN "SALES"."ORDER_ITEMS" oi ON o."ORDER_ID" = oi."ORDER_ID"
+	WHERE o."STATE" NOT IN ('CANCELLED', 'VOID')
+),
+state_totals AS (
+	SELECT state, COUNT(*) AS cnt, COUNT(DISTINCT oid) AS uniq_orders,
+	       SUM(amt) AS sum_amt, AVG(amt) AS avg_amt, MIN(amt) AS min_amt, MAX(amt) AS max_amt
+	FROM order_lines
+	GROUP BY state
+	HAVING SUM(amt) >= 100 AND COUNT(*) > 0
+)
+SELECT s.state, s.cnt, s.sum_amt
+FROM state_totals AS s
+ORDER BY s.sum_amt DESC
+OFFSET 0 ROWS FETCH NEXT 10 ROWS ONLY;
+`
+		ast, err := ParseOracleRestrictedSelect(sql)
+		if err != nil {
+			t.Fatalf("CTE query failed to parse: %v", err)
+		}
+		if len(ast.CTEs) != 2 {
+			t.Fatalf("want 2 CTEs, got %d", len(ast.CTEs))
+		}
+		if ast.CTEs[0].Name.Name != "ORDER_LINES" || len(ast.CTEs[0].Columns) != 3 {
+			t.Fatalf("unexpected first CTE: %+v", ast.CTEs[0])
+		}
+		if ast.CTEs[1].Name.Name != "STATE_TOTALS" || len(ast.CTEs[1].Query.GroupBy) != 1 || ast.CTEs[1].Query.Having == nil {
+			t.Fatalf("unexpected second CTE: %+v", ast.CTEs[1])
+		}
+	})
+
+	t.Run("aggregations, GROUP BY, HAVING, CASE, arithmetic, parenthesized predicates", func(t *testing.T) {
+		cases := []string{
+			`SELECT state FROM orders GROUP BY state`,
+			`SELECT COUNT(*) AS c, COUNT(DISTINCT state) AS ds, SUM(total) AS s, AVG(total) AS a, MIN(total) AS mn, MAX(total) AS mx FROM orders`,
+			`SELECT state, SUM(CASE WHEN total >= 200 THEN total * 2 ELSE total / 2 END) AS weighted FROM orders GROUP BY state HAVING SUM(total) > 100 ORDER BY weighted DESC`,
+			`SELECT CASE state WHEN 'OPEN' THEN 1 WHEN 'CLOSED' THEN 2 ELSE NULL END AS state_code, (total - 10) * 1.05 AS net FROM orders WHERE (total + 10) > 100 AND (total * 2) BETWEEN 100 AND 2000`,
+			`SELECT -total AS neg_total, +total AS pos_total FROM orders WHERE (total - 50) IS NOT NULL`,
+			`WITH probe (v) AS (SELECT 1 FROM DUAL) SELECT v FROM probe`,
+			`SELECT COUNT(*) AS cnt FROM orders HAVING COUNT(*) > 0 ORDER BY cnt DESC`,
+			`SELECT state, SUM(total) AS s FROM orders GROUP BY state ORDER BY SUM(total) DESC`,
+		}
+		for _, sql := range cases {
+			if _, err := ParseOracleRestrictedSelect(sql); err != nil {
+				t.Errorf("valid query failed to parse:\n%s\nerr: %v", sql, err)
+			}
+		}
+	})
 }
 
 func TestParseOracleRestrictedSelectRejected(t *testing.T) {
@@ -213,33 +326,71 @@ func TestParseOracleRestrictedSelectRejected(t *testing.T) {
 		{"plsql declare", "DECLARE x NUMBER; BEGIN x := 1; END;"},
 		{"call", "CALL pkg.proc()"},
 		{"exec", "EXEC pkg.proc"},
-		{"with cte", "WITH x AS (SELECT 1 FROM DUAL) SELECT * FROM x"},
 		{"with function", "WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END; SELECT f() FROM DUAL"},
+		{"with procedure", "WITH PROCEDURE p IS BEGIN NULL; END; SELECT 1 FROM DUAL"},
+		{"with recursive keyword", "WITH RECURSIVE c (n) AS (SELECT 1 FROM DUAL) SELECT n FROM c"},
+		{"self recursive cte", "WITH c AS (SELECT id FROM c) SELECT id FROM c"},
+		{"forward ref cte", "WITH a AS (SELECT id FROM b), b AS (SELECT id FROM orders) SELECT id FROM a"},
+		{"duplicate cte name", "WITH a AS (SELECT 1 AS x FROM DUAL), a AS (SELECT 2 AS x FROM DUAL) SELECT x FROM a"},
+		{"nested with in cte", "WITH a AS (WITH b AS (SELECT 1 AS x FROM DUAL) SELECT x FROM b) SELECT x FROM a"},
+		{"cte search cycle", "WITH a AS (SELECT id FROM orders) SEARCH DEPTH FIRST BY id SET ord SELECT id FROM a"},
+		{"cte materialized", "WITH a AS MATERIALIZED (SELECT id FROM orders) SELECT id FROM a"},
+		{"cte unaliased expr", "WITH a AS (SELECT total + 1 FROM orders) SELECT * FROM a"},
+		{"cte for update", "WITH a AS (SELECT id FROM orders FOR UPDATE) SELECT id FROM a"},
 		{"for update", "SELECT * FROM orders FOR UPDATE"},
 		{"for update nowait", "SELECT * FROM orders FOR UPDATE NOWAIT"},
 		{"select into", "SELECT id INTO v_id FROM orders"},
-		{"join", "SELECT a.id FROM a JOIN b ON a.id = b.id"},
 		{"comma join", "SELECT * FROM a, b"},
+		{"natural join", "SELECT * FROM a NATURAL JOIN b"},
+		{"join using", "SELECT * FROM a JOIN b USING (id)"},
+		{"cross join with on", "SELECT * FROM a CROSS JOIN b ON a.id = b.id"},
+		{"inner join missing on", "SELECT * FROM a INNER JOIN b"},
+		{"cross apply", "SELECT * FROM a CROSS APPLY b"},
+		{"join dual", "SELECT a.id FROM a JOIN dual ON a.id = 1"},
+		{"duplicate join alias", "SELECT o.id FROM orders o JOIN order_items o ON o.id = o.id"},
+		{"self join no alias", "SELECT orders.id FROM orders JOIN orders ON orders.id = orders.id"},
+		{"forward qualifier in on", "SELECT a.id FROM a JOIN b ON a.id = c.id JOIN c ON b.id = c.id"},
+		{"flashback as of", "SELECT * FROM orders AS OF TIMESTAMP TIMESTAMP '2026-01-01 00:00:00'"},
 		{"subquery in from", "SELECT * FROM (SELECT * FROM orders)"},
 		{"subquery in where", "SELECT * FROM orders WHERE id IN (SELECT id FROM other)"},
+		{"subquery in compare", "SELECT * FROM orders WHERE id = (SELECT MAX(id) FROM other)"},
 		{"exists subquery", "SELECT * FROM orders WHERE EXISTS (SELECT 1 FROM other)"},
+		{"subquery in select", "SELECT (SELECT 1 FROM DUAL) FROM orders"},
 		{"union", "SELECT id FROM a UNION SELECT id FROM b"},
 		{"minus", "SELECT id FROM a MINUS SELECT id FROM b"},
-		{"dblink", "SELECT * FROM orders@remote_db"},
+		{"intersect", "SELECT id FROM a INTERSECT SELECT id FROM b"},
+		{"dblink from", "SELECT * FROM orders@remote_db"},
+		{"dblink join", "SELECT a.id FROM a JOIN b@remote_db ON a.id = b.id"},
+		{"dblink cte", "WITH c AS (SELECT id FROM orders@remote_db) SELECT id FROM c"},
 		{"user function select", "SELECT pkg.evil_fn(id) FROM orders"},
+		{"builtin disallowed function", "SELECT UPPER(state) FROM orders"},
 		{"user function where", "SELECT id FROM orders WHERE pkg.evil_fn(id) = 1"},
+		{"user function having", "SELECT state FROM orders GROUP BY state HAVING evil_fn(COUNT(*)) > 1"},
+		{"user function case", "SELECT CASE WHEN evil_fn(id) = 1 THEN 1 ELSE 0 END FROM orders"},
+		{"user function join on", "SELECT a.id FROM a JOIN b ON evil_fn(a.id) = b.id"},
+		{"window function over", "SELECT SUM(total) OVER (PARTITION BY state) FROM orders"},
+		{"agg in where", "SELECT id FROM orders WHERE COUNT(*) > 1"},
+		{"agg in join on", "SELECT a.id FROM a JOIN b ON SUM(a.id) = b.id"},
+		{"agg in group by", "SELECT state FROM orders GROUP BY COUNT(*)"},
+		{"nested agg", "SELECT SUM(COUNT(*)) FROM orders"},
+		{"sum star", "SELECT SUM(*) FROM orders"},
+		{"count distinct star", "SELECT COUNT(DISTINCT *) FROM orders"},
+		{"count empty", "SELECT COUNT() FROM orders"},
+		{"sum multi arg", "SELECT SUM(a, b) FROM orders"},
+		{"agg keep", "SELECT MAX(total) KEEP (DENSE_RANK FIRST ORDER BY id) FROM orders"},
 		{"sequence nextval", "SELECT my_seq.NEXTVAL FROM DUAL"},
+		{"sequence currval", "SELECT my_seq.CURRVAL FROM orders"},
 		{"rownum", "SELECT * FROM orders WHERE ROWNUM <= 10"},
 		{"sysdate", "SELECT SYSDATE FROM DUAL"},
 		{"optimizer hint", "SELECT /*+ FULL(orders) */ * FROM orders"},
 		{"sqlplus at", "@script.sql"},
 		{"sqlplus slash", "SELECT 1 FROM DUAL\n/"},
+		{"sqlplus slash after select", "SELECT total / 2 FROM orders\n/"},
 		{"two statements", "SELECT 1 FROM DUAL; SELECT 1 FROM DUAL"},
 		{"second statement dml", "SELECT 1 FROM DUAL; DELETE FROM orders"},
-		{"table alias with AS", "SELECT * FROM orders AS o"},
 		{"mismatched qualifier", "SELECT x.id FROM orders o"},
 		{"positional order by", "SELECT id FROM orders ORDER BY 1"},
-		{"group by", "SELECT state FROM orders GROUP BY state"},
+		{"positional group by", "SELECT state FROM orders GROUP BY 1"},
 		{"count with col", "SELECT id, COUNT(*) FROM orders"},
 		{"count with order by", "SELECT COUNT(*) FROM orders ORDER BY id"},
 		{"fetch zero", "SELECT * FROM orders FETCH FIRST 0 ROWS ONLY"},
@@ -248,6 +399,7 @@ func TestParseOracleRestrictedSelectRejected(t *testing.T) {
 		{"bind variable", "SELECT * FROM orders WHERE id = :1"},
 		{"backtick ident", "SELECT `id` FROM orders"},
 		{"equals null", "SELECT * FROM orders WHERE id = NULL"},
+		{"case when null", "SELECT CASE state WHEN NULL THEN 1 ELSE 0 END FROM orders"},
 		{"invalid date", "SELECT * FROM orders WHERE d = DATE '2026-02-30'"},
 		{"invalid timestamp", "SELECT * FROM orders WHERE ts = TIMESTAMP '2026-01-01'"},
 		{"unclosed string", "SELECT * FROM orders WHERE s = 'abc"},
@@ -256,7 +408,6 @@ func TestParseOracleRestrictedSelectRejected(t *testing.T) {
 		{"empty quoted ident", `SELECT "" FROM orders`},
 		{"null byte", "SELECT 1 FROM DUAL\x00"},
 		{"concat operator", "SELECT * FROM orders WHERE a = 'x' || 'y'"},
-		{"arithmetic expr", "SELECT * FROM orders WHERE a = 1 + 2"},
 	}
 
 	for _, tc := range rejected {
@@ -282,6 +433,7 @@ func TestParseOracleRestrictedWhere(t *testing.T) {
 		`("TOTAL" >= 100 AND "TOTAL" <= 500) OR "FLAG" IS NULL`,
 		`id NOT IN (1, 2, 3) AND created BETWEEN DATE '2026-01-01' AND DATE '2026-12-31'`,
 		`name LIKE 'A%' ESCAPE '\'`,
+		`("TOTAL" * 2) > 100 AND CASE WHEN "STATE" = 'OPEN' THEN "TOTAL" ELSE 0 END >= 50`,
 	}
 	for _, f := range valid {
 		expr, err := ParseOracleRestrictedWhere(f)
@@ -293,9 +445,15 @@ func TestParseOracleRestrictedWhere(t *testing.T) {
 	invalid := []string{
 		``,
 		`1 = 1`,
+		`1 = 1 OR id = 5`,
+		`COUNT(*) > 1`,
 		`id = 1; DROP TABLE orders`,
 		`id = 1 OR (SELECT 1 FROM DUAL) = 1`,
+		`id IN (SELECT id FROM other)`,
+		`EXISTS (SELECT 1 FROM other)`,
 		`pkg.evil(id) = 1`,
+		`my_seq.NEXTVAL = 1`,
+		`id = NULL`,
 		`id = 1 ORDER BY id`,
 		`id = 1 UNION SELECT 1 FROM DUAL`,
 		`id = :1`,

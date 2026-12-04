@@ -4,7 +4,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
+	"strings"
 	"testing"
 
 	"hesper/internal/changeset"
@@ -159,5 +161,318 @@ func TestOracleRealServiceAndSessionE2E(t *testing.T) {
 		Tables: []string{"ORDERS"},
 	}); !errors.As(err, &ae) || ae.Code != dto.ErrReadOnlyDenied {
 		t.Fatalf("PreviewCleanup must fail with ErrReadOnlyDenied, got %v", err)
+	}
+}
+
+func TestOracleRealQueryExtensionsAndCatalogE2E(t *testing.T) {
+	if os.Getenv("HESPER_REQUIRE_ORACLE") != "1" && os.Getenv("ORACLE_HOST") == "" {
+		t.Skip("set ORACLE_HOST/ORACLE_PORT/ORACLE_SERVICE/ORACLE_USER/ORACLE_PASSWORD to run Oracle real E2E")
+	}
+	owner := os.Getenv("HESPER_ORACLE_FIXTURE_OWNER")
+	if owner == "" {
+		if os.Getenv("HESPER_REQUIRE_ORACLE") == "1" {
+			t.Fatal("HESPER_REQUIRE_ORACLE=1 requires HESPER_ORACLE_FIXTURE_OWNER")
+		}
+		t.Skip("set HESPER_ORACLE_FIXTURE_OWNER to run Oracle query extension & catalog E2E")
+	}
+	port, err := strconv.Atoi(os.Getenv("ORACLE_PORT"))
+	if err != nil {
+		t.Fatalf("invalid ORACLE_PORT: %v", err)
+	}
+
+	ctx := t.Context()
+	tmp := t.TempDir()
+	repo, err := repository.OpenLocalDB(filepath.Join(tmp, "app.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repo.Close() })
+
+	reg := driver.NewRegistry()
+	reg.Register(oracle.NewOpener())
+
+	resMgr := resultbuf.NewManager(resultbuf.Options{SpillDir: filepath.Join(tmp, "spool")})
+	t.Cleanup(resMgr.CloseAll)
+
+	connSvc := service.NewConnectionService(repo, secret.NewFileOnlyStore(tmp), nil, resMgr)
+	mgr := session.NewManager(reg, connSvc.ResolveConfig)
+	t.Cleanup(mgr.CloseAll)
+	connSvc.SetSessionManager(mgr)
+
+	querySvc := service.NewQueryService(mgr, resMgr, repo)
+	schemaSvc := service.NewSchemaService(mgr)
+	schemaSvc.SetTargetSnapshotInspector(connSvc.InspectTargetSnapshot)
+
+	saved, err := connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+		Name:     "Oracle Extensions E2E",
+		Driver:   dto.EngineOracle,
+		EnvColor: "blue",
+		ReadOnly: true,
+		Params: dto.ConnectionParams{
+			Host:            os.Getenv("ORACLE_HOST"),
+			Port:            port,
+			Username:        os.Getenv("ORACLE_USER"),
+			DefaultDatabase: os.Getenv("ORACLE_SERVICE"),
+		},
+		Password:       os.Getenv("ORACLE_PASSWORD"),
+		UpdatePassword: true,
+	})
+	if err != nil {
+		t.Fatalf("SaveConnection: %v", err)
+	}
+
+	connRes, err := connSvc.Connect(ctx, saved.ID)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	if !connRes.Capabilities.SupportsViews || !connRes.Capabilities.SupportsMatViews || !connRes.Capabilities.SupportsSequences ||
+		!connRes.Capabilities.ViewsDefinitionOnly || !connRes.Capabilities.RestrictedReadOnlyQuery {
+		t.Fatalf("unexpected Oracle PR #13 capabilities: %+v", connRes.Capabilities)
+	}
+
+	svc := saved.Params.DefaultDatabase
+
+	// 1. Read-Only Materialized Views & Ordinary Views distinction in ListViews + exclusion from ListTables.
+	tables, err := schemaSvc.ListTables(ctx, saved.ID, svc, owner)
+	if err != nil {
+		t.Fatalf("ListTables: %v", err)
+	}
+	hasOrderItems := slices.ContainsFunc(tables, func(tbl dto.TableSummary) bool { return tbl.Name == "ORDER_ITEMS" })
+	if !hasOrderItems {
+		if os.Getenv("HESPER_REQUIRE_ORACLE") == "1" {
+			t.Fatalf("CI fixture missing HESPER_OWNER.ORDER_ITEMS in ListTables: %+v", tables)
+		}
+		t.Skip("ORDER_ITEMS fixture not provisioned in this Oracle instance")
+	}
+	if slices.ContainsFunc(tables, func(tbl dto.TableSummary) bool { return tbl.Name == "MV_ORDER_SUMMARY" || tbl.Name == "MV_ORDERS" }) {
+		t.Fatalf("ListTables must exclude materialized view containers: %+v", tables)
+	}
+
+	views, err := schemaSvc.ListViews(ctx, saved.ID, svc, owner)
+	if err != nil {
+		t.Fatalf("ListViews: %v", err)
+	}
+	var foundOrdView, foundMatView bool
+	for _, v := range views {
+		if v.Name == "V_ORDERS_SHORT" && v.Kind == string(dto.ObjectView) {
+			foundOrdView = true
+		}
+		if v.Name == "MV_ORDER_SUMMARY" && v.Kind == string(dto.ObjectMatView) {
+			foundMatView = true
+			if !strings.Contains(v.Comment, "Order totals summary by state") {
+				t.Fatalf("expected MV comment on MV_ORDER_SUMMARY, got %+v", v)
+			}
+		}
+		if v.Name == "MV_ORDERS" || v.Name == "SECRET_UNGRANTED_VIEW" {
+			t.Fatalf("ListViews exposed ungranted object %+v", v)
+		}
+	}
+	if !foundOrdView || !foundMatView {
+		t.Fatalf("ListViews must distinguish ordinary view and matview, got %+v", views)
+	}
+
+	// 2. GetViewDefinition for Materialized View (reader fallback query_text vs owner full ddl).
+	mvDef, err := schemaSvc.GetViewDefinition(ctx, saved.ID, svc, owner, "MV_ORDER_SUMMARY")
+	if err != nil {
+		t.Fatalf("GetViewDefinition(MV_ORDER_SUMMARY) as reader: %v", err)
+	}
+	if mvDef.Kind != "query_text" || !strings.Contains(strings.ToUpper(mvDef.Text), "SELECT") || !strings.Contains(strings.ToUpper(mvDef.Text), "ORDERS") {
+		t.Fatalf("unexpected reader MV definition: %+v", mvDef)
+	}
+
+	if ownerUser, ownerPass := os.Getenv("ORACLE_OWNER_USER"), os.Getenv("ORACLE_OWNER_PASSWORD"); ownerUser != "" && ownerPass != "" {
+		ownerSaved, err := connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+			Name:     "Oracle Owner Extensions E2E",
+			Driver:   dto.EngineOracle,
+			EnvColor: "blue",
+			ReadOnly: true,
+			Params: dto.ConnectionParams{
+				Host:            os.Getenv("ORACLE_HOST"),
+				Port:            port,
+				Username:        ownerUser,
+				DefaultDatabase: svc,
+			},
+			Password:       ownerPass,
+			UpdatePassword: true,
+		})
+		if err != nil {
+			t.Fatalf("SaveConnection(owner): %v", err)
+		}
+		ownerMVDef, err := schemaSvc.GetViewDefinition(ctx, ownerSaved.ID, svc, owner, "MV_ORDER_SUMMARY")
+		if err != nil {
+			t.Fatalf("GetViewDefinition(MV_ORDER_SUMMARY) as owner: %v", err)
+		}
+		if ownerMVDef.Kind != "ddl" || !strings.Contains(strings.ToUpper(ownerMVDef.Text), "CREATE MATERIALIZED VIEW") {
+			t.Fatalf("expected full MATERIALIZED_VIEW DDL for owner, got %+v", ownerMVDef)
+		}
+	}
+
+	// 3. Read-Only ListSequences (ALL_SEQUENCES metadata, never NEXTVAL, respects grants).
+	seqs1, err := schemaSvc.ListSequences(ctx, saved.ID, svc, owner)
+	if err != nil {
+		t.Fatalf("ListSequences: %v", err)
+	}
+	var seqSummary *dto.ObjectSummary
+	for i := range seqs1 {
+		if seqs1[i].Name == "SEQ_ORDER_NO" {
+			seqSummary = &seqs1[i]
+		}
+		if seqs1[i].Name == "SEQ_TEST" {
+			t.Fatalf("ListSequences exposed ungranted sequence SEQ_TEST: %+v", seqs1)
+		}
+	}
+	if seqSummary == nil || seqSummary.Kind != string(dto.ObjectSequence) {
+		t.Fatalf("SEQ_ORDER_NO missing or wrong kind in ListSequences: %+v", seqs1)
+	}
+	for _, wantMeta := range []string{"min=1", "max=999999", "inc=10", "cache=20", "cycle=N", "last=100"} {
+		if !strings.Contains(seqSummary.Comment, wantMeta) {
+			t.Fatalf("SEQ_ORDER_NO metadata comment %q missing %q", seqSummary.Comment, wantMeta)
+		}
+	}
+	seqs2, err := schemaSvc.ListSequences(ctx, saved.ID, svc, owner)
+	if err != nil {
+		t.Fatalf("second ListSequences: %v", err)
+	}
+	for _, s := range seqs2 {
+		if s.Name == "SEQ_ORDER_NO" && s.Comment != seqSummary.Comment {
+			t.Fatalf("ListSequences mutated sequence state: before=%q after=%q", seqSummary.Comment, s.Comment)
+		}
+	}
+
+	// 4. DROP on MatView and Sequence stays blocked on read-only Oracle.
+	var ae *dto.AppError
+	if _, err := schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action:       dto.CleanupActionDrop,
+		ConnectionID: saved.ID, Database: svc, Schema: owner,
+		Objects: []dto.ObjectRef{
+			{Kind: dto.ObjectMatView, Name: "MV_ORDER_SUMMARY"},
+			{Kind: dto.ObjectSequence, Name: "SEQ_ORDER_NO"},
+		},
+	}); !errors.As(err, &ae) || ae.Code != dto.ErrReadOnlyDenied {
+		t.Fatalf("PreviewCleanup DROP matview/sequence must fail with ErrReadOnlyDenied, got %v", err)
+	}
+
+	// 5. Real JOIN + aliases (with & without AS) + arithmetic + CASE WHEN + IN/BETWEEN/LIKE/ESCAPE + OFFSET/FETCH.
+	if _, err := querySvc.OpenTabSession(ctx, "oracle-ext-tab", saved.ID, svc, owner); err != nil {
+		t.Fatalf("OpenTabSession: %v", err)
+	}
+	joinSQL := `
+SELECT o."ORDER_ID", oi."SKU", oi."QTY" * oi."UNIT_PRICE" AS "LINE_TOTAL",
+       CASE WHEN o."TOTAL" >= 200 THEN 'HIGH' ELSE 'STD' END AS "TIER"
+FROM "` + owner + `"."ORDERS" AS o
+INNER JOIN "` + owner + `"."ORDER_ITEMS" oi ON o."ORDER_ID" = oi."ORDER_ID"
+WHERE o."STATE" IN ('OPEN', 'CLOSED')
+  AND oi."SKU" LIKE 'SKU-%' ESCAPE '\'
+  AND o."TOTAL" BETWEEN 50 AND 1000
+ORDER BY "LINE_TOTAL" DESC, o."ORDER_ID" ASC
+OFFSET 1 ROWS FETCH NEXT 3 ROWS ONLY
+`
+	joinResp, err := querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		TabID: "oracle-ext-tab", ConnectionID: saved.ID, Database: svc, Schema: owner,
+		SQL: joinSQL, RunMode: "all",
+	})
+	if err != nil || joinResp.Error != nil || len(joinResp.Statements) != 1 || joinResp.Statements[0].Error != nil {
+		t.Fatalf("JOIN query failed: resp=%+v err=%v", joinResp, err)
+	}
+	jRows := joinResp.Statements[0].Rows
+	if len(jRows) != 3 || jRows[0][0].Text != "4" || jRows[0][2].Text != "250.5" || jRows[0][3].Text != "HIGH" {
+		t.Fatalf("unexpected JOIN rows: %+v", jRows)
+	}
+
+	// 6. Real chained non-recursive CTEs + column list + GROUP BY + HAVING + aggregations + exact decimal NUMBER.
+	cteSQL := `
+WITH order_lines (oid, state, line_amt) AS (
+	SELECT o."ORDER_ID", o."STATE", oi."QTY" * oi."UNIT_PRICE"
+	FROM "` + owner + `"."ORDERS" o
+	INNER JOIN "` + owner + `"."ORDER_ITEMS" oi ON o."ORDER_ID" = oi."ORDER_ID"
+),
+state_summary AS (
+	SELECT state,
+	       COUNT(*) AS cnt,
+	       COUNT(DISTINCT oid) AS distinct_orders,
+	       SUM(line_amt) AS sum_amt,
+	       AVG(line_amt) AS avg_amt,
+	       MIN(line_amt) AS min_amt,
+	       MAX(line_amt) AS max_amt
+	FROM order_lines
+	GROUP BY state
+	HAVING SUM(line_amt) > 100
+)
+SELECT state, cnt, distinct_orders, sum_amt, min_amt, max_amt
+FROM state_summary
+ORDER BY sum_amt DESC
+`
+	cteResp, err := querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		TabID: "oracle-ext-tab", ConnectionID: saved.ID, Database: svc, Schema: owner,
+		SQL: cteSQL, RunMode: "all",
+	})
+	if err != nil || cteResp.Error != nil || len(cteResp.Statements) != 1 || cteResp.Statements[0].Error != nil {
+		t.Fatalf("CTE/aggregation query failed: resp=%+v err=%v", cteResp, err)
+	}
+	cRows := cteResp.Statements[0].Rows
+	if len(cRows) != 2 ||
+		cRows[0][0].Text != "OPEN" || cRows[0][1].Text != "4" || cRows[0][2].Text != "4" ||
+		cRows[0][3].Text != "1400.49" || cRows[0][4].Text != "50" || cRows[0][5].Text != "999.99" ||
+		cRows[1][0].Text != "CLOSED" || cRows[1][3].Text != "150" {
+		t.Fatalf("unexpected CTE/aggregation rows: %+v", cRows)
+	}
+
+	// 7. SELECT DISTINCT (including unaliased COUNT(*) with ORDER BY COUNT(*) and unaliased empty literal).
+	distResp, err := querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		TabID: "oracle-ext-tab", ConnectionID: saved.ID, Database: svc, Schema: owner,
+		SQL:     `SELECT DISTINCT "SKU" FROM "` + owner + `"."ORDER_ITEMS" ORDER BY "SKU" ASC`,
+		RunMode: "all",
+	})
+	if err != nil || distResp.Error != nil || len(distResp.Statements) != 1 || distResp.Statements[0].Error != nil {
+		t.Fatalf("DISTINCT query failed: resp=%+v err=%v", distResp, err)
+	}
+	if len(distResp.Statements[0].Rows) != 3 || distResp.Statements[0].Rows[0][0].Text != "SKU-A" {
+		t.Fatalf("unexpected DISTINCT rows: %+v", distResp.Statements[0].Rows)
+	}
+	cntOrdResp, err := querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		TabID: "oracle-ext-tab", ConnectionID: saved.ID, Database: svc, Schema: owner,
+		SQL:     `SELECT DISTINCT COUNT(*) FROM "` + owner + `"."ORDERS" ORDER BY COUNT(*)`,
+		RunMode: "all",
+	})
+	if err != nil || cntOrdResp.Error != nil || len(cntOrdResp.Statements) != 1 || cntOrdResp.Statements[0].Error != nil ||
+		len(cntOrdResp.Statements[0].Rows) != 1 || cntOrdResp.Statements[0].Rows[0][0].Text != "5" {
+		t.Fatalf("SELECT DISTINCT COUNT(*) ORDER BY COUNT(*) failed: resp=%+v err=%v", cntOrdResp, err)
+	}
+	emptyLitResp, err := querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		TabID: "oracle-ext-tab", ConnectionID: saved.ID, Database: svc, Schema: owner,
+		SQL:     `SELECT '' FROM "` + owner + `"."ORDERS" FETCH FIRST 1 ROW ONLY`,
+		RunMode: "all",
+	})
+	if err != nil || emptyLitResp.Error != nil || len(emptyLitResp.Statements) != 1 || emptyLitResp.Statements[0].Error != nil ||
+		len(emptyLitResp.Statements[0].Rows) != 1 {
+		t.Fatalf("SELECT '' FROM ORDERS failed: resp=%+v err=%v", emptyLitResp, err)
+	}
+
+	// 8. Fail-closed verification on real DB: views, matviews, LOB/virtual columns in JOIN & CTE must be rejected.
+	for _, badSQL := range []string{
+		`SELECT o."ORDER_ID" FROM "` + owner + `"."ORDERS" o INNER JOIN "` + owner + `"."V_ORDERS_SHORT" v ON o."ORDER_ID" = v."ORDER_ID"`,
+		`SELECT o."ORDER_ID" FROM "` + owner + `"."ORDERS" o INNER JOIN "` + owner + `"."MV_ORDER_SUMMARY" mv ON o."STATE" = mv."STATE"`,
+		`WITH bad_cte AS (SELECT "ID", "DOC" FROM "` + owner + `"."WITH_LOB_AND_VIRT") SELECT "ID" FROM bad_cte`,
+		`WITH bad_virt AS (SELECT "ID", "VIRT_COL" FROM "` + owner + `"."WITH_LOB_AND_VIRT") SELECT "ID" FROM bad_virt`,
+		`SELECT o."ORDER_ID" FROM "` + owner + `"."ORDERS" o INNER JOIN "` + owner + `"."WITH_LOB_AND_VIRT" w ON o."ORDER_ID" = w."VIRT_COL"`,
+		`WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END; SELECT f() FROM DUAL`,
+		`SELECT "` + owner + `"."SEQ_ORDER_NO".NEXTVAL FROM DUAL`,
+	} {
+		badResp, err := querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+			TabID: "oracle-ext-tab", ConnectionID: saved.ID, Database: svc, Schema: owner,
+			SQL: badSQL, RunMode: "all",
+		})
+		if err != nil {
+			t.Fatalf("unexpected transport error for %s: %v", badSQL, err)
+		}
+		var gotErr *dto.AppError
+		if badResp.Error != nil {
+			gotErr = badResp.Error
+		} else if len(badResp.Statements) > 0 && badResp.Statements[0].Error != nil {
+			gotErr = badResp.Statements[0].Error
+		}
+		if gotErr == nil || gotErr.Code != dto.ErrUnsupported {
+			t.Fatalf("expected ErrUnsupported for %s, got resp=%+v", badSQL, badResp)
+		}
 	}
 }
