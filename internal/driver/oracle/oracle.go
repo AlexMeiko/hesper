@@ -246,8 +246,14 @@ func (c *Conn) ServerFact(ctx context.Context) (driver.ServerFact, error) {
 	}
 	id := c.Identity()
 	return driver.ServerFact{
-		DetectedType: engine, ServerVersion: id.Version, CurrentDB: c.route,
-		CurrentSchema: id.Schema, ServerConnID: id.Instance + "/" + id.SID,
+		DetectedType:  engine,
+		ServerVersion: id.Version,
+		CurrentDB:     c.route,
+		CurrentSchema: id.Schema,
+		ServerConnID:  id.Instance + "/" + id.SID,
+		ServerService: id.Service,
+		ServerPDB:     id.PDB,
+		TransportMode: "TCP",
 	}, nil
 }
 
@@ -356,7 +362,25 @@ func (c *Conn) Close() error {
 
 func (*Conn) Dialect() dto.EngineType { return engine }
 func (*Conn) Capabilities(string) dto.Capabilities {
-	return dto.Capabilities{HasDatabases: true, HasSchemas: true, SupportsViews: true, ViewDefinitionsOnly: true}
+	return dto.Capabilities{
+		ViewDefinitionsOnly:        false,
+		FixedDatabase:              true,
+		ViewsDefinitionOnly:        true,
+		RestrictedReadOnlyQuery:    true,
+		HasDatabases:               true,
+		HasSchemas:                 true,
+		SwitchDBReconnects:         false,
+		SupportsCancel:             false,
+		SupportsViews:              true,
+		SupportsMatViews:           false,
+		SupportsRoutines:           false,
+		SupportsTriggers:           false,
+		SupportsSequences:          false,
+		SupportsSavepoint:          false,
+		SupportsExplain:            false,
+		DDLTransactional:           false,
+		SupportsSingleStmtAlterAll: false,
+	}
 }
 func (c *Conn) WriteSent() bool                               { return c.wire.Load().WriteSent() }
 func (c *Conn) WriteSentWithoutResponse() bool                { return c.wire.Load().WriteSentWithoutResponse() }

@@ -105,6 +105,10 @@ type TestConnectionResult struct {
 	Success       bool         `json:"success"`
 	DetectedType  EngineType   `json:"detectedType"`
 	ServerVersion string       `json:"serverVersion"`
+	CurrentSchema string       `json:"currentSchema,omitempty"`
+	ServerService string       `json:"serverService,omitempty"`
+	ServerPDB     string       `json:"serverPdb,omitempty"`
+	TransportMode string       `json:"transportMode,omitempty"`
 	LatencyMs     int64        `json:"latencyMs"`
 	Capabilities  Capabilities `json:"capabilities"`
 	Error         *AppError    `json:"error,omitempty"`
@@ -116,6 +120,10 @@ type ConnectResult struct {
 	DetectedType    EngineType   `json:"detectedType"`
 	ServerVersion   string       `json:"serverVersion"`
 	CurrentDB       string       `json:"currentDb"`
+	CurrentSchema   string       `json:"currentSchema,omitempty"`
+	ServerService   string       `json:"serverService,omitempty"`
+	ServerPDB       string       `json:"serverPdb,omitempty"`
+	TransportMode   string       `json:"transportMode,omitempty"`
 	Capabilities    Capabilities `json:"capabilities"`
 	CredentialSaved bool         `json:"credentialSaved,omitempty"`
 	SaveWarning     string       `json:"saveWarning,omitempty"`
@@ -125,6 +133,9 @@ type ConnectResult struct {
 // Frontend renders tree nodes and controls strictly from this struct.
 type Capabilities struct {
 	ViewDefinitionsOnly        bool `json:"viewDefinitionsOnly,omitempty"`
+	FixedDatabase              bool `json:"fixedDatabase,omitempty"`
+	ViewsDefinitionOnly        bool `json:"viewsDefinitionOnly,omitempty"`
+	RestrictedReadOnlyQuery    bool `json:"restrictedReadOnlyQuery,omitempty"`
 	HasDatabases               bool `json:"hasDatabases"`
 	HasSchemas                 bool `json:"hasSchemas"`
 	SwitchDBReconnects         bool `json:"switchDbReconnects"`

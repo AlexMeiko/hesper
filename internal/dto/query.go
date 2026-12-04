@@ -205,6 +205,9 @@ type TabSessionInfo struct {
 	SessionState       SessionState `json:"sessionState"`
 	SessionEpoch       int64        `json:"sessionEpoch,omitempty"`
 	ServerConnID       string       `json:"serverConnId,omitempty"`
+	ServerService      string       `json:"serverService,omitempty"`
+	ServerPDB          string       `json:"serverPdb,omitempty"`
+	TransportMode      string       `json:"transportMode,omitempty"`
 	ReadOnly           bool         `json:"readOnly"`
 	CredentialSaved    bool         `json:"credentialSaved,omitempty"`
 	SaveWarning        string       `json:"saveWarning,omitempty"`

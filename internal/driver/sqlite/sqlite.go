@@ -241,6 +241,9 @@ func (c *Conn) Dialect() dto.EngineType { return dto.EngineSQLite }
 
 func (c *Conn) Capabilities(_ string) dto.Capabilities {
 	return dto.Capabilities{
+		FixedDatabase:              false,
+		ViewsDefinitionOnly:        false,
+		RestrictedReadOnlyQuery:    false,
 		HasDatabases:               false,
 		HasSchemas:                 false,
 		SwitchDBReconnects:         false,

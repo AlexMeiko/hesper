@@ -330,6 +330,9 @@ func (c *Conn) Capabilities(serverVersion string) dto.Capabilities {
 	majorVer := parseMajorVersion(serverVersion)
 	isMySQL8Plus := !isMaria && majorVer >= 8
 	return dto.Capabilities{
+		FixedDatabase:              false,
+		ViewsDefinitionOnly:        false,
+		RestrictedReadOnlyQuery:    false,
 		HasDatabases:               true,
 		HasSchemas:                 false,
 		SwitchDBReconnects:         false,

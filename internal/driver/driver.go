@@ -49,6 +49,9 @@ type ServerFact struct {
 	CurrentSchema     string
 	CurrentSearchPath string
 	ServerConnID      string
+	ServerService     string
+	ServerPDB         string
+	TransportMode     string
 }
 
 // ExecFact reports raw execution outcomes from non-row-returning statements.

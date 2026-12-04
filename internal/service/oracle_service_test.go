@@ -89,15 +89,20 @@ func (c *fakeOracleConn) ServerFact(context.Context) (driver.ServerFact, error) 
 		CurrentDB:     c.route,
 		CurrentSchema: c.currentSchema,
 		ServerConnID:  "1/42",
+		ServerService: "freepdb1",
+		ServerPDB:     "FREEPDB1",
+		TransportMode: "TCP",
 	}, nil
 }
 
 func (c *fakeOracleConn) Capabilities(string) dto.Capabilities {
 	return dto.Capabilities{
-		HasDatabases:        true,
-		HasSchemas:          true,
-		SupportsViews:       true,
-		ViewDefinitionsOnly: true,
+		FixedDatabase:           true,
+		ViewsDefinitionOnly:     true,
+		RestrictedReadOnlyQuery: true,
+		HasDatabases:            true,
+		HasSchemas:              true,
+		SupportsViews:           true,
 	}
 }
 
@@ -373,9 +378,10 @@ func TestOracleServiceReadOnlyQueryBrowseAndGuards(t *testing.T) {
 		t.Fatalf("BrowseTable unsafe filter should fail with ErrUnsupported, got %v", err)
 	}
 
-	// Open Oracle tab session and verify SwitchTabSchema + cross-service SwitchTabDatabase block.
+	// Open Oracle tab session and verify SwitchTabSchema + cross-service SwitchTabDatabase block + identity facts.
 	tabInfo, err := querySvc.OpenTabSession(ctx, "tab-1", saved.ID, "FREEPDB1", "SALES")
-	if err != nil || !tabInfo.ReadOnly || tabInfo.CurrentDB != "FREEPDB1" || tabInfo.CurrentSchema != "SALES" {
+	if err != nil || !tabInfo.ReadOnly || tabInfo.CurrentDB != "FREEPDB1" || tabInfo.CurrentSchema != "SALES" ||
+		tabInfo.ServerService != "freepdb1" || tabInfo.ServerPDB != "FREEPDB1" || tabInfo.TransportMode != "TCP" {
 		t.Fatalf("OpenTabSession: info=%+v err=%v", tabInfo, err)
 	}
 	if _, err := querySvc.SwitchTabDatabase(ctx, "tab-1", "OTHER_SVC"); !errors.As(err, &ae) || ae.Code != dto.ErrInvalidArgument {
@@ -546,6 +552,9 @@ func TestOracleServiceReadOnlyQueryBrowseAndGuards(t *testing.T) {
 	if _, err := querySvc.OpenTabSession(ctx, "tab-2", saved.ID, "FREEPDB1", "SALES"); err != nil {
 		t.Fatalf("open sibling tab-2: %v", err)
 	}
+	opener.mu.Lock()
+	sibConn := opener.conns[len(opener.conns)-1]
+	opener.mu.Unlock()
 	tabConn.mu.Lock()
 	tabConn.blockNextCh = make(chan struct{}, 1)
 	tabConn.unblockCh = make(chan struct{})
@@ -566,6 +575,43 @@ func TestOracleServiceReadOnlyQueryBrowseAndGuards(t *testing.T) {
 	}
 	<-doneExec
 
+	// CancelExecution on Oracle (no ExecutionCanceler) atomically interrupts the exact execID,
+	// closes the wire immediately, transitions tab-3 to SessionLost, and ignores stale execIDs on sibling tab-2.
+	t3Info, err := querySvc.OpenTabSession(ctx, "tab-3", saved.ID, "FREEPDB1", "SALES")
+	if err != nil {
+		t.Fatalf("open tab-3: %v", err)
+	}
+	opener.mu.Lock()
+	t3Conn := opener.conns[len(opener.conns)-1]
+	opener.mu.Unlock()
+	t3Conn.mu.Lock()
+	t3Conn.blockNextCh = make(chan struct{}, 1)
+	t3Conn.unblockCh = make(chan struct{})
+	t3Conn.mu.Unlock()
+
+	t3Done := make(chan *dto.ExecuteSQLResponse, 1)
+	go func() {
+		r, _ := querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+			TabID: "tab-3", ExecID: "ora-exec-1", ConnectionID: saved.ID, Database: "FREEPDB1", Schema: "SALES",
+			SQL: "SELECT 1 FROM DUAL", RunMode: "all",
+		})
+		t3Done <- r
+	}()
+	<-t3Conn.blockNextCh
+
+	// Stale execID must be ignored as noop without cutting tab-3!
+	staleCancel := querySvc.CancelExecution(ctx, "tab-3", "stale-exec-id")
+	if staleCancel.Status != "noop" || t3Conn.closed.Load() {
+		t.Fatalf("stale execID cancel must be noop without closing conn: %+v", staleCancel)
+	}
+	// Matching execID immediately closes physical connection and transitions tab-3 to SessionLost.
+	liveCancel := querySvc.CancelExecution(ctx, "tab-3", "ora-exec-1")
+	if liveCancel.Status != "session_lost" || liveCancel.SessionState != dto.SessionLost ||
+		liveCancel.SessionEpoch <= t3Info.SessionEpoch || !t3Conn.closed.Load() {
+		t.Fatalf("matching execID cancel must immediately interrupt and mark SessionLost: %+v", liveCancel)
+	}
+	<-t3Done
+
 	// Sibling tab-2 still executes cleanly.
 	sibResp, err := querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
 		TabID: "tab-2", ConnectionID: saved.ID, Database: "FREEPDB1", Schema: "SALES",
@@ -577,9 +623,6 @@ func TestOracleServiceReadOnlyQueryBrowseAndGuards(t *testing.T) {
 
 	// If stream.Close() fails after rows finalize (e.g. Oracle read-only rollback drops session),
 	// ExecuteSQL must surface ErrSessionLost with no ResultID AND immediately release the snapshot.
-	opener.mu.Lock()
-	sibConn := opener.conns[len(opener.conns)-1]
-	opener.mu.Unlock()
 	sibConn.mu.Lock()
 	sibConn.nextCloseErr = dto.NewAppError(dto.ErrSessionLost, "rollback lost session", "")
 	sibConn.mu.Unlock()

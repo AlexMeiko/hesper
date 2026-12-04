@@ -779,6 +779,9 @@ type TabSession struct {
 	txBeforeFirstQuery   bool
 	sqliteOuterSavepoint bool
 	serverConnID         string
+	serverService        string
+	serverPDB            string
+	transportMode        string
 	caps                 dto.Capabilities
 	dialect              dto.EngineType
 	pendingTxFrames      []txDDLFrame
@@ -809,6 +812,9 @@ func (ts *TabSession) infoLocked() dto.TabSessionInfo {
 		SessionState:       ts.state,
 		SessionEpoch:       ts.sessionEpoch,
 		ServerConnID:       ts.serverConnID,
+		ServerService:      ts.serverService,
+		ServerPDB:          ts.serverPDB,
+		TransportMode:      ts.transportMode,
 		ReadOnly:           ts.readOnly,
 	}
 }
@@ -1866,6 +1872,9 @@ func (ts *TabSession) connectFresh(ctx context.Context, db, schema string) error
 	ts.txBeforeFirstQuery = false
 	ts.sqliteOuterSavepoint = false
 	ts.serverConnID = fact.ServerConnID
+	ts.serverService = fact.ServerService
+	ts.serverPDB = fact.ServerPDB
+	ts.transportMode = fact.TransportMode
 	ts.caps = caps
 	ts.dialect = fact.DetectedType
 	ts.pendingTxFrames = nil
@@ -3478,7 +3487,44 @@ func (ts *TabSession) CancelExecution(ctx context.Context, execID string) dto.Ca
 
 	canceler, ok := targetConn.(driver.ExecutionCanceler)
 	if !ok {
-		return markCancelFailed("当前驱动不支持服务端优雅取消，已停止复用原会话")
+		// Driver has no graceful server-side cancel (e.g. Oracle Read-Only Query Edition):
+		// atomically verify this exact execID and connection, transition to SessionLost,
+		// and close the physical connection so any blocked read/fetch/rollback wakes immediately
+		// without touching a newer execID.
+		ts.stateMu.Lock()
+		if ts.activeExecID != execID || ts.conn != targetConn {
+			st := ts.state
+			ep := ts.sessionEpoch
+			ts.stateMu.Unlock()
+			return dto.CancelExecutionResponse{
+				TabID:        ts.tabID,
+				ExecID:       execID,
+				Status:       "noop",
+				SessionState: st,
+				SessionEpoch: ep,
+				Message:      "目标语句已结束，忽略迟到的中断请求",
+			}
+		}
+		ts.cancelFailed = true
+		old, st, ep := ts.transitionToLostLocked(ts.inFlightMayCommit)
+		ts.stateMu.Unlock()
+		if old != nil {
+			_ = old.Close()
+		}
+		ts.mgr.emitStateChanged(dto.SessionStateEvent{
+			TabID:        ts.tabID,
+			ConnectionID: ts.connID,
+			SessionState: st,
+			SessionEpoch: ep,
+		})
+		return dto.CancelExecutionResponse{
+			TabID:        ts.tabID,
+			ExecID:       execID,
+			Status:       "session_lost",
+			SessionState: st,
+			SessionEpoch: ep,
+			Message:      "已中断当前语句并断开该标签物理会话，请显式重新连接",
+		}
 	}
 
 	cancelCtx, cancelTimeout := context.WithTimeout(ctx, 4*time.Second)
