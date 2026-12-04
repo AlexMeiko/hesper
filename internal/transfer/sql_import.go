@@ -1653,14 +1653,49 @@ func isOracleNumericToken(s string) bool {
 	return true
 }
 
+// isOracleTimestampWithTimeZone reports whether the unquoted WITH token at withIdx is part of
+// a TIMESTAMP [(n)] WITH [LOCAL] TIME ZONE type specification (e.g. inside CAST(...)).
+func isOracleTimestampWithTimeZone(toks []importTok, withIdx int) bool {
+	if withIdx < 1 || withIdx+2 >= len(toks) {
+		return false
+	}
+	hasTS := false
+	if toks[withIdx-1].isWord && !toks[withIdx-1].isQuoted && toks[withIdx-1].upper == "TIMESTAMP" {
+		hasTS = true
+	} else if withIdx >= 4 &&
+		toks[withIdx-1].isPunct && toks[withIdx-1].upper == ")" &&
+		toks[withIdx-2].isWord && !toks[withIdx-2].isQuoted && isASCIIIntLiteral(toks[withIdx-2].raw) &&
+		toks[withIdx-3].isPunct && toks[withIdx-3].upper == "(" &&
+		toks[withIdx-4].isWord && !toks[withIdx-4].isQuoted && toks[withIdx-4].upper == "TIMESTAMP" {
+		hasTS = true
+	}
+	if !hasTS {
+		return false
+	}
+	next := withIdx + 1
+	if toks[next].isWord && !toks[next].isQuoted && toks[next].upper == "LOCAL" {
+		next++
+	}
+	return next+1 < len(toks) &&
+		toks[next].isWord && !toks[next].isQuoted && toks[next].upper == "TIME" &&
+		toks[next+1].isWord && !toks[next+1].isQuoted && toks[next+1].upper == "ZONE"
+}
+
 // verifyOracleSafePLSQLDML structurally validates DML statements inside an open-tx PL/SQL block,
 // rejecting subqueries (SELECT/WITH) and arbitrary function/package calls while permitting literals,
 // declared variables, column/table identifiers, SQL operators, and allowlisted pure conversions.
 func verifyOracleSafePLSQLDML(stmtToks []importTok, vars map[string]bool) string {
-	// Reject subqueries and CTEs inside open-tx PL/SQL DML.
-	for _, t := range stmtToks {
-		if t.isWord && !t.isQuoted && (t.upper == "SELECT" || t.upper == "WITH") {
-			return fmt.Sprintf("Oracle 未提交事务内的 PL/SQL DML 禁止包含子查询 (%s)，已于发送前拦截", t.upper)
+	// Reject subqueries and CTEs inside open-tx PL/SQL DML, while permitting
+	// WITH [LOCAL] TIME ZONE inside TIMESTAMP type casts.
+	for i, t := range stmtToks {
+		if !t.isWord || t.isQuoted {
+			continue
+		}
+		if t.upper == "SELECT" {
+			return "Oracle 未提交事务内的 PL/SQL DML 禁止包含子查询 (SELECT)，已于发送前拦截"
+		}
+		if t.upper == "WITH" && !isOracleTimestampWithTimeZone(stmtToks, i) {
+			return "Oracle 未提交事务内的 PL/SQL DML 禁止包含子查询 (WITH)，已于发送前拦截"
 		}
 	}
 
@@ -1677,6 +1712,16 @@ func verifyOracleSafePLSQLDML(stmtToks []importTok, vars map[string]bool) string
 			continue
 		}
 		if i+1 < len(stmtToks) && stmtToks[i+1].isPunct && stmtToks[i+1].upper == "(" {
+			// Allow MERGE ... WHEN NOT MATCHED THEN INSERT (col, ...) VALUES (...) column list.
+			if stmtToks[0].upper == "MERGE" && !t.isQuoted && t.upper == "INSERT" &&
+				i > 0 && stmtToks[i-1].isWord && !stmtToks[i-1].isQuoted && stmtToks[i-1].upper == "THEN" {
+				closeCol := findMatchingParen(stmtToks, i+1)
+				if closeCol < 0 || !verifyOracleSafeColList(stmtToks[i+2:closeCol]) {
+					return "Oracle 未提交事务内的 PL/SQL MERGE INSERT 列清单无效，已于发送前拦截"
+				}
+				i = closeCol
+				continue
+			}
 			// Skip SQL clause keywords that legitimately precede a parenthesized expression/list.
 			if !t.isQuoted {
 				switch t.upper {
@@ -1697,6 +1742,27 @@ func verifyOracleSafePLSQLDML(stmtToks []importTok, vars map[string]bool) string
 		}
 	}
 	return ""
+}
+
+func verifyOracleSafeColList(cols []importTok) bool {
+	if len(cols) == 0 {
+		return false
+	}
+	expectCol := true
+	for _, tok := range cols {
+		if expectCol {
+			if !tok.isWord {
+				return false
+			}
+			expectCol = false
+		} else {
+			if !tok.isPunct || tok.upper != "," {
+				return false
+			}
+			expectCol = true
+		}
+	}
+	return !expectCol
 }
 
 func verifyOracleSafePLSQLInsert(stmtToks []importTok, vars map[string]bool) string {
@@ -1816,11 +1882,11 @@ func verifyOracleSafeInsertValueExprs(exprs []importTok, vars map[string]bool) b
 
 func matchOracleSafeDBMSLOBCallPrefix(toks []importTok, start int, allowedMethods map[string]bool) (int, bool) {
 	if start+4 >= len(toks) ||
-		!toks[start].isWord || toks[start].upper != "SYS" ||
+		!toks[start].isWord || toks[start].isQuoted || toks[start].upper != "SYS" ||
 		!toks[start+1].isPunct || toks[start+1].upper != "." ||
-		!toks[start+2].isWord || toks[start+2].upper != "DBMS_LOB" ||
+		!toks[start+2].isWord || toks[start+2].isQuoted || toks[start+2].upper != "DBMS_LOB" ||
 		!toks[start+3].isPunct || toks[start+3].upper != "." ||
-		!toks[start+4].isWord || !allowedMethods[toks[start+4].upper] {
+		!toks[start+4].isWord || toks[start+4].isQuoted || !allowedMethods[toks[start+4].upper] {
 		return start, false
 	}
 	return start + 5, true

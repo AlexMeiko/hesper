@@ -454,10 +454,16 @@ func TestInspectTableForExportORA01466MultiRetryRecoveryAndExhaustion(t *testing
 	if !errors.As(clsErr, &oraCause) || oraCause.ErrCode != 1466 {
 		t.Fatalf("classify(ORA-01466) lost OracleError(1466) cause: %v", clsErr)
 	}
-	for _, code := range []int{955, 2260, 2261, 2264} {
+	for _, code := range []int{955, 2264} {
 		ae := classify(network.NewOracleError(code), false)
 		if ae.Code != dto.ErrInvalidArgument || !strings.Contains(ae.Message, "名称已存在") {
 			t.Fatalf("classify(ORA-%05d) = %+v, want duplicate-name ErrInvalidArgument", code, ae)
+		}
+	}
+	for _, code := range []int{2260, 2261} {
+		ae := classify(network.NewOracleError(code), false)
+		if ae.Code != dto.ErrInvalidArgument || !strings.Contains(ae.Message, "相同主键或唯一键定义") {
+			t.Fatalf("classify(ORA-%05d) = %+v, want duplicate-key-definition ErrInvalidArgument", code, ae)
 		}
 	}
 	for _, code := range []int{1408, 2275} {

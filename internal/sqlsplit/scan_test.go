@@ -480,14 +480,15 @@ func TestScanOracleRejectsSQLPlusAndStraySlashAndSubstVars(t *testing.T) {
 
 func TestScanOracleQQuoteMultibyteAndPairedDelimiters(t *testing.T) {
 	// Test both multibyte UTF-8 rune delimiters (q'§...§', nq'§...§') and paired ASCII
-	// delimiters (q'[...]', nq'<...>') containing semicolons, standalone '/' lines,
-	// embedded delimiter characters not followed by "'", and unquoted-looking '&var'.
+	// delimiters (q'[...]', nq'<...>') containing an interior apostrophe "'" BEFORE
+	// semicolons, standalone '/' lines, embedded delimiter chars, and '&var' so ordinary
+	// single-quote lexing can never accidentally pass.
 	script := strings.Join([]string{
-		"INSERT INTO t VALUES (q'§hello; §still-inside\n/\n&not_a_var§', nq'§wide; §ok§');",
-		"INSERT INTO t VALUES (q'[paired; ]still-inside\n/\n&also_not_a_var]', nq'<angle; >ok>');",
+		"INSERT INTO t VALUES (q'§it's; §still-inside\n/\n&not_a_var§', nq'§wide's; §ok§');",
+		"INSERT INTO t VALUES (q'[paired's; ]still-inside\n/\n&also_not_a_var]', nq'<angle's; >ok>');",
 		"BEGIN",
-		"  INSERT INTO t VALUES (q'§plsql;\n/\n&safe§');",
-		"  INSERT INTO t VALUES (q'[plsql2;\n/\n&safe2]');",
+		"  INSERT INTO t VALUES (q'§plsql's;\n/\n&safe§');",
+		"  INSERT INTO t VALUES (q'[plsql2's;\n/\n&safe2]');",
 		"END;",
 		"/",
 	}, "\n")
@@ -500,10 +501,10 @@ func TestScanOracleQQuoteMultibyteAndPairedDelimiters(t *testing.T) {
 		if len(stmts) != 3 {
 			t.Fatalf("Oracle q-quote multibyte/paired (chunk=%d): got %d stmts, want 3: %#v", cs, len(stmts), stmts)
 		}
-		if !strings.Contains(stmts[0].Text, "q'§hello; §still-inside\n/\n&not_a_var§'") || !strings.Contains(stmts[0].Text, "nq'§wide; §ok§'") {
+		if !strings.Contains(stmts[0].Text, "q'§it's; §still-inside\n/\n&not_a_var§'") || !strings.Contains(stmts[0].Text, "nq'§wide's; §ok§'") {
 			t.Fatalf("chunk=%d stmt[0] mismatch: %q", cs, stmts[0].Text)
 		}
-		if !strings.Contains(stmts[1].Text, "q'[paired; ]still-inside\n/\n&also_not_a_var]'") || !strings.Contains(stmts[1].Text, "nq'<angle; >ok>'") {
+		if !strings.Contains(stmts[1].Text, "q'[paired's; ]still-inside\n/\n&also_not_a_var]'") || !strings.Contains(stmts[1].Text, "nq'<angle's; >ok>'") {
 			t.Fatalf("chunk=%d stmt[1] mismatch: %q", cs, stmts[1].Text)
 		}
 		if stmts[2].SplitError != "" || !strings.HasPrefix(stmts[2].Text, "BEGIN") || !strings.HasSuffix(stmts[2].Text, "END;") {
@@ -512,7 +513,7 @@ func TestScanOracleQQuoteMultibyteAndPairedDelimiters(t *testing.T) {
 	}
 
 	// Verify Split (SQL Editor) parity on the normal SQL statements with multibyte '§' and '[...]' delimiters.
-	normalSQL := "INSERT INTO t VALUES (q'§hello; §ok§', q'[a; ]b]');\nSELECT 1 FROM DUAL;"
+	normalSQL := "INSERT INTO t VALUES (q'§it's; §ok§', q'[a's; ]b]');\nSELECT 1 FROM DUAL;"
 	want := Split(normalSQL, DialectOracle)
 	for _, cs := range []int{1, 2, 3, 7, 64} {
 		got, err := collectScan(t, normalSQL, DialectOracle, ScanOptions{ChunkSize: cs})

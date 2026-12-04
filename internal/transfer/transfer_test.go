@@ -1745,6 +1745,11 @@ func TestOracleSQLFormatExportAndImport(t *testing.T) {
 				wantOK: 3,
 			},
 			{
+				name:   "merge_when_not_matched_insert_col_list",
+				script: "INSERT INTO t VALUES (1);\nBEGIN MERGE INTO t USING s ON (t.id = s.id) WHEN NOT MATCHED THEN INSERT (id) VALUES (1); END;\n/\nCOMMIT;\n",
+				wantOK: 3,
+			},
+			{
 				name:   "top_level_unrestricted_proc_when_idle",
 				script: "BEGIN custom_proc(); END;\n/\nCOMMIT;\n",
 				wantOK: 2,
@@ -1764,25 +1769,31 @@ func TestOracleSQLFormatExportAndImport(t *testing.T) {
 			}
 		}
 
-		// 1b. Full export -> import round-trip of small BLOB row followed by large BLOB row in a column named "DBMS_SQL".
+		// 1b. Full export -> import round-trip of small BLOB row followed by large BLOB row in a table
+		// with a column named "DBMS_SQL" AND a TIMESTAMP(6) WITH LOCAL TIME ZONE column (CAST ... WITH LOCAL TIME ZONE).
 		expConn := newMockOracleTransferConn()
 		expConn.specs["LOB_DOCS"] = &driver.ExportTableSpec{
 			Database: "FREEPDB1", Schema: "APP", Table: "LOB_DOCS", IsTransactional: true,
-			CreateTableSQL: `CREATE TABLE "APP"."LOB_DOCS" ("ID" NUMBER PRIMARY KEY, "DBMS_SQL" BLOB)`,
+			CreateTableSQL: `CREATE TABLE "APP"."LOB_DOCS" ("ID" NUMBER PRIMARY KEY, "CREATED_LTZ" TIMESTAMP(6) WITH LOCAL TIME ZONE, "DBMS_SQL" BLOB)`,
 			Columns: []driver.ExportColumnSpec{
 				{Name: "ID", DatabaseType: "NUMBER", Kind: dto.KindInt},
+				{Name: "CREATED_LTZ", DatabaseType: "TIMESTAMP(6) WITH LOCAL TIME ZONE", Kind: dto.KindDateTime},
 				{Name: "DBMS_SQL", DatabaseType: "BLOB", Kind: dto.KindBinary},
 			},
 		}
 		expConn.streams["LOB_DOCS"] = &mockTransferRowStream{
-			cols: []dto.ColumnMeta{{Name: "ID", DatabaseType: "NUMBER"}, {Name: "DBMS_SQL", DatabaseType: "BLOB"}},
+			cols: []dto.ColumnMeta{
+				{Name: "ID", DatabaseType: "NUMBER"},
+				{Name: "CREATED_LTZ", DatabaseType: "TIMESTAMP(6) WITH LOCAL TIME ZONE"},
+				{Name: "DBMS_SQL", DatabaseType: "BLOB"},
+			},
 			rows: [][]dto.CellValue{
-				{{Kind: dto.KindInt, Text: "1"}, {Kind: dto.KindBinary}},
-				{{Kind: dto.KindInt, Text: "2"}, {Kind: dto.KindBinary}},
+				{{Kind: dto.KindInt, Text: "1"}, {Kind: dto.KindDateTime, Text: "2026-07-01 10:20:30.123456 +00:00"}, {Kind: dto.KindBinary}},
+				{{Kind: dto.KindInt, Text: "2"}, {Kind: dto.KindDateTime, Text: "2026-07-01 10:20:31.654321 +00:00"}, {Kind: dto.KindBinary}},
 			},
 			blobs: map[int]map[int][]byte{
-				0: {1: []byte{0x01, 0x02, 0x03}},
-				1: {1: bytes.Repeat([]byte{0x7A}, 2048)},
+				0: {2: []byte{0x01, 0x02, 0x03}},
+				1: {2: bytes.Repeat([]byte{0x7A}, 2048)},
 			},
 		}
 		dbmsColSQL := filepath.Join(tmp, "ora_dbms_sql_col.sql")
@@ -1791,14 +1802,14 @@ func TestOracleSQLFormatExportAndImport(t *testing.T) {
 			Tables: []string{"LOB_DOCS"}, FilePath: dbmsColSQL, IncludeDDL: true, IncludeData: true,
 		})
 		if err != nil || expRes.Status != dto.TransferStatusSucceeded {
-			t.Fatalf("export column named DBMS_SQL failed: res=%+v err=%v", expRes, err)
+			t.Fatalf("export column named DBMS_SQL + TSLTZ failed: res=%+v err=%v", expRes, err)
 		}
 		impDBMSConn := newMockOracleTransferConn()
 		impDBMSRes, err := ImportSQLFile(context.Background(), impDBMSConn, ImportOptions{
 			TaskID: "ora-imp-dbms-col", Dialect: dto.EngineOracle, Schema: "APP", FilePath: dbmsColSQL,
 		})
 		if err != nil || impDBMSRes.Status != dto.TransferStatusSucceeded || impDBMSRes.ExecutedSucceededStmts != 4 {
-			t.Fatalf("import column named DBMS_SQL (CREATE + small BLOB + large BLOB PL/SQL + COMMIT) must succeed, got res=%+v err=%v", impDBMSRes, err)
+			t.Fatalf("import column named DBMS_SQL + TSLTZ (CREATE + small BLOB + large BLOB PL/SQL + COMMIT) must succeed, got res=%+v err=%v", impDBMSRes, err)
 		}
 
 		// 2. Unsafe PL/SQL blocks inside open tx rejected BEFORE dispatch + open tx rolled back.
@@ -1818,8 +1829,10 @@ func TestOracleSQLFormatExportAndImport(t *testing.T) {
 			{"insert_subquery", "BEGIN INSERT INTO t (id) SELECT 1 FROM DUAL; END;\n/"},
 			{"update_arbitrary_func", "BEGIN UPDATE t SET v = app_fn(1); END;\n/"},
 			{"delete_subquery", "BEGIN DELETE FROM t WHERE id IN (SELECT id FROM s); END;\n/"},
+			{"merge_insert_arbitrary_func", "BEGIN MERGE INTO t USING s ON (t.id = s.id) WHEN NOT MATCHED THEN INSERT (id) VALUES (app_fn(1)); END;\n/"},
 			{"unqualified_dbms_lob", "DECLARE v_lob_0 BLOB; BEGIN DBMS_LOB.CREATETEMPORARY(v_lob_0, TRUE, SYS.DBMS_LOB.CALL); SYS.DBMS_LOB.FREETEMPORARY(v_lob_0); END;\n/"},
 			{"unqualified_dbms_lob_duration", "DECLARE v_lob_0 BLOB; BEGIN SYS.DBMS_LOB.CREATETEMPORARY(v_lob_0, TRUE, DBMS_LOB.CALL); SYS.DBMS_LOB.FREETEMPORARY(v_lob_0); END;\n/"},
+			{"quoted_sys_dbms_lob", "DECLARE v_lob_0 BLOB; BEGIN \"sys\".\"DBMS_LOB\".CREATETEMPORARY(v_lob_0, TRUE, SYS.DBMS_LOB.CALL); SYS.DBMS_LOB.FREETEMPORARY(v_lob_0); END;\n/"},
 		}
 		for _, tc := range unsafeCases {
 			conn := newMockOracleTransferConn()
