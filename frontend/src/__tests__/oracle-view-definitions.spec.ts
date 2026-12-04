@@ -176,7 +176,7 @@ describe('Oracle view definitions', () => {
         connectionId,
         detectedType: EngineType.EngineMySQL,
         currentDb: 'app',
-        capabilities: { ...makeConnectResult().capabilities, hasSchemas: false, viewDefinitionsOnly: false },
+        capabilities: { ...makeConnectResult().capabilities, hasSchemas: false },
       }),
     )
     vi.spyOn(api, 'listDatabases').mockResolvedValueOnce([{ name: 'app', isSystem: false }])
@@ -200,5 +200,7 @@ describe('Oracle view definitions', () => {
     expect(mysqlConnect).toHaveBeenCalledWith(connectionId)
     expect(tab).not.toBeNull()
     expect(tab?.connectionId).toBe(connectionId)
+    expect(tab?.sessionEstablished).toBe(true)
+    expect(tab?.sessionState).toBe(SessionState.SessionAliveIdle)
   })
 })

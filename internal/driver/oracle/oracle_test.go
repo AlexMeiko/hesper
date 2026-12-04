@@ -578,13 +578,20 @@ func (f *fakeWireNetConn) Close() error {
 }
 
 type mockOracleSQLDriver struct {
-	wire              *fakeWireNetConn
-	queryErr          error
-	rollbackErr       error
-	blockRollback     bool
-	rollbackEnteredCh chan struct{}
-	rollbackEntered   sync.Once
-	rollbackReleaseCh chan struct{}
+	wire                *fakeWireNetConn
+	queryErr            error
+	rollbackErr         error
+	blockRollback       bool
+	rollbackEnteredCh   chan struct{}
+	rollbackEntered     sync.Once
+	rollbackReleaseCh   chan struct{}
+	rollbackReleaseOnce sync.Once
+}
+
+func (d *mockOracleSQLDriver) releaseRollback() {
+	if d.rollbackReleaseCh != nil {
+		d.rollbackReleaseOnce.Do(func() { close(d.rollbackReleaseCh) })
+	}
 }
 
 func (d *mockOracleSQLDriver) Connect(context.Context) (sqldriver.Conn, error) {
@@ -669,6 +676,10 @@ func newMockOracleConn(t *testing.T, drv *mockOracleSQLDriver) *Conn {
 	}
 	c.wire.Store(driver.NewTrackedConn(drv.wire))
 	t.Cleanup(func() {
+		drv.releaseRollback()
+		if drv.wire != nil {
+			_ = drv.wire.Close()
+		}
 		_ = sess.Close()
 		_ = db.Close()
 	})
@@ -821,7 +832,7 @@ func TestQueryCleanupInterruptAndRollbackErrors(t *testing.T) {
 			<-c2.active
 		}()
 		<-waiterStarted
-		close(releaseRb)
+		drv2.releaseRollback()
 
 		select {
 		case err := <-query2Done:

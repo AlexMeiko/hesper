@@ -595,6 +595,11 @@ func (s *QueryService) ExecuteSQL(ctx context.Context, req dto.ExecuteSQLRequest
 		stmtRes.AffectedRows = outcome.AffectedRows
 		stmtRes.Error = outcome.Error
 
+		if outcome.Error != nil && snapID != "" {
+			s.resMgr.Release(snapID)
+			snapID = ""
+		}
+
 		if outcome.Error == nil && hasColumns && snapID != "" {
 			pageResp, pageErr := s.resMgr.FetchPage(snapID, 1, pageSize)
 			if pageErr != nil {

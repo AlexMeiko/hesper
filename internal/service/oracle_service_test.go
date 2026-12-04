@@ -55,6 +55,7 @@ type fakeOracleConn struct {
 	browseCalls   atomic.Int64
 	blockNextCh   chan struct{}
 	unblockCh     chan struct{}
+	nextCloseErr  error
 }
 
 func (c *fakeOracleConn) Ping(context.Context) error {
@@ -237,6 +238,8 @@ func (c *fakeOracleConn) Query(_ context.Context, stmt driver.BoundStatement) (d
 	c.mu.Lock()
 	blockCh := c.blockNextCh
 	unblockCh := c.unblockCh
+	closeErr := c.nextCloseErr
+	c.nextCloseErr = nil
 	c.mu.Unlock()
 	if blockCh != nil {
 		select {
@@ -256,17 +259,19 @@ func (c *fakeOracleConn) Query(_ context.Context, stmt driver.BoundStatement) (d
 			{{Kind: dto.KindBigInt, Text: "2"}, {Kind: dto.KindDecimal, Text: "200.75"}},
 			{{Kind: dto.KindBigInt, Text: "3"}, {Kind: dto.KindDecimal, Text: "300.00"}},
 		},
+		closeErr: closeErr,
 	}, nil
 }
 
 type fakeOracleRowStream struct {
-	cols []dto.ColumnMeta
-	rows [][]dto.CellValue
-	idx  int
+	cols     []dto.ColumnMeta
+	rows     [][]dto.CellValue
+	idx      int
+	closeErr error
 }
 
 func (s *fakeOracleRowStream) Columns() []dto.ColumnMeta { return s.cols }
-func (s *fakeOracleRowStream) Close() error              { return nil }
+func (s *fakeOracleRowStream) Close() error              { return s.closeErr }
 func (s *fakeOracleRowStream) Next(driver.BlobRegistrar) ([]dto.CellValue, bool, error) {
 	if s.idx >= len(s.rows) {
 		return nil, false, nil
@@ -568,5 +573,25 @@ func TestOracleServiceReadOnlyQueryBrowseAndGuards(t *testing.T) {
 	})
 	if err != nil || sibResp.Error != nil || len(sibResp.Statements) != 1 || !sibResp.Statements[0].IsResultSet {
 		t.Fatalf("sibling tab-2 affected by tab-1 ForceAbort: resp=%+v err=%v", sibResp, err)
+	}
+
+	// If stream.Close() fails after rows finalize (e.g. Oracle read-only rollback drops session),
+	// ExecuteSQL must surface ErrSessionLost with no ResultID AND immediately release the snapshot.
+	opener.mu.Lock()
+	sibConn := opener.conns[len(opener.conns)-1]
+	opener.mu.Unlock()
+	sibConn.mu.Lock()
+	sibConn.nextCloseErr = dto.NewAppError(dto.ErrSessionLost, "rollback lost session", "")
+	sibConn.mu.Unlock()
+	lostResp, err := querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		TabID: "tab-2", ConnectionID: saved.ID, Database: "FREEPDB1", Schema: "SALES",
+		SQL: "SELECT 1 FROM DUAL", RunMode: "all",
+	})
+	if err != nil || len(lostResp.Statements) != 1 || lostResp.Statements[0].Error == nil ||
+		lostResp.Statements[0].Error.Code != dto.ErrSessionLost || lostResp.Statements[0].ResultID != "" {
+		t.Fatalf("expected ErrSessionLost without ResultID when stream.Close fails: resp=%+v err=%v", lostResp, err)
+	}
+	if leaked := resMgr.ReleaseByTab("tab-2"); leaked != 0 {
+		t.Fatalf("finalized snapshot leaked after stream.Close failure: %d remaining", leaked)
 	}
 }
