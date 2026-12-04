@@ -111,6 +111,33 @@ type FaultBehavior struct {
 	TxStateErr         error
 	OnInspectTxState   func(ctx context.Context) (driver.ConnTxState, error)
 	OnAbortInFlight    func()
+	// Streaming CSV/JSON data import (PR #17) BulkCopyImporter & OracleDataImporter hooks:
+	OnCopyFromRows           func(ctx context.Context, schema, table string, columns []string, rows [][]any) (int64, error)
+	CopyFromErr              error
+	CopyFromErrAtBatch       map[int]error // 1-indexed batch number
+	CopyFromDropAfterWrite   bool          // simulates transport drop after wire write (WriteSent=true)
+	CopyFromDelay            time.Duration
+	OnBeginOracleDataImport  func(ctx context.Context, target driver.OracleDataImportTarget, clientReadOnly bool) (driver.OracleDataImportTx, error)
+	BeginOracleDataImportErr error
+	OracleDataInsertErrAtRow map[int]error // 1-indexed row number across the tx
+	OracleDataDropAfterWrite bool
+	OracleDataDropAtRow      int // if > 0, drop after wire write on this 1-indexed row
+}
+
+// CopyFromCall records one BulkCopyImporter.CopyFromRows invocation.
+type CopyFromCall struct {
+	Schema  string
+	Table   string
+	Columns []string
+	Rows    [][]any
+}
+
+// OracleDataImportCall records one OracleDataImporter.BeginDataImport lifecycle.
+type OracleDataImportCall struct {
+	Target     driver.OracleDataImportTarget
+	Rows       [][]any
+	Committed  bool
+	RolledBack bool
 }
 
 type Opener struct {
@@ -125,6 +152,50 @@ type Opener struct {
 	RowCheckLog         []string
 	CatalogCheckLog     [][]string
 	CatalogCheckItemLog []string
+	CopyFromLog         []CopyFromCall
+	OracleDataImportLog []*OracleDataImportCall
+}
+
+// CopyFromCalls returns every recorded CopyFromRows invocation, in order.
+func (o *Opener) CopyFromCalls() []CopyFromCall {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	out := make([]CopyFromCall, len(o.CopyFromLog))
+	for i, c := range o.CopyFromLog {
+		rows := make([][]any, len(c.Rows))
+		for j, r := range c.Rows {
+			rows[j] = append([]any(nil), r...)
+		}
+		out[i] = CopyFromCall{
+			Schema:  c.Schema,
+			Table:   c.Table,
+			Columns: append([]string(nil), c.Columns...),
+			Rows:    rows,
+		}
+	}
+	return out
+}
+
+// OracleDataImportCalls returns snapshots of every recorded OracleDataImporter session, in order.
+func (o *Opener) OracleDataImportCalls() []OracleDataImportCall {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	out := make([]OracleDataImportCall, len(o.OracleDataImportLog))
+	for i, c := range o.OracleDataImportLog {
+		rows := make([][]any, len(c.Rows))
+		for j, r := range c.Rows {
+			rows[j] = append([]any(nil), r...)
+		}
+		target := c.Target
+		target.Columns = append([]driver.OracleDataImportColumn(nil), c.Target.Columns...)
+		out[i] = OracleDataImportCall{
+			Target:     target,
+			Rows:       rows,
+			Committed:  c.Committed,
+			RolledBack: c.RolledBack,
+		}
+	}
+	return out
 }
 
 // CheckedTables returns every table CheckTableRows was called for, in order.
@@ -230,9 +301,10 @@ type Conn struct {
 	partialResp bool
 	cancelCh    chan struct{}
 	abortCh     chan struct{}
-	QueryCount  atomic.Int32
-	ExecCount   atomic.Int32
-	AbortCount  atomic.Int32
+	QueryCount    atomic.Int32
+	ExecCount     atomic.Int32
+	CopyFromCount atomic.Int32
+	AbortCount    atomic.Int32
 }
 
 func (c *Conn) Ping(ctx context.Context) error {
@@ -624,10 +696,234 @@ func (c *Conn) RollbackImportTx(ctx context.Context) error {
 	return err
 }
 
+// CopyFromRows implements driver.BulkCopyImporter for unit & fault-injection tests.
+func (c *Conn) CopyFromRows(ctx context.Context, schema, table string, columns []string, rows [][]any) (int64, error) {
+	c.opener.mu.Lock()
+	b := c.opener.Behavior
+	c.opener.mu.Unlock()
+
+	if c.readOnly || b.ReturnReadOnlyErr {
+		c.ResetWireTracker()
+		return 0, dto.NewAppError(dto.ErrReadOnlyDenied, "fake read-only denied", "read_only_connection")
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			c.ResetWireTracker()
+			return 0, dto.NewAppError(dto.ErrStatementCanceled, "fake copy canceled before send", "").WithCause(err)
+		}
+	}
+	if len(rows) == 0 {
+		return 0, nil
+	}
+
+	copiedRows := make([][]any, len(rows))
+	for i, r := range rows {
+		copiedRows[i] = append([]any(nil), r...)
+	}
+	c.opener.mu.Lock()
+	c.opener.CopyFromLog = append(c.opener.CopyFromLog, CopyFromCall{
+		Schema:  schema,
+		Table:   table,
+		Columns: append([]string(nil), columns...),
+		Rows:    copiedRows,
+	})
+	c.opener.mu.Unlock()
+
+	batchNum := int(c.CopyFromCount.Add(1))
+	c.ResetWireTracker()
+
+	if b.OnCopyFromRows != nil {
+		return b.OnCopyFromRows(ctx, schema, table, columns, rows)
+	}
+
+	c.mu.Lock()
+	ch := make(chan struct{})
+	c.cancelCh = ch
+	abortCh := c.abortCh
+	c.writeSent = true
+	c.partialResp = false
+	c.mu.Unlock()
+
+	if b.CopyFromDelay > 0 {
+		var ctxDone <-chan struct{}
+		if ctx != nil {
+			ctxDone = ctx.Done()
+		}
+		select {
+		case <-time.After(b.CopyFromDelay):
+		case <-ch:
+			return 0, dto.NewAppError(dto.ErrStatementCanceled, "fake copy canceled", "")
+		case <-abortCh:
+			return 0, errors.New("read tcp: i/o timeout")
+		case <-ctxDone:
+			return 0, dto.NewAppError(dto.ErrStatementCanceled, "fake copy canceled", "").WithCause(ctx.Err())
+		}
+	}
+
+	if b.CopyFromDropAfterWrite {
+		return 0, errors.New("unexpected EOF")
+	}
+	if b.CopyFromErrAtBatch != nil {
+		if err, ok := b.CopyFromErrAtBatch[batchNum]; ok && err != nil {
+			return 0, err
+		}
+	}
+	if b.CopyFromErr != nil {
+		return 0, b.CopyFromErr
+	}
+	return int64(len(rows)), nil
+}
+
+// BeginDataImport implements driver.OracleDataImporter for unit & fault-injection tests.
+func (c *Conn) BeginDataImport(
+	ctx context.Context,
+	target driver.OracleDataImportTarget,
+	clientReadOnly bool,
+) (driver.OracleDataImportTx, error) {
+	c.opener.mu.Lock()
+	b := c.opener.Behavior
+	c.opener.mu.Unlock()
+
+	if clientReadOnly || c.readOnly || b.ReturnReadOnlyErr {
+		c.ResetWireTracker()
+		return nil, dto.NewAppError(dto.ErrReadOnlyDenied, "fake oracle read-only denied", "read_only_connection")
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			c.ResetWireTracker()
+			return nil, dto.NewAppError(dto.ErrStatementCanceled, "fake oracle data import canceled before send", "").WithCause(err)
+		}
+	}
+	if b.OnBeginOracleDataImport != nil {
+		return b.OnBeginOracleDataImport(ctx, target, clientReadOnly)
+	}
+	if b.BeginOracleDataImportErr != nil {
+		return nil, b.BeginOracleDataImportErr
+	}
+
+	targetCopy := target
+	targetCopy.Columns = append([]driver.OracleDataImportColumn(nil), target.Columns...)
+	call := &OracleDataImportCall{Target: targetCopy}
+	c.opener.mu.Lock()
+	c.opener.OracleDataImportLog = append(c.opener.OracleDataImportLog, call)
+	c.opener.mu.Unlock()
+
+	return &fakeOracleDataImportTx{
+		conn:     c,
+		behavior: b,
+		call:     call,
+	}, nil
+}
+
+type fakeOracleDataImportTx struct {
+	conn     *Conn
+	behavior FaultBehavior
+	call     *OracleDataImportCall
+	rowNum   int
+	done     bool
+}
+
+func (t *fakeOracleDataImportTx) InsertRow(ctx context.Context, values []any) error {
+	if t.done {
+		return dto.NewAppError(dto.ErrTxAborted, "fake oracle import tx closed", "")
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			t.conn.ResetWireTracker()
+			return dto.NewAppError(dto.ErrStatementCanceled, "fake oracle insert canceled before send", "").WithCause(err)
+		}
+	}
+	t.rowNum++
+	t.conn.mu.Lock()
+	t.conn.writeSent = true
+	t.conn.partialResp = false
+	t.conn.mu.Unlock()
+
+	if t.behavior.OracleDataDropAfterWrite && (t.behavior.OracleDataDropAtRow == 0 || t.behavior.OracleDataDropAtRow == t.rowNum) {
+		return errors.New("unexpected EOF")
+	}
+	if t.behavior.OracleDataInsertErrAtRow != nil {
+		if err, ok := t.behavior.OracleDataInsertErrAtRow[t.rowNum]; ok && err != nil {
+			return err
+		}
+	}
+	t.conn.opener.mu.Lock()
+	t.call.Rows = append(t.call.Rows, append([]any(nil), values...))
+	t.conn.opener.mu.Unlock()
+	return nil
+}
+
+func (t *fakeOracleDataImportTx) InsertRows(ctx context.Context, rows [][]any) (int64, int, error) {
+	for i, row := range rows {
+		if err := t.InsertRow(ctx, row); err != nil {
+			return int64(i), i, err
+		}
+	}
+	return int64(len(rows)), -1, nil
+}
+
+func (t *fakeOracleDataImportTx) Rollback(_ context.Context) error {
+	if t.done {
+		return nil
+	}
+	t.done = true
+	t.conn.opener.mu.Lock()
+	t.call.RolledBack = true
+	t.conn.opener.mu.Unlock()
+	return nil
+}
+
+func (t *fakeOracleDataImportTx) Commit(ctx context.Context) driver.CommitResult {
+	if t.done {
+		return driver.CommitResult{
+			Outcome: driver.CommitOutcomeNotCommitted,
+			Err:     dto.NewAppError(dto.ErrTxAborted, "事务已结束", ""),
+		}
+	}
+	t.done = true
+	if t.behavior.CommitResultOverride != nil {
+		if t.behavior.CommitResultOverride.Outcome == driver.CommitOutcomeCommitted {
+			t.conn.opener.mu.Lock()
+			t.call.Committed = true
+			t.conn.opener.mu.Unlock()
+		}
+		return *t.behavior.CommitResultOverride
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return driver.CommitResult{
+				Outcome: driver.CommitOutcomeNotCommitted,
+				Err:     dto.NewAppError(dto.ErrStatementCanceled, "提交操作在发送前已取消", err.Error()),
+			}
+		}
+	}
+	t.conn.mu.Lock()
+	t.conn.writeSent = true
+	t.conn.partialResp = t.behavior.DropOnCommitPartialBytes
+	t.conn.mu.Unlock()
+	if t.behavior.DropOnCommitZeroBytes || t.behavior.DropOnCommitPartialBytes {
+		return driver.CommitResult{
+			Outcome: driver.CommitOutcomeUnknown,
+			Err: &dto.AppError{
+				Code:      dto.ErrCommitOutcomeUnknown,
+				Message:   "提交请求已发出但未收到完整确认，请先核对目标表数据状态，切勿盲目重试",
+				RetrySafe: false,
+				Session:   dto.SessionCommitUnknown,
+			},
+		}
+	}
+	t.conn.opener.mu.Lock()
+	t.call.Committed = true
+	t.conn.opener.mu.Unlock()
+	return driver.CommitResult{Outcome: driver.CommitOutcomeCommitted}
+}
+
 var (
 	_ driver.TableExportInspector   = (*Conn)(nil)
 	_ driver.TableExportRowStreamer = (*Conn)(nil)
 	_ driver.SQLImportExecutor      = (*Conn)(nil)
+	_ driver.BulkCopyImporter       = (*Conn)(nil)
+	_ driver.OracleDataImporter     = (*Conn)(nil)
 	_ driver.TxStateInspector       = (*Conn)(nil)
 	_ driver.InFlightAborter        = (*Conn)(nil)
 )
