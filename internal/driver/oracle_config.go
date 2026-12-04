@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"fmt"
 	"math"
 	"net/netip"
 	"regexp"
@@ -19,8 +20,24 @@ var (
 // NormalizeOracleParams is shared by profile persistence, connection tests, and the opener.
 func NormalizeOracleParams(p *dto.ConnectionParams) *dto.AppError {
 	invalid := func(msg string) *dto.AppError { return dto.NewAppError(dto.ErrInvalidArgument, msg, "") }
-	if NormalizeTLSMode(p.TLS.Mode) != "disable" || p.TLS.CACertPath != "" || p.TLS.CertPath != "" || p.TLS.KeyPath != "" || (p.SSH != nil && p.SSH.Enabled) {
-		return dto.NewAppError(dto.ErrUnsupported, "Oracle 目前仅支持直接 TCP 连接", "")
+	tlsMode := NormalizeTLSMode(p.TLS.Mode)
+	switch tlsMode {
+	case "disable", "verify-full":
+	case "prefer", "require", "verify-ca":
+		return dto.NewAppError(
+			dto.ErrUnsupported,
+			fmt.Sprintf("Oracle 暂不支持 TLS %s 模式，仅支持 disable (TCP) 或 verify-full (TCPS)", tlsMode),
+			"supported Oracle TLS modes: disable, verify-full",
+		)
+	default:
+		return dto.NewAppError(
+			dto.ErrInvalidArgument,
+			fmt.Sprintf("不支持的 TLS 模式: %s", p.TLS.Mode),
+			"supported Oracle TLS modes: disable, verify-full",
+		)
+	}
+	if tlsErr := ValidateTLSConfig(p.TLS); tlsErr != nil {
+		return tlsErr
 	}
 	host := p.Host
 	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
@@ -47,7 +64,11 @@ func NormalizeOracleParams(p *dto.ConnectionParams) *dto.AppError {
 	}
 	port := p.Port
 	if port == 0 {
-		port = 1521
+		if tlsMode == "verify-full" {
+			port = 2484
+		} else {
+			port = 1521
+		}
 	}
 	if port < 1 || port > 65535 {
 		return invalid("Oracle 监听端口必须在 1 到 65535 之间")
@@ -63,5 +84,9 @@ func NormalizeOracleParams(p *dto.ConnectionParams) *dto.AppError {
 	}
 	p.Host = host
 	p.Port = port
+	p.TLS.Mode = tlsMode
+	p.TLS.CACertPath = strings.TrimSpace(p.TLS.CACertPath)
+	p.TLS.CertPath = strings.TrimSpace(p.TLS.CertPath)
+	p.TLS.KeyPath = strings.TrimSpace(p.TLS.KeyPath)
 	return nil
 }

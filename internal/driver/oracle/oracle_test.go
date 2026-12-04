@@ -2,6 +2,9 @@ package oracle
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"database/sql"
 	sqldriver "database/sql/driver"
 	"encoding/json"
@@ -58,8 +61,41 @@ func TestConnectorSettings(t *testing.T) {
 		server := parsed.GetActiveServer(false)
 		if server.Addr != strings.Trim(host, "[]") || server.Port != 1521 ||
 			parsed.UserID != cfg.Username || parsed.Password != cfg.Password || parsed.ServiceName != cfg.Database ||
-			parsed.DBAPrivilege != 0 || parsed.AuthType != 0 || parsed.FastLogin || parsed.Location != "UTC" {
+			parsed.DBAPrivilege != 0 || parsed.AuthType != 0 || parsed.FastLogin || parsed.Location != "UTC" ||
+			parsed.SSL || parsed.Protocol != "tcp" {
 			t.Errorf("endpoint or authentication settings did not round-trip for %q", host)
+		}
+
+		// TCPS verify-full defaults port 0 -> 2484 and enables SSL + SSL VERIFY.
+		tcpsCfg := testConfig()
+		tcpsCfg.Host = host
+		tcpsCfg.TLS.Mode = "verify-full"
+		tu, _, err := connectURL(tcpsCfg)
+		if err != nil {
+			t.Fatalf("valid TCPS endpoint %q rejected: %v", host, err)
+		}
+		tparsed, err := go_ora.ParseConfig(tu.String())
+		if err != nil {
+			t.Fatalf("driver could not parse TCPS settings for %q: %v", host, err)
+		}
+		tserver := tparsed.GetActiveServer(false)
+		connData := tparsed.ConnectionData()
+		if tserver.Addr != strings.Trim(host, "[]") || tserver.Port != 2484 ||
+			!tparsed.SSL || !tparsed.SSLVerify || tparsed.Protocol != "tcps" ||
+			!strings.Contains(connData, "(PROTOCOL=tcps)") || !strings.Contains(connData, "(ssl_server_dn_match=yes)") {
+			t.Errorf("TCPS settings did not round-trip for %q: port=%d ssl=%v verify=%v proto=%q data=%s",
+				host, tserver.Port, tparsed.SSL, tparsed.SSLVerify, tparsed.Protocol, connData)
+		}
+
+		// Explicit port is preserved for TCPS.
+		tcpsCfg.Port = 1522
+		tu2, _, err := connectURL(tcpsCfg)
+		if err != nil {
+			t.Fatalf("valid TCPS explicit port rejected for %q: %v", host, err)
+		}
+		tparsed2, err := go_ora.ParseConfig(tu2.String())
+		if err != nil || tparsed2.GetActiveServer(false).Port != 1522 {
+			t.Errorf("TCPS explicit port did not round-trip for %q: err=%v", host, err)
 		}
 	}
 }
@@ -82,10 +118,16 @@ func TestInvalidProfilesNeverDial(t *testing.T) {
 		{"OS", func(c *driver.ResolvedConfig) { c.Password = "" }, dto.ErrInvalidArgument},
 		{"proxy", func(c *driver.ResolvedConfig) { c.Username = "qa[other]" }, dto.ErrInvalidArgument},
 		{"bad timeout", func(c *driver.ResolvedConfig) { c.TimeoutSec = -1 }, dto.ErrInvalidArgument},
-		{"unverified TLS", func(c *driver.ResolvedConfig) { c.TLS.Mode = "prefer" }, dto.ErrUnsupported},
-		{"ignored CA", func(c *driver.ResolvedConfig) { c.TLS.CACertPath = "/unused" }, dto.ErrUnsupported},
-		{"tunnel", func(c *driver.ResolvedConfig) { c.TunnelGen = 1 }, dto.ErrUnsupported},
-		{"transient tunnel", func(c *driver.ResolvedConfig) { c.DialContext = (&net.Dialer{}).DialContext }, dto.ErrUnsupported},
+		{"prefer TLS", func(c *driver.ResolvedConfig) { c.TLS.Mode = "prefer" }, dto.ErrUnsupported},
+		{"require TLS", func(c *driver.ResolvedConfig) { c.TLS.Mode = "require" }, dto.ErrUnsupported},
+		{"verify-ca TLS", func(c *driver.ResolvedConfig) { c.TLS.Mode = "verify-ca" }, dto.ErrUnsupported},
+		{"unknown TLS mode", func(c *driver.ResolvedConfig) { c.TLS.Mode = "strict" }, dto.ErrInvalidArgument},
+		{"ignored CA under disable", func(c *driver.ResolvedConfig) { c.TLS.CACertPath = "/unused" }, dto.ErrInvalidArgument},
+		{"client cert under disable", func(c *driver.ResolvedConfig) { c.TLS.CertPath = "/c.pem"; c.TLS.KeyPath = "/c.key" }, dto.ErrInvalidArgument},
+		{"verify-full cert without key", func(c *driver.ResolvedConfig) { c.TLS.Mode = "verify-full"; c.TLS.CertPath = "/c.pem" }, dto.ErrInvalidArgument},
+		{"verify-full key without cert", func(c *driver.ResolvedConfig) { c.TLS.Mode = "verify-full"; c.TLS.KeyPath = "/c.key" }, dto.ErrInvalidArgument},
+		{"verify-full missing CA file", func(c *driver.ResolvedConfig) { c.TLS.Mode = "verify-full"; c.TLS.CACertPath = "/definitely-missing-oracle-ca.pem" }, dto.ErrInvalidArgument},
+		{"tunnelGen without dialer", func(c *driver.ResolvedConfig) { c.TunnelGen = 1 }, dto.ErrInvalidArgument},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := testConfig()
@@ -102,6 +144,10 @@ func TestInvalidProfilesNeverDial(t *testing.T) {
 
 func TestErrorsDoNotExposeCredentials(t *testing.T) {
 	const secret = "secret-from-untrusted-text"
+	fakeCert := &x509.Certificate{
+		Subject:  pkix.Name{CommonName: secret},
+		DNSNames: []string{secret},
+	}
 	for _, tc := range []struct {
 		err  error
 		code dto.ErrorCode
@@ -109,6 +155,10 @@ func TestErrorsDoNotExposeCredentials(t *testing.T) {
 		{&network.OracleError{ErrCode: 1017, ErrMsg: secret}, dto.ErrAuthFailed},
 		{&network.OracleError{ErrCode: 12514, ErrMsg: secret}, dto.ErrConnectionFailed},
 		{&url.Error{Op: secret, URL: secret, Err: errors.New(secret)}, dto.ErrConnectionFailed},
+		{x509.HostnameError{Certificate: fakeCert, Host: secret}, dto.ErrConnectionFailed},
+		{x509.UnknownAuthorityError{Cert: fakeCert}, dto.ErrConnectionFailed},
+		{tls.RecordHeaderError{Msg: secret}, dto.ErrConnectionFailed},
+		{tls.AlertError(42), dto.ErrConnectionFailed},
 	} {
 		appErr := requireCode(t, classify(tc.err, true), tc.code)
 		body, err := json.Marshal(appErr)
@@ -507,9 +557,10 @@ func TestOfflineWriteAndQueryGuards(t *testing.T) {
 	// Capabilities remain strictly honest for Oracle Read-Only Query Edition.
 	caps := c.Capabilities("23.26.4.0.0")
 	if !caps.HasDatabases || !caps.FixedDatabase || !caps.HasSchemas || !caps.SupportsViews ||
+		!caps.SupportsMatViews || !caps.SupportsSequences ||
 		!caps.ViewsDefinitionOnly || !caps.RestrictedReadOnlyQuery || caps.ViewDefinitionsOnly ||
-		caps.SwitchDBReconnects || caps.SupportsCancel || caps.SupportsMatViews || caps.SupportsRoutines ||
-		caps.SupportsTriggers || caps.SupportsSequences || caps.SupportsSavepoint || caps.SupportsExplain ||
+		caps.SwitchDBReconnects || caps.SupportsCancel || caps.SupportsRoutines ||
+		caps.SupportsTriggers || caps.SupportsSavepoint || caps.SupportsExplain ||
 		caps.DDLTransactional || caps.SupportsSingleStmtAlterAll {
 		t.Fatalf("unexpected Oracle capabilities: %+v", caps)
 	}
@@ -523,7 +574,7 @@ func TestOfflineWriteAndQueryGuards(t *testing.T) {
 		"DELETE FROM orders",
 		"BEGIN NULL; END;",
 		"SELECT * FROM orders FOR UPDATE",
-		"WITH x AS (SELECT 1 FROM DUAL) SELECT * FROM x",
+		"WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END; SELECT f() FROM DUAL",
 		"SELECT pkg.fn(1) FROM DUAL",
 	} {
 		_, err := c.Query(t.Context(), driver.BoundStatement{SQL: sqlText})

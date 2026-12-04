@@ -2,6 +2,7 @@ package oracle
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"net"
 	"os"
@@ -15,6 +16,7 @@ import (
 
 	"hesper/internal/driver"
 	"hesper/internal/dto"
+	"hesper/internal/tunnel"
 )
 
 func realConfig(t *testing.T) driver.ResolvedConfig {
@@ -852,4 +854,189 @@ func TestOracleRealRestrictedQueryAndIsolation(t *testing.T) {
 			runSuite(t, ownerCfg)
 		})
 	}
+}
+
+func TestOracleRealSSHAndTCPSProxy(t *testing.T) {
+	baseCfg := realConfig(t)
+	upstreamAddr := net.JoinHostPort(baseCfg.Host, strconv.Itoa(baseCfg.Port))
+	pkiA := generateOracleTestPKI(t, "Oracle Real Proxy CA A")
+	pkiB := generateOracleTestPKI(t, "Oracle Real Proxy CA B")
+
+	proxyIPCert := pkiA.issueServerCert(t, "127.0.0.1", []string{"localhost"}, []net.IP{net.ParseIP("127.0.0.1")})
+	proxyHostOnlyCert := pkiA.issueServerCert(t, "oracle-proxy.internal", []string{"oracle-proxy.internal"}, nil)
+	wrongCACert := pkiB.issueServerCert(t, "127.0.0.1", []string{"localhost"}, []net.IP{net.ParseIP("127.0.0.1")})
+
+	verifyDual := func(t *testing.T, c *Conn, wantTransport string) {
+		t.Helper()
+		f, err := c.ServerFact(t.Context())
+		if err != nil {
+			t.Fatalf("ServerFact: %v", err)
+		}
+		if f.TransportMode != wantTransport {
+			t.Fatalf("TransportMode = %q, want %q", f.TransportMode, wantTransport)
+		}
+		if err := c.Ping(t.Context()); err != nil {
+			t.Fatalf("Ping: %v", err)
+		}
+		st, err := c.Query(t.Context(), driver.BoundStatement{SQL: "SELECT 1 FROM DUAL"})
+		if err != nil {
+			t.Fatalf("SELECT 1 FROM DUAL: %v", err)
+		}
+		defer st.Close()
+		row, ok, err := st.Next(nil)
+		if err != nil || !ok || len(row) != 1 || row[0].Text != "1" {
+			t.Fatalf("SELECT 1 FROM DUAL row=%+v ok=%v err=%v", row, ok, err)
+		}
+	}
+
+	t.Run("SSH+TCP against real Oracle Free 23ai", func(t *testing.T) {
+		sshSrv := startOracleTestSSHServer(t, "oracle-ssh-pass", nil)
+		kv := newOracleMemKV()
+		tunMgr := tunnel.NewManager(kv, nil)
+		t.Cleanup(tunMgr.CloseAll)
+		if err := tunMgr.TrustHostKey(t.Context(), sshSrv.addr, sshSrv.algorithm, sshSrv.fingerprint); err != nil {
+			t.Fatalf("TrustHostKey: %v", err)
+		}
+		dialFn, gen, err := tunMgr.AcquireDialer(t.Context(), "real-ora-ssh", 1, tunnel.SSHConfig{
+			Host:           sshSrv.host,
+			Port:           sshSrv.port,
+			Username:       "bastion",
+			AuthMethod:     "password",
+			Password:       "oracle-ssh-pass",
+			ConnectTimeout: 5 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("AcquireDialer: %v", err)
+		}
+		cfg := baseCfg
+		cfg.DialContext = dialFn
+		cfg.TunnelGen = gen
+		c := openReal(t, NewOpener(), cfg)
+		verifyDual(t, c, "SSH+TCP")
+
+		// Dropping the SSH transport must fail subsequent Ping with ErrSessionLost.
+		sshSrv.dropAll()
+		requireCode(t, c.Ping(t.Context()), dto.ErrSessionLost)
+	})
+
+	t.Run("TCPS verify-full one-way CA against real Oracle proxy", func(t *testing.T) {
+		_, proxyPort, handshakes, _ := startTCPTLSProxy(t, &tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			Certificates: []tls.Certificate{proxyIPCert},
+			ClientAuth:   tls.NoClientCert,
+		}, upstreamAddr)
+		cfg := baseCfg
+		cfg.Host = "127.0.0.1"
+		cfg.Port = proxyPort
+		cfg.TLS = dto.TLSConfig{Mode: "verify-full", CACertPath: pkiA.caPath}
+		c := openReal(t, NewOpener(), cfg)
+		verifyDual(t, c, "TCPS (verify-full)")
+		if handshakes.Load() < 1 {
+			t.Fatal("expected at least 1 completed TLS handshake at TCPS proxy")
+		}
+	})
+
+	t.Run("TCPS mTLS and missing client cert rejection against real Oracle proxy", func(t *testing.T) {
+		_, proxyPort, handshakes, lastState := startTCPTLSProxy(t, &tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			Certificates: []tls.Certificate{proxyIPCert},
+			ClientAuth:   tls.RequireAndVerifyClientCert,
+			ClientCAs:    pkiA.caPool,
+		}, upstreamAddr)
+
+		// Without client cert -> must fail closed.
+		noCertCfg := baseCfg
+		noCertCfg.Host = "127.0.0.1"
+		noCertCfg.Port = proxyPort
+		noCertCfg.TLS = dto.TLSConfig{Mode: "verify-full", CACertPath: pkiA.caPath}
+		if _, err := NewOpener().Open(t.Context(), noCertCfg); err == nil {
+			t.Fatal("mTLS proxy must reject client without client cert")
+		} else {
+			requireCode(t, err, dto.ErrConnectionFailed)
+		}
+		if handshakes.Load() != 0 {
+			t.Fatalf("expected 0 successful handshakes without client cert, got %d", handshakes.Load())
+		}
+
+		// With valid client cert+key -> succeeds with TCPS (mTLS).
+		mtlsCfg := noCertCfg
+		mtlsCfg.TLS.CertPath = pkiA.clientCert
+		mtlsCfg.TLS.KeyPath = pkiA.clientKey
+		c := openReal(t, NewOpener(), mtlsCfg)
+		verifyDual(t, c, "TCPS (mTLS)")
+		st := lastState()
+		if len(st.PeerCertificates) != 1 || st.PeerCertificates[0].Subject.CommonName != "oracle-mtls-client" {
+			t.Fatalf("proxy did not observe expected mTLS client cert: %+v", st.PeerCertificates)
+		}
+	})
+
+	t.Run("SSH+TCPS mTLS verifies DB hostname oracle-proxy.internal not SSH host", func(t *testing.T) {
+		proxyAddr, proxyPort, _, lastState := startTCPTLSProxy(t, &tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			Certificates: []tls.Certificate{proxyHostOnlyCert},
+			ClientAuth:   tls.RequireAndVerifyClientCert,
+			ClientCAs:    pkiA.caPool,
+		}, upstreamAddr)
+
+		expectedTarget := net.JoinHostPort("oracle-proxy.internal", strconv.Itoa(proxyPort))
+		sshSrv := startOracleTestSSHServer(t, "oracle-ssh-pass", func(dest string) string {
+			if dest == expectedTarget {
+				return proxyAddr
+			}
+			return ""
+		})
+		kv := newOracleMemKV()
+		tunMgr := tunnel.NewManager(kv, nil)
+		t.Cleanup(tunMgr.CloseAll)
+		if err := tunMgr.TrustHostKey(t.Context(), sshSrv.addr, sshSrv.algorithm, sshSrv.fingerprint); err != nil {
+			t.Fatalf("TrustHostKey: %v", err)
+		}
+		dialFn, gen, err := tunMgr.AcquireDialer(t.Context(), "real-ora-ssh-tcps", 1, tunnel.SSHConfig{
+			Host:           sshSrv.host,
+			Port:           sshSrv.port,
+			Username:       "bastion",
+			AuthMethod:     "password",
+			Password:       "oracle-ssh-pass",
+			ConnectTimeout: 5 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("AcquireDialer: %v", err)
+		}
+
+		cfg := baseCfg
+		cfg.Host = "oracle-proxy.internal"
+		cfg.Port = proxyPort
+		cfg.TLS = dto.TLSConfig{
+			Mode:       "verify-full",
+			CACertPath: pkiA.caPath,
+			CertPath:   pkiA.clientCert,
+			KeyPath:    pkiA.clientKey,
+		}
+		cfg.DialContext = dialFn
+		cfg.TunnelGen = gen
+		c := openReal(t, NewOpener(), cfg)
+		verifyDual(t, c, "SSH+TCPS (mTLS)")
+		if gotSNI := lastState().ServerName; gotSNI != "oracle-proxy.internal" {
+			t.Fatalf("TLS proxy observed SNI %q, want oracle-proxy.internal", gotSNI)
+		}
+	})
+
+	t.Run("TCPS wrong CA fails closed with zero TCP fallback against real proxy", func(t *testing.T) {
+		_, proxyPort, handshakes, _ := startTCPTLSProxy(t, &tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			Certificates: []tls.Certificate{wrongCACert},
+		}, upstreamAddr)
+		cfg := baseCfg
+		cfg.Host = "127.0.0.1"
+		cfg.Port = proxyPort
+		cfg.TLS = dto.TLSConfig{Mode: "verify-full", CACertPath: pkiA.caPath}
+		_, err := NewOpener().Open(t.Context(), cfg)
+		ae := requireCode(t, err, dto.ErrConnectionFailed)
+		if ae.Detail != "tls: unknown authority" {
+			t.Fatalf("expected tls: unknown authority, got %+v", ae)
+		}
+		if handshakes.Load() != 0 {
+			t.Fatalf("expected 0 completed handshakes for wrong CA, got %d", handshakes.Load())
+		}
+	})
 }

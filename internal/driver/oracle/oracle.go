@@ -5,6 +5,8 @@ package oracle
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"database/sql"
 	sqldriver "database/sql/driver"
 	"errors"
@@ -44,8 +46,8 @@ func connectURL(cfg driver.ResolvedConfig) (url.URL, time.Duration, error) {
 	if cfg.Password == "" {
 		return url.URL{}, 0, dto.NewAppError(dto.ErrInvalidArgument, "Oracle 普通密码认证需要密码", "")
 	}
-	if cfg.TunnelGen != 0 || cfg.DialContext != nil {
-		return url.URL{}, 0, dto.NewAppError(dto.ErrUnsupported, "Oracle 目前仅支持直接 TCP 连接", "")
+	if cfg.TunnelGen != 0 && cfg.DialContext == nil {
+		return url.URL{}, 0, dto.NewAppError(dto.ErrInvalidArgument, "SSH 隧道配置缺少隧道拨号器", "")
 	}
 	p := dto.ConnectionParams{Host: cfg.Host, Port: cfg.Port, DefaultDatabase: cfg.Database, Username: cfg.Username, TLS: cfg.TLS, ConnectTimeoutS: cfg.TimeoutSec}
 	if err := driver.NormalizeOracleParams(&p); err != nil {
@@ -55,19 +57,70 @@ func connectURL(cfg driver.ResolvedConfig) (url.URL, time.Duration, error) {
 	if timeout == 0 {
 		timeout = 10 * time.Second
 	}
+	q := url.Values{
+		// Negotiate each physical session independently of the process-wide cookie.
+		"FAST LOGIN": {"FALSE"},
+		// Catalogs return text. Skip go-ora's timezone probe against an
+		// unqualified DUAL that could resolve to an application view.
+		"SERVER LOCATION": {"UTC"},
+	}
+	if p.TLS.Mode == "verify-full" {
+		q.Set("SSL", "enable")
+		q.Set("SSL VERIFY", "true")
+	}
 	return url.URL{
-		Scheme: "oracle",
-		User:   url.UserPassword(cfg.Username, cfg.Password),
-		Host:   net.JoinHostPort(p.Host, strconv.Itoa(p.Port)),
-		Path:   "/" + cfg.Database,
-		RawQuery: url.Values{
-			// Negotiate each physical session independently of the process-wide cookie.
-			"FAST LOGIN": {"FALSE"},
-			// Catalogs return text. Skip go-ora's timezone probe against an
-			// unqualified DUAL that could resolve to an application view.
-			"SERVER LOCATION": {"UTC"},
-		}.Encode(),
+		Scheme:   "oracle",
+		User:     url.UserPassword(cfg.Username, cfg.Password),
+		Host:     net.JoinHostPort(p.Host, strconv.Itoa(p.Port)),
+		Path:     "/" + cfg.Database,
+		RawQuery: q.Encode(),
 	}, timeout, nil
+}
+
+func oracleTransportMode(tlsMode string, mTLS bool, viaSSH bool) string {
+	base := "TCP"
+	if tlsMode == "verify-full" {
+		if mTLS {
+			base = "TCPS (mTLS)"
+		} else {
+			base = "TCPS (verify-full)"
+		}
+	}
+	if viaSSH {
+		return "SSH+" + base
+	}
+	return base
+}
+
+func buildOracleTLSConfig(cfg dto.TLSConfig, serverHost string) (*tls.Config, error) {
+	mode := driver.NormalizeTLSMode(cfg.Mode)
+	if mode == "disable" {
+		return nil, nil
+	}
+	if mode != "verify-full" {
+		return nil, dto.NewAppError(
+			dto.ErrUnsupported,
+			fmt.Sprintf("Oracle 暂不支持 TLS %s 模式，仅支持 disable (TCP) 或 verify-full (TCPS)", mode),
+			"supported Oracle TLS modes: disable, verify-full",
+		)
+	}
+	if strings.TrimSpace(serverHost) == "" {
+		return nil, dto.NewAppError(dto.ErrInvalidArgument, "Oracle 监听地址无效", "")
+	}
+	built, err := driver.BuildTLSConfig(cfg, serverHost)
+	if err != nil {
+		return nil, err
+	}
+	// Always return a fresh per-connection clone with ServerName strictly pinned to
+	// the configured Oracle DB host (go-ora/v3 mutates TLSConfig.ServerName in place
+	// inside network.Session.negotiate).
+	cloned := built.Clone()
+	cloned.ServerName = serverHost
+	cloned.InsecureSkipVerify = false
+	if cloned.MinVersion < tls.VersionTLS12 {
+		cloned.MinVersion = tls.VersionTLS12
+	}
+	return cloned, nil
 }
 
 // Identity records the server's answers. Service is independent of the
@@ -93,16 +146,17 @@ const identitySQL = `SELECT p.product, p.version_full,
 // canceler only touches the underlying net.Conn, which is safe to close while
 // the sole driver caller is performing the handshake, fetch, or logoff.
 type Conn struct {
-	active    chan struct{}
-	wire      atomic.Pointer[driver.TrackedConn]
-	closed    atomic.Bool
-	closeOnce sync.Once
-	closeErr  error
-	db        *sql.DB
-	session   *sql.Conn
-	idMu      sync.RWMutex
-	identity  Identity
-	route     string
+	active        chan struct{}
+	wire          atomic.Pointer[driver.TrackedConn]
+	closed        atomic.Bool
+	closeOnce     sync.Once
+	closeErr      error
+	db            *sql.DB
+	session       *sql.Conn
+	idMu          sync.RWMutex
+	identity      Identity
+	route         string
+	transportMode string
 }
 
 type dialFunc func(context.Context, string, string) (net.Conn, error)
@@ -116,22 +170,43 @@ func (o *Opener) Open(ctx context.Context, cfg driver.ResolvedConfig) (driver.Co
 	if err != nil {
 		return nil, err
 	}
+	serverHost, _, err := net.SplitHostPort(u.Host)
+	if err != nil {
+		return nil, dto.NewAppError(dto.ErrInvalidArgument, "Oracle 监听地址无效", "")
+	}
+	tlsCfg, err := buildOracleTLSConfig(cfg.TLS, serverHost)
+	if err != nil {
+		return nil, classify(err, true)
+	}
+	viaSSH := cfg.DialContext != nil || cfg.TunnelGen != 0
+	isMTLS := tlsCfg != nil && len(tlsCfg.Certificates) > 0
+	transportMode := oracleTransportMode(driver.NormalizeTLSMode(cfg.TLS.Mode), isMTLS, viaSSH)
+
 	openCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	c := &Conn{route: cfg.Database, active: make(chan struct{}, 1)}
+	c := &Conn{
+		route:         cfg.Database,
+		transportMode: transportMode,
+		active:        make(chan struct{}, 1),
+	}
 	connector := go_ora.NewConnector(u.String()).(*go_ora.OracleConnector)
-	dial := o.dial
+	if tlsCfg != nil {
+		connector.WithTLSConfig(tlsCfg.Clone())
+	}
+	dial := cfg.DialContext
+	if dial == nil {
+		dial = o.dial
+	}
 	if dial == nil {
 		dial = (&net.Dialer{}).DialContext
 	}
-	dialed := false
+	var dialed atomic.Bool
 	connector.Dialer(dialFunc(func(_ context.Context, network, address string) (net.Conn, error) {
 		// go-ora follows listener redirects by calling Connect/DialContext
 		// again, including when the advertised address is unchanged.
-		if dialed || network != "tcp" || address != u.Host {
+		if network != "tcp" || address != u.Host || !dialed.CompareAndSwap(false, true) {
 			return nil, errRedirect
 		}
-		dialed = true
 		sock, err := dial(openCtx, network, address)
 		if err != nil {
 			return nil, err
@@ -245,6 +320,10 @@ func (c *Conn) ServerFact(ctx context.Context) (driver.ServerFact, error) {
 		return driver.ServerFact{}, classify(net.ErrClosed, false)
 	}
 	id := c.Identity()
+	mode := c.transportMode
+	if mode == "" {
+		mode = "TCP"
+	}
 	return driver.ServerFact{
 		DetectedType:  engine,
 		ServerVersion: id.Version,
@@ -253,7 +332,7 @@ func (c *Conn) ServerFact(ctx context.Context) (driver.ServerFact, error) {
 		ServerConnID:  id.Instance + "/" + id.SID,
 		ServerService: id.Service,
 		ServerPDB:     id.PDB,
-		TransportMode: "TCP",
+		TransportMode: mode,
 	}, nil
 }
 
@@ -372,10 +451,10 @@ func (*Conn) Capabilities(string) dto.Capabilities {
 		SwitchDBReconnects:         false,
 		SupportsCancel:             false,
 		SupportsViews:              true,
-		SupportsMatViews:           false,
+		SupportsMatViews:           true,
 		SupportsRoutines:           false,
 		SupportsTriggers:           false,
-		SupportsSequences:          false,
+		SupportsSequences:          true,
 		SupportsSavepoint:          false,
 		SupportsExplain:            false,
 		DDLTransactional:           false,
@@ -404,10 +483,41 @@ func classify(err error, opening bool) *dto.AppError {
 	}
 	code, msg := dto.ErrInternal, "Oracle 读取元数据失败"
 	if opening {
+		var hostErr x509.HostnameError
+		if errors.As(err, &hostErr) {
+			return dto.NewAppError(dto.ErrConnectionFailed, "Oracle TCPS 服务端证书主机名校验失败", "tls: hostname mismatch")
+		}
+		var unknownAuth x509.UnknownAuthorityError
+		if errors.As(err, &unknownAuth) {
+			return dto.NewAppError(dto.ErrConnectionFailed, "Oracle TCPS 服务端证书链不受信任 (CA 校验失败)", "tls: unknown authority")
+		}
+		var certInvalid x509.CertificateInvalidError
+		if errors.As(err, &certInvalid) {
+			return dto.NewAppError(dto.ErrConnectionFailed, "Oracle TCPS 服务端证书无效或已过期", "tls: certificate invalid")
+		}
+		var verifyErr *tls.CertificateVerificationError
+		if errors.As(err, &verifyErr) {
+			return dto.NewAppError(dto.ErrConnectionFailed, "Oracle TCPS 服务端证书校验失败", "tls: certificate verification failed")
+		}
+		var recErr tls.RecordHeaderError
+		if errors.As(err, &recErr) {
+			return dto.NewAppError(dto.ErrConnectionFailed, "Oracle TCPS TLS 握手失败，目标端口可能未启用 TCPS (拒绝降级为明文 TCP)", "tls: non-tls server response")
+		}
+		var alertErr tls.AlertError
+		if errors.As(err, &alertErr) {
+			alertMsg := "Oracle TCPS TLS 握手失败"
+			// RFC 5246 / RFC 8446 certificate-related TLS alert codes.
+			switch uint8(alertErr) {
+			case 42, 43, 44, 45, 46, 48, 116:
+				alertMsg = "Oracle TCPS TLS 握手被服务端拒绝 (请检查客户端证书/私钥或服务端信任链)"
+			}
+			return dto.NewAppError(dto.ErrConnectionFailed, alertMsg, "tls: remote alert: "+alertErr.Error()).WithCause(alertErr)
+		}
 		code, msg = dto.ErrConnectionFailed, "无法连接或识别 Oracle 数据库"
 	} else {
 		var opErr *net.OpError
-		if errors.As(err, &opErr) || errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) ||
+		var alertErr tls.AlertError
+		if errors.As(err, &opErr) || errors.As(err, &alertErr) || errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) ||
 			errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, sqldriver.ErrBadConn) || errors.Is(err, sql.ErrConnDone) ||
 			errors.Is(err, network.ErrConnReset) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 			code, msg = dto.ErrSessionLost, "Oracle 物理会话已断开"

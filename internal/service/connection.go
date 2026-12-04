@@ -127,6 +127,11 @@ func (s *ConnectionService) ResolveConfig(ctx context.Context, connID string, ov
 		if err := driver.NormalizeOracleParams(&params); err != nil {
 			return driver.ResolvedConfig{}, err
 		}
+		normalizedSSH, sshErr := validateAndNormalizeSSH(dto.EngineOracle, params.SSH)
+		if sshErr != nil {
+			return driver.ResolvedConfig{}, sshErr
+		}
+		params.SSH = normalizedSSH
 		if overrideDB != "" && overrideDB != params.DefaultDatabase {
 			return driver.ResolvedConfig{}, dto.NewAppError(dto.ErrInvalidArgument, "此连接仅可访问已配置的 Oracle service", "")
 		}
@@ -218,6 +223,11 @@ func (s *ConnectionService) InspectTargetSnapshot(
 		if err := driver.NormalizeOracleParams(&params); err != nil {
 			return TargetSnapshotInfo{}, err
 		}
+		normalizedSSH, sshErr := validateAndNormalizeSSH(dto.EngineOracle, params.SSH)
+		if sshErr != nil {
+			return TargetSnapshotInfo{}, sshErr
+		}
+		params.SSH = normalizedSSH
 		if overrideDB != "" && overrideDB != params.DefaultDatabase {
 			return TargetSnapshotInfo{}, dto.NewAppError(dto.ErrInvalidArgument, "此连接仅可访问已配置的 Oracle service", "")
 		}
