@@ -326,34 +326,44 @@ async function copyDdls(names: string[]) {
   const startEpoch = connStore.getConnectionEpoch(targetConnId)
   const targetNames = [...names]
   const useViewDefApi = props.tab.activeSection === 'views' && viewsDefinitionOnly.value
+  const label = useViewDefApi ? '视图声明' : 'DDL'
   try {
     const parts: string[] = []
     for (const name of targetNames) {
       if (connStore.getConnectionEpoch(targetConnId) !== startEpoch) {
-        uiStore.notify('warning', '连接状态已变化，已中止批量复制 DDL')
+        uiStore.notify('warning', `连接状态已变化，已中止批量复制${label}`)
         return
       }
       const ddl = useViewDefApi
         ? (await api.getViewDefinition(targetConnId, targetDb, targetSchema, name)).text
         : await api.getTableDDL(targetConnId, targetDb, targetSchema, name)
       if (connStore.getConnectionEpoch(targetConnId) !== startEpoch) {
-        uiStore.notify('warning', '连接状态已变化，已中止批量复制 DDL')
+        uiStore.notify('warning', `连接状态已变化，已中止批量复制${label}`)
         return
       }
       parts.push(ddl.trim())
     }
     const combined = parts.filter(Boolean).join('\n\n')
     if (combined && (await copyToClipboard(combined))) {
-      uiStore.notify('success', targetNames.length > 1 ? `已复制 ${targetNames.length} 个对象的 DDL` : `已复制 ${targetNames[0]} 的 DDL`)
+      uiStore.notify(
+        'success',
+        useViewDefApi
+          ? targetNames.length > 1
+            ? `已复制 ${targetNames.length} 个视图的声明`
+            : `已复制 ${targetNames[0]} 的视图声明`
+          : targetNames.length > 1
+            ? `已复制 ${targetNames.length} 个对象的 DDL`
+            : `已复制 ${targetNames[0]} 的 DDL`,
+      )
     } else {
-      uiStore.notify('warning', '未获取到可复制的 DDL')
+      uiStore.notify('warning', `未获取到可复制的${label}`)
     }
   } catch (err) {
     if (connStore.getConnectionEpoch(targetConnId) !== startEpoch) {
       return
     }
     const appErr = parseAppError(err)
-    uiStore.notify('error', '获取 DDL 失败', appErr.message)
+    uiStore.notify('error', `获取${label}失败`, appErr.message)
   } finally {
     copyingDdl.value = false
   }
@@ -863,7 +873,7 @@ onBeforeUnmount(() => {
         >
           <Loader2 v-if="copyingDdl" class="w-3.5 h-3.5 animate-spin" />
           <FileCode2 v-else class="w-3.5 h-3.5" />
-          复制 DDL
+          {{ tab.activeSection === 'views' && viewsDefinitionOnly ? '复制视图声明' : '复制 DDL' }}
         </button>
 
         <button
@@ -922,7 +932,7 @@ onBeforeUnmount(() => {
         class="w-full text-left px-3 py-1.5 text-xs text-ink hover:bg-subtle border-0 bg-transparent cursor-pointer"
         @click="copyDdls([rowMenu.name]); closeRowMenu()"
       >
-        复制 DDL
+        {{ !rowMenu.isTable && viewsDefinitionOnly ? '复制视图声明' : '复制 DDL' }}
       </button>
       <div class="my-1 border-t border-border" />
       <button

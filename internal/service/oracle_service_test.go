@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	_ "modernc.org/sqlite"
 
@@ -560,20 +561,34 @@ func TestOracleServiceReadOnlyQueryBrowseAndGuards(t *testing.T) {
 	tabConn.unblockCh = make(chan struct{})
 	tabConn.mu.Unlock()
 
-	doneExec := make(chan *dto.ExecuteSQLResponse, 1)
+	type execResult struct {
+		resp *dto.ExecuteSQLResponse
+		err  error
+	}
+	doneExec := make(chan execResult, 1)
 	go func() {
-		r, _ := querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		r, execErr := querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
 			TabID: "tab-1", ConnectionID: saved.ID, Database: "FREEPDB1", Schema: "APP_USER",
 			SQL: "SELECT 1 FROM DUAL", RunMode: "all",
 		})
-		doneExec <- r
+		doneExec <- execResult{resp: r, err: execErr}
 	}()
-	<-tabConn.blockNextCh
+	select {
+	case <-tabConn.blockNextCh:
+	case early := <-doneExec:
+		t.Fatalf("tab-1 ExecuteSQL finished before reaching driver: resp=%+v err=%v", early.resp, early.err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for tab-1 ExecuteSQL to dispatch")
+	}
 	abortedInfo := querySvc.ForceAbortSession("tab-1")
 	if abortedInfo.SessionState != dto.SessionLost || abortedInfo.SessionEpoch <= switched.SessionEpoch {
 		t.Fatalf("ForceAbortSession did not transition tab-1 to SessionLost: %+v", abortedInfo)
 	}
-	<-doneExec
+	select {
+	case <-doneExec:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for tab-1 ExecuteSQL to return after ForceAbortSession")
+	}
 
 	// CancelExecution on Oracle (no ExecutionCanceler) atomically interrupts the exact execID,
 	// closes the wire immediately, transitions tab-3 to SessionLost, and ignores stale execIDs on sibling tab-2.
@@ -589,15 +604,21 @@ func TestOracleServiceReadOnlyQueryBrowseAndGuards(t *testing.T) {
 	t3Conn.unblockCh = make(chan struct{})
 	t3Conn.mu.Unlock()
 
-	t3Done := make(chan *dto.ExecuteSQLResponse, 1)
+	t3Done := make(chan execResult, 1)
 	go func() {
-		r, _ := querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		r, execErr := querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
 			TabID: "tab-3", ExecID: "ora-exec-1", ConnectionID: saved.ID, Database: "FREEPDB1", Schema: "SALES",
 			SQL: "SELECT 1 FROM DUAL", RunMode: "all",
 		})
-		t3Done <- r
+		t3Done <- execResult{resp: r, err: execErr}
 	}()
-	<-t3Conn.blockNextCh
+	select {
+	case <-t3Conn.blockNextCh:
+	case early := <-t3Done:
+		t.Fatalf("tab-3 ExecuteSQL finished before reaching driver: resp=%+v err=%v", early.resp, early.err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for tab-3 ExecuteSQL to dispatch")
+	}
 
 	// Stale execID must be ignored as noop without cutting tab-3!
 	staleCancel := querySvc.CancelExecution(ctx, "tab-3", "stale-exec-id")
@@ -610,7 +631,11 @@ func TestOracleServiceReadOnlyQueryBrowseAndGuards(t *testing.T) {
 		liveCancel.SessionEpoch <= t3Info.SessionEpoch || !t3Conn.closed.Load() {
 		t.Fatalf("matching execID cancel must immediately interrupt and mark SessionLost: %+v", liveCancel)
 	}
-	<-t3Done
+	select {
+	case <-t3Done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for tab-3 ExecuteSQL to return after CancelExecution")
+	}
 
 	// Sibling tab-2 still executes cleanly; a late CancelExecution returning noop after completion
 	// must NOT leave cancelSent behind or retire the reusable connection.

@@ -263,7 +263,7 @@ function onGridCopied(notice: GridCopyNotice) {
           </button>
 
           <button
-            v-if="tab.cancelPending"
+            v-if="tab.cancelPending && supportsGracefulCancel"
             type="button"
             data-testid="query-force-abort-btn"
             class="btn border-danger text-danger"
@@ -271,7 +271,7 @@ function onGridCopied(notice: GridCopyNotice) {
             @click="wsStore.forceAbortQuery(tab.id)"
           >
             <ZapOff class="w-3.5 h-3.5" />
-            {{ supportsGracefulCancel ? '强制中断会话' : '强制断开连接' }}
+            强制中断会话
           </button>
 
           <span class="inline-flex items-center gap-1 text-xs font-mono-tabular px-2 text-accent-text">

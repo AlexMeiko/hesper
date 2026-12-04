@@ -847,6 +847,244 @@ describe('Oracle Read-Only Query Edition UI', () => {
     expect(viewDefSpy).toHaveBeenNthCalledWith(2, connectionId, database, 'HESPER_OWNER', 'V_B')
     expect(tableDdlSpy).not.toHaveBeenCalled()
     expect(writeClip).toHaveBeenCalledWith('SELECT 1 FROM DUAL\n\nSELECT 2 FROM DUAL')
+    const ui = useUiStore()
+    expect(ui.toasts.some((t) => t.message.includes('已复制 2 个视图的声明'))).toBe(true)
+    expect(ui.toasts.some((t) => t.message.includes('DDL'))).toBe(false)
+  })
+
+  it('discards stale ConnectionModal test replies and clears identity feedback when target service is edited', async () => {
+    useUiStore().openNewConnectionModal()
+    const modal = mount(ConnectionModal)
+    await modal.findAll('button').find((button) => button.text() === 'Oracle')!.trigger('click')
+    const serviceInput = modal.get('input[placeholder*="FREEPDB1"]')
+    await serviceInput.setValue('SVC_A')
+
+    let resolveTestA!: (v: Awaited<ReturnType<typeof api.testConnection>>) => void
+    vi.spyOn(api, 'testConnection').mockImplementationOnce(
+      () => new Promise((resolve) => { resolveTestA = resolve }),
+    )
+    const testBtn = modal.findAll('button').find((button) => button.text() === '测试连接')!
+    await testBtn.trigger('click')
+
+    // Edit service from SVC_A to SVC_B while test A is still in-flight: stale reply must be ignored.
+    await serviceInput.setValue('SVC_B')
+    resolveTestA({
+      success: true,
+      detectedType: EngineType.EngineOracle,
+      serverVersion: '23.26.4.0.0',
+      currentSchema: 'HESPER_QA',
+      serverService: 'svc_a',
+      serverPdb: 'PDB_A',
+      transportMode: 'TCP',
+      latencyMs: 11,
+      capabilities: oracleReadOnlyConnection().capabilities,
+    })
+    await flushPromises()
+    expect(modal.find('[data-testid="test-connection-identity"]').exists()).toBe(false)
+
+    // Testing SVC_B displays B's identity, and editing SVC_B -> SVC_C clears it immediately.
+    vi.spyOn(api, 'testConnection').mockResolvedValueOnce({
+      success: true,
+      detectedType: EngineType.EngineOracle,
+      serverVersion: '23.26.4.0.0',
+      currentSchema: 'HESPER_QA',
+      serverService: 'svc_b',
+      serverPdb: 'PDB_B',
+      transportMode: 'TCP',
+      latencyMs: 8,
+      capabilities: oracleReadOnlyConnection().capabilities,
+    })
+    await testBtn.trigger('click')
+    await flushPromises()
+    expect(modal.get('[data-testid="test-connection-identity"]').text()).toContain('PDB: PDB_B')
+
+    await serviceInput.setValue('SVC_C')
+    await nextTick()
+    expect(modal.find('[data-testid="test-connection-identity"]').exists()).toBe(false)
+  })
+
+  it('preserves Force Disconnect on graceful-cancel failure, applies superseded schemaChanges, and ignores stale forceAbort errors', async () => {
+    const conns = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const ws = useWorkspaceStore()
+    const ui = useUiStore()
+    const mysqlConnId = 'mysql-race'
+    conns.connections = [makeConn({ id: mysqlConnId, name: 'MySQL', driver: EngineType.EngineMySQL })]
+    conns.activeMap[mysqlConnId] = makeConnectResult({
+      connectionId: mysqlConnId,
+      detectedType: EngineType.EngineMySQL,
+      currentDb: 'appdb',
+      capabilities: { ...makeConnectResult().capabilities, hasSchemas: false },
+    })
+    schemaStore.setDatabases(mysqlConnId, [{ name: 'appdb', isSystem: false }, { name: 'olddb', isSystem: false }])
+    vi.spyOn(api, 'listDatabases').mockResolvedValue([{ name: 'appdb', isSystem: false }])
+    vi.spyOn(api, 'listSchemaInfos').mockResolvedValue([])
+    vi.spyOn(api, 'fetchCompletionCatalog').mockResolvedValue({ database: 'appdb', schema: '', tables: {} })
+    vi.spyOn(api, 'openTabSession').mockResolvedValueOnce({
+      tabId: 'q-mysql-1',
+      connectionId: mysqlConnId,
+      currentDb: 'appdb',
+      currentDbKnown: true,
+      currentSchema: '',
+      currentSchemaKnown: false,
+      contextVersion: 1,
+      sessionState: SessionState.SessionAliveIdle,
+      sessionEpoch: 1,
+      serverConnId: '10',
+      readOnly: false,
+    })
+    vi.spyOn(api, 'browseTable').mockResolvedValueOnce({
+      columns: [],
+      rows: [],
+      page: 1,
+      pageSize: 200,
+      hasMore: false,
+      totalKnown: true,
+      totalRows: 0,
+      durationMs: 1,
+      executedSql: 'SELECT * FROM t',
+      stableOrderUsed: true,
+      editability: {
+        canWrite: false,
+        rowIdentity: RowIdentityKind.RowIdentityNone,
+        keyColumns: [],
+        batchTransactional: true,
+        storageEngine: 'InnoDB',
+        reasons: [],
+      },
+    })
+    vi.spyOn(api, 'getTableDetail').mockResolvedValueOnce({
+      database: 'olddb',
+      schema: '',
+      name: 't',
+      engine: 'InnoDB',
+      columns: [],
+      indexes: [],
+      editability: {
+        canWrite: false,
+        rowIdentity: RowIdentityKind.RowIdentityNone,
+        keyColumns: [],
+        batchTransactional: true,
+        storageEngine: 'InnoDB',
+        reasons: [],
+      },
+    })
+
+    const browseTab = (await ws.openTableBrowse(mysqlConnId, 'olddb', '', 't'))!
+    const qTab = (await ws.openQueryTab(mysqlConnId, 'appdb'))!
+    await flushPromises()
+
+    const applyChangesSpy = vi.spyOn(schemaStore, 'applySchemaChanges').mockResolvedValue()
+    let resolveExecA!: (v: Awaited<ReturnType<typeof api.executeSQL>>) => void
+    let resolveExecB!: (v: Awaited<ReturnType<typeof api.executeSQL>>) => void
+    let rejectStaleAbort!: (err: unknown) => void
+    vi.spyOn(api, 'executeSQL')
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveExecA = resolve }))
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveExecB = resolve }))
+
+    // 1. Graceful-cancel engine returning session_lost must KEEP running=true & cancelPending=true
+    // so Force Disconnect remains available while the statement still holds execMu.
+    const execAPromise = ws.executeQuery(qTab.id, { sqlOverride: 'DROP DATABASE olddb; SELECT SLEEP(60);', runMode: 'all', cursorOffset: 0 })
+    const execAId = qTab.activeExecId
+    vi.spyOn(api, 'cancelExecution').mockResolvedValueOnce({
+      tabId: qTab.id,
+      execId: execAId,
+      status: 'session_lost',
+      sessionState: SessionState.SessionLost,
+      sessionEpoch: 2,
+      message: '无法建立旁路取消连接，原会话已停止复用',
+    })
+    await ws.cancelQuery(qTab.id)
+    expect(qTab.sessionState).toBe(SessionState.SessionLost)
+    expect(qTab.running).toBe(true)
+    expect(qTab.cancelPending).toBe(true)
+    expect(qTab.activeExecId).toBe(execAId)
+
+    // 2. Two forceAbort calls race: first succeeds (epoch 3), user reconnects (epoch 4) and starts query B;
+    // second forceAbort later rejects with a transport error -> must NOT overwrite query B's banner or toast!
+    vi.spyOn(api, 'forceAbortSession')
+      .mockResolvedValueOnce({
+        tabId: qTab.id,
+        connectionId: mysqlConnId,
+        currentDb: 'appdb',
+        currentDbKnown: true,
+        currentSchema: '',
+        currentSchemaKnown: false,
+        contextVersion: 1,
+        sessionState: SessionState.SessionLost,
+        sessionEpoch: 3,
+        serverConnId: '10',
+        readOnly: false,
+      })
+      .mockImplementationOnce(() => new Promise((_, reject) => { rejectStaleAbort = reject }))
+    vi.spyOn(api, 'reconnectTabSession').mockResolvedValueOnce({
+      tabId: qTab.id,
+      connectionId: mysqlConnId,
+      currentDb: 'appdb',
+      currentDbKnown: true,
+      currentSchema: '',
+      currentSchemaKnown: false,
+      contextVersion: 2,
+      sessionState: SessionState.SessionAliveIdle,
+      sessionEpoch: 4,
+      serverConnId: '11',
+      readOnly: false,
+    })
+
+    const abort1 = ws.forceAbortQuery(qTab.id)
+    const abort2 = ws.forceAbortQuery(qTab.id)
+    await abort1
+    expect(qTab.running).toBe(false)
+    await ws.reconnectQueryTab(qTab.id)
+    const execBPromise = ws.executeQuery(qTab.id, { sqlOverride: 'SELECT 2', runMode: 'all', cursorOffset: 0 })
+    const toastsBefore = ui.toasts.length
+
+    rejectStaleAbort(new Error('transport closed'))
+    await abort2
+    expect(qTab.bannerError).toBeNull()
+    expect(ui.toasts.length).toBe(toastsBefore)
+
+    // 3. Superseded exec A finally resolves with committed DROP DATABASE schemaChanges:
+    // result rows are ignored, but schemaChanges STILL invalidate Explorer & mark browseTab dropped!
+    resolveExecA({
+      tabId: qTab.id,
+      execId: execAId,
+      sessionState: SessionState.SessionLost,
+      sessionEpoch: 3,
+      currentDb: 'appdb',
+      currentDbKnown: true,
+      currentSchema: '',
+      currentSchemaKnown: false,
+      contextVersion: 1,
+      totalMs: 500,
+      executedAll: false,
+      statements: [],
+      schemaChanges: {
+        databasesChanged: true,
+        droppedDatabases: ['olddb'],
+      },
+    })
+    await execAPromise
+    expect(applyChangesSpy).toHaveBeenCalledWith(mysqlConnId, { databasesChanged: true, droppedDatabases: ['olddb'] })
+    expect(browseTab.droppedNotice).toContain('olddb')
+    expect(qTab.running).toBe(true)
+
+    resolveExecB({
+      tabId: qTab.id,
+      execId: qTab.activeExecId,
+      sessionState: SessionState.SessionAliveIdle,
+      sessionEpoch: 4,
+      currentDb: 'appdb',
+      currentDbKnown: true,
+      currentSchema: '',
+      currentSchemaKnown: false,
+      contextVersion: 2,
+      totalMs: 3,
+      executedAll: true,
+      statements: [],
+    })
+    await execBPromise
+    expect(qTab.running).toBe(false)
   })
 
   it('allows saved disconnected Oracle profile through openQuickQuery and App welcome screen', async () => {

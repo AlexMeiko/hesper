@@ -76,10 +76,45 @@ const sshAuthOptions: { value: 'password' | 'key' | 'agent'; label: string }[] =
   { value: 'agent', label: 'SSH Agent' },
 ]
 
+let testSeq = 0
+const testTargetKey = computed(() =>
+  JSON.stringify([
+    form.driver,
+    form.host.trim(),
+    Number(form.port) || 0,
+    form.username.trim(),
+    form.defaultDatabase.trim(),
+    form.filePath.trim(),
+    form.tlsMode,
+    form.tlsCaCertPath.trim(),
+    form.tlsCertPath.trim(),
+    form.tlsKeyPath.trim(),
+    form.sshEnabled,
+    form.sshHost.trim(),
+    Number(form.sshPort) || 0,
+    form.sshUsername.trim(),
+    form.sshAuthMethod,
+    form.sshPrivateKeyPath.trim(),
+    form.readOnly,
+  ]),
+)
+
+watch(testTargetKey, () => {
+  testSeq += 1
+  testing.value = false
+  testResult.value = null
+})
+
 watch(
   () => [uiStore.connectionModalOpen, uiStore.editingConnection] as const,
   ([open, editing]) => {
-    if (!open) return
+    if (!open) {
+      testSeq += 1
+      testing.value = false
+      return
+    }
+    testSeq += 1
+    testing.value = false
     testResult.value = null
     formError.value = ''
     if (editing) {
@@ -311,15 +346,19 @@ function buildRequest(runtimeOverride?: { sshSecret?: string }): SaveConnectionR
 }
 
 async function runTest() {
+  const seq = ++testSeq
+  const startTargetKey = testTargetKey.value
   testing.value = true
   testResult.value = null
   formError.value = ''
   let runtimeSecret: string | undefined
+  const isStale = () => !uiStore.connectionModalOpen || seq !== testSeq || testTargetKey.value !== startTargetKey
   try {
     for (let round = 0; round <= 4; round++) {
       const res = await api.testConnection(
         buildRequest(runtimeSecret !== undefined ? { sshSecret: runtimeSecret } : undefined),
       )
+      if (isStale()) return
       testResult.value = res
       if (res.success || !res.error) {
         return
@@ -327,13 +366,14 @@ async function runTest() {
       if (round < 4 && res.error.code === ErrorCode.ErrTunnelFailed && res.error.hostKeyChallenge) {
         const ch = res.error.hostKeyChallenge
         const confirmed = await uiStore.requestConfirm(buildHostKeyConfirmOptions(ch))
-        if (!confirmed) return
+        if (!confirmed || isStale()) return
         await api.trustSSHHostKey(ch.hostPort, ch.algorithm, ch.fingerprint)
+        if (isStale()) return
         continue
       }
       if (round < 4 && res.error.code === ErrorCode.ErrAuthFailed && res.error.sshAuthPrompt) {
         const sub = await uiStore.requestSSHSecret(res.error.sshAuthPrompt, { saveMode: 'form' })
-        if (!sub) return
+        if (!sub || isStale()) return
         runtimeSecret = sub.secret
         if (sub.saveSecret) {
           form.sshSaveCredential = true
@@ -350,9 +390,12 @@ async function runTest() {
       return
     }
   } catch (err) {
+    if (isStale()) return
     formError.value = parseAppError(err).message
   } finally {
-    testing.value = false
+    if (seq === testSeq) {
+      testing.value = false
+    }
   }
 }
 
