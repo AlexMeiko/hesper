@@ -271,10 +271,11 @@ func needsMySQLHexEncoding(s string) bool {
 	return !utf8.ValidString(s)
 }
 
-// formatPostgresString emits a standard '...' string literal when s has no control chars,
-// and an escape string E'...' when s contains newlines, carriage returns, tabs, or other control bytes.
+// formatPostgresString emits a standard '...' string literal when s has no backslashes or control
+// bytes, and an escape string E'...' whenever s contains '\' or control bytes so restore remains
+// lossless even under standard_conforming_strings = off.
 func formatPostgresString(s string) string {
-	if !hasControlBytes(s) {
+	if !hasControlBytes(s) && !strings.ContainsRune(s, '\\') {
 		return "'" + strings.ReplaceAll(s, "'", "''") + "'"
 	}
 	var sb strings.Builder
@@ -309,6 +310,12 @@ func formatPostgresString(s string) string {
 	return sb.String()
 }
 
+// FormatPostgresStringLiteral formats a PostgreSQL string literal that is safe under both
+// standard_conforming_strings = on and off (e.g. for pg_catalog.setval regclass arguments).
+func FormatPostgresStringLiteral(s string) string {
+	return formatPostgresString(s)
+}
+
 const (
 	sqliteMaxFlatConcatParts = 32
 	sqliteMaxCharFuncArgs    = 64
@@ -316,9 +323,8 @@ const (
 
 // formatSQLiteString emits a single-quoted literal with '' escaping when s has no control bytes,
 // or concatenates printable runs with SQLite's char(...) function when control bytes (\r, \n, \t, \0, etc.) appear.
-// For large control-heavy strings that could exceed SQLite's SQLITE_MAX_EXPR_DEPTH (1000), it uses
-// O(1)-depth CAST(X'...' AS TEXT) when valid UTF-8 without NUL bytes, or an O(log N)-depth balanced
-// concatenation tree otherwise.
+// For large control-heavy strings that could exceed SQLite's SQLITE_MAX_EXPR_DEPTH (1000), it emits
+// an O(log N)-depth balanced concatenation tree so restore is encoding-independent across UTF-8 and UTF-16.
 func formatSQLiteString(s string) string {
 	if !hasControlBytes(s) {
 		return "'" + strings.ReplaceAll(s, "'", "''") + "'"
@@ -326,7 +332,6 @@ func formatSQLiteString(s string) string {
 	var parts []string
 	var textRun strings.Builder
 	var ctrlCodes []string
-	hasNul := false
 
 	flushText := func() {
 		if textRun.Len() == 0 {
@@ -345,9 +350,6 @@ func formatSQLiteString(s string) string {
 
 	for i := 0; i < len(s); i++ {
 		b := s[i]
-		if b == 0 {
-			hasNul = true
-		}
 		if b < 0x20 || b == 0x7f {
 			flushText()
 			ctrlCodes = append(ctrlCodes, strconv.Itoa(int(b)))
@@ -366,9 +368,6 @@ func formatSQLiteString(s string) string {
 	}
 	if len(parts) <= sqliteMaxFlatConcatParts {
 		return strings.Join(parts, " || ")
-	}
-	if !hasNul && utf8.ValidString(s) {
-		return "CAST(X'" + strings.ToUpper(hex.EncodeToString([]byte(s))) + "' AS TEXT)"
 	}
 	return joinSQLiteBalancedConcat(parts)
 }

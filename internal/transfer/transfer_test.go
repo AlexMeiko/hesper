@@ -174,7 +174,7 @@ func (c *mockTransferConn) Exec(_ context.Context, stmt driver.BoundStatement) (
 	switch {
 	case strings.HasPrefix(upper, "BEGIN") || strings.HasPrefix(upper, "START TRANSACTION") || strings.HasPrefix(upper, "SAVEPOINT"):
 		c.txState = driver.ConnTxInTx
-	case upper == "COMMIT" || upper == "ROLLBACK":
+	case upper == "COMMIT" || strings.HasPrefix(upper, "ROLLBACK"):
 		c.txState = driver.ConnTxIdle
 	}
 	c.mu.Unlock()
@@ -288,22 +288,26 @@ func TestFormatCellLiteralAllDialects(t *testing.T) {
 		t.Fatalf("MySQL backslash/newline string must use CONVERT(X'...' USING utf8mb4), got %q err=%v", gotBS, err)
 	}
 
-	// PG control-char escape string
+	// PG control-char and backslash escape strings (lossless even under standard_conforming_strings=off)
 	gotPGCtrl, err := FormatCellLiteral(dto.EnginePostgres, dto.CellValue{Kind: dto.KindString, Text: bsText}, col, nil)
 	if err != nil || gotPGCtrl != `E'a\\b\n''c\\\\d'` {
 		t.Fatalf("PG control string = (%q, %v)", gotPGCtrl, err)
 	}
+	gotPGSlash, err := FormatCellLiteral(dto.EnginePostgres, dto.CellValue{Kind: dto.KindString, Text: `dir\sub`}, col, nil)
+	if err != nil || gotPGSlash != `E'dir\\sub'` {
+		t.Fatalf("PG backslash-only string must use E'...' escape literal, got (%q, %v)", gotPGSlash, err)
+	}
 
-	// SQLite control-char char(...) concatenation (short) vs O(1) CAST(X'...' AS TEXT) (long UTF-8)
-	// vs balanced O(log N) concat tree (long text with embedded NUL bytes) to stay under SQLITE_MAX_EXPR_DEPTH.
+	// SQLite control-char char(...) concatenation (short) vs balanced O(log N) concat tree (long)
+	// so restore is encoding-independent across UTF-8 and UTF-16 and stays under SQLITE_MAX_EXPR_DEPTH.
 	gotSQLiteCtrl, err := FormatCellLiteral(dto.EngineSQLite, dto.CellValue{Kind: dto.KindString, Text: "a'b\r\nc", StorageClass: "text"}, col, nil)
 	if err != nil || gotSQLiteCtrl != `'a''b' || char(13,10) || 'c'` {
 		t.Fatalf("SQLite control string = (%q, %v)", gotSQLiteCtrl, err)
 	}
 	manyLines := strings.Repeat("line\r\n", 100)
 	gotSQLiteMany, err := FormatCellLiteral(dto.EngineSQLite, dto.CellValue{Kind: dto.KindString, Text: manyLines, StorageClass: "text"}, col, nil)
-	if err != nil || !strings.HasPrefix(gotSQLiteMany, "CAST(X'") || !strings.HasSuffix(gotSQLiteMany, "' AS TEXT)") {
-		t.Fatalf("SQLite many-line UTF-8 must use O(1) CAST(X'...' AS TEXT), got %q err=%v", gotSQLiteMany, err)
+	if err != nil || !strings.HasPrefix(gotSQLiteMany, "(") || strings.Contains(gotSQLiteMany, "CAST(X'") || !strings.Contains(gotSQLiteMany, "char(13,10)") {
+		t.Fatalf("SQLite many-line string must use UTF-8/UTF-16-safe balanced concat tree, got %q err=%v", gotSQLiteMany, err)
 	}
 	manyNul := strings.Repeat("a\x00", 50)
 	gotSQLiteNul, err := FormatCellLiteral(dto.EngineSQLite, dto.CellValue{Kind: dto.KindString, Text: manyNul, StorageClass: "text"}, col, nil)
@@ -566,10 +570,12 @@ func TestImportSQLFileGuardsTransactionsAndOutcomeUnknown(t *testing.T) {
 				res.Errors[0].ErrorCode != dto.ErrUnsupported || res.Errors[0].Line != 1 {
 				t.Fatalf("expected ErrUnsupported at line 1, got res=%+v err=%v", res, err)
 			}
-			for _, ex := range conn.executed {
-				if strings.Contains(ex, "INSERT INTO t") || strings.Contains(ex, "XA START") || strings.Contains(ex, "autocommit = 0") || strings.Contains(ex, "PREPARE TRANSACTION") {
-					t.Fatalf("blocked statement was sent to DB: %v", conn.executed)
-				}
+			var wantExecuted []string
+			if tc.dialect == dto.EngineMySQL || tc.dialect == dto.EngineMariaDB {
+				wantExecuted = []string{"SET SESSION autocommit = 1"}
+			}
+			if !slices.Equal(conn.executed, wantExecuted) {
+				t.Fatalf("unexpected executed statements (blocked statement must never reach DB): got=%v want=%v", conn.executed, wantExecuted)
 			}
 		})
 	}
@@ -591,8 +597,8 @@ func TestImportSQLFileGuardsTransactionsAndOutcomeUnknown(t *testing.T) {
 		if slices.Contains(conn.executed, "CREATE TABLE plain_ddl (v INT)") {
 			t.Fatalf("plain CREATE TABLE must be rejected BEFORE sending: %v", conn.executed)
 		}
-		if !slices.Contains(conn.executed, "ROLLBACK") {
-			t.Fatalf("active tx must be rolled back after pre-rejection: %v", conn.executed)
+		if !slices.Contains(conn.executed, "ROLLBACK AND NO CHAIN NO RELEASE") {
+			t.Fatalf("active tx must be rolled back with ROLLBACK AND NO CHAIN NO RELEASE after pre-rejection: %v", conn.executed)
 		}
 	})
 
@@ -720,17 +726,217 @@ func TestImportSQLFileGuardsTransactionsAndOutcomeUnknown(t *testing.T) {
 		}
 	})
 
-	// 8. ReadBoundedSQLPreview strips UTF-8 BOM and caps at 20 lines / 8 KiB.
+	// 8. ReadBoundedSQLPreview strips UTF-8 BOM, computes file identity, preserves inner valid text on invalid byte, and caps at 20 lines / 8 KiB.
 	var previewContent strings.Builder
 	previewContent.WriteString("\xEF\xBB\xBF")
 	for i := 1; i <= 35; i++ {
 		fmt.Fprintf(&previewContent, "-- line %d\n", i)
 	}
 	pPath := writeFile("bom_preview.sql", previewContent.String())
-	text, size, truncated, err := ReadBoundedSQLPreview(pPath, PreviewMaxBytes, PreviewMaxLines)
-	if err != nil || !truncated || size <= 0 || strings.HasPrefix(text, "\xEF\xBB\xBF") || len(strings.Split(text, "\n")) != 20 {
-		t.Fatalf("unexpected ReadBoundedSQLPreview result: size=%d truncated=%v lines=%d err=%v", size, truncated, len(strings.Split(text, "\n")), err)
+	prev, err := ReadBoundedSQLPreview(pPath, PreviewMaxBytes, PreviewMaxLines)
+	if err != nil || !prev.Truncated || prev.FileSizeBytes <= 0 || prev.FileModTimeNs == 0 || len(prev.FileHeadSHA256) != 64 ||
+		strings.HasPrefix(prev.PreviewText, "\xEF\xBB\xBF") || len(strings.Split(prev.PreviewText, "\n")) != 20 {
+		t.Fatalf("unexpected ReadBoundedSQLPreview result: %+v err=%v", prev, err)
 	}
+	// Invalid inner byte followed by valid ASCII truncated mid-UTF8 rune must NOT strip back to the earlier invalid byte!
+	mixedBytes := append([]byte{'a', 0xFF, 'b', 'c', 'd'}, []byte("中")...) // len = 8, cut at 7 splits 3-byte '中'
+	mixedPath := filepath.Join(tmpDir, "mixed_utf8.sql")
+	if err := os.WriteFile(mixedPath, mixedBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mixedPrev, err := ReadBoundedSQLPreview(mixedPath, 7, 20)
+	if err != nil || !mixedPrev.Truncated || mixedPrev.PreviewText != "a\uFFFDbcd" {
+		t.Fatalf("expected inner invalid byte replaced with U+FFFD while preserving trailing 'bcd', got %+v err=%v", mixedPrev, err)
+	}
+}
+
+func TestRound1Hardening_LocksAutoZeroTriggerModeGeneratedCommitGateExplainAnalyseAndFileBinding(t *testing.T) {
+	tmp := t.TempDir()
+	writeFile := func(name, content string) string {
+		p := filepath.Join(tmp, name)
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	// 1. PG LOCK TABLE ... IN ACCESS SHARE MODE + backslash sequence name E'...' + spec.Warnings surfaced.
+	t.Run("pg_access_share_lock_and_backslash_setval", func(t *testing.T) {
+		conn := newMockTransferConn(dto.EnginePostgres)
+		conn.specs["t_b"] = &driver.ExportTableSpec{
+			Database: "app", Schema: "s\\1", Table: "t_b", IsTransactional: true,
+			CreateTableSQL: `CREATE TABLE "s\1"."t_b" (id INT PRIMARY KEY);`,
+			Columns:        []driver.ExportColumnSpec{{Name: "id", Kind: dto.KindInt}},
+			PostDataSequences: []driver.ExportSequenceSpec{{
+				Schema: "s\\1", Name: "t_b_id_seq", LastValue: 50, IsCalled: true,
+			}},
+			Warnings: []string{"custom warning"},
+		}
+		conn.specs["t_a"] = &driver.ExportTableSpec{
+			Database: "app", Schema: "s\\1", Table: "t_a", IsTransactional: true,
+			CreateTableSQL: `CREATE TABLE "s\1"."t_a" (id INT PRIMARY KEY);`,
+			Columns:        []driver.ExportColumnSpec{{Name: "id", Kind: dto.KindInt}},
+		}
+		outPath := filepath.Join(tmp, "pg_lock.sql")
+		res, err := ExportTablesSQL(context.Background(), conn, ExportOptions{
+			TaskID: "pg-lock", Dialect: dto.EnginePostgres, Database: "app", Schema: "s\\1",
+			Tables: []string{"t_b", "t_a"}, FilePath: outPath, IncludeDDL: true, IncludeData: true,
+		})
+		if err != nil || res.Status != dto.TransferStatusSucceeded {
+			t.Fatalf("ExportTablesSQL PG lock: res=%+v err=%v", res, err)
+		}
+		if !slices.Contains(conn.executed, `LOCK TABLE "s\1"."t_a" IN ACCESS SHARE MODE`) ||
+			!slices.Contains(conn.executed, `LOCK TABLE "s\1"."t_b" IN ACCESS SHARE MODE`) {
+			t.Fatalf("expected deterministic LOCK TABLE ... IN ACCESS SHARE MODE, executed=%v", conn.executed)
+		}
+		if !slices.Contains(res.SnapshotWarnings, "custom warning") {
+			t.Fatalf("expected spec.Warnings surfaced in SnapshotWarnings, got %v", res.SnapshotWarnings)
+		}
+		data, _ := os.ReadFile(outPath)
+		if !strings.Contains(string(data), `SELECT pg_catalog.setval(E'"s\\1"."t_b_id_seq"', 50, true);`) {
+			t.Fatalf("expected E'...' escaped setval regclass literal, got:\n%s", string(data))
+		}
+	})
+
+	// 2. MySQL NO_AUTO_VALUE_ON_ZERO + trigger SQL_MODE wrapper + spec.Warnings.
+	t.Run("mysql_no_auto_value_on_zero_and_trigger_sql_mode", func(t *testing.T) {
+		conn := newMockTransferConn(dto.EngineMySQL)
+		conn.specs["orders"] = &driver.ExportTableSpec{
+			Database: "app", Table: "orders", StorageEngine: "InnoDB", IsTransactional: true,
+			CreateTableSQL:       "CREATE TABLE `orders` (`id` INT AUTO_INCREMENT PRIMARY KEY);",
+			Columns:              []driver.ExportColumnSpec{{Name: "id", Kind: dto.KindInt, AutoIncrement: true}},
+			PostDataTriggers:     []string{"CREATE TRIGGER `tr_o` AFTER INSERT ON `orders` FOR EACH ROW BEGIN SET @x = 1; END;"},
+			PostDataTriggerModes: []string{"ANSI_QUOTES,STRICT_TRANS_TABLES"},
+			Warnings:             []string{"账号缺少 TRIGGER 权限，触发器清单可能不完整"},
+		}
+		outPath := filepath.Join(tmp, "my_modes.sql")
+		res, err := ExportTablesSQL(context.Background(), conn, ExportOptions{
+			TaskID: "my-modes", Dialect: dto.EngineMySQL, Database: "app",
+			Tables: []string{"orders"}, FilePath: outPath, IncludeDDL: true, IncludeData: true,
+		})
+		if err != nil || res.Status != dto.TransferStatusSucceeded {
+			t.Fatalf("ExportTablesSQL MySQL modes: res=%+v err=%v", res, err)
+		}
+		raw, _ := os.ReadFile(outPath)
+		text := string(raw)
+		for _, want := range []string{
+			"SET @hesper_old_sql_mode = @@SESSION.sql_mode;",
+			"NO_AUTO_VALUE_ON_ZERO",
+			"SET SESSION sql_mode = @hesper_old_sql_mode;",
+			"SET @hesper_trig_sql_mode = @@SESSION.sql_mode;",
+			"SET SESSION sql_mode = 'ANSI_QUOTES,STRICT_TRANS_TABLES';",
+			"SET SESSION sql_mode = @hesper_trig_sql_mode;",
+		} {
+			if !strings.Contains(text, want) {
+				t.Fatalf("expected %q in MySQL export:\n%s", want, text)
+			}
+		}
+		if !slices.Contains(res.SnapshotWarnings, "账号缺少 TRIGGER 权限，触发器清单可能不完整") {
+			t.Fatalf("expected trigger permission warning in SnapshotWarnings, got %v", res.SnapshotWarnings)
+		}
+	})
+
+	// 3. All-generated-column table rejected when IncludeData == true, allowed when DDL-only.
+	t.Run("all_generated_columns_rejected_on_data_export", func(t *testing.T) {
+		conn := newMockTransferConn(dto.EnginePostgres)
+		conn.specs["gen_only"] = &driver.ExportTableSpec{
+			Database: "app", Schema: "public", Table: "gen_only", IsTransactional: true,
+			Columns: []driver.ExportColumnSpec{{Name: "g1", Kind: dto.KindInt, IsGenerated: true}},
+		}
+		planData, err := InspectExportPlan(context.Background(), conn, dto.EnginePostgres, "app", "public", []string{"gen_only"}, true, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if planData.CanExport || len(planData.UnsupportedObjects) != 1 {
+			t.Fatalf("all-generated table must be rejected when IncludeData=true, got %+v", planData)
+		}
+		planDDLOnly, err := InspectExportPlan(context.Background(), conn, dto.EnginePostgres, "app", "public", []string{"gen_only"}, true, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !planDDLOnly.CanExport {
+			t.Fatalf("all-generated table should be allowed when IncludeData=false, got %+v", planDDLOnly)
+		}
+	})
+
+	// 4. Exporting over source SQLite DB rejected BEFORE creating temp file + CommitGate cancel preserves destination.
+	t.Run("sqlite_overwrite_guard_and_commit_gate_cancel", func(t *testing.T) {
+		srcDB := writeFile("source.db", "sqlite-placeholder")
+		conn := newMockTransferConn(dto.EngineSQLite)
+		conn.specs["t"] = &driver.ExportTableSpec{
+			Database: "main", Table: "t", IsTransactional: true,
+			CreateTableSQL: `CREATE TABLE "t" (id INT);`,
+			Columns:        []driver.ExportColumnSpec{{Name: "id", Kind: dto.KindInt}},
+		}
+		_, err := ExportTablesSQL(context.Background(), conn, ExportOptions{
+			TaskID: "overwrite-src", Dialect: dto.EngineSQLite, Database: "main",
+			Tables: []string{"t"}, FilePath: srcDB, SourceFilePath: srcDB, IncludeDDL: true,
+		})
+		var ae *dto.AppError
+		if !errors.As(err, &ae) || ae.Code != dto.ErrInvalidArgument {
+			t.Fatalf("expected ErrInvalidArgument when exporting over source SQLite DB, got %v", err)
+		}
+
+		dstFile := writeFile("existing_export.sql", "-- original content\n")
+		res, err := ExportTablesSQL(context.Background(), conn, ExportOptions{
+			TaskID: "gate-deny", Dialect: dto.EngineSQLite, Database: "main",
+			Tables: []string{"t"}, FilePath: dstFile, IncludeDDL: true,
+			CommitGate: func() bool { return false },
+		})
+		if err != nil || res.Status != dto.TransferStatusCanceled {
+			t.Fatalf("expected CommitGate denial -> canceled, got res=%+v err=%v", res, err)
+		}
+		kept, _ := os.ReadFile(dstFile)
+		if string(kept) != "-- original content\n" {
+			t.Fatalf("CommitGate denial must preserve original destination file, got %q", string(kept))
+		}
+	})
+
+	// 5. PG EXPLAIN ANALYSE (British spelling) reports outcome_unknown on lost response.
+	t.Run("pg_explain_analyse_outcome_unknown", func(t *testing.T) {
+		conn := newMockTransferConn(dto.EnginePostgres)
+		conn.queryFn = func(sql string) (driver.RowStream, bool, error) {
+			return nil, true, io.ErrUnexpectedEOF
+		}
+		res, err := ImportSQLFile(context.Background(), conn, ImportOptions{
+			TaskID: "pg-analyse", Dialect: dto.EnginePostgres,
+			FilePath: writeFile("analyse.sql", "EXPLAIN (ANALYSE, BUFFERS) DELETE FROM t;\n"),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Status != dto.TransferStatusOutcomeUnknown || !res.RequireInspectDDL || res.UnknownStmtIndex != 1 {
+			t.Fatalf("EXPLAIN ANALYSE lost response must report outcome_unknown, got %+v", res)
+		}
+	})
+
+	// 6. Import file-identity mismatch rejected with ERR_PLAN_INVALIDATED before touching DB.
+	t.Run("import_file_identity_mismatch_rejected", func(t *testing.T) {
+		fPath := writeFile("bound.sql", "INSERT INTO t VALUES (1);\n")
+		prev, err := ReadBoundedSQLPreview(fPath, PreviewMaxBytes, PreviewMaxLines)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Replace file content with same length to prove head SHA-256 catches silent edits!
+		if err := os.WriteFile(fPath, []byte("INSERT INTO t VALUES (9);\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		conn := newMockTransferConn(dto.EnginePostgres)
+		_, err = ImportSQLFile(context.Background(), conn, ImportOptions{
+			TaskID:                 "bound-mismatch",
+			Dialect:                dto.EnginePostgres,
+			FilePath:               fPath,
+			ExpectedFileSizeBytes:  prev.FileSizeBytes,
+			ExpectedFileHeadSHA256: prev.FileHeadSHA256,
+		})
+		var ae *dto.AppError
+		if !errors.As(err, &ae) || ae.Code != dto.ErrPlanInvalidated {
+			t.Fatalf("expected ERR_PLAN_INVALIDATED on modified import file, got %v", err)
+		}
+		if len(conn.executed) != 0 {
+			t.Fatalf("DB must not be touched when file identity check fails, executed=%v", conn.executed)
+		}
+	})
 }
 
 func TestAuditEdgeCases_EOFRollbackFailNonSideEffectCancelSetImplicitCommitDelimAndSQLiteCase(t *testing.T) {
@@ -806,7 +1012,7 @@ func TestAuditEdgeCases_EOFRollbackFailNonSideEffectCancelSetImplicitCommitDelim
 				u := strings.ToUpper(strings.TrimSpace(sql))
 				if u == "BEGIN" {
 					conn.txState = driver.ConnTxInTx
-				} else if u == "ROLLBACK" {
+				} else if strings.HasPrefix(u, "ROLLBACK") {
 					conn.txState = driver.ConnTxIdle
 				}
 				return driver.ExecFact{AffectedRows: 1}, true, nil

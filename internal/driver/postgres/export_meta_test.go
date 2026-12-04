@@ -124,6 +124,23 @@ func TestPostgresAbortInFlight_UnblocksBlockedSocketWithoutClosing(t *testing.T)
 	if closed {
 		t.Fatalf("AbortInFlight must NEVER mark Conn closed or call Close() across goroutines")
 	}
+
+	// Verify underlying socket remains open (only deadline was tripped, not Close()).
+	if err := tracked.SetDeadline(time.Time{}); err != nil {
+		t.Fatalf("failed to clear deadline on underlying socket: %v", err)
+	}
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := serverSide.Write([]byte("ok"))
+		writeDone <- err
+	}()
+	var pingBuf [2]byte
+	if _, err := tracked.Read(pingBuf[:]); err != nil || string(pingBuf[:]) != "ok" {
+		t.Fatalf("underlying socket should still be open after AbortInFlight: got %q err=%v", string(pingBuf[:]), err)
+	}
+	if err := <-writeDone; err != nil {
+		t.Fatalf("serverSide write failed: %v", err)
+	}
 }
 
 func TestPostgresInspectTxState_ClosedConn(t *testing.T) {

@@ -89,6 +89,7 @@ type streamScanner struct {
 	baseOffset int
 	eof        bool
 	readErr    error
+	emptyReads int
 
 	delimiter     string
 	line          int
@@ -134,18 +135,49 @@ func (s *streamScanner) fillOnce() error {
 	if s.eof {
 		return nil
 	}
+	if s.readErr != nil {
+		err := s.readErr
+		s.readErr = nil
+		return err
+	}
+	if s.stmtStart >= 0 {
+		if err := s.checkStmtLimit(); err != nil {
+			return err
+		}
+	}
 	s.compactIfIdle()
 	n, err := s.r.Read(s.tmpRead)
 	if n > 0 {
+		s.emptyReads = 0
 		s.buf = append(s.buf, s.tmpRead[:n]...)
+		if s.stmtStart >= 0 && len(s.buf)-s.stmtStart > s.maxStmtBytes+s.chunkSize*2 {
+			return &dto.AppError{
+				Code:    dto.ErrStatementTooLarge,
+				Line:    s.stmtStartLine,
+				Message: fmt.Sprintf("第 %d 行起始的 SQL 语句超过单句字节上限 (%d 字节)", s.stmtStartLine, s.maxStmtBytes),
+				Detail:  fmt.Sprintf("limit=%d", s.maxStmtBytes),
+			}
+		}
 	}
 	if err != nil {
 		if errors.Is(err, io.EOF) {
 			s.eof = true
 			return nil
 		}
+		if n > 0 {
+			// Retain non-EOF error until buffered bytes (and any complete statements within them)
+			// have been processed.
+			s.readErr = err
+			return nil
+		}
 		s.readErr = err
 		return err
+	}
+	if n == 0 {
+		s.emptyReads++
+		if s.emptyReads >= 100 {
+			return io.ErrNoProgress
+		}
 	}
 	return nil
 }
@@ -304,19 +336,17 @@ func (s *streamScanner) run() error {
 	}
 	if len(s.buf) >= 3 && s.buf[0] == 0xEF && s.buf[1] == 0xBB && s.buf[2] == 0xBF {
 		s.buf = s.buf[3:]
+		s.baseOffset += 3
 	}
 
 	for {
-		if s.pos >= len(s.buf) {
-			if s.eof {
-				break
-			}
+		for s.pos >= len(s.buf) && !s.eof {
 			if err := s.fillOnce(); err != nil {
 				return err
 			}
-			if s.pos >= len(s.buf) && s.eof {
-				break
-			}
+		}
+		if s.pos >= len(s.buf) {
+			break
 		}
 
 		var err error
@@ -538,7 +568,15 @@ func (s *streamScanner) stepNormal() error {
 					}
 				}
 			}
+		} else {
+			// Only trailing spaces/tabs remained up to EOF.
+			s.pos = scanIdx
+			return nil
 		}
+	}
+
+	if s.pos >= len(s.buf) {
+		return nil
 	}
 
 	// Match current delimiter (ensure enough lookahead for multi-byte delimiter such as "//").
@@ -579,6 +617,9 @@ func (s *streamScanner) stepNormal() error {
 		}
 	}
 
+	if s.pos >= len(s.buf) {
+		return nil
+	}
 	ch := s.buf[s.pos]
 
 	// Whitespace & newlines
@@ -586,11 +627,11 @@ func (s *streamScanner) stepNormal() error {
 		s.line++
 		s.pos++
 		s.atLineStart = true
-		return nil
+		return s.checkStmtLimit()
 	}
 	if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\f' || ch == '\v' {
 		s.pos++
-		return nil
+		return s.checkStmtLimit()
 	}
 
 	// Single-line comment: -- ...
@@ -917,6 +958,8 @@ func (s *streamScanner) stepLineComment() error {
 			if err := s.markNonSpace(s.pos, s.line); err != nil {
 				return err
 			}
+		} else if err := s.checkStmtLimit(); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -928,6 +971,9 @@ func (s *streamScanner) stepBlockComment() error {
 		if ch == '\n' {
 			s.line++
 			s.pos++
+			if err := s.checkStmtLimit(); err != nil {
+				return err
+			}
 			continue
 		}
 		if s.dialect == DialectPostgres && ch == '/' {
@@ -1041,6 +1087,9 @@ func (s *streamScanner) stepPGSQAfterClose() error {
 				continue
 			}
 			s.pos++
+			if err := s.checkStmtLimit(); err != nil {
+				return err
+			}
 			continue
 		}
 		ch := s.buf[s.pos]
@@ -1049,11 +1098,20 @@ func (s *streamScanner) stepPGSQAfterClose() error {
 			s.pgSQSawNewline = true
 			s.line++
 			s.pos++
+			if err := s.checkStmtLimit(); err != nil {
+				return err
+			}
 		case '\r':
 			s.pgSQSawNewline = true
 			s.pos++
+			if err := s.checkStmtLimit(); err != nil {
+				return err
+			}
 		case ' ', '\t', '\f', '\v':
 			s.pos++
+			if err := s.checkStmtLimit(); err != nil {
+				return err
+			}
 		case '-':
 			if err := s.ensure(2); err != nil {
 				return err

@@ -125,6 +125,10 @@ func TestScanStripsUTF8BOMAndSkipsCommentOnly(t *testing.T) {
 		if len(stmts) != 1 || stmts[0].Text != "SELECT 1" || stmts[0].StartLine != 4 {
 			t.Fatalf("chunk=%d: unexpected stmts: %+v", cs, stmts)
 		}
+		wantStart := strings.Index(src, "SELECT 1")
+		if stmts[0].StartOffset != wantStart || stmts[0].EndOffset != wantStart+len("SELECT 1") {
+			t.Fatalf("chunk=%d: BOM offset mismatch got [%d,%d), want [%d,%d)", cs, stmts[0].StartOffset, stmts[0].EndOffset, wantStart, wantStart+len("SELECT 1"))
+		}
 	}
 
 	// Comment-only file yields 0 statements and nil error.
@@ -283,6 +287,95 @@ func TestScanPropagatesCallbackAndReaderErrors(t *testing.T) {
 	if !errors.Is(err, boom) {
 		t.Fatalf("expected reader error propagated, got %v", err)
 	}
+}
+
+func TestScanEdgeCases_TrailingSpacesEOFWhitespaceOOMPartialReadErrAndZeroReads(t *testing.T) {
+	// 1. Trailing spaces/tabs after final newline at EOF must never panic across any chunk size.
+	for _, dialect := range []Dialect{DialectMySQL, DialectPostgres, DialectSQLite} {
+		for _, cs := range []int{1, 2, 3, 5, 16, 64} {
+			stmts, err := collectScan(t, "SELECT 1;\n   \t  ", dialect, ScanOptions{ChunkSize: cs})
+			if err != nil {
+				t.Fatalf("trailing spaces EOF (%s chunk=%d): %v", dialect, cs, err)
+			}
+			if len(stmts) != 1 || stmts[0].Text != "SELECT 1" {
+				t.Fatalf("trailing spaces EOF (%s chunk=%d): unexpected stmts %+v", dialect, cs, stmts)
+			}
+		}
+	}
+
+	// 2. Massive trailing whitespace inside an open statement must trigger ErrStatementTooLarge without unbounded growth.
+	hugeWS := "SELECT 1" + strings.Repeat(" \n", 200) + ";"
+	_, err := collectScan(t, hugeWS, DialectPostgres, ScanOptions{MaxStmtBytes: 64, ChunkSize: 16})
+	var ae *dto.AppError
+	if !errors.As(err, &ae) || ae.Code != dto.ErrStatementTooLarge {
+		t.Fatalf("expected ErrStatementTooLarge for open-stmt whitespace flood, got %v", err)
+	}
+
+	// 3. PG multiline string lookahead whitespace flood must also trigger ErrStatementTooLarge.
+	pgLookaheadFlood := "SELECT 'a'\n" + strings.Repeat(" ", 200) + "'b';"
+	_, err = collectScan(t, pgLookaheadFlood, DialectPostgres, ScanOptions{MaxStmtBytes: 64, ChunkSize: 16})
+	if !errors.As(err, &ae) || ae.Code != dto.ErrStatementTooLarge {
+		t.Fatalf("expected ErrStatementTooLarge for PG string lookahead whitespace flood, got %v", err)
+	}
+
+	// 4. Reader returning (n > 0, nonEOFErr): complete statement in those n bytes must be dispatched before error surfaces.
+	partialBoom := errors.New("io interrupted after partial chunk")
+	var dispatched []string
+	err = Scan(&partialDataErrReader{payload: "SELECT 1; SELECT 2", err: partialBoom}, DialectMySQL, ScanOptions{ChunkSize: 64}, func(st Statement) error {
+		dispatched = append(dispatched, st.Text)
+		return nil
+	})
+	if !errors.Is(err, partialBoom) {
+		t.Fatalf("expected partialBoom error, got %v", err)
+	}
+	if len(dispatched) != 1 || dispatched[0] != "SELECT 1" {
+		t.Fatalf("expected SELECT 1 dispatched before partial read error, got %v", dispatched)
+	}
+
+	// 5. Reader returning (0, nil) transiently before delivering SQL must succeed without panic or premature EOF.
+	zr := &transientZeroReader{zerosLeft: 3, payload: "SELECT 7;"}
+	var zStmts []Statement
+	err = Scan(zr, DialectSQLite, ScanOptions{ChunkSize: 8}, func(st Statement) error {
+		zStmts = append(zStmts, st)
+		return nil
+	})
+	if err != nil || len(zStmts) != 1 || zStmts[0].Text != "SELECT 7" {
+		t.Fatalf("transient (0, nil) reader: stmts=%+v err=%v", zStmts, err)
+	}
+}
+
+type partialDataErrReader struct {
+	payload string
+	err     error
+	done    bool
+}
+
+func (r *partialDataErrReader) Read(p []byte) (int, error) {
+	if r.done {
+		return 0, r.err
+	}
+	r.done = true
+	n := copy(p, r.payload)
+	return n, r.err
+}
+
+type transientZeroReader struct {
+	zerosLeft int
+	payload   string
+	off       int
+}
+
+func (r *transientZeroReader) Read(p []byte) (int, error) {
+	if r.zerosLeft > 0 {
+		r.zerosLeft--
+		return 0, nil
+	}
+	if r.off >= len(r.payload) {
+		return 0, io.EOF
+	}
+	n := copy(p, r.payload[r.off:])
+	r.off += n
+	return n, nil
 }
 
 type errReader struct{ err error }

@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -16,12 +17,17 @@ import (
 	"hesper/internal/transfer"
 )
 
-const defaultTransferCancelGrace = 1500 * time.Millisecond
+const (
+	defaultTransferCancelGrace = 1500 * time.Millisecond
+	earlyCancelTTL             = 5 * time.Minute
+	earlyCancelMaxEntries      = 1024
+)
 
 type activeTransferTask struct {
 	taskID             string
 	connID             string
 	db                 string
+	expected           driver.SourceRef
 	cancelRequested    atomic.Bool
 	abortedViaFallback atomic.Bool
 	cancelCtx          context.CancelFunc
@@ -31,6 +37,17 @@ type activeTransferTask struct {
 	mu         sync.Mutex
 	conn       driver.Conn
 	escalating bool
+	committing bool
+}
+
+func (t *activeTransferTask) tryEnterCommit() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.cancelRequested.Load() {
+		return false
+	}
+	t.committing = true
+	return true
 }
 
 func (t *activeTransferTask) setConn(c driver.Conn) {
@@ -79,6 +96,7 @@ type TransferService struct {
 	mu                sync.Mutex
 	onProgress        func(dto.TransferProgressEvent)
 	tasks             map[string]*activeTransferTask
+	earlyCancels      map[string]time.Time
 	cancelGracePeriod time.Duration
 	bypassCancelHook  func(ctx context.Context, conn driver.Conn, connID, db string) (bool, error)
 }
@@ -87,6 +105,7 @@ func NewTransferService(sessMgr *session.Manager) *TransferService {
 	return &TransferService{
 		sessMgr:           sessMgr,
 		tasks:             make(map[string]*activeTransferTask),
+		earlyCancels:      make(map[string]time.Time),
 		cancelGracePeriod: defaultTransferCancelGrace,
 	}
 }
@@ -238,14 +257,19 @@ func (s *TransferService) previewExportSQLInternal(
 		return dto.ExportSQLPreview{}, appErr
 	}
 
-	return dto.ExportSQLPreview{
+	preview := dto.ExportSQLPreview{
 		TargetSnapshot:       info.Snapshot,
 		UnsupportedObjects:   plan.UnsupportedObjects,
 		ExternalFKParents:    plan.ExternalFKParents,
 		CrossSchemaFKParents: plan.CrossSchemaFKParents,
 		SnapshotWarnings:     plan.SnapshotWarnings,
 		CanExport:            plan.CanExport,
-	}, nil
+	}
+	if carrier != nil {
+		preview.CredentialSaved = carrier.credentialSaved.Load()
+		preview.SaveWarning = carrier.getSaveWarning()
+	}
+	return preview, nil
 }
 
 // PreviewImportSQL inspects local connection config and reads a bounded head preview (<= 8 KiB / 20 lines)
@@ -273,7 +297,7 @@ func (s *TransferService) PreviewImportSQL(ctx context.Context, req dto.ImportSQ
 		}
 	}
 
-	previewText, fileSize, truncated, err := transfer.ReadBoundedSQLPreview(req.FilePath, transfer.PreviewMaxBytes, transfer.PreviewMaxLines)
+	filePrev, err := transfer.ReadBoundedSQLPreview(req.FilePath, transfer.PreviewMaxBytes, transfer.PreviewMaxLines)
 	if err != nil {
 		return dto.ImportSQLPreview{}, asAppError(err, dto.ErrInternal, "读取 SQL 文件预览失败")
 	}
@@ -299,11 +323,13 @@ func (s *TransferService) PreviewImportSQL(ctx context.Context, req dto.ImportSQ
 	return dto.ImportSQLPreview{
 		TargetSnapshot:   info.Snapshot,
 		FilePath:         req.FilePath,
-		FileSizeBytes:    fileSize,
+		FileSizeBytes:    filePrev.FileSizeBytes,
+		FileModTimeNs:    filePrev.FileModTimeNs,
+		FileHeadSHA256:   filePrev.FileHeadSHA256,
 		StartingDB:       info.Snapshot.Database,
 		StartingSchema:   info.Snapshot.Schema,
-		PreviewText:      previewText,
-		PreviewTruncated: truncated,
+		PreviewText:      filePrev.PreviewText,
+		PreviewTruncated: filePrev.Truncated,
 		ConfirmTarget:    confirmTarget,
 		Warnings:         warnings,
 	}, nil
@@ -396,11 +422,20 @@ func (s *TransferService) exportTablesSQLInternal(
 	}
 
 	taskCtx, cancelTask := context.WithCancel(ctx)
-	task, regErr := s.registerTask(taskID, req.ConnectionID, effectiveDB, cancelTask)
+	task, earlyCanceled, regErr := s.registerTask(taskID, req.ConnectionID, effectiveDB, expected, cancelTask)
 	if regErr != nil {
 		cancelTask()
 		attachSaveOutcomeToError(regErr, carrier)
 		return dto.TransferResult{}, regErr
+	}
+	if earlyCanceled {
+		cancelTask()
+		return dto.TransferResult{
+			TaskID:   taskID,
+			Kind:     dto.TransferKindExportSQL,
+			Status:   dto.TransferStatusCanceled,
+			FilePath: req.FilePath,
+		}, nil
 	}
 	defer func() {
 		task.finish()
@@ -447,6 +482,10 @@ func (s *TransferService) exportTablesSQLInternal(
 	}
 
 	dialect := lease.Conn().Dialect()
+	sourceFilePath := ""
+	if dialect == dto.EngineSQLite {
+		sourceFilePath = expected.Target.FilePath
+	}
 	res, err := transfer.ExportTablesSQL(lease.Context(), lease.Conn(), transfer.ExportOptions{
 		TaskID:           taskID,
 		Dialect:          dialect,
@@ -454,12 +493,14 @@ func (s *TransferService) exportTablesSQLInternal(
 		Schema:           effectiveSchema,
 		Tables:           req.Tables,
 		FilePath:         req.FilePath,
+		SourceFilePath:   sourceFilePath,
 		IncludeDDL:       req.IncludeDDL,
 		IncludeData:      req.IncludeData,
 		IncludeDropTable: req.IncludeDropTable,
 		BatchRows:        req.BatchRows,
 		MaxBatchBytes:    req.MaxBatchBytes,
 		CancelRequested:  &task.cancelRequested,
+		CommitGate:       task.tryEnterCommit,
 		OnProgress:       s.emitProgress,
 	})
 	if err != nil {
@@ -564,11 +605,20 @@ func (s *TransferService) importSQLFileInternal(
 	}
 
 	taskCtx, cancelTask := context.WithCancel(ctx)
-	task, regErr := s.registerTask(taskID, req.ConnectionID, effectiveDB, cancelTask)
+	task, earlyCanceled, regErr := s.registerTask(taskID, req.ConnectionID, effectiveDB, expected, cancelTask)
 	if regErr != nil {
 		cancelTask()
 		attachSaveOutcomeToError(regErr, carrier)
 		return dto.TransferResult{}, regErr
+	}
+	if earlyCanceled {
+		cancelTask()
+		return dto.TransferResult{
+			TaskID:   taskID,
+			Kind:     dto.TransferKindImportSQL,
+			Status:   dto.TransferStatusCanceled,
+			FilePath: req.FilePath,
+		}, nil
 	}
 	defer func() {
 		task.finish()
@@ -623,15 +673,18 @@ func (s *TransferService) importSQLFileInternal(
 
 	dialect := lease.Conn().Dialect()
 	res, err := transfer.ImportSQLFile(lease.Context(), lease.Conn(), transfer.ImportOptions{
-		TaskID:             taskID,
-		Dialect:            dialect,
-		Database:           effectiveDB,
-		Schema:             effectiveSchema,
-		FilePath:           req.FilePath,
-		ContinueOnError:    req.ContinueOnError,
-		CancelRequested:    &task.cancelRequested,
-		AbortedViaFallback: &task.abortedViaFallback,
-		OnProgress:         s.emitProgress,
+		TaskID:                 taskID,
+		Dialect:                dialect,
+		Database:               effectiveDB,
+		Schema:                 effectiveSchema,
+		FilePath:               req.FilePath,
+		ExpectedFileSizeBytes:  req.ExpectedFileSizeBytes,
+		ExpectedFileModTimeNs:  req.ExpectedFileModTimeNs,
+		ExpectedFileHeadSHA256: req.ExpectedFileHeadSHA256,
+		ContinueOnError:        req.ContinueOnError,
+		CancelRequested:        &task.cancelRequested,
+		AbortedViaFallback:     &task.abortedViaFallback,
+		OnProgress:             s.emitProgress,
 	})
 	if err != nil {
 		appErr := asAppError(err, dto.ErrInternal, "流式 SQL 导入失败")
@@ -649,18 +702,31 @@ func (s *TransferService) importSQLFileInternal(
 // sends bypass ExecutionCanceler.CancelInFlight, and falls back to thread-safe InFlightAborter.AbortInFlight
 // when bypass cancel fails or exceeds the grace period. Never closes or releases the lease cross-goroutine.
 func (s *TransferService) CancelTransfer(_ context.Context, taskID string) bool {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return false
+	}
+
 	s.mu.Lock()
 	task, ok := s.tasks[taskID]
 	grace := s.cancelGracePeriod
 	hook := s.bypassCancelHook
-	s.mu.Unlock()
 	if !ok {
-		return false
+		// Record a bounded early-cancel tombstone so CancelTransfer arriving before registerTask
+		// cancels the task immediately upon admission before any dial or statement execution.
+		s.recordEarlyCancelLocked(taskID)
+		s.mu.Unlock()
+		return true
 	}
-
-	task.cancelRequested.Store(true)
+	s.mu.Unlock()
 
 	task.mu.Lock()
+	if task.committing {
+		// Export atomic target file replacement has already entered the non-cancelable commit window.
+		task.mu.Unlock()
+		return false
+	}
+	task.cancelRequested.Store(true)
 	conn := task.conn
 	if conn == nil {
 		task.mu.Unlock()
@@ -725,12 +791,19 @@ func (s *TransferService) escalateTaskCancel(
 		var controlConn driver.Conn
 		var releaseCtrl func(bool)
 		if (conn.Dialect() == dto.EngineMySQL || conn.Dialect() == dto.EngineMariaDB) && s.sessMgr != nil {
-			ctrl, rel, ctrlErr := s.sessMgr.AcquireBypassControlConn(cancelCtx, task.connID, task.db)
-			if ctrlErr != nil {
-				bypassErr = ctrlErr
+			// Verify connection target identity has NOT been retargeted before dialing a bypass
+			// control connection for KILL QUERY (avoid sending KILL QUERY to a different server!).
+			if !s.verifyBypassControlTarget(cancelCtx, task) {
+				bypassErr = errors.New("connection target changed or unverifiable before bypass KILL QUERY")
 			} else {
-				controlConn = ctrl
-				releaseCtrl = rel
+				ctrlCtx := withExpectedConfigVersion(cancelCtx, task.expected.ConfigVersion)
+				ctrl, rel, ctrlErr := s.sessMgr.AcquireBypassControlConn(ctrlCtx, task.connID, task.db)
+				if ctrlErr != nil {
+					bypassErr = ctrlErr
+				} else {
+					controlConn = ctrl
+					releaseCtrl = rel
+				}
 			}
 		}
 		if bypassErr == nil {
@@ -763,21 +836,76 @@ func (s *TransferService) escalateTaskCancel(
 	}
 }
 
-func (s *TransferService) registerTask(taskID, connID, db string, cancelCtx context.CancelFunc) (*activeTransferTask, *dto.AppError) {
+func (s *TransferService) verifyBypassControlTarget(ctx context.Context, task *activeTransferTask) bool {
+	if s.inspectSnapshot == nil {
+		return false
+	}
+	live, err := s.inspectSnapshot(ctx, task.connID, task.db, task.expected.Target.Schema)
+	if err != nil {
+		return false
+	}
+	snap := live.Snapshot
+	exp := task.expected
+	return snap.Engine == exp.Target.Engine &&
+		snap.Host == exp.Target.Host &&
+		snap.Port == exp.Target.Port &&
+		snap.ConfigVersion == exp.ConfigVersion &&
+		snap.LifecycleEpoch == exp.LifecycleEpoch
+}
+
+func (s *TransferService) recordEarlyCancelLocked(taskID string) {
+	now := time.Now()
+	if s.earlyCancels == nil {
+		s.earlyCancels = make(map[string]time.Time)
+	}
+	for id, ts := range s.earlyCancels {
+		if now.Sub(ts) > earlyCancelTTL {
+			delete(s.earlyCancels, id)
+		}
+	}
+	for len(s.earlyCancels) >= earlyCancelMaxEntries {
+		var oldestID string
+		var oldestTS time.Time
+		for id, ts := range s.earlyCancels {
+			if oldestID == "" || ts.Before(oldestTS) {
+				oldestID = id
+				oldestTS = ts
+			}
+		}
+		if oldestID == "" {
+			break
+		}
+		delete(s.earlyCancels, oldestID)
+	}
+	s.earlyCancels[taskID] = now
+}
+
+func (s *TransferService) registerTask(
+	taskID, connID, db string,
+	expected driver.SourceRef,
+	cancelCtx context.CancelFunc,
+) (*activeTransferTask, bool, *dto.AppError) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if ts, early := s.earlyCancels[taskID]; early {
+		delete(s.earlyCancels, taskID)
+		if time.Since(ts) <= earlyCancelTTL {
+			return nil, true, nil
+		}
+	}
 	if _, exists := s.tasks[taskID]; exists {
-		return nil, dto.NewAppError(dto.ErrConcurrencyConflict, fmt.Sprintf("传输任务 %s 已在运行中", taskID), taskID)
+		return nil, false, dto.NewAppError(dto.ErrConcurrencyConflict, fmt.Sprintf("传输任务 %s 已在运行中", taskID), taskID)
 	}
 	t := &activeTransferTask{
 		taskID:    taskID,
 		connID:    connID,
 		db:        db,
+		expected:  expected,
 		cancelCtx: cancelCtx,
 		done:      make(chan struct{}),
 	}
 	s.tasks[taskID] = t
-	return t, nil
+	return t, false, nil
 }
 
 func (s *TransferService) unregisterTask(taskID string) {

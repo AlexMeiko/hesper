@@ -3,12 +3,15 @@ package sqlite
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	moderncsqlite "modernc.org/sqlite"
 
 	"hesper/internal/driver"
 	"hesper/internal/dto"
@@ -41,6 +44,7 @@ func TestSQLiteInspectTableForExport_FullMetadataSeparation(t *testing.T) {
 			email TEXT NOT NULL
 		)`,
 		`CREATE UNIQUE INDEX idx_parent_email ON parent(email)`,
+		`CREATE INDEX sqliteXautoindexY_email ON parent(code, email)`,
 		`INSERT INTO parent(id, code, email) VALUES (10, 'p1', 'a@example.com'), (42, 'p2', 'b@example.com')`,
 		`UPDATE sqlite_sequence SET seq = 100 WHERE name = 'parent'`,
 		`CREATE TABLE order_audit (
@@ -87,8 +91,10 @@ func TestSQLiteInspectTableForExport_FullMetadataSeparation(t *testing.T) {
 	if !strings.HasPrefix(parentSpec.CreateTableSQL, "CREATE TABLE parent") || !strings.HasSuffix(parentSpec.CreateTableSQL, ";") {
 		t.Fatalf("unexpected CreateTableSQL: %q", parentSpec.CreateTableSQL)
 	}
-	if len(parentSpec.StandaloneIndexes) != 1 || !strings.Contains(parentSpec.StandaloneIndexes[0], "idx_parent_email") {
-		t.Fatalf("expected only idx_parent_email in StandaloneIndexes (no sqlite_autoindex_*), got %v", parentSpec.StandaloneIndexes)
+	if len(parentSpec.StandaloneIndexes) != 2 ||
+		!strings.Contains(parentSpec.StandaloneIndexes[0], "idx_parent_email") ||
+		!strings.Contains(parentSpec.StandaloneIndexes[1], "sqliteXautoindexY_email") {
+		t.Fatalf("expected idx_parent_email & sqliteXautoindexY_email in StandaloneIndexes (excluding real sqlite_autoindex_*), got %v", parentSpec.StandaloneIndexes)
 	}
 	if parentSpec.SQLiteSeqValue == nil || *parentSpec.SQLiteSeqValue != 100 {
 		t.Fatalf("expected SQLiteSeqValue=100, got %v", parentSpec.SQLiteSeqValue)
@@ -376,7 +382,19 @@ func TestSQLiteAbortInFlight_InterruptsLongQueryWithoutClosing(t *testing.T) {
 		errCh <- nerr
 	}()
 
-	time.Sleep(40 * time.Millisecond)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		c.cancelMu.Lock()
+		active := c.activeCancel != nil
+		c.cancelMu.Unlock()
+		if active {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for SQLite query to register activeCancel")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
 	c.AbortInFlight()
 
 	select {
@@ -391,5 +409,28 @@ func TestSQLiteAbortInFlight_InterruptsLongQueryWithoutClosing(t *testing.T) {
 	// Connection must remain alive (AbortInFlight never calls Close).
 	if err := c.Ping(ctx); err != nil {
 		t.Fatalf("connection should still be alive after AbortInFlight: %v", err)
+	}
+}
+
+func TestSQLiteClassifyConstraintErrorPreservesCauseAndSQLState(t *testing.T) {
+	c := openTestSQLiteConn(t, ":memory:", false)
+	ctx := context.Background()
+	if _, err := c.Exec(ctx, driver.BoundStatement{SQL: "CREATE TABLE u (id INTEGER PRIMARY KEY)"}); err != nil {
+		t.Fatalf("create u: %v", err)
+	}
+	if _, err := c.Exec(ctx, driver.BoundStatement{SQL: "INSERT INTO u VALUES (1)"}); err != nil {
+		t.Fatalf("insert 1: %v", err)
+	}
+	_, err := c.Exec(ctx, driver.BoundStatement{SQL: "INSERT INTO u VALUES (1)"})
+	var appErr *dto.AppError
+	if !errors.As(err, &appErr) {
+		t.Fatalf("expected *dto.AppError, got %v", err)
+	}
+	if appErr.Code != dto.ErrInternal || appErr.SQLState != "23000" {
+		t.Fatalf("expected Code=ErrInternal SQLState=23000, got Code=%s SQLState=%q", appErr.Code, appErr.SQLState)
+	}
+	var sqlErr *moderncsqlite.Error
+	if !errors.As(err, &sqlErr) || (sqlErr.Code()&0xff) != sqlitePrimaryConstraint {
+		t.Fatalf("expected wrapped *moderncsqlite.Error with primary code 19, got %v", err)
 	}
 }

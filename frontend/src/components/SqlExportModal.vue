@@ -26,7 +26,7 @@ import { useSchemaStore } from '@/stores/schema'
 import { useTransferStore } from '@/stores/transfer'
 import { useUiStore } from '@/stores/ui'
 import { envColorHex, formatBytes, formatDuration } from '@/utils/format'
-import { runWithSSHChallenges, type SaveFeedbackPayload } from '@/utils/sshChallenge'
+import { runWithSSHChallenges } from '@/utils/sshChallenge'
 import BaseModal from './BaseModal.vue'
 
 const uiStore = useUiStore()
@@ -66,6 +66,7 @@ const previewInputKey = computed(() => {
 
 const activeTask = computed(() => (activeTaskId.value ? transferStore.getTask(activeTaskId.value) : undefined))
 const isRunning = computed(() => Boolean(activeTaskId.value && transferStore.isTaskRunning(activeTaskId.value)))
+const selectedTableSet = computed(() => new Set(selectedTables.value))
 
 const availableTables = computed<string[]>(() => {
   if (!req.value) return []
@@ -193,11 +194,11 @@ async function loadPreview() {
   const capturedConnEpoch = connStore.getConnectionEpoch(curReq.connectionId)
   modalConnEpoch = capturedConnEpoch
 
-  const outcome = await runWithSSHChallenges<ExportSQLPreview & SaveFeedbackPayload>({
-    run: async (secret) =>
-      (secret
-        ? await api.previewExportSQLWithSSHSecret(payload, secret.secret, secret.saveSecret)
-        : await api.previewExportSQL(payload)) as ExportSQLPreview & SaveFeedbackPayload,
+  const outcome = await runWithSSHChallenges<ExportSQLPreview>({
+    run: (secret) =>
+      secret
+        ? api.previewExportSQLWithSSHSecret(payload, secret.secret, secret.saveSecret)
+        : api.previewExportSQL(payload),
     isStillCurrent: () => seq === previewSeq && Boolean(req.value) && req.value?.connectionId === curReq.connectionId,
     onTrustHostKey: (hostPort, algorithm, fingerprint) => api.trustSSHHostKey(hostPort, algorithm, fingerprint),
     onCredentialSaved: () => {
@@ -210,6 +211,9 @@ async function loadPreview() {
 
   if (outcome.ok) {
     preview.value = outcome.value
+    if (connStore.getConnectionEpoch(curReq.connectionId) !== capturedConnEpoch) {
+      invalidatedNotice.value = '连接配置或连接状态已变化，旧导出预览已失效，请重新预览确认后再执行。'
+    }
     return
   }
   preview.value = null
@@ -326,7 +330,9 @@ async function handleStartExport() {
 
   if (outcome.ok) {
     transferStore.finishTask(taskId, outcome.value)
-    result.value = outcome.value
+    if (activeTaskId.value === taskId) {
+      result.value = outcome.value
+    }
     if (outcome.value.status === TransferStatus.TransferStatusSucceeded) {
       uiStore.notify('success', 'SQL 导出完成', `${outcome.value.tablesExported ?? 0} 张表 · ${outcome.value.rowsExported ?? 0} 行`)
     } else if (outcome.value.status === TransferStatus.TransferStatusCanceled) {
@@ -341,6 +347,7 @@ async function handleStartExport() {
     retrySafe: false,
   }
   transferStore.failTask(taskId, err)
+  if (activeTaskId.value !== taskId) return
   if (err.code === ErrorCode.ErrPlanInvalidated) {
     invalidatedNotice.value = err.message || '连接配置或目标在预览后已变化，请重新预览确认后再导出。'
     preview.value = null
@@ -434,7 +441,7 @@ function handleClose() {
             :key="tbl"
             class="inline-flex items-center gap-1.5 px-2 py-1 rounded border text-xs cursor-pointer select-none"
             :class="
-              selectedTables.includes(tbl)
+              selectedTableSet.has(tbl)
                 ? 'border-accent bg-accent-soft text-accent-text font-medium'
                 : 'border-border bg-surface text-ink-secondary hover:bg-subtle'
             "
@@ -442,7 +449,7 @@ function handleClose() {
             <input
               type="checkbox"
               :data-testid="`export-table-check-${tbl}`"
-              :checked="selectedTables.includes(tbl)"
+              :checked="selectedTableSet.has(tbl)"
               :disabled="isRunning"
               @change="toggleTable(tbl)"
             />

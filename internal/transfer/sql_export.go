@@ -8,11 +8,14 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"hesper/internal/driver"
 	"hesper/internal/dto"
@@ -40,12 +43,14 @@ type ExportOptions struct {
 	Schema           string
 	Tables           []string
 	FilePath         string
+	SourceFilePath   string // Optional source DB file path (SQLite) guarded against overwrite
 	IncludeDDL       bool
 	IncludeData      bool
 	IncludeDropTable bool
 	BatchRows        int
 	MaxBatchBytes    int
 	CancelRequested  *atomic.Bool
+	CommitGate       func() bool // Optional atomic gate invoked right before replaceFileAtomic; false aborts as canceled
 	OnProgress       func(dto.TransferProgressEvent)
 }
 
@@ -212,6 +217,7 @@ func buildExportPlanFromSpecs(
 	extParentSet := make(map[string]struct{})
 	crossSchemaSet := make(map[string]struct{})
 	var nonTxTables []string
+	var specWarnings []string
 	hasPGSequences := false
 
 	// Build directed dependency graph: parentIdx -> childIdx (parents must precede children).
@@ -224,6 +230,25 @@ func buildExportPlanFromSpecs(
 		tbl := cleanTables[i]
 		for _, r := range spec.UnsupportedReasons {
 			addUnsupported(tbl, r)
+		}
+		if includeData && len(spec.Columns) > 0 {
+			writableCols := 0
+			for _, col := range spec.Columns {
+				if !col.IsGenerated {
+					writableCols++
+				}
+			}
+			if writableCols == 0 {
+				addUnsupported(tbl, "表的所有列均为生成列，含数据导出无法生成可插入的列清单")
+			}
+		}
+		if includeDDL {
+			for _, w := range spec.Warnings {
+				trimmed := strings.TrimSpace(w)
+				if trimmed != "" && !slices.Contains(specWarnings, trimmed) {
+					specWarnings = append(specWarnings, trimmed)
+				}
+			}
 		}
 		if !spec.IsTransactional && spec.StorageEngine != "" {
 			nonTxTables = append(nonTxTables, fmt.Sprintf("%s (%s)", tbl, spec.StorageEngine))
@@ -333,6 +358,11 @@ func buildExportPlanFromSpecs(
 			"PostgreSQL 序列状态 (last_value, is_called) 不受表数据 MVCC 读快照约束，导出文件记录的是读取序列瞬间的观察值",
 		)
 	}
+	for _, w := range specWarnings {
+		if !slices.Contains(plan.SnapshotWarnings, w) {
+			plan.SnapshotWarnings = append(plan.SnapshotWarnings, w)
+		}
+	}
 
 	plan.CanExport = len(plan.UnsupportedObjects) == 0
 	return plan
@@ -436,6 +466,10 @@ func ExportTablesSQL(ctx context.Context, conn driver.Conn, opts ExportOptions) 
 	if strings.TrimSpace(opts.FilePath) == "" {
 		return result, dto.NewAppError(dto.ErrInvalidArgument, "导出目标文件路径不能为空", "")
 	}
+	if opts.Dialect == dto.EngineSQLite && strings.TrimSpace(opts.SourceFilePath) != "" &&
+		sameFilePathIdentity(opts.SourceFilePath, opts.FilePath) {
+		return result, dto.NewAppError(dto.ErrInvalidArgument, "导出目标文件路径不能与源 SQLite 数据库文件相同，避免覆盖源库", opts.FilePath)
+	}
 	qExec, ok := conn.(driver.QueryExecutor)
 	if !ok {
 		return result, dto.NewAppError(dto.ErrUnsupported, "当前数据库驱动不支持流式导出查询", string(opts.Dialect))
@@ -462,6 +496,20 @@ func ExportTablesSQL(ctx context.Context, conn driver.Conn, opts ExportOptions) 
 		return result, wrapDriverErr(conn, snapErr, "开启导出只读一致快照失败")
 	}
 	defer cleanupSnapshot()
+
+	// For PostgreSQL, acquire ACCESS SHARE locks in deterministic sorted order BEFORE the first
+	// query establishes the REPEATABLE READ snapshot (matching pg_dump), preventing concurrent TRUNCATE
+	// from making a table appear empty.
+	if dialect == dto.EnginePostgres {
+		if lockErr := lockPGExportTablesAccessShare(ctx, qExec, schema, cleanTables); lockErr != nil {
+			if isCanceled() {
+				result.Status = dto.TransferStatusCanceled
+				result.DurationMs = time.Since(start).Milliseconds()
+				return result, nil
+			}
+			return result, wrapDriverErr(conn, lockErr, "锁定 PostgreSQL 导出表只读快照失败")
+		}
+	}
 
 	plan, err := InspectExportPlan(ctx, conn, dialect, db, schema, cleanTables, opts.IncludeDDL, opts.IncludeData)
 	if err != nil {
@@ -588,29 +636,29 @@ func ExportTablesSQL(ctx context.Context, conn driver.Conn, opts ExportOptions) 
 				if strings.TrimSpace(seq.CreateSQL) == "" {
 					continue
 				}
-				if _, err := fmt.Fprintf(bw, "%s\n", ensureTrailingSemicolon(seq.CreateSQL)); err != nil {
-					return result, dto.NewAppError(dto.ErrInternal, "写入序列建表 DDL 失败", err.Error())
+				if err := writeBoundedDDLStmt(bw, spec.Table, "序列建表 DDL", ensureTrailingSemicolon(seq.CreateSQL)); err != nil {
+					return result, err
 				}
 			}
 			if strings.TrimSpace(spec.CreateTableSQL) != "" {
-				if _, err := fmt.Fprintf(bw, "%s\n", ensureTrailingSemicolon(spec.CreateTableSQL)); err != nil {
-					return result, dto.NewAppError(dto.ErrInternal, "写入建表 DDL 失败", err.Error())
+				if err := writeBoundedDDLStmt(bw, spec.Table, "建表 DDL", ensureTrailingSemicolon(spec.CreateTableSQL)); err != nil {
+					return result, err
 				}
 			}
 			for _, alter := range spec.PostTableAlterSeqs {
 				if strings.TrimSpace(alter) == "" {
 					continue
 				}
-				if _, err := fmt.Fprintf(bw, "%s\n", ensureTrailingSemicolon(alter)); err != nil {
-					return result, dto.NewAppError(dto.ErrInternal, "写入序列归属 DDL 失败", err.Error())
+				if err := writeBoundedDDLStmt(bw, spec.Table, "序列归属 DDL", ensureTrailingSemicolon(alter)); err != nil {
+					return result, err
 				}
 			}
 			for _, idxSQL := range spec.StandaloneIndexes {
 				if strings.TrimSpace(idxSQL) == "" {
 					continue
 				}
-				if _, err := fmt.Fprintf(bw, "%s\n", ensureTrailingSemicolon(idxSQL)); err != nil {
-					return result, dto.NewAppError(dto.ErrInternal, "写入独立索引 DDL 失败", err.Error())
+				if err := writeBoundedDDLStmt(bw, spec.Table, "独立索引 DDL", ensureTrailingSemicolon(idxSQL)); err != nil {
+					return result, err
 				}
 			}
 			if _, err := bw.WriteString("\n"); err != nil {
@@ -623,6 +671,25 @@ func ExportTablesSQL(ctx context.Context, conn driver.Conn, opts ExportOptions) 
 	if opts.IncludeData {
 		if _, err := bw.WriteString("-- Phase 3: INSERT data (dependency order)\n"); err != nil {
 			return result, dto.NewAppError(dto.ErrInternal, "写入导出文件失败", err.Error())
+		}
+		wrapMySQLNoAutoZero := false
+		if dialect == dto.EngineMySQL || dialect == dto.EngineMariaDB {
+			for _, sp := range plan.Specs {
+				for _, col := range sp.Columns {
+					if col.AutoIncrement {
+						wrapMySQLNoAutoZero = true
+						break
+					}
+				}
+				if wrapMySQLNoAutoZero {
+					break
+				}
+			}
+		}
+		if wrapMySQLNoAutoZero {
+			if _, err := bw.WriteString("SET @hesper_old_sql_mode = @@SESSION.sql_mode;\nSET SESSION sql_mode = CONCAT_WS(',', NULLIF(@@SESSION.sql_mode, ''), 'NO_AUTO_VALUE_ON_ZERO');\n\n"); err != nil {
+				return result, dto.NewAppError(dto.ErrInternal, "写入 MySQL NO_AUTO_VALUE_ON_ZERO 会话设置失败", err.Error())
+			}
 		}
 		rowStreamer, hasRowStreamer := conn.(driver.TableExportRowStreamer)
 		for _, spec := range plan.Specs {
@@ -814,6 +881,11 @@ func ExportTablesSQL(ctx context.Context, conn driver.Conn, opts ExportOptions) 
 			completedTables++
 			emitProgress(dto.TransferStatusRunning, spec.Table, true)
 		}
+		if wrapMySQLNoAutoZero {
+			if _, err := bw.WriteString("SET SESSION sql_mode = @hesper_old_sql_mode;\n\n"); err != nil {
+				return result, dto.NewAppError(dto.ErrInternal, "写入 MySQL sql_mode 恢复语句失败", err.Error())
+			}
+		}
 	} else {
 		completedTables = totalTables
 	}
@@ -835,7 +907,7 @@ func ExportTablesSQL(ctx context.Context, conn driver.Conn, opts ExportOptions) 
 				result.DurationMs = time.Since(start).Milliseconds()
 				return result, nil
 			}
-			for _, trig := range spec.PostDataTriggers {
+			for ti, trig := range spec.PostDataTriggers {
 				trimmed := strings.TrimSpace(trig)
 				if trimmed == "" {
 					continue
@@ -843,8 +915,12 @@ func ExportTablesSQL(ctx context.Context, conn driver.Conn, opts ExportOptions) 
 				if err := ensurePostHeader(); err != nil {
 					return result, dto.NewAppError(dto.ErrInternal, "写入导出文件失败", err.Error())
 				}
-				if err := writeTriggerDDL(bw, dialect, trimmed); err != nil {
-					return result, dto.NewAppError(dto.ErrInternal, "写入触发器 DDL 失败", err.Error())
+				trigMode := ""
+				if ti < len(spec.PostDataTriggerModes) {
+					trigMode = strings.TrimSpace(spec.PostDataTriggerModes[ti])
+				}
+				if err := writeTriggerDDL(bw, dialect, spec.Table, trimmed, trigMode); err != nil {
+					return result, err
 				}
 			}
 			if dialect == dto.EnginePostgres {
@@ -860,7 +936,7 @@ func ExportTablesSQL(ctx context.Context, conn driver.Conn, opts ExportOptions) 
 						seqSchema = "public"
 					}
 					regclassIdent := QuoteIdent(dto.EnginePostgres, seqSchema) + "." + QuoteIdent(dto.EnginePostgres, seq.Name)
-					if _, err := fmt.Fprintf(bw, "SELECT pg_catalog.setval(%s, %d, %t);\n", FormatSingleQuotedLiteral(regclassIdent), seq.LastValue, seq.IsCalled); err != nil {
+					if _, err := fmt.Fprintf(bw, "SELECT pg_catalog.setval(%s, %d, %t);\n", FormatPostgresStringLiteral(regclassIdent), seq.LastValue, seq.IsCalled); err != nil {
 						return result, dto.NewAppError(dto.ErrInternal, "写入 PostgreSQL 序列状态恢复语句失败", err.Error())
 					}
 				}
@@ -894,6 +970,11 @@ func ExportTablesSQL(ctx context.Context, conn driver.Conn, opts ExportOptions) 
 	}
 	if err := tmpFile.Close(); err != nil {
 		return result, dto.NewAppError(dto.ErrInternal, "关闭临时导出文件失败", err.Error())
+	}
+	if isCanceled() || (opts.CommitGate != nil && !opts.CommitGate()) {
+		result.Status = dto.TransferStatusCanceled
+		result.DurationMs = time.Since(start).Milliseconds()
+		return result, nil
 	}
 	if err := replaceFileAtomic(tmpPath, opts.FilePath); err != nil {
 		return result, dto.NewAppError(dto.ErrInternal, "原子替换导出目标文件失败", err.Error())
@@ -1002,17 +1083,111 @@ func ensureTrailingSemicolon(sqlStr string) string {
 	return trimmed + ";"
 }
 
-func writeTriggerDDL(bw *bufio.Writer, dialect dto.EngineType, ddl string) error {
+func writeBoundedDDLStmt(bw *bufio.Writer, table, label, stmt string) error {
+	if len(stmt) > ImportMaxStmtBytes {
+		return dto.NewAppError(
+			dto.ErrStatementTooLarge,
+			fmt.Sprintf("表 %s 的%s大小 (%d 字节) 超过上限 (%d 字节)，已终止导出以确保文件可被流式导入", table, label, len(stmt), ImportMaxStmtBytes),
+			fmt.Sprintf("table=%s bytes=%d limit=%d", table, len(stmt), ImportMaxStmtBytes),
+		)
+	}
+	if _, err := fmt.Fprintf(bw, "%s\n", stmt); err != nil {
+		return dto.NewAppError(dto.ErrInternal, fmt.Sprintf("写入%s失败", label), err.Error())
+	}
+	return nil
+}
+
+func writeTriggerDDL(bw *bufio.Writer, dialect dto.EngineType, table, ddl, triggerSQLMode string) error {
 	if dialect == dto.EngineMySQL || dialect == dto.EngineMariaDB {
 		body := strings.TrimRight(ddl, " \t\r\n;")
+		if len(body)+1 > ImportMaxStmtBytes {
+			return dto.NewAppError(
+				dto.ErrStatementTooLarge,
+				fmt.Sprintf("表 %s 的触发器 DDL 大小 (%d 字节) 超过上限 (%d 字节)", table, len(body)+1, ImportMaxStmtBytes),
+				fmt.Sprintf("table=%s bytes=%d limit=%d", table, len(body)+1, ImportMaxStmtBytes),
+			)
+		}
+		if triggerSQLMode != "" {
+			if _, err := fmt.Fprintf(bw, "SET @hesper_trig_sql_mode = @@SESSION.sql_mode;\nSET SESSION sql_mode = %s;\n", FormatSingleQuotedLiteral(triggerSQLMode)); err != nil {
+				return dto.NewAppError(dto.ErrInternal, "写入触发器 sql_mode 设置失败", err.Error())
+			}
+		}
 		if strings.Contains(body, ";") || strings.Contains(strings.ToUpper(body), "BEGIN") {
 			delim := pickNonCollidingMySQLDelimiter(body)
-			_, err := fmt.Fprintf(bw, "DELIMITER %s\n%s%s\nDELIMITER ;\n", delim, body, delim)
+			if _, err := fmt.Fprintf(bw, "DELIMITER %s\n%s%s\nDELIMITER ;\n", delim, body, delim); err != nil {
+				return dto.NewAppError(dto.ErrInternal, "写入触发器 DDL 失败", err.Error())
+			}
+		} else {
+			if _, err := fmt.Fprintf(bw, "%s;\n", body); err != nil {
+				return dto.NewAppError(dto.ErrInternal, "写入触发器 DDL 失败", err.Error())
+			}
+		}
+		if triggerSQLMode != "" {
+			if _, err := bw.WriteString("SET SESSION sql_mode = @hesper_trig_sql_mode;\n"); err != nil {
+				return dto.NewAppError(dto.ErrInternal, "写入触发器 sql_mode 恢复失败", err.Error())
+			}
+		}
+		return nil
+	}
+	return writeBoundedDDLStmt(bw, table, "触发器 DDL", ensureTrailingSemicolon(ddl))
+}
+
+func lockPGExportTablesAccessShare(ctx context.Context, qExec driver.QueryExecutor, schema string, tables []string) error {
+	sorted := append([]string(nil), tables...)
+	slices.Sort(sorted)
+	for _, tbl := range sorted {
+		if _, err := qExec.Exec(ctx, driver.BoundStatement{SQL: "SAVEPOINT hesper_export_lock"}); err != nil {
+			return err
+		}
+		lockSQL := fmt.Sprintf("LOCK TABLE %s IN ACCESS SHARE MODE", QualifyTable(dto.EnginePostgres, "", schema, tbl))
+		if _, err := qExec.Exec(ctx, driver.BoundStatement{SQL: lockSQL}); err != nil {
+			var pe *pgconn.PgError
+			if errors.As(err, &pe) && (pe.Code == "42P01" || pe.Code == "42809" || pe.Code == "42501" || pe.Code == "3F000") {
+				_, _ = qExec.Exec(ctx, driver.BoundStatement{SQL: "ROLLBACK TO SAVEPOINT hesper_export_lock"})
+				_, _ = qExec.Exec(ctx, driver.BoundStatement{SQL: "RELEASE SAVEPOINT hesper_export_lock"})
+				continue
+			}
+			return err
+		}
+		if _, err := qExec.Exec(ctx, driver.BoundStatement{SQL: "RELEASE SAVEPOINT hesper_export_lock"}); err != nil {
 			return err
 		}
 	}
-	_, err := fmt.Fprintf(bw, "%s\n", ensureTrailingSemicolon(ddl))
-	return err
+	return nil
+}
+
+func sameFilePathIdentity(srcPath, dstPath string) bool {
+	if strings.TrimSpace(srcPath) == "" || strings.TrimSpace(dstPath) == "" {
+		return false
+	}
+	if srcAbs, err1 := filepath.Abs(srcPath); err1 == nil {
+		if dstAbs, err2 := filepath.Abs(dstPath); err2 == nil && sameCleanedPath(srcAbs, dstAbs) {
+			return true
+		}
+	}
+	if srcEval, err := filepath.EvalSymlinks(srcPath); err == nil {
+		if dstEval, err := filepath.EvalSymlinks(dstPath); err == nil {
+			if sameCleanedPath(srcEval, dstEval) {
+				return true
+			}
+		} else if dstDirEval, derr := filepath.EvalSymlinks(filepath.Dir(dstPath)); derr == nil {
+			if sameCleanedPath(srcEval, filepath.Join(dstDirEval, filepath.Base(dstPath))) {
+				return true
+			}
+		}
+	}
+	srcInfo, sErr := os.Stat(srcPath)
+	dstInfo, dErr := os.Stat(dstPath)
+	return sErr == nil && dErr == nil && os.SameFile(srcInfo, dstInfo)
+}
+
+func sameCleanedPath(a, b string) bool {
+	ca := filepath.Clean(a)
+	cb := filepath.Clean(b)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(ca, cb)
+	}
+	return ca == cb
 }
 
 func pickNonCollidingMySQLDelimiter(body string) string {

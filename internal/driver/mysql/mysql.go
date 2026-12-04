@@ -760,7 +760,9 @@ func (c *Conn) InspectTxState(ctx context.Context) (driver.ConnTxState, error) {
 	if activeCount > 0 {
 		return driver.ConnTxInTx, nil
 	}
-	return driver.ConnTxIdle, nil
+	// activeCount == 0 in performance_schema does not prove ConnTxIdle if transaction
+	// instrumentation or consumers are disabled; fail safe with ConnTxUnknown.
+	return driver.ConnTxUnknown, nil
 }
 
 // ProtocolDatabaseState implements optional driver.ProtocolDatabaseTracker by returning the

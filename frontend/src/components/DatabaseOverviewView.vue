@@ -332,11 +332,15 @@ function openQuickQuery(name?: string) {
 
 function openSqlExport(tables?: string[]) {
   if (sqlTransferDisabled.value) return
+  const storedSelectedTables =
+    props.tab.activeSection === 'tables'
+      ? allTables.value.filter((t) => selectedSet.value.has(t.name)).map((t) => t.name)
+      : []
   const targetTables =
     tables && tables.length > 0
       ? tables
-      : props.tab.activeSection === 'tables' && selectedRows.value.length > 0
-        ? selectedRows.value.map((r) => r.name)
+      : storedSelectedTables.length > 0
+        ? storedSelectedTables
         : allTables.value.map((t) => t.name)
   uiStore.openSqlExportModal({
     connectionId: props.tab.connectionId,

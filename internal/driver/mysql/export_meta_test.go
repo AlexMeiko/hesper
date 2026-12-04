@@ -184,6 +184,100 @@ func TestMySQLAbortInFlight_UnblocksBlockedSocketWithoutClosing(t *testing.T) {
 	if closed {
 		t.Fatalf("AbortInFlight must NEVER mark Conn closed or call Close() across goroutines")
 	}
+
+	// Verify underlying socket remains open (only deadline was tripped, not Close()).
+	if err := tracked.SetDeadline(time.Time{}); err != nil {
+		t.Fatalf("failed to clear deadline on underlying socket: %v", err)
+	}
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := serverSide.Write([]byte("ok"))
+		writeDone <- err
+	}()
+	var pingBuf [2]byte
+	if _, err := tracked.Read(pingBuf[:]); err != nil || string(pingBuf[:]) != "ok" {
+		t.Fatalf("underlying socket should still be open after AbortInFlight: got %q err=%v", string(pingBuf[:]), err)
+	}
+	if err := <-writeDone; err != nil {
+		t.Fatalf("serverSide write failed: %v", err)
+	}
+}
+
+func TestIsMySQLGeneratedColumn(t *testing.T) {
+	if isMySQLGeneratedColumn("DEFAULT_GENERATED", "") {
+		t.Fatalf("DEFAULT_GENERATED expression default must NOT be treated as generated column")
+	}
+	if isMySQLGeneratedColumn("DEFAULT_GENERATED on update CURRENT_TIMESTAMP", "") {
+		t.Fatalf("DEFAULT_GENERATED timestamp default must NOT be treated as generated column")
+	}
+	if isMySQLGeneratedColumn("auto_increment", "") {
+		t.Fatalf("auto_increment must NOT be treated as generated column")
+	}
+	if !isMySQLGeneratedColumn("VIRTUAL GENERATED", "") {
+		t.Fatalf("VIRTUAL GENERATED must be detected")
+	}
+	if !isMySQLGeneratedColumn("STORED GENERATED", "") {
+		t.Fatalf("STORED GENERATED must be detected")
+	}
+	if !isMySQLGeneratedColumn("PERSISTENT GENERATED", "") {
+		t.Fatalf("MariaDB PERSISTENT GENERATED must be detected")
+	}
+	if !isMySQLGeneratedColumn("", "`a` + `b`") {
+		t.Fatalf("non-empty GENERATION_EXPRESSION must be detected")
+	}
+}
+
+func TestGrantsConfirmTriggerVisibility(t *testing.T) {
+	cases := []struct {
+		name   string
+		grants []string
+		db     string
+		table  string
+		want   bool
+	}{
+		{
+			name:   "global_all_privileges",
+			grants: []string{"GRANT ALL PRIVILEGES ON *.* TO `root`@`%` WITH GRANT OPTION"},
+			db:     "app_db", table: "orders", want: true,
+		},
+		{
+			name:   "global_trigger",
+			grants: []string{"GRANT SELECT, TRIGGER ON *.* TO `u`@`%`"},
+			db:     "app_db", table: "orders", want: true,
+		},
+		{
+			name:   "db_escaped_underscore_trigger",
+			grants: []string{"GRANT TRIGGER ON `app\\_db`.* TO `u`@`%`"},
+			db:     "app_db", table: "orders", want: true,
+		},
+		{
+			name:   "db_escaped_underscore_no_false_wildcard",
+			grants: []string{"GRANT TRIGGER ON `app\\_db`.* TO `u`@`%`"},
+			db:     "appXdb", table: "orders", want: false,
+		},
+		{
+			name:   "table_level_trigger",
+			grants: []string{"GRANT SELECT, TRIGGER ON `app_db`.`orders` TO `u`@`%`"},
+			db:     "app_db", table: "orders", want: true,
+		},
+		{
+			name:   "table_level_other_table",
+			grants: []string{"GRANT SELECT, TRIGGER ON `app_db`.`other` TO `u`@`%`"},
+			db:     "app_db", table: "orders", want: false,
+		},
+		{
+			name:   "select_only_no_trigger",
+			grants: []string{"GRANT USAGE ON *.* TO `ro`@`%`", "GRANT SELECT ON `app_db`.* TO `ro`@`%`"},
+			db:     "app_db", table: "orders", want: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := grantsConfirmTriggerVisibility(tc.grants, tc.db, tc.table); got != tc.want {
+				t.Fatalf("grantsConfirmTriggerVisibility(%q, %s, %s) = %v, want %v", tc.grants, tc.db, tc.table, got, tc.want)
+			}
+		})
+	}
 }
 
 func TestBuildMySQLTriggerDDL(t *testing.T) {

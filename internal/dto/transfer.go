@@ -47,6 +47,8 @@ type ExportSQLPreview struct {
 	CrossSchemaFKParents []string                  `json:"crossSchemaFkParents,omitempty"`
 	SnapshotWarnings     []string                  `json:"snapshotWarnings,omitempty"`
 	CanExport            bool                      `json:"canExport"`
+	CredentialSaved      bool                      `json:"credentialSaved,omitempty"`
+	SaveWarning          string                    `json:"saveWarning,omitempty"`
 }
 
 // ExportSQLRequest runs a streaming same-dialect SQL export to FilePath using TargetSnapshot.
@@ -79,6 +81,8 @@ type ImportSQLPreview struct {
 	TargetSnapshot   OperationTargetSnapshot `json:"targetSnapshot"`
 	FilePath         string                  `json:"filePath"`
 	FileSizeBytes    int64                   `json:"fileSizeBytes"`
+	FileModTimeNs    int64                   `json:"fileModTimeNs,omitempty"`
+	FileHeadSHA256   string                  `json:"fileHeadSha256,omitempty"`
 	StartingDB       string                  `json:"startingDb"`
 	StartingSchema   string                  `json:"startingSchema,omitempty"`
 	PreviewText      string                  `json:"previewText"`
@@ -89,13 +93,16 @@ type ImportSQLPreview struct {
 
 // ImportSQLRequest streams a SQL file through sqlsplit.Scan into a dedicated physical connection.
 type ImportSQLRequest struct {
-	TaskID          string                  `json:"taskId"`
-	ConnectionID    string                  `json:"connectionId"`
-	Database        string                  `json:"database"`
-	Schema          string                  `json:"schema,omitempty"`
-	FilePath        string                  `json:"filePath"`
-	ContinueOnError bool                    `json:"continueOnError,omitempty"` // Effective only outside explicit tx when healthy & definitive server error
-	TargetSnapshot  OperationTargetSnapshot `json:"targetSnapshot"`            // Required, verified via AcquireOperation
+	TaskID                 string                  `json:"taskId"`
+	ConnectionID           string                  `json:"connectionId"`
+	Database               string                  `json:"database"`
+	Schema                 string                  `json:"schema,omitempty"`
+	FilePath               string                  `json:"filePath"`
+	ExpectedFileSizeBytes  int64                   `json:"expectedFileSizeBytes,omitempty"`
+	ExpectedFileModTimeNs  int64                   `json:"expectedFileModTimeNs,omitempty"`
+	ExpectedFileHeadSHA256 string                  `json:"expectedFileHeadSha256,omitempty"`
+	ContinueOnError        bool                    `json:"continueOnError,omitempty"` // Effective only outside explicit tx when healthy & definitive server error
+	TargetSnapshot         OperationTargetSnapshot `json:"targetSnapshot"`            // Required, verified via AcquireOperation
 }
 
 // TransferProgressEvent is pushed at throttled intervals (~100ms) over Wails event "transfer:progress".

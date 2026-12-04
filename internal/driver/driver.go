@@ -688,14 +688,16 @@ type ExportTableSpec struct {
 	PreTableSequences  []ExportSequenceSpec // Ordinary SERIAL/BIGSERIAL sequences created before table DDL
 	CreateTableSQL     string               // Table DDL with inline constraints (PK, inline UNIQUE, CHECK, FK)
 	PostTableAlterSeqs []string             // ALTER SEQUENCE ... OWNED BY statements emitted after table DDL
-	StandaloneIndexes  []string             // Indexes not already created by CreateTableSQL (excludes PG constraint-backing indexes, MySQL SHOW CREATE TABLE indexes, SQLite autoindexes; retains standalone unique indexes referenced by child FKs)
-	PostDataTriggers   []string             // Table trigger DDL emitted after data load
-	PostDataSequences  []ExportSequenceSpec // Sequences restored via setval after data load
-	ForeignKeyParents  []string             // Referenced parent table names in the SAME database/schema (used for topological sort & missing-parent detection)
-	ExternalFKParents  []string             // Referenced parent tables in OTHER schemas or OTHER databases (formatted qualified names)
-	Columns            []ExportColumnSpec
-	SQLiteSeqValue     *int64   // Real sqlite_sequence.seq if present for this SQLite table
-	UnsupportedReasons []string // Non-empty blocks export before creating any temp file
+	StandaloneIndexes    []string             // Indexes not already created by CreateTableSQL (excludes PG constraint-backing indexes, MySQL SHOW CREATE TABLE indexes, SQLite autoindexes; retains standalone unique indexes referenced by child FKs)
+	PostDataTriggers     []string             // Table trigger DDL emitted after data load
+	PostDataTriggerModes []string             // Optional per-trigger SQL_MODE parallel to PostDataTriggers (e.g. MySQL/MariaDB)
+	PostDataSequences    []ExportSequenceSpec // Sequences restored via setval after data load
+	ForeignKeyParents    []string             // Referenced parent table names in the SAME database/schema (used for topological sort & missing-parent detection)
+	ExternalFKParents    []string             // Referenced parent tables in OTHER schemas or OTHER databases (formatted qualified names)
+	Columns              []ExportColumnSpec
+	SQLiteSeqValue       *int64   // Real sqlite_sequence.seq if present for this SQLite table
+	Warnings             []string // Non-blocking inspection warnings surfaced into SnapshotWarnings
+	UnsupportedReasons   []string // Non-empty blocks export before creating any temp file
 }
 
 // TableExportInspector inspects one table's full exportable structure and dependencies.

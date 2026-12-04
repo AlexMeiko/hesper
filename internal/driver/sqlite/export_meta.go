@@ -132,14 +132,14 @@ func (c *Conn) InspectTableForExport(ctx context.Context, db, _, table string) (
 	}
 	sort.Strings(spec.ForeignKeyParents)
 
-	// 3. Standalone indexes (explicitly excluding sqlite_autoindex_* and NULL-sql internal indexes).
+	// 3. Standalone indexes (sql IS NOT NULL excludes all SQLite autoindexes without relying on
+	// LIKE '_' wildcards that would drop user-created indexes such as sqliteXautoindexY_...).
 	idxRows, err := c.conn.QueryContext(ctx, fmt.Sprintf(`
 		SELECT sql
 		FROM %s
 		WHERE type = 'index'
 		  AND tbl_name = ? COLLATE NOCASE
 		  AND sql IS NOT NULL
-		  AND name NOT LIKE 'sqlite_autoindex_%%'
 		ORDER BY name`, master), actualName)
 	if err != nil {
 		return nil, classifySQLiteError(err)

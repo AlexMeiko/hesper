@@ -6,11 +6,13 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -1010,6 +1012,141 @@ func TestRealDBTransfer_Scenario3_SQLiteRoundTripWideTableAndSavepoint(t *testin
 			t.Fatalf("expected standalone index idx_spec_big restored, got %d", idxCnt)
 		}
 	})
+
+	t.Run("utf16le_encoding_multiline_round_trip", func(t *testing.T) {
+		srcPath := filepath.Join(st.tmpDir, "sqlite_utf16_src.db")
+		dstPath := filepath.Join(st.tmpDir, "sqlite_utf16_dst.db")
+		multiLine := strings.Repeat("UTF16中文\\path\r\n'q'\t", 600) // > 1000 control-byte parts
+
+		srcDB, err := sql.Open("sqlite", srcPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srcDB.SetMaxOpenConns(1)
+		for _, q := range []string{
+			`PRAGMA encoding = 'UTF-16le'`,
+			`CREATE TABLE u16_tbl (id INTEGER PRIMARY KEY, body TEXT NOT NULL)`,
+		} {
+			if _, err := srcDB.Exec(q); err != nil {
+				_ = srcDB.Close()
+				t.Fatalf("utf16 setup %q: %v", q, err)
+			}
+		}
+		if _, err := srcDB.Exec(`INSERT INTO u16_tbl (id, body) VALUES (1, ?)`, multiLine); err != nil {
+			_ = srcDB.Close()
+			t.Fatal(err)
+		}
+		_ = srcDB.Close()
+
+		// Initialize dstPath with a real UTF-16le database header on a single connection.
+		dstInitDB, err := sql.Open("sqlite", dstPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dstInitDB.SetMaxOpenConns(1)
+		for _, q := range []string{
+			`PRAGMA encoding = 'UTF-16le'`,
+			`CREATE TABLE _u16_init (x INT)`,
+			`DROP TABLE _u16_init`,
+		} {
+			if _, err := dstInitDB.Exec(q); err != nil {
+				_ = dstInitDB.Close()
+				t.Fatalf("utf16 dst init %q: %v", q, err)
+			}
+		}
+		_ = dstInitDB.Close()
+
+		srcConn := saveTransferConn(t, st.connSvc, dto.SaveConnectionRequest{
+			Name: "sqlite-u16-src", Driver: dto.EngineSQLite, Params: dto.ConnectionParams{FilePath: srcPath},
+		})
+		dstConn := saveTransferConn(t, st.connSvc, dto.SaveConnectionRequest{
+			Name: "sqlite-u16-dst", Driver: dto.EngineSQLite, Params: dto.ConnectionParams{FilePath: dstPath},
+		})
+		expPrev, err := st.transferSvc.PreviewExportSQL(ctx, dto.ExportSQLPreviewRequest{
+			ConnectionID: srcConn.ID, Database: "main", Tables: []string{"u16_tbl"}, IncludeDDL: true, IncludeData: true,
+		})
+		if err != nil || !expPrev.CanExport {
+			t.Fatalf("PreviewExportSQL utf16: prev=%+v err=%v", expPrev, err)
+		}
+		u16SQL := filepath.Join(st.tmpDir, "sqlite_utf16.sql")
+		expRes, err := st.transferSvc.ExportTablesSQL(ctx, dto.ExportSQLRequest{
+			TaskID: "sqlite-u16-exp", ConnectionID: srcConn.ID, Database: "main",
+			Tables: []string{"u16_tbl"}, FilePath: u16SQL, IncludeDDL: true, IncludeData: true,
+			TargetSnapshot: expPrev.TargetSnapshot,
+		})
+		if err != nil || expRes.Status != dto.TransferStatusSucceeded {
+			t.Fatalf("ExportTablesSQL utf16: res=%+v err=%v", expRes, err)
+		}
+		impPrev, err := st.transferSvc.PreviewImportSQL(ctx, dto.ImportSQLPreviewRequest{
+			ConnectionID: dstConn.ID, Database: "main", FilePath: u16SQL,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		impRes, err := st.transferSvc.ImportSQLFile(ctx, dto.ImportSQLRequest{
+			TaskID: "sqlite-u16-imp", ConnectionID: dstConn.ID, Database: "main",
+			FilePath: u16SQL, TargetSnapshot: impPrev.TargetSnapshot,
+		})
+		if err != nil || impRes.Status != dto.TransferStatusSucceeded {
+			t.Fatalf("ImportSQLFile utf16: res=%+v err=%v", impRes, err)
+		}
+		dstDB, err := sql.Open("sqlite", dstPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = dstDB.Close() }()
+		var gotBody, gotEnc string
+		if err := dstDB.QueryRow(`PRAGMA encoding`).Scan(&gotEnc); err != nil {
+			t.Fatal(err)
+		}
+		if err := dstDB.QueryRow(`SELECT body FROM u16_tbl WHERE id = 1`).Scan(&gotBody); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.EqualFold(gotEnc, "UTF-16le") || gotBody != multiLine {
+			t.Fatalf("UTF-16le round-trip mismatch: enc=%s len=%d/%d", gotEnc, len(gotBody), len(multiLine))
+		}
+	})
+
+	t.Run("sqlite_continue_on_error_duplicate_pk", func(t *testing.T) {
+		dbPath := filepath.Join(st.tmpDir, "sqlite_cont.db")
+		execSQLiteScript(t, dbPath, `CREATE TABLE dup_tbl (id INTEGER PRIMARY KEY, label TEXT NOT NULL)`)
+		conn := saveTransferConn(t, st.connSvc, dto.SaveConnectionRequest{
+			Name: "sqlite-cont", Driver: dto.EngineSQLite, Params: dto.ConnectionParams{FilePath: dbPath},
+		})
+		scriptPath := filepath.Join(st.tmpDir, "sqlite_cont.sql")
+		script := "INSERT INTO dup_tbl VALUES (1, 'first');\nINSERT INTO dup_tbl VALUES (1, 'dup_pk');\nINSERT INTO dup_tbl VALUES (2, 'second');\n"
+		if err := os.WriteFile(scriptPath, []byte(script), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		prev, err := st.transferSvc.PreviewImportSQL(ctx, dto.ImportSQLPreviewRequest{
+			ConnectionID: conn.ID, Database: "main", FilePath: scriptPath,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := st.transferSvc.ImportSQLFile(ctx, dto.ImportSQLRequest{
+			TaskID: "sqlite-cont-1", ConnectionID: conn.ID, Database: "main",
+			FilePath: scriptPath, ContinueOnError: true, TargetSnapshot: prev.TargetSnapshot,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Status != dto.TransferStatusPartialFailed || res.ExecutedSucceededStmts != 2 || res.FailedStmts != 1 {
+			t.Fatalf("expected SQLite ContinueOnError duplicate PK -> partial_failed (2 ok, 1 failed), got %+v", res)
+		}
+		db, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = db.Close() }()
+		var cnt int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM dup_tbl`).Scan(&cnt); err != nil {
+			t.Fatal(err)
+		}
+		if cnt != 2 {
+			t.Fatalf("expected 2 valid rows persisted under ContinueOnError, got %d", cnt)
+		}
+	})
 }
 
 // -----------------------------------------------------------------------------
@@ -1041,6 +1178,12 @@ func TestRealDBTransfer_Scenario2_Postgres16RoundTripAndSequences(t *testing.T) 
 	if _, err := adminBase.Exec(ctx, fmt.Sprintf(`CREATE DATABASE %s OWNER sqlm_rw`, srcDBName)); err != nil {
 		t.Fatalf("create %s: %v", srcDBName, err)
 	}
+	t.Cleanup(func() {
+		st.sessMgr.CloseAll()
+		cCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, _ = adminBase.Exec(cCtx, fmt.Sprintf(`DROP DATABASE IF EXISTS %s WITH (FORCE)`, srcDBName))
+	})
 	if _, err := adminBase.Exec(ctx, fmt.Sprintf(`CREATE DATABASE %s OWNER sqlm_rw`, dstDBName)); err != nil {
 		t.Fatalf("create %s: %v", dstDBName, err)
 	}
@@ -1048,7 +1191,6 @@ func TestRealDBTransfer_Scenario2_Postgres16RoundTripAndSequences(t *testing.T) 
 		st.sessMgr.CloseAll()
 		cCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		_, _ = adminBase.Exec(cCtx, fmt.Sprintf(`DROP DATABASE IF EXISTS %s WITH (FORCE)`, srcDBName))
 		_, _ = adminBase.Exec(cCtx, fmt.Sprintf(`DROP DATABASE IF EXISTS %s WITH (FORCE)`, dstDBName))
 	})
 
@@ -1212,11 +1354,19 @@ func TestRealDBTransfer_Scenario2_Postgres16RoundTripAndSequences(t *testing.T) 
 		t.Fatal(err)
 	}
 	exportedSQL := string(exportedBytes)
-	if strings.Contains(exportedSQL, "parent_pkey") && strings.Contains(exportedSQL, "CREATE UNIQUE INDEX") && strings.Contains(exportedSQL, "INDEX parent_pkey") {
-		t.Fatalf("exported SQL must not emit duplicate CREATE INDEX for PK:\n%s", exportedSQL)
+	var createIdxLines []string
+	for _, line := range strings.Split(exportedSQL, "\n") {
+		trimmed := strings.TrimSpace(line)
+		upper := strings.ToUpper(trimmed)
+		if strings.HasPrefix(upper, "CREATE UNIQUE INDEX ") || strings.HasPrefix(upper, "CREATE INDEX ") {
+			createIdxLines = append(createIdxLines, trimmed)
+			if strings.Contains(trimmed, "parent_pkey") || strings.Contains(trimmed, "parent_code_key") {
+				t.Fatalf("exported SQL must not emit duplicate CREATE INDEX for PK or inline UNIQUE(code): %s", trimmed)
+			}
+		}
 	}
-	if strings.Contains(exportedSQL, "CREATE UNIQUE INDEX") && strings.Contains(exportedSQL, "parent_code_key") && strings.Index(exportedSQL, "CREATE UNIQUE INDEX") < strings.Index(exportedSQL, "idx_parent_email") {
-		t.Fatalf("exported SQL must not emit duplicate CREATE UNIQUE INDEX for inline UNIQUE(code):\n%s", exportedSQL)
+	if len(createIdxLines) != 1 || !strings.Contains(createIdxLines[0], "idx_parent_email") {
+		t.Fatalf("expected exactly 1 standalone CREATE UNIQUE INDEX (idx_parent_email), got %v\n%s", createIdxLines, exportedSQL)
 	}
 	idxPos := strings.Index(exportedSQL, "idx_parent_email")
 	childCreatePos := strings.Index(exportedSQL, `CREATE TABLE "app"."child"`)
@@ -1260,7 +1410,11 @@ func TestRealDBTransfer_Scenario2_Postgres16RoundTripAndSequences(t *testing.T) 
 		if id == 10 {
 			if code != "c1" || amount != "1234567890123456789012345678.1234567890" || note == nil || *note != longText || !bytes.Equal(bin, rawBin) || doubled != 20 {
 				rows.Close()
-				t.Fatalf("parent id=10 fidelity mismatch: code=%s amt=%s noteLen=%d binEq=%v doubled=%d", code, amount, len(*note), bytes.Equal(bin, rawBin), doubled)
+				noteDesc := "<nil>"
+				if note != nil {
+					noteDesc = fmt.Sprintf("len=%d", len(*note))
+				}
+				t.Fatalf("parent id=10 fidelity mismatch: code=%s amt=%s note=%s binEq=%v doubled=%d", code, amount, noteDesc, bytes.Equal(bin, rawBin), doubled)
 			}
 		}
 		if id == 42 {
@@ -1696,13 +1850,13 @@ func TestRealDBTransfer_Scenario4_TxGuardsPartialDropAndDualLockCancel(t *testin
 			if _, err := adminDB.Exec("CREATE DATABASE `" + dbName + "` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"); err != nil {
 				t.Fatalf("create %s db: %v", tgt.name, err)
 			}
-			if _, err := adminDB.Exec("GRANT ALL PRIVILEGES ON `" + dbName + "`.* TO 'sqlm_rw'@'%'"); err != nil {
-				t.Fatalf("grant %s db: %v", tgt.name, err)
-			}
 			t.Cleanup(func() {
 				st.sessMgr.CloseAll()
 				_, _ = adminDB.Exec("DROP DATABASE IF EXISTS `" + dbName + "`")
 			})
+			if _, err := adminDB.Exec("GRANT ALL PRIVILEGES ON `" + dbName + "`.* TO 'sqlm_rw'@'%'"); err != nil {
+				t.Fatalf("grant %s db: %v", tgt.name, err)
+			}
 
 			for _, q := range []string{
 				"CREATE TABLE `" + dbName + "`.`t` (id INT PRIMARY KEY, note VARCHAR(64) NOT NULL) ENGINE=InnoDB",
@@ -1973,13 +2127,13 @@ func TestRealDBTransfer_Scenario5_MySQLMariaDBSnapshotAndBackslashFidelity(t *te
 		if _, err := adminDB.Exec("CREATE DATABASE `" + dbName + "` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := adminDB.Exec("GRANT ALL PRIVILEGES ON `" + dbName + "`.* TO 'sqlm_rw'@'%'"); err != nil {
-			t.Fatal(err)
-		}
 		t.Cleanup(func() {
 			st.sessMgr.CloseAll()
 			_, _ = adminDB.Exec("DROP DATABASE IF EXISTS `" + dbName + "`")
 		})
+		if _, err := adminDB.Exec("GRANT ALL PRIVILEGES ON `" + dbName + "`.* TO 'sqlm_rw'@'%'"); err != nil {
+			t.Fatal(err)
+		}
 
 		for _, q := range []string{
 			"CREATE TABLE `" + dbName + "`.`snap_a` (id INT PRIMARY KEY, val VARCHAR(64) NOT NULL) ENGINE=InnoDB",
@@ -2077,19 +2231,18 @@ func TestRealDBTransfer_Scenario5_MySQLMariaDBSnapshotAndBackslashFidelity(t *te
 			dstNbeName := "tr_s5_nbe_" + strings.ToLower(eng.name) + "_" + suf
 
 			for _, name := range []string{srcDBName, dstDefName, dstNbeName} {
-				if _, err := adminDB.Exec("CREATE DATABASE `" + name + "` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"); err != nil {
-					t.Fatalf("create %s: %v", name, err)
+				dbToDrop := name
+				if _, err := adminDB.Exec("CREATE DATABASE `" + dbToDrop + "` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"); err != nil {
+					t.Fatalf("create %s: %v", dbToDrop, err)
 				}
-				if _, err := adminDB.Exec("GRANT ALL PRIVILEGES ON `" + name + "`.* TO 'sqlm_rw'@'%'"); err != nil {
-					t.Fatalf("grant %s: %v", name, err)
+				t.Cleanup(func() {
+					st.sessMgr.CloseAll()
+					_, _ = adminDB.Exec("DROP DATABASE IF EXISTS `" + dbToDrop + "`")
+				})
+				if _, err := adminDB.Exec("GRANT ALL PRIVILEGES ON `" + dbToDrop + "`.* TO 'sqlm_rw'@'%'"); err != nil {
+					t.Fatalf("grant %s: %v", dbToDrop, err)
 				}
 			}
-			t.Cleanup(func() {
-				st.sessMgr.CloseAll()
-				for _, name := range []string{srcDBName, dstDefName, dstNbeName} {
-					_, _ = adminDB.Exec("DROP DATABASE IF EXISTS `" + name + "`")
-				}
-			})
 
 			// Exact target string with single backslash, newline, single quote, double backslash.
 			trickyText := "a\\b\n'c\\\\d"
@@ -2245,10 +2398,21 @@ func TestRealDBTransfer_Scenario5_MySQLMariaDBSnapshotAndBackslashFidelity(t *te
 				if gotID != 18446744073709551615 || gotSigned != -9223372036854775807 || gotAmt != "1234567890123456789012345678.1234567890" ||
 					!gotTricky.Valid || gotTricky.String != trickyText ||
 					!gotLong.Valid || gotLong.String != longText ||
+					!gotMeta.Valid ||
 					!bytes.Equal(gotBin, rawBin) ||
 					gotDoubled != -9223372036854775806 {
-					t.Fatalf("%s (%s) fidelity mismatch:\n  tricky=%q want=%q\n  longEq=%v binEq=%v amt=%s doubled=%d",
-						eng.name, m.label, gotTricky.String, trickyText, gotLong.String == longText, bytes.Equal(gotBin, rawBin), gotAmt, gotDoubled)
+					t.Fatalf("%s (%s) fidelity mismatch:\n  tricky=%q want=%q\n  longEq=%v metaValid=%v binEq=%v amt=%s doubled=%d",
+						eng.name, m.label, gotTricky.String, trickyText, gotLong.String == longText, gotMeta.Valid, bytes.Equal(gotBin, rawBin), gotAmt, gotDoubled)
+				}
+				var gotJSON, wantJSON map[string]any
+				if err := json.Unmarshal([]byte(gotMeta.String), &gotJSON); err != nil {
+					t.Fatalf("%s (%s) unmarshal restored JSON %q: %v", eng.name, m.label, gotMeta.String, err)
+				}
+				if err := json.Unmarshal([]byte(jsonPayload), &wantJSON); err != nil {
+					t.Fatal(err)
+				}
+				if !reflect.DeepEqual(gotJSON, wantJSON) {
+					t.Fatalf("%s (%s) JSON payload mismatch: got=%v want=%v (raw=%q)", eng.name, m.label, gotJSON, wantJSON, gotMeta.String)
 				}
 
 				var r2Tricky, r2Long sql.NullString

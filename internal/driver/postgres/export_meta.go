@@ -265,6 +265,10 @@ func (c *Conn) inspectTableForExportInScope(ctx context.Context, db, schema, tab
 		switch {
 		case attGenerated == "s":
 			fmt.Fprintf(&colDef, " GENERATED ALWAYS AS (%s) STORED", defaultExpr)
+		case attGenerated == "v":
+			fmt.Fprintf(&colDef, " GENERATED ALWAYS AS (%s) VIRTUAL", defaultExpr)
+		case attGenerated != "":
+			spec.UnsupportedReasons = append(spec.UnsupportedReasons, fmt.Sprintf("列 %s 使用了暂不支持导出的生成列类型 (attgenerated=%s)", colName, attGenerated))
 		case attIdentity == "a" || attIdentity == "d":
 			mode := "BY DEFAULT"
 			if attIdentity == "a" {

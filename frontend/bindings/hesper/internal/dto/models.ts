@@ -1474,6 +1474,8 @@ export interface ExportSQLPreview {
     "crossSchemaFkParents"?: string[] | null;
     "snapshotWarnings"?: string[] | null;
     "canExport": boolean;
+    "credentialSaved"?: boolean;
+    "saveWarning"?: string;
 }
 
 /**
@@ -1512,6 +1514,8 @@ export interface ImportSQLPreview {
     "targetSnapshot": OperationTargetSnapshot;
     "filePath": string;
     "fileSizeBytes": number;
+    "fileModTimeNs"?: number;
+    "fileHeadSha256"?: string;
     "startingDb": string;
     "startingSchema"?: string;
     "previewText": string;
@@ -1531,6 +1535,9 @@ export interface ImportSQLRequest {
     "filePath": string;
     "continueOnError"?: boolean;
     "targetSnapshot": OperationTargetSnapshot;
+    "expectedFileSizeBytes"?: number;
+    "expectedFileModTimeNs"?: number;
+    "expectedFileHeadSha256"?: string;
 }
 
 /**

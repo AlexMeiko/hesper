@@ -535,7 +535,9 @@ func (c *Conn) InspectTxState(ctx context.Context) (driver.ConnTxState, error) {
 	endCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if _, cerr := conn.ExecContext(endCtx, "COMMIT"); cerr != nil {
-		_, _ = conn.ExecContext(endCtx, "ROLLBACK")
+		rbCtx, rbCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, _ = conn.ExecContext(rbCtx, "ROLLBACK")
+		rbCancel()
 		return driver.ConnTxUnknown, classifySQLiteError(cerr)
 	}
 	return driver.ConnTxIdle, nil
@@ -1509,12 +1511,15 @@ func classifySQLiteError(err error) *dto.AppError {
 	}
 	// Definite SQLite constraint errors (including trigger RAISE(FAIL/ABORT/ROLLBACK, ...))
 	// must never be misclassified by user-defined error message substrings.
+	// Preserve SQLState "23000" and wrapped *moderncsqlite.Error cause so streaming SQL import
+	// can recognize definite SQLite constraint rejections under ContinueOnError while keeping Code=ErrInternal.
 	if primaryCode == sqlitePrimaryConstraint {
-		return &dto.AppError{
-			Code:    dto.ErrInternal,
-			Message: "SQLite 约束或触发器拒绝执行",
-			Detail:  msg,
-		}
+		return (&dto.AppError{
+			Code:     dto.ErrInternal,
+			Message:  "SQLite 约束或触发器拒绝执行",
+			Detail:   msg,
+			SQLState: "23000",
+		}).WithCause(err)
 	}
 	lower := strings.ToLower(msg)
 	if strings.Contains(lower, "readonly") || strings.Contains(lower, "read-only") {

@@ -48,6 +48,7 @@ const previewLoading = ref(false)
 const previewError = ref<AppError | null>(null)
 const continueOnError = ref(false)
 const typedConfirm = ref('')
+const outcomeUnknownAck = ref(false)
 const invalidatedNotice = ref('')
 const pickingFile = ref(false)
 
@@ -81,6 +82,7 @@ const canStartImport = computed(() => {
   if (!isPreviewMatchingPath.value) return false
   if (invalidatedNotice.value) return false
   if (!isConfirmTextValid.value) return false
+  if (isOutcomeUnknown.value && !outcomeUnknownAck.value) return false
   return true
 })
 
@@ -123,6 +125,7 @@ async function pickImportFile() {
       runError.value = null
       invalidatedNotice.value = ''
       typedConfirm.value = ''
+      outcomeUnknownAck.value = false
       await loadPreview()
     }
   } catch (err) {
@@ -151,7 +154,9 @@ async function loadPreview() {
   previewError.value = null
   invalidatedNotice.value = ''
   typedConfirm.value = ''
-  modalConnEpoch = connStore.getConnectionEpoch(curReq.connectionId)
+  outcomeUnknownAck.value = false
+  const capturedConnEpoch = connStore.getConnectionEpoch(curReq.connectionId)
+  modalConnEpoch = capturedConnEpoch
 
   try {
     const res = await api.previewImportSQL({
@@ -166,6 +171,9 @@ async function loadPreview() {
       filePath.value = res.filePath
     }
     preview.value = res
+    if (connStore.getConnectionEpoch(curReq.connectionId) !== capturedConnEpoch) {
+      invalidatedNotice.value = '连接配置或连接状态已变化，旧导入预览已失效，请重新预览确认后再执行。'
+    }
     if (isProduction.value) {
       await nextTick()
       if (seq === previewSeq && req.value && !uiStore.confirmDialog && !uiStore.sshSecretPrompt) {
@@ -206,6 +214,7 @@ async function handleStartImport() {
   result.value = null
   runError.value = null
   invalidatedNotice.value = ''
+  outcomeUnknownAck.value = false
 
   const importPayload = {
     taskId,
@@ -215,6 +224,9 @@ async function handleStartImport() {
     filePath: curPreview.filePath || filePath.value.trim(),
     continueOnError: continueOnError.value,
     targetSnapshot: curPreview.targetSnapshot,
+    expectedFileSizeBytes: curPreview.fileSizeBytes,
+    expectedFileModTimeNs: curPreview.fileModTimeNs,
+    expectedFileHeadSha256: curPreview.fileHeadSha256,
   }
 
   transferStore.startTask({
@@ -241,7 +253,9 @@ async function handleStartImport() {
 
   if (outcome.ok) {
     transferStore.finishTask(taskId, outcome.value)
-    result.value = outcome.value
+    if (activeTaskId.value === taskId) {
+      result.value = outcome.value
+    }
     refreshSchemaAfterImport(curReq.connectionId, curReq.database, curReq.schema)
     if (outcome.value.status === TransferStatus.TransferStatusSucceeded) {
       uiStore.notify(
@@ -266,6 +280,7 @@ async function handleStartImport() {
     retrySafe: false,
   }
   transferStore.failTask(taskId, err)
+  if (activeTaskId.value !== taskId) return
   if (err.code === ErrorCode.ErrPlanInvalidated) {
     invalidatedNotice.value = err.message || '连接配置或目标在预览后已变化，为防止误导入其他数据库已拦截，请重新预览。'
     preview.value = null
@@ -313,6 +328,7 @@ watch(
     previewError.value = null
     continueOnError.value = false
     typedConfirm.value = ''
+    outcomeUnknownAck.value = false
     invalidatedNotice.value = ''
     activeTaskId.value = ''
     result.value = null
@@ -335,6 +351,7 @@ watch(filePath, (nextPath) => {
     preview.value = null
     previewError.value = null
     typedConfirm.value = ''
+    outcomeUnknownAck.value = false
     invalidatedNotice.value = ''
     result.value = null
     runError.value = null
@@ -687,6 +704,15 @@ function handleClose() {
           <p class="m-0 leading-relaxed">
             语句字节已发送到数据库，但在收到服务端明确回执前连接中断或被强制打断。请先人工核对目标数据库对象与数据现状，切勿直接重复导入。
           </p>
+          <label class="inline-flex items-center gap-1.5 pt-1 cursor-pointer select-none font-medium text-danger">
+            <input
+              v-model="outcomeUnknownAck"
+              data-testid="import-outcome-unknown-ack"
+              type="checkbox"
+              :disabled="isRunning"
+            />
+            <span>我已人工核对目标数据库现状，知晓重复导入风险</span>
+          </label>
         </div>
 
         <!-- Honest Transaction Rollback Notices -->

@@ -190,8 +190,15 @@ export const useTransferStore = defineStore('transfer', () => {
       task.cancelRequested = true
     }
     try {
-      return await api.cancelTransfer(taskId)
+      const canceled = await api.cancelTransfer(taskId)
+      if (!canceled && task) {
+        task.cancelRequested = false
+      }
+      return canceled
     } catch (err) {
+      if (task) {
+        task.cancelRequested = false
+      }
       const appErr = parseAppError(err)
       useUiStore().notify('warning', '取消传输任务失败', appErr.message)
       return false

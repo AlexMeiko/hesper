@@ -61,7 +61,9 @@ type blockingTransferConn struct {
 
 func (c *blockingTransferConn) Ping(context.Context) error { return nil }
 func (c *blockingTransferConn) Close() error {
-	c.AbortInFlight()
+	// Wake any blocked test goroutine during lease cleanup WITHOUT inflating abortCalls
+	// (which strictly counts fallback InFlightAborter.AbortInFlight invocations).
+	c.abortOnce.Do(func() { close(c.abortCh) })
 	return nil
 }
 func (c *blockingTransferConn) Dialect() dto.EngineType { return c.parent.dialect }
@@ -317,7 +319,12 @@ func TestTransferServiceCancelDualOutcomeAndRaceClean(t *testing.T) {
 			t.Fatal("CancelTransfer must return true for active task")
 		}
 
-		res := <-resCh
+		var res dto.TransferResult
+		select {
+		case res = <-resCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Scenario A timed out waiting for ImportSQLFile to exit after CancelTransfer")
+		}
 		if runErr := <-errCh; runErr != nil {
 			t.Fatalf("ImportSQLFile unexpected transport error: %v", runErr)
 		}
@@ -326,6 +333,9 @@ func TestTransferServiceCancelDualOutcomeAndRaceClean(t *testing.T) {
 		}
 		if op.cancelCalls.Load() != 1 {
 			t.Fatalf("expected 1 CancelInFlight call, got %d", op.cancelCalls.Load())
+		}
+		if op.abortCalls.Load() != 0 {
+			t.Fatalf("Scenario A must NOT invoke AbortInFlight fallback, got %d", op.abortCalls.Load())
 		}
 		op.executedMu.Lock()
 		for _, s := range op.executed {
@@ -386,7 +396,12 @@ func TestTransferServiceCancelDualOutcomeAndRaceClean(t *testing.T) {
 			t.Fatal("CancelTransfer must return true for active task")
 		}
 
-		res := <-resCh
+		var res dto.TransferResult
+		select {
+		case res = <-resCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Scenario B timed out waiting for ImportSQLFile to exit after CancelTransfer")
+		}
 		if runErr := <-errCh; runErr != nil {
 			t.Fatalf("ImportSQLFile unexpected transport error: %v", runErr)
 		}
@@ -394,8 +409,8 @@ func TestTransferServiceCancelDualOutcomeAndRaceClean(t *testing.T) {
 			res.UnknownStmtIndex != 1 || res.UnknownStmtLine != 1 {
 			t.Fatalf("Scenario B must return outcome_unknown pointing to idx=1 line=1, got %+v", res)
 		}
-		if op.abortCalls.Load() < 1 {
-			t.Fatalf("expected AbortInFlight fallback to be invoked, calls=%d", op.abortCalls.Load())
+		if op.abortCalls.Load() != 1 {
+			t.Fatalf("expected exactly 1 AbortInFlight fallback call, got %d", op.abortCalls.Load())
 		}
 		op.executedMu.Lock()
 		for _, s := range op.executed {
@@ -404,5 +419,57 @@ func TestTransferServiceCancelDualOutcomeAndRaceClean(t *testing.T) {
 			}
 		}
 		op.executedMu.Unlock()
+	})
+
+	// Scenario C: Early CancelTransfer(taskID) arriving BEFORE ImportSQLFile/ExportTablesSQL registers task
+	// records a tombstone and immediately cancels on admission with 0 DB opens!
+	t.Run("scenario_c_early_cancel_tombstone_and_file_identity", func(t *testing.T) {
+		op := &blockingTransferOpener{dialect: dto.EnginePostgres}
+		connSvc, transferSvc, _, tmp := newTransferTestEnv(t, op)
+		saved, err := connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+			Name: "pg-early-cancel", Driver: dto.EnginePostgres, ReadOnly: false,
+			Params:   dto.ConnectionParams{Host: "127.0.0.1", Port: 5432, Username: "postgres", DefaultDatabase: "app"},
+			Password: "pw", UpdatePassword: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sqlPath := filepath.Join(tmp, "early.sql")
+		if err := os.WriteFile(sqlPath, []byte("INSERT INTO t VALUES (1);\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		prev, err := transferSvc.PreviewImportSQL(ctx, dto.ImportSQLPreviewRequest{
+			ConnectionID: saved.ID, Database: "app", Schema: "public", FilePath: sqlPath,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if prev.FileModTimeNs == 0 || len(prev.FileHeadSHA256) != 64 {
+			t.Fatalf("expected FileModTimeNs and FileHeadSHA256 populated on ImportSQLPreview, got %+v", prev)
+		}
+
+		if transferSvc.CancelTransfer(ctx, "") {
+			t.Fatal("CancelTransfer with empty taskID must return false")
+		}
+		if !transferSvc.CancelTransfer(ctx, "early-task-1") {
+			t.Fatal("early CancelTransfer must return true and store tombstone")
+		}
+		res, err := transferSvc.ImportSQLFile(ctx, dto.ImportSQLRequest{
+			TaskID:                 "early-task-1",
+			ConnectionID:           saved.ID,
+			Database:               "app",
+			Schema:                 "public",
+			FilePath:               sqlPath,
+			ExpectedFileSizeBytes:  prev.FileSizeBytes,
+			ExpectedFileModTimeNs:  prev.FileModTimeNs,
+			ExpectedFileHeadSHA256: prev.FileHeadSHA256,
+			TargetSnapshot:         prev.TargetSnapshot,
+		})
+		if err != nil || res.Status != dto.TransferStatusCanceled {
+			t.Fatalf("expected early-canceled task to return Status=canceled, got res=%+v err=%v", res, err)
+		}
+		if op.openCount.Load() != 0 {
+			t.Fatalf("early-canceled task must not open any DB connection, opens=%d", op.openCount.Load())
+		}
 	})
 }

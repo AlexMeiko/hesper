@@ -307,6 +307,8 @@ describe('Phase 3.2 Streaming SQL Export & Import UI (Gate 3)', () => {
       targetSnapshot: pgSnapshot({ connectionId: connId, database: 'prod_db', schema: 'public' }),
       filePath: '/tmp/dump.sql',
       fileSizeBytes: 12_288,
+      fileModTimeNs: 1_733_300_000_000_000_000,
+      fileHeadSha256: 'deadbeef0123456789abcdef',
       startingDb: 'prod_db',
       startingSchema: 'public',
       previewText: 'BEGIN;\nINSERT INTO "public"."orders" VALUES (1);\n',
@@ -407,11 +409,14 @@ describe('Phase 3.2 Streaming SQL Export & Import UI (Gate 3)', () => {
     await modal.get('[data-testid="import-prod-confirm-input"]').setValue('prod_db')
     expect((submitBtn.element as HTMLButtonElement).disabled).toBe(false)
 
-    // 2nd submit -> live progress shows 执行成功语句数 (NEVER 已提交数!)
+    // 2nd submit -> live progress shows 执行成功语句数 (NEVER 已提交数!) and forwards file identity fields
     await submitBtn.trigger('click')
     await nextTick()
     expect(importSpy).toHaveBeenCalledTimes(2)
     const sentReq = importSpy.mock.calls[1][0]
+    expect(sentReq.expectedFileSizeBytes).toBe(12_288)
+    expect(sentReq.expectedFileModTimeNs).toBe(1_733_300_000_000_000_000)
+    expect(sentReq.expectedFileHeadSha256).toBe('deadbeef0123456789abcdef')
     transferStore.applyProgressEvent({
       taskId: sentReq.taskId,
       kind: TransferKind.TransferKindImportSQL,
@@ -471,6 +476,11 @@ describe('Phase 3.2 Streaming SQL Export & Import UI (Gate 3)', () => {
     expect(loadDbsSpy).toHaveBeenCalledWith(connId, true)
     expect(loadSchemasSpy).toHaveBeenCalledWith(connId, 'prod_db', true)
     expect(loadObjsSpy).toHaveBeenCalledWith(connId, 'prod_db', 'public', true)
+
+    // After outcome_unknown, submit stays LOCKED until user explicitly acknowledges manual DB inspection!
+    expect((submitBtn.element as HTMLButtonElement).disabled).toBe(true)
+    await modal.get('[data-testid="import-outcome-unknown-ack"]').setValue(true)
+    expect((submitBtn.element as HTMLButtonElement).disabled).toBe(false)
 
     // 3rd submit -> explicit tx error rollback strictly displays 「事务性改动已回滚」
     await submitBtn.trigger('click')
@@ -536,7 +546,10 @@ describe('Phase 3.2 Streaming SQL Export & Import UI (Gate 3)', () => {
     vi.spyOn(api, 'listSchemaInfos').mockResolvedValue([{ name: 'HESPER_OWNER' }])
     vi.spyOn(api, 'listTables').mockImplementation(async (connId) =>
       connId === mysqlId
-        ? [{ database: 'shop', schema: '', name: 'users', engine: 'InnoDB', estimatedRows: 10 }]
+        ? [
+            { database: 'shop', schema: '', name: 'users', engine: 'InnoDB', estimatedRows: 10 },
+            { database: 'shop', schema: '', name: 'orders', engine: 'InnoDB', estimatedRows: 20 },
+          ]
         : [{ database: 'FREEPDB1', schema: 'HESPER_OWNER', name: 'ORDERS', engine: 'Heap', estimatedRows: 2 }],
     )
     vi.spyOn(api, 'listViews').mockResolvedValue([])
@@ -555,6 +568,15 @@ describe('Phase 3.2 Streaming SQL Export & Import UI (Gate 3)', () => {
     await mysqlOverview.get('[data-testid="overview-batch-export-sql"]').trigger('click')
     expect(ui.sqlExportModal).toEqual({ connectionId: mysqlId, database: 'shop', schema: '', tables: ['users'] })
     ui.closeSqlExportModal()
+
+    // Filtering out the selected row ('users') must STILL export ['users'] on header button (NOT silently all tables!)
+    await mysqlOverview.get('[data-testid="overview-search-input"]').setValue('orders')
+    await nextTick()
+    await mysqlOverview.get('[data-testid="overview-export-sql-btn"]').trigger('click')
+    expect(ui.sqlExportModal).toEqual({ connectionId: mysqlId, database: 'shop', schema: '', tables: ['users'] })
+    ui.closeSqlExportModal()
+    await mysqlOverview.get('[data-testid="overview-search-input"]').setValue('')
+    await nextTick()
 
     await mysqlOverview.get('[data-testid="overview-import-sql-btn"]').trigger('click')
     expect(ui.sqlImportModal).toEqual({ connectionId: mysqlId, database: 'shop', schema: '' })
@@ -785,5 +807,31 @@ describe('Phase 3.2 Streaming SQL Export & Import UI (Gate 3)', () => {
 
     ui.closeSqlImportModal()
     importModal.unmount()
+
+    // 3. transferStore.cancelTransfer resets cancelRequested to false on false return or error so user can retry Cancel.
+    const transferStore = useTransferStore()
+    transferStore.startTask({
+      taskId: 'cancel-retry-1',
+      kind: TransferKind.TransferKindImportSQL,
+      connectionId: connId,
+      database: 'prod_db',
+      schema: 'public',
+      filePath: '/tmp/a.sql',
+    })
+    const cancelRetrySpy = vi
+      .spyOn(api, 'cancelTransfer')
+      .mockResolvedValueOnce(false)
+      .mockRejectedValueOnce(new Error('temporary transport error'))
+      .mockResolvedValueOnce(true)
+
+    expect(await transferStore.cancelTransfer('cancel-retry-1')).toBe(false)
+    expect(transferStore.getTask('cancel-retry-1')?.cancelRequested).toBe(false)
+
+    expect(await transferStore.cancelTransfer('cancel-retry-1')).toBe(false)
+    expect(transferStore.getTask('cancel-retry-1')?.cancelRequested).toBe(false)
+
+    expect(await transferStore.cancelTransfer('cancel-retry-1')).toBe(true)
+    expect(transferStore.getTask('cancel-retry-1')?.cancelRequested).toBe(true)
+    expect(cancelRetrySpy).toHaveBeenCalledTimes(3)
   })
 })

@@ -357,14 +357,56 @@ func (c *Conn) Query(_ context.Context, stmt driver.BoundStatement) (driver.RowS
 	return &fakeStream{cols: cols, rows: rows}, nil
 }
 
-func (c *Conn) Exec(_ context.Context, stmt driver.BoundStatement) (driver.ExecFact, error) {
+func (c *Conn) Exec(ctx context.Context, stmt driver.BoundStatement) (driver.ExecFact, error) {
+	return c.execInternal(ctx, false, stmt)
+}
+
+func (c *Conn) execInternal(ctx context.Context, honorCtx bool, stmt driver.BoundStatement) (driver.ExecFact, error) {
+	if honorCtx && ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return driver.ExecFact{}, err
+		}
+	}
+	c.mu.Lock()
+	b := c.behavior
+	c.mu.Unlock()
+
 	stepNum := int(c.ExecCount.Add(1))
 	c.opener.mu.Lock()
 	c.opener.ExecLog = append(c.opener.ExecLog, stmt)
 	c.opener.mu.Unlock()
-	c.mu.Lock()
-	b := c.behavior
-	c.mu.Unlock()
+
+	if b.ExecDelay > 0 || b.OnExecStart != nil {
+		c.mu.Lock()
+		ch := make(chan struct{})
+		c.cancelCh = ch
+		abortCh := c.abortCh
+		c.writeSent = true
+		c.partialResp = false
+		c.mu.Unlock()
+		if b.OnExecStart != nil {
+			b.OnExecStart(stepNum, stmt)
+		}
+		if b.ExecDelay > 0 {
+			var ctxDone <-chan struct{}
+			if honorCtx && ctx != nil {
+				ctxDone = ctx.Done()
+			}
+			select {
+			case <-time.After(b.ExecDelay):
+			case <-ch:
+				return driver.ExecFact{}, dto.NewAppError(dto.ErrStatementCanceled, "fake exec canceled", "")
+			case <-abortCh:
+				return driver.ExecFact{}, errors.New("read tcp: i/o timeout")
+			case <-ctxDone:
+				return driver.ExecFact{}, ctx.Err()
+			}
+		} else if honorCtx && ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return driver.ExecFact{}, err
+			}
+		}
+	}
 
 	return c.applyExecFaultLockedStep(stepNum, b)
 }
@@ -403,48 +445,7 @@ func (c *Conn) applyExecFaultLockedStep(stepNum int, b FaultBehavior) (driver.Ex
 }
 
 func (c *Conn) ExecWithContext(ctx context.Context, stmt driver.BoundStatement) (driver.ExecFact, error) {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return driver.ExecFact{}, err
-		}
-	}
-	c.mu.Lock()
-	b := c.behavior
-	c.mu.Unlock()
-
-	if b.ExecDelay > 0 || b.OnExecStart != nil {
-		stepNum := int(c.ExecCount.Add(1))
-		c.opener.mu.Lock()
-		c.opener.ExecLog = append(c.opener.ExecLog, stmt)
-		c.opener.mu.Unlock()
-		c.mu.Lock()
-		ch := make(chan struct{})
-		c.cancelCh = ch
-		abortCh := c.abortCh
-		c.writeSent = true
-		c.partialResp = false
-		c.mu.Unlock()
-		if b.OnExecStart != nil {
-			b.OnExecStart(stepNum, stmt)
-		}
-		if b.ExecDelay > 0 {
-			select {
-			case <-time.After(b.ExecDelay):
-			case <-ch:
-				return driver.ExecFact{}, dto.NewAppError(dto.ErrStatementCanceled, "fake exec canceled", "")
-			case <-abortCh:
-				return driver.ExecFact{}, errors.New("read tcp: i/o timeout")
-			case <-ctx.Done():
-				return driver.ExecFact{}, ctx.Err()
-			}
-		} else if ctx != nil {
-			if err := ctx.Err(); err != nil {
-				return driver.ExecFact{}, err
-			}
-		}
-		return c.applyExecFaultLockedStep(stepNum, b)
-	}
-	return c.Exec(ctx, stmt)
+	return c.execInternal(ctx, true, stmt)
 }
 
 func (c *Conn) CancelInFlight(_ context.Context, _ driver.Conn) (bool, error) {
@@ -564,9 +565,38 @@ func (c *Conn) StreamTableForExport(ctx context.Context, db, schema, table strin
 	if b.ExportStreamAnswer != nil {
 		return b.ExportStreamAnswer(ctx, db, schema, table, columns)
 	}
-	return c.Query(ctx, driver.BoundStatement{
+	stmt := driver.BoundStatement{
 		SQL: fmt.Sprintf("SELECT %s FROM %s", strings.Join(columns, ", "), table),
-	})
+	}
+	if b.QueryAnswer != nil {
+		return c.Query(ctx, stmt)
+	}
+	c.QueryCount.Add(1)
+	c.opener.mu.Lock()
+	c.opener.QueryLog = append(c.opener.QueryLog, stmt)
+	c.opener.mu.Unlock()
+	c.mu.Lock()
+	ch := make(chan struct{})
+	c.cancelCh = ch
+	abortCh := c.abortCh
+	delay := c.behavior.QueryDelay
+	c.mu.Unlock()
+	if delay > 0 {
+		select {
+		case <-time.After(delay):
+		case <-ch:
+			return nil, dto.NewAppError(dto.ErrStatementCanceled, "fake query canceled", "")
+		case <-abortCh:
+			return nil, errors.New("read tcp: i/o timeout")
+		}
+	}
+	cols := make([]dto.ColumnMeta, len(columns))
+	row := make([]dto.CellValue, len(columns))
+	for i, name := range columns {
+		cols[i] = dto.ColumnMeta{Name: name, DatabaseType: "VARCHAR", Kind: dto.KindString}
+		row[i] = dto.CellValue{Kind: dto.KindString, Text: fmt.Sprintf("%s-1", name)}
+	}
+	return &fakeStream{cols: cols, rows: [][]dto.CellValue{row}}, nil
 }
 
 var (

@@ -2,6 +2,8 @@ package transfer
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -15,24 +17,30 @@ import (
 
 	mysqldrv "github.com/go-sql-driver/mysql"
 	"github.com/jackc/pgx/v5/pgconn"
+	moderncsqlite "modernc.org/sqlite"
 
 	"hesper/internal/driver"
 	"hesper/internal/dto"
 	"hesper/internal/sqlsplit"
 )
 
+const importFileHeadHashBytes = 64 << 10
+
 // ImportOptions configures one streaming SQL file import execution on a caller-owned connection.
 type ImportOptions struct {
-	TaskID             string
-	Dialect            dto.EngineType
-	Database           string
-	Schema             string
-	FilePath           string
-	ContinueOnError    bool
-	MaxStmtBytes       int
-	CancelRequested    *atomic.Bool
-	AbortedViaFallback *atomic.Bool
-	OnProgress         func(dto.TransferProgressEvent)
+	TaskID                 string
+	Dialect                dto.EngineType
+	Database               string
+	Schema                 string
+	FilePath               string
+	ExpectedFileSizeBytes  int64
+	ExpectedFileModTimeNs  int64
+	ExpectedFileHeadSHA256 string
+	ContinueOnError        bool
+	MaxStmtBytes           int
+	CancelRequested        *atomic.Bool
+	AbortedViaFallback     *atomic.Bool
+	OnProgress             func(dto.TransferProgressEvent)
 }
 
 type countingReader struct {
@@ -73,23 +81,42 @@ func ImportSQLFile(ctx context.Context, conn driver.Conn, opts ImportOptions) (d
 		return result, dto.NewAppError(dto.ErrUnsupported, "当前数据库驱动不支持 SQL 导入执行", string(opts.Dialect))
 	}
 
-	f, err := os.Open(opts.FilePath)
+	f, stat, err := openRegularSQLFile(opts.FilePath)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return result, dto.NewAppError(dto.ErrNotFound, fmt.Sprintf("导入文件不存在: %s", opts.FilePath), err.Error())
-		}
-		return result, dto.NewAppError(dto.ErrInternal, "打开导入文件失败", err.Error())
+		return result, err
 	}
 	defer func() { _ = f.Close() }()
 
-	stat, err := f.Stat()
-	if err != nil {
-		return result, dto.NewAppError(dto.ErrInternal, "读取导入文件信息失败", err.Error())
-	}
-	if stat.IsDir() {
-		return result, dto.NewAppError(dto.ErrInvalidArgument, "导入路径不能是目录", opts.FilePath)
-	}
 	totalBytes := stat.Size()
+	if opts.ExpectedFileSizeBytes > 0 || opts.ExpectedFileModTimeNs != 0 || opts.ExpectedFileHeadSHA256 != "" {
+		if opts.ExpectedFileSizeBytes > 0 && totalBytes != opts.ExpectedFileSizeBytes {
+			return result, dto.NewAppError(
+				dto.ErrPlanInvalidated,
+				"所选 SQL 文件大小在预览后已发生变化，为确保安全已拒绝导入，请重新预览",
+				fmt.Sprintf("expected_size=%d actual_size=%d", opts.ExpectedFileSizeBytes, totalBytes),
+			)
+		}
+		if opts.ExpectedFileModTimeNs != 0 && stat.ModTime().UnixNano() != opts.ExpectedFileModTimeNs {
+			return result, dto.NewAppError(
+				dto.ErrPlanInvalidated,
+				"所选 SQL 文件修改时间在预览后已发生变化，为确保安全已拒绝导入，请重新预览",
+				fmt.Sprintf("expected_mtime=%d actual_mtime=%d", opts.ExpectedFileModTimeNs, stat.ModTime().UnixNano()),
+			)
+		}
+		if opts.ExpectedFileHeadSHA256 != "" {
+			headHash, hErr := hashOpenedFileHead(f)
+			if hErr != nil {
+				return result, dto.NewAppError(dto.ErrInternal, "校验导入文件摘要失败", hErr.Error())
+			}
+			if !strings.EqualFold(headHash, opts.ExpectedFileHeadSHA256) {
+				return result, dto.NewAppError(
+					dto.ErrPlanInvalidated,
+					"所选 SQL 文件内容在预览后已发生变更，为确保安全已拒绝导入，请重新预览",
+					fmt.Sprintf("expected_sha256=%s actual_sha256=%s", opts.ExpectedFileHeadSHA256, headHash),
+				)
+			}
+		}
+	}
 
 	isCanceled := func() bool {
 		if opts.CancelRequested != nil && opts.CancelRequested.Load() {
@@ -158,7 +185,17 @@ func ImportSQLFile(ctx context.Context, conn driver.Conn, opts ImportOptions) (d
 		}
 		rbCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		_, rbErr := qExec.Exec(rbCtx, driver.BoundStatement{SQL: "ROLLBACK"})
+		rbSQL := "ROLLBACK"
+		if opts.Dialect == dto.EngineMySQL || opts.Dialect == dto.EngineMariaDB {
+			// Avoid server completion_type=CHAIN auto-opening a replacement transaction.
+			rbSQL = "ROLLBACK AND NO CHAIN NO RELEASE"
+		}
+		var rbErr error
+		if ctxExec, ok := conn.(driver.ContextExecutor); ok {
+			_, rbErr = ctxExec.ExecWithContext(rbCtx, driver.BoundStatement{SQL: rbSQL})
+		} else {
+			_, rbErr = qExec.Exec(rbCtx, driver.BoundStatement{SQL: rbSQL})
+		}
 		if rbErr != nil {
 			return false
 		}
@@ -306,6 +343,17 @@ func ImportSQLFile(ctx context.Context, conn driver.Conn, opts ImportOptions) (d
 				stopped = true
 				return errStopImport
 			}
+		}
+
+		// Re-check cancellation right before dispatching onto the wire.
+		if isCanceled() {
+			if wasInTx && !hadImplicitCommitInTx && rollbackActiveTx(true) {
+				result.UncommittedTxRolledBack = true
+				inTx = false
+			}
+			result.Status = dto.TransferStatusCanceled
+			stopped = true
+			return errStopImport
 		}
 
 		// 3. Dispatch statement on the dedicated physical connection.
@@ -542,7 +590,7 @@ func advanceTxStateAfterSuccess(
 		}
 	default:
 		if dialect == dto.EngineSQLite {
-			words := extractImportWords(stmt.Text, dialect)
+			words := extractImportWordsLimit(stmt.Text, dialect, 1)
 			if len(words) > 0 {
 				switch words[0].upper {
 				case "SAVEPOINT":
@@ -582,12 +630,16 @@ type importTok struct {
 // comments and string literals (and unwrapping MySQL executable comments /*! ... */ / /*M! ... */
 // so guarded commands inside executable comments cannot bypass pre-dispatch checks).
 func extractImportWords(s string, dialect dto.EngineType) []importTok {
+	return extractImportWordsLimit(s, dialect, 0)
+}
+
+func extractImportWordsLimit(s string, dialect dto.EngineType, maxToks int) []importTok {
 	var out []importTok
 	n := len(s)
 	i := 0
 	inExecComment := false
 
-	for i < n {
+	for i < n && (maxToks <= 0 || len(out) < maxToks) {
 		ch := s[i]
 		if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\f' || ch == '\v' {
 			i++
@@ -830,19 +882,23 @@ func matchPGDollarTag(s string) (string, bool) {
 // checkAlwaysBlockedTxMode rejects unsupported transaction-mode mutations from statement 1 onward
 // (even outside an explicit transaction) before sending to the database.
 func checkAlwaysBlockedTxMode(dialect dto.EngineType, sqlText string) string {
-	toks := extractImportWords(sqlText, dialect)
-	if len(toks) == 0 {
-		return ""
-	}
 	switch dialect {
 	case dto.EngineMySQL, dto.EngineMariaDB:
-		if toks[0].upper == "XA" {
+		head := extractImportWordsLimit(sqlText, dialect, 1)
+		if len(head) == 0 {
+			return ""
+		}
+		if head[0].upper == "XA" {
 			return "SQL 流式导入不支持 XA 分布式事务语句"
 		}
-		if toks[0].upper == "SET" && isMySQLSetAutocommit(toks) {
-			return "SQL 流式导入不支持修改 autocommit (请改用显式 BEGIN / COMMIT 事务控制)"
+		if head[0].upper == "SET" {
+			toks := extractImportWords(sqlText, dialect)
+			if isMySQLSetAutocommit(toks) {
+				return "SQL 流式导入不支持修改 autocommit (请改用显式 BEGIN / COMMIT 事务控制)"
+			}
 		}
 	case dto.EnginePostgres:
+		toks := extractImportWordsLimit(sqlText, dialect, 2)
 		if len(toks) >= 2 {
 			if toks[0].upper == "PREPARE" && toks[1].upper == "TRANSACTION" {
 				return "SQL 流式导入不支持 PostgreSQL 两阶段提交语句 PREPARE TRANSACTION"
@@ -912,7 +968,7 @@ func isMySQLSetAutocommit(toks []importTok) bool {
 // ambiguous statements while inside an explicit MySQL/MariaDB transaction, while explicitly
 // permitting CREATE TEMPORARY TABLE and DROP TEMPORARY TABLE (which do not trigger implicit commit).
 func checkMySQLDisallowedInExplicitTx(stmt sqlsplit.Statement) string {
-	toks := extractImportWords(stmt.Text, dto.EngineMySQL)
+	toks := extractImportWordsLimit(stmt.Text, dto.EngineMySQL, 5)
 	if len(toks) == 0 {
 		return ""
 	}
@@ -934,10 +990,10 @@ func checkMySQLDisallowedInExplicitTx(stmt sqlsplit.Statement) string {
 		return ""
 	case "SET":
 		if len(toks) >= 2 && toks[1].upper == "PASSWORD" {
-			return "MySQL/MariaDB 显式事务内禁止执行会触发隐式提交的语句 (SET PASSWORD)，已于发送前拦截并回滚当前事务"
+			return "MySQL/MariaDB 显式事务内禁止执行会触发隐式提交的语句 (SET PASSWORD)，已于发送前拦截"
 		}
 		if len(toks) >= 3 && toks[1].upper == "DEFAULT" && toks[2].upper == "ROLE" {
-			return "MySQL/MariaDB 显式事务内禁止执行会触发隐式提交的语句 (SET DEFAULT ROLE)，已于发送前拦截并回滚当前事务"
+			return "MySQL/MariaDB 显式事务内禁止执行会触发隐式提交的语句 (SET DEFAULT ROLE)，已于发送前拦截"
 		}
 		return ""
 	case "RELEASE":
@@ -948,7 +1004,7 @@ func checkMySQLDisallowedInExplicitTx(stmt sqlsplit.Statement) string {
 	case "BEGIN", "START":
 		return "MySQL/MariaDB 显式事务内禁止嵌套开启新事务 (BEGIN / START TRANSACTION 会触发隐式提交)"
 	default:
-		return fmt.Sprintf("MySQL/MariaDB 显式事务内禁止执行会触发隐式提交的语句 (%s)，已于发送前拦截并回滚当前事务", first)
+		return fmt.Sprintf("MySQL/MariaDB 显式事务内禁止执行会触发隐式提交的语句 (%s)，已于发送前拦截", first)
 	}
 }
 
@@ -963,17 +1019,18 @@ func cannotExcludePersistentSideEffect(dialect dto.EngineType, stmt sqlsplit.Sta
 	case sqlsplit.KindWrite, sqlsplit.KindDDL, sqlsplit.KindCommit, sqlsplit.KindOther:
 		return true
 	case sqlsplit.KindQuery:
-		toks := extractImportWords(stmt.Text, dialect)
-		if len(toks) == 0 {
+		head := extractImportWordsLimit(stmt.Text, dialect, 1)
+		if len(head) == 0 {
 			return true
 		}
-		switch toks[0].upper {
+		switch head[0].upper {
 		case "SHOW", "DESCRIBE", "DESC":
 			return false
 		case "EXPLAIN":
-			// EXPLAIN ANALYZE actually executes the underlying query/DML.
+			// EXPLAIN ANALYZE / ANALYSE (PG British spelling alias) executes the underlying statement.
+			toks := extractImportWords(stmt.Text, dialect)
 			for _, t := range toks[1:] {
-				if t.upper == "ANALYZE" {
+				if t.upper == "ANALYZE" || t.upper == "ANALYSE" {
 					return true
 				}
 			}
@@ -985,7 +1042,7 @@ func cannotExcludePersistentSideEffect(dialect dto.EngineType, stmt sqlsplit.Sta
 		}
 	case sqlsplit.KindSet:
 		// Session-only SET/SAVEPOINT generally cannot persist, except SQLite PRAGMA / unknown SET.
-		toks := extractImportWords(stmt.Text, dialect)
+		toks := extractImportWordsLimit(stmt.Text, dialect, 1)
 		if len(toks) > 0 && toks[0].upper == "SAVEPOINT" {
 			return false
 		}
@@ -1044,7 +1101,19 @@ func isDefinitiveImportServerOutcome(
 			return true
 		}
 	case dto.EngineSQLite:
-		return appErr != nil && appErr.Code != dto.ErrInternal
+		if appErr != nil {
+			if appErr.Code != dto.ErrInternal {
+				return true
+			}
+			if appErr.SQLState == "23000" {
+				return true
+			}
+		}
+		var se *moderncsqlite.Error
+		if errors.As(rawErr, &se) && (se.Code()&0xFF) == 19 { // SQLITE_CONSTRAINT
+			return true
+		}
+		return false
 	}
 
 	// Support driver/fake and structured *dto.AppError carrying explicit SQLSTATE or definitive error code.
@@ -1096,58 +1165,100 @@ func truncateSQLPreview(s string, maxRunes int) string {
 	return sb.String()
 }
 
-// ReadBoundedSQLPreview reads up to maxBytes bytes and maxLines lines from path (stripping leading UTF-8 BOM)
-// without loading the whole file into memory.
-func ReadBoundedSQLPreview(path string, maxBytes, maxLines int) (previewText string, fileSize int64, truncated bool, err error) {
+// BoundedSQLPreview holds bounded preview text and file-identity metadata captured on one open handle.
+type BoundedSQLPreview struct {
+	PreviewText   string
+	FileSizeBytes int64
+	FileModTimeNs int64
+	FileHeadSHA256 string
+	Truncated     bool
+}
+
+// ReadBoundedSQLPreview opens path as a regular file (never blocking on FIFOs), captures file
+// identity (size, modTimeNs, SHA-256 of the first 64 KiB), and reads up to maxBytes / maxLines
+// (stripping leading UTF-8 BOM) without loading the whole file into memory.
+func ReadBoundedSQLPreview(path string, maxBytes, maxLines int) (BoundedSQLPreview, error) {
 	if maxBytes <= 0 {
 		maxBytes = PreviewMaxBytes
 	}
 	if maxLines <= 0 {
 		maxLines = PreviewMaxLines
 	}
-	f, err := os.Open(path)
+	f, st, err := openRegularSQLFile(path)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return "", 0, false, dto.NewAppError(dto.ErrNotFound, fmt.Sprintf("SQL 文件不存在: %s", path), err.Error())
-		}
-		return "", 0, false, dto.NewAppError(dto.ErrInternal, "无法打开 SQL 文件进行预览", err.Error())
+		return BoundedSQLPreview{}, err
 	}
 	defer func() { _ = f.Close() }()
 
-	st, err := f.Stat()
-	if err != nil {
-		return "", 0, false, dto.NewAppError(dto.ErrInternal, "读取 SQL 文件信息失败", err.Error())
+	out := BoundedSQLPreview{
+		FileSizeBytes: st.Size(),
+		FileModTimeNs: st.ModTime().UnixNano(),
 	}
-	if st.IsDir() {
-		return "", 0, false, dto.NewAppError(dto.ErrInvalidArgument, "所选路径是目录而非 SQL 文件", path)
-	}
-	fileSize = st.Size()
 
-	// Read at most maxBytes + 4 bytes (3 for optional UTF-8 BOM + 1 to detect truncation).
-	buf := make([]byte, maxBytes+4)
+	readCap := importFileHeadHashBytes
+	if maxBytes+4 > readCap {
+		readCap = maxBytes + 4
+	}
+	buf := make([]byte, readCap)
 	n, readErr := io.ReadFull(f, buf)
 	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
-		return "", fileSize, false, dto.NewAppError(dto.ErrInternal, "读取 SQL 文件预览失败", readErr.Error())
+		return BoundedSQLPreview{}, dto.NewAppError(dto.ErrInternal, "读取 SQL 文件预览失败", readErr.Error())
 	}
-	data := buf[:n]
+	raw := buf[:n]
+	hashLen := n
+	if hashLen > importFileHeadHashBytes {
+		hashLen = importFileHeadHashBytes
+	}
+	sum := sha256.Sum256(raw[:hashLen])
+	out.FileHeadSHA256 = hex.EncodeToString(sum[:])
+
+	data := raw
 	if len(data) >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
 		data = data[3:]
 	}
 	if len(data) > maxBytes {
-		data = data[:maxBytes]
-		truncated = true
-		for len(data) > 0 && !utf8.Valid(data) {
-			data = data[:len(data)-1]
-		}
-	} else if fileSize > int64(n) {
-		truncated = true
+		data = trimTrailingIncompleteUTF8(data[:maxBytes])
+		out.Truncated = true
+	} else if out.FileSizeBytes > int64(n) {
+		out.Truncated = true
 	}
 
-	text := string(data)
+	text := strings.ToValidUTF8(string(data), "\uFFFD")
 	lines := strings.Split(text, "\n")
 	if len(lines) > maxLines {
 		lines = lines[:maxLines]
-		truncated = true
+		out.Truncated = true
 	}
-	return strings.Join(lines, "\n"), fileSize, truncated, nil
+	out.PreviewText = strings.Join(lines, "\n")
+	return out, nil
+}
+
+func hashOpenedFileHead(f *os.File) (string, error) {
+	buf := make([]byte, importFileHeadHashBytes)
+	n, err := io.ReadFull(f, buf)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return "", err
+	}
+	if _, seekErr := f.Seek(0, io.SeekStart); seekErr != nil {
+		return "", seekErr
+	}
+	sum := sha256.Sum256(buf[:n])
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func trimTrailingIncompleteUTF8(b []byte) []byte {
+	// Trim only up to 3 trailing bytes belonging to an incomplete UTF-8 sequence split at the cut.
+	for trim := 0; trim < 4 && len(b) > 0; trim++ {
+		lastStart := len(b) - 1
+		for step := 0; step < 3 && lastStart > 0 && (b[lastStart]&0xC0) == 0x80; step++ {
+			lastStart--
+		}
+		r, sz := utf8.DecodeRune(b[lastStart:])
+		if r == utf8.RuneError && sz == 1 && !utf8.FullRune(b[lastStart:]) {
+			b = b[:lastStart]
+			continue
+		}
+		break
+	}
+	return b
 }
