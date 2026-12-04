@@ -3448,6 +3448,35 @@ func (ts *TabSession) CancelExecution(ctx context.Context, execID string) dto.Ca
 	}
 
 	targetConn := ts.conn
+	canceler, ok := targetConn.(driver.ExecutionCanceler)
+	if !ok {
+		// Driver has no graceful server-side cancel (e.g. Oracle Read-Only Query Edition):
+		// atomically verify this exact execID under the single stateMu lock, transition to
+		// SessionLost, and close the physical connection so any blocked read/fetch/rollback
+		// wakes immediately without leaving cancelSent/inFlightCancels behind on noop.
+		ts.cancelSent = true
+		ts.cancelFailed = true
+		old, st, ep := ts.transitionToLostLocked(ts.inFlightMayCommit)
+		ts.stateMu.Unlock()
+		if old != nil {
+			_ = old.Close()
+		}
+		ts.mgr.emitStateChanged(dto.SessionStateEvent{
+			TabID:        ts.tabID,
+			ConnectionID: ts.connID,
+			SessionState: st,
+			SessionEpoch: ep,
+		})
+		return dto.CancelExecutionResponse{
+			TabID:        ts.tabID,
+			ExecID:       execID,
+			Status:       "session_lost",
+			SessionState: st,
+			SessionEpoch: ep,
+			Message:      "已中断当前语句并断开该标签物理会话，请显式重新连接",
+		}
+	}
+
 	db := ts.currentDB
 	ts.inFlightCancels++
 	ts.cancelSent = true
@@ -3482,48 +3511,6 @@ func (ts *TabSession) CancelExecution(ctx context.Context, execID string) dto.Ca
 			SessionState: st,
 			SessionEpoch: ep,
 			Message:      msg,
-		}
-	}
-
-	canceler, ok := targetConn.(driver.ExecutionCanceler)
-	if !ok {
-		// Driver has no graceful server-side cancel (e.g. Oracle Read-Only Query Edition):
-		// atomically verify this exact execID and connection, transition to SessionLost,
-		// and close the physical connection so any blocked read/fetch/rollback wakes immediately
-		// without touching a newer execID.
-		ts.stateMu.Lock()
-		if ts.activeExecID != execID || ts.conn != targetConn {
-			st := ts.state
-			ep := ts.sessionEpoch
-			ts.stateMu.Unlock()
-			return dto.CancelExecutionResponse{
-				TabID:        ts.tabID,
-				ExecID:       execID,
-				Status:       "noop",
-				SessionState: st,
-				SessionEpoch: ep,
-				Message:      "目标语句已结束，忽略迟到的中断请求",
-			}
-		}
-		ts.cancelFailed = true
-		old, st, ep := ts.transitionToLostLocked(ts.inFlightMayCommit)
-		ts.stateMu.Unlock()
-		if old != nil {
-			_ = old.Close()
-		}
-		ts.mgr.emitStateChanged(dto.SessionStateEvent{
-			TabID:        ts.tabID,
-			ConnectionID: ts.connID,
-			SessionState: st,
-			SessionEpoch: ep,
-		})
-		return dto.CancelExecutionResponse{
-			TabID:        ts.tabID,
-			ExecID:       execID,
-			Status:       "session_lost",
-			SessionState: st,
-			SessionEpoch: ep,
-			Message:      "已中断当前语句并断开该标签物理会话，请显式重新连接",
 		}
 	}
 

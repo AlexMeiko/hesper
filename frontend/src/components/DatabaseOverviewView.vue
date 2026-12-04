@@ -325,6 +325,7 @@ async function copyDdls(names: string[]) {
   const targetSchema = props.tab.schema
   const startEpoch = connStore.getConnectionEpoch(targetConnId)
   const targetNames = [...names]
+  const useViewDefApi = props.tab.activeSection === 'views' && viewsDefinitionOnly.value
   try {
     const parts: string[] = []
     for (const name of targetNames) {
@@ -332,10 +333,9 @@ async function copyDdls(names: string[]) {
         uiStore.notify('warning', '连接状态已变化，已中止批量复制 DDL')
         return
       }
-      const ddl =
-        props.tab.activeSection === 'views' && viewsDefinitionOnly.value
-          ? (await api.getViewDefinition(targetConnId, targetDb, targetSchema, name)).text
-          : await api.getTableDDL(targetConnId, targetDb, targetSchema, name)
+      const ddl = useViewDefApi
+        ? (await api.getViewDefinition(targetConnId, targetDb, targetSchema, name)).text
+        : await api.getTableDDL(targetConnId, targetDb, targetSchema, name)
       if (connStore.getConnectionEpoch(targetConnId) !== startEpoch) {
         uiStore.notify('warning', '连接状态已变化，已中止批量复制 DDL')
         return

@@ -4,6 +4,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { api } from '@/api/client'
 import { EngineType, ErrorCode, RowIdentityKind, SessionState, ValueKind } from '@/api/types'
+import App from '@/App.vue'
 import CommandPalette from '@/components/CommandPalette.vue'
 import ConnectionModal from '@/components/ConnectionModal.vue'
 import DatabaseOverviewView from '@/components/DatabaseOverviewView.vue'
@@ -578,5 +579,320 @@ describe('Oracle Read-Only Query Edition UI', () => {
     expect(qTab.sessionEpoch).toBe(2)
     expect(qView.find('[data-testid="session-lost-banner"]').exists()).toBe(true)
     expect(qView.find('[data-testid="canceled-banner"]').exists()).toBe(false)
+  })
+
+  it('keeps ConnectionModal test feedback conditional on testResult.success for non-Oracle engines', async () => {
+    useUiStore().openNewConnectionModal()
+    const modal = mount(ConnectionModal)
+    await modal.findAll('button').find((button) => button.text() === 'MySQL')!.trigger('click')
+
+    vi.spyOn(api, 'testConnection').mockResolvedValueOnce({
+      success: true,
+      detectedType: EngineType.EngineMySQL,
+      serverVersion: '8.4.0',
+      latencyMs: 9,
+      capabilities: makeConnectResult().capabilities,
+    })
+    await modal.findAll('button').find((button) => button.text() === '测试连接')!.trigger('click')
+    await flushPromises()
+
+    expect(modal.text()).toContain('连接成功 · MySQL 8.4.0')
+    expect(modal.text()).not.toContain('连接测试失败')
+    expect(modal.find('[data-testid="test-connection-identity"]').exists()).toBe(false)
+
+    vi.spyOn(api, 'testConnection').mockResolvedValueOnce({
+      success: false,
+      detectedType: EngineType.EngineMySQL,
+      serverVersion: '',
+      latencyMs: 4,
+      capabilities: makeConnectResult().capabilities,
+      error: {
+        code: ErrorCode.ErrConnectionFailed,
+        message: 'dial tcp 127.0.0.1:3306: refused',
+        retrySafe: true,
+      },
+    })
+    await modal.findAll('button').find((button) => button.text() === '测试连接')!.trigger('click')
+    await flushPromises()
+
+    expect(modal.text()).toContain('dial tcp 127.0.0.1:3306: refused')
+    expect(modal.text()).not.toContain('连接成功')
+  })
+
+  it('guards cancelQuery and executeQuery against stale epoch replies and superseded executions after reconnect', async () => {
+    const conns = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const ws = useWorkspaceStore()
+    const ui = useUiStore()
+    conns.connections = [
+      makeConn({ id: connectionId, name: 'Oracle Race', driver: EngineType.EngineOracle, readOnly: true }),
+    ]
+    conns.activeMap[connectionId] = oracleReadOnlyConnection()
+    schemaStore.setDatabases(connectionId, [{ name: database, isSystem: false }])
+    vi.spyOn(api, 'listSchemaInfos').mockResolvedValue([{ name: 'HESPER_QA' }])
+    vi.spyOn(api, 'fetchCompletionCatalog').mockResolvedValue({ database, schema: 'HESPER_QA', tables: {} })
+    vi.spyOn(api, 'openTabSession').mockResolvedValueOnce({
+      tabId: 'q-race-1',
+      connectionId,
+      currentDb: database,
+      currentDbKnown: true,
+      currentSchema: 'HESPER_QA',
+      currentSchemaKnown: true,
+      contextVersion: 1,
+      sessionState: SessionState.SessionAliveIdle,
+      sessionEpoch: 1,
+      serverConnId: '1/1',
+      readOnly: true,
+    })
+
+    const qTab = (await ws.openQueryTab(connectionId, database, 'HESPER_QA'))!
+    await flushPromises()
+
+    type ExecResolve = (v: Awaited<ReturnType<typeof api.executeSQL>>) => void
+    let resolveExecA!: ExecResolve
+    let resolveExecB!: ExecResolve
+    let resolveCancelA!: (v: Awaited<ReturnType<typeof api.cancelExecution>>) => void
+
+    const execSpy = vi
+      .spyOn(api, 'executeSQL')
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveExecA = resolve }))
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveExecB = resolve }))
+    vi.spyOn(api, 'cancelExecution').mockImplementationOnce(
+      () => new Promise((resolve) => { resolveCancelA = resolve }),
+    )
+    vi.spyOn(api, 'forceAbortSession').mockResolvedValueOnce({
+      tabId: qTab.id,
+      connectionId,
+      currentDb: database,
+      currentDbKnown: true,
+      currentSchema: 'HESPER_QA',
+      currentSchemaKnown: true,
+      contextVersion: 1,
+      sessionState: SessionState.SessionLost,
+      sessionEpoch: 2,
+      serverConnId: '1/1',
+      readOnly: true,
+    })
+    vi.spyOn(api, 'reconnectTabSession').mockResolvedValueOnce({
+      tabId: qTab.id,
+      connectionId,
+      currentDb: database,
+      currentDbKnown: true,
+      currentSchema: 'HESPER_QA',
+      currentSchemaKnown: true,
+      contextVersion: 2,
+      sessionState: SessionState.SessionAliveIdle,
+      sessionEpoch: 3,
+      serverConnId: '1/2',
+      readOnly: true,
+    })
+
+    // Start query A (epoch 1) and send cancel A (still pending).
+    const execAPromise = ws.executeQuery(qTab.id, { sqlOverride: 'SELECT 1 FROM DUAL', runMode: 'all', cursorOffset: 0 })
+    const execAId = qTab.activeExecId
+    expect(execAId).toBeTruthy()
+    const cancelAPromise = ws.cancelQuery(qTab.id)
+
+    // Meanwhile, force abort (epoch 2), reconnect (epoch 3), and start query B (epoch 3).
+    await ws.forceAbortQuery(qTab.id)
+    expect(qTab.sessionEpoch).toBe(2)
+    expect(qTab.running).toBe(false)
+    await ws.reconnectQueryTab(qTab.id)
+    expect(qTab.sessionEpoch).toBe(3)
+    expect(qTab.sessionState).toBe(SessionState.SessionAliveIdle)
+
+    const execBPromise = ws.executeQuery(qTab.id, { sqlOverride: 'SELECT 2 FROM DUAL', runMode: 'all', cursorOffset: 0 })
+    const execBId = qTab.activeExecId
+    expect(execBId).toBeTruthy()
+    expect(execBId).not.toBe(execAId)
+    expect(execSpy).toHaveBeenCalledTimes(2)
+    const toastCountBefore = ui.toasts.length
+
+    // Late cancel A reply arrives for stale epoch 2: must be ignored completely!
+    resolveCancelA({
+      tabId: qTab.id,
+      execId: execAId,
+      status: 'session_lost',
+      sessionState: SessionState.SessionLost,
+      sessionEpoch: 2,
+      message: '已中断当前语句并断开该标签物理会话，请显式重新连接',
+    })
+    await cancelAPromise
+    expect(qTab.sessionEpoch).toBe(3)
+    expect(qTab.sessionState).toBe(SessionState.SessionAliveIdle)
+    expect(qTab.running).toBe(true)
+    expect(qTab.activeExecId).toBe(execBId)
+    expect(ui.toasts.length).toBe(toastCountBefore)
+
+    // Late query A response arrives: must NOT clear query B's running state or overwrite statements/totalMs!
+    resolveExecA({
+      tabId: qTab.id,
+      execId: execAId,
+      sessionState: SessionState.SessionLost,
+      sessionEpoch: 2,
+      currentDb: database,
+      currentDbKnown: true,
+      currentSchema: 'HESPER_QA',
+      currentSchemaKnown: true,
+      contextVersion: 1,
+      totalMs: 999,
+      executedAll: true,
+      statements: [
+        {
+          index: 0,
+          sql: 'SELECT 1 FROM DUAL',
+          startLine: 1,
+          isResultSet: true,
+          columns: [{ name: 'N', databaseType: 'NUMBER', kind: ValueKind.KindInt, nullable: false }],
+          rows: [[{ kind: ValueKind.KindInt, text: '1' }]],
+          page: 1,
+          pageSize: 200,
+          totalBuffered: 1,
+          hasMorePages: false,
+          truncatedByLimit: false,
+          affectedRows: 0,
+          durationMs: 999,
+        },
+      ],
+    })
+    await execAPromise
+    expect(qTab.running).toBe(true)
+    expect(qTab.activeExecId).toBe(execBId)
+    expect(qTab.statements).toHaveLength(0)
+    expect(qTab.totalMs).toBe(0)
+    expect(qTab.sessionEpoch).toBe(3)
+
+    // Query B completes normally and owns the tab result.
+    resolveExecB({
+      tabId: qTab.id,
+      execId: execBId,
+      sessionState: SessionState.SessionAliveIdle,
+      sessionEpoch: 3,
+      currentDb: database,
+      currentDbKnown: true,
+      currentSchema: 'HESPER_QA',
+      currentSchemaKnown: true,
+      contextVersion: 2,
+      totalMs: 7,
+      executedAll: true,
+      statements: [
+        {
+          index: 0,
+          sql: 'SELECT 2 FROM DUAL',
+          startLine: 1,
+          isResultSet: true,
+          columns: [{ name: 'N', databaseType: 'NUMBER', kind: ValueKind.KindInt, nullable: false }],
+          rows: [[{ kind: ValueKind.KindInt, text: '2' }]],
+          page: 1,
+          pageSize: 200,
+          totalBuffered: 1,
+          hasMorePages: false,
+          truncatedByLimit: false,
+          affectedRows: 0,
+          durationMs: 7,
+        },
+      ],
+    })
+    await execBPromise
+    expect(qTab.running).toBe(false)
+    expect(qTab.activeExecId).toBe('')
+    expect(qTab.totalMs).toBe(7)
+    expect(qTab.statements[0].rows?.[0]?.[0]?.text).toBe('2')
+  })
+
+  it('captures target section before DatabaseOverviewView batch copyDdls even if user switches section mid-batch', async () => {
+    const conns = useConnectionsStore()
+    const ws = useWorkspaceStore()
+    conns.connections = [
+      makeConn({ id: connectionId, name: 'Oracle Free', driver: EngineType.EngineOracle, readOnly: true }),
+    ]
+    conns.activeMap[connectionId] = oracleReadOnlyConnection()
+    vi.spyOn(api, 'listDatabases').mockResolvedValue([{ name: database, isSystem: false }])
+    vi.spyOn(api, 'listSchemaInfos').mockResolvedValue([{ name: 'HESPER_OWNER' }])
+    vi.spyOn(api, 'listTables').mockResolvedValue([
+      { database, schema: 'HESPER_OWNER', name: 'ORDERS', engine: 'Heap', estimatedRows: 1 },
+    ])
+    vi.spyOn(api, 'listViews').mockResolvedValue([
+      { database, schema: 'HESPER_OWNER', name: 'V_A', kind: 'view' },
+      { database, schema: 'HESPER_OWNER', name: 'V_B', kind: 'view' },
+    ])
+
+    let resolveFirstView!: (v: { kind: string; text: string }) => void
+    const viewDefSpy = vi
+      .spyOn(api, 'getViewDefinition')
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveFirstView = resolve }))
+      .mockResolvedValueOnce({ kind: 'query_text', text: 'SELECT 2 FROM DUAL' })
+    const tableDdlSpy = vi.spyOn(api, 'getTableDDL').mockResolvedValue('CREATE TABLE ORDERS ...')
+    const writeClip = vi.spyOn(clipboard, 'copyToClipboard').mockResolvedValue(true)
+
+    const overviewTab = (await ws.openDatabaseOverview(connectionId, database, 'HESPER_OWNER'))!
+    ws.setOverviewSection(overviewTab.id, 'views')
+    await flushPromises()
+    const view = mount(DatabaseOverviewView, { props: { tab: overviewTab, active: true } })
+    await flushPromises()
+
+    await view.get('[data-testid="overview-row-check-V_A"]').trigger('change')
+    await view.get('[data-testid="overview-row-check-V_B"]').trigger('change')
+    await view.get('[data-testid="overview-batch-copy-ddl"]').trigger('click')
+    expect(viewDefSpy).toHaveBeenCalledTimes(1)
+
+    // Switch section to tables while the first view-definition request is still pending.
+    overviewTab.activeSection = 'tables'
+    await nextTick()
+    resolveFirstView({ kind: 'query_text', text: 'SELECT 1 FROM DUAL' })
+    await flushPromises()
+
+    expect(viewDefSpy).toHaveBeenCalledTimes(2)
+    expect(viewDefSpy).toHaveBeenNthCalledWith(1, connectionId, database, 'HESPER_OWNER', 'V_A')
+    expect(viewDefSpy).toHaveBeenNthCalledWith(2, connectionId, database, 'HESPER_OWNER', 'V_B')
+    expect(tableDdlSpy).not.toHaveBeenCalled()
+    expect(writeClip).toHaveBeenCalledWith('SELECT 1 FROM DUAL\n\nSELECT 2 FROM DUAL')
+  })
+
+  it('allows saved disconnected Oracle profile through openQuickQuery and App welcome screen', async () => {
+    const conns = useConnectionsStore()
+    const ws = useWorkspaceStore()
+    const ui = useUiStore()
+    const savedOracle = makeConn({
+      id: connectionId,
+      name: 'Oracle Saved Only',
+      driver: EngineType.EngineOracle,
+      readOnly: true,
+      params: { host: '127.0.0.1', port: 1521, username: 'HESPER_QA', defaultDatabase: database, tls: { mode: 'disable' } },
+    })
+    conns.connections = [savedOracle]
+
+    vi.spyOn(api, 'listConnections').mockResolvedValue([savedOracle])
+    vi.spyOn(api, 'onSessionStateChanged').mockReturnValue(() => {})
+    const appWrapper = mount(App)
+    await flushPromises()
+    expect(appWrapper.text()).toContain('在「Oracle Saved Only」新建查询')
+    appWrapper.unmount()
+
+    vi.spyOn(api, 'connect').mockResolvedValueOnce(oracleReadOnlyConnection())
+    vi.spyOn(api, 'listDatabases').mockResolvedValue([{ name: database, isSystem: false }])
+    vi.spyOn(api, 'listSchemaInfos').mockResolvedValue([{ name: 'HESPER_QA' }])
+    vi.spyOn(api, 'fetchCompletionCatalog').mockResolvedValue({ database, schema: 'HESPER_QA', tables: {} })
+    const openSessionSpy = vi.spyOn(api, 'openTabSession').mockResolvedValueOnce({
+      tabId: 'q-quick-ora',
+      connectionId,
+      currentDb: database,
+      currentDbKnown: true,
+      currentSchema: 'HESPER_QA',
+      currentSchemaKnown: true,
+      contextVersion: 1,
+      sessionState: SessionState.SessionAliveIdle,
+      sessionEpoch: 1,
+      serverConnId: '1/9',
+      readOnly: true,
+    })
+
+    ws.openQuickQuery()
+    await flushPromises()
+
+    expect(openSessionSpy).toHaveBeenCalledOnce()
+    expect(ws.tabs).toHaveLength(1)
+    expect(ws.tabs[0].kind).toBe('query')
+    expect(ui.toasts.some((t) => t.message.includes('查看声明'))).toBe(false)
   })
 })

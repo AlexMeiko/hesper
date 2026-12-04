@@ -845,26 +845,28 @@ const envColors = ['default', 'green', 'amber', 'red'] as const
         <CheckCircle2 v-if="testResult.success" class="w-4 h-4 shrink-0 mt-0.5" />
         <XCircle v-else class="w-4 h-4 shrink-0 mt-0.5" />
         <div class="min-w-0">
-          <div v-if="testResult.success" class="font-medium">
-            连接成功 · {{ engineLabel(testResult.detectedType) }} {{ testResult.serverVersion }} ({{ testResult.latencyMs }} ms)
-          </div>
-          <div
-            v-if="testResult.success && (testResult.serverPdb || testResult.serverService || testResult.currentSchema || testResult.transportMode)"
-            data-testid="test-connection-identity"
-            class="font-mono-tabular text-[11px] opacity-90 mt-0.5 break-all"
-          >
-            {{
-              [
-                testResult.serverPdb ? `PDB: ${testResult.serverPdb}` : '',
-                testResult.serverService ? `Service: ${testResult.serverService}` : '',
-                testResult.currentSchema ? `Owner: ${testResult.currentSchema}` : '',
-                testResult.transportMode ? `传输: ${testResult.transportMode}` : '',
-              ]
-                .filter(Boolean)
-                .join(' · ')
-            }}
-          </div>
-          <template v-else>
+          <template v-if="testResult.success">
+            <div class="font-medium">
+              连接成功 · {{ engineLabel(testResult.detectedType) }} {{ testResult.serverVersion }} ({{ testResult.latencyMs }} ms)
+            </div>
+            <div
+              v-if="testResult.serverPdb || testResult.serverService || testResult.currentSchema || testResult.transportMode"
+              data-testid="test-connection-identity"
+              class="font-mono-tabular text-[11px] opacity-90 mt-0.5 break-all"
+            >
+              {{
+                [
+                  testResult.serverPdb ? `PDB: ${testResult.serverPdb}` : '',
+                  testResult.serverService ? `Service: ${testResult.serverService}` : '',
+                  testResult.currentSchema ? `Owner: ${testResult.currentSchema}` : '',
+                  testResult.transportMode ? `传输: ${testResult.transportMode}` : '',
+                ]
+                  .filter(Boolean)
+                  .join(' · ')
+              }}
+            </div>
+          </template>
+          <template v-if="!testResult.success">
             <div class="font-medium">{{ testResult.error?.message || '连接测试失败' }}</div>
             <div v-if="testResult.error?.detail" class="font-mono-tabular text-[11px] opacity-85 break-all mt-0.5">
               {{ testResult.error.detail }}

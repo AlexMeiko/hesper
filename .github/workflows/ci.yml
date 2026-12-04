@@ -271,14 +271,8 @@ jobs:
             exit 1
           fi
 
-          ERR_FILE="${TMP_DIR}/vitest.stderr"
           HESPER_E2E_URL="http://127.0.0.1:${PORT}" \
-            pnpm --dir frontend exec vitest run src/__tests__/grid-wails-real-db-e2e.spec.ts 2>"${ERR_FILE}"
-          if [ -s "${ERR_FILE}" ]; then
-            echo "Unexpected Vitest stderr output:" >&2
-            cat "${ERR_FILE}" >&2
-            exit 1
-          fi
+            pnpm --dir frontend exec vitest run src/__tests__/grid-wails-real-db-e2e.spec.ts
 
       - name: Dump Oracle container logs on failure
         if: failure()

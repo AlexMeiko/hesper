@@ -612,13 +612,25 @@ func TestOracleServiceReadOnlyQueryBrowseAndGuards(t *testing.T) {
 	}
 	<-t3Done
 
-	// Sibling tab-2 still executes cleanly.
+	// Sibling tab-2 still executes cleanly; a late CancelExecution returning noop after completion
+	// must NOT leave cancelSent behind or retire the reusable connection.
 	sibResp, err := querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
-		TabID: "tab-2", ConnectionID: saved.ID, Database: "FREEPDB1", Schema: "SALES",
+		TabID: "tab-2", ExecID: "sib-done-1", ConnectionID: saved.ID, Database: "FREEPDB1", Schema: "SALES",
 		SQL: "SELECT 1 FROM DUAL", RunMode: "all",
 	})
 	if err != nil || sibResp.Error != nil || len(sibResp.Statements) != 1 || !sibResp.Statements[0].IsResultSet {
 		t.Fatalf("sibling tab-2 affected by tab-1 ForceAbort: resp=%+v err=%v", sibResp, err)
+	}
+	lateNoop := querySvc.CancelExecution(ctx, "tab-2", "sib-done-1")
+	if lateNoop.Status != "noop" || lateNoop.SessionState != dto.SessionAliveIdle || sibConn.closed.Load() {
+		t.Fatalf("late CancelExecution on finished Oracle exec must be noop keeping session alive: %+v", lateNoop)
+	}
+	sibResp2, err := querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		TabID: "tab-2", ExecID: "sib-done-2", ConnectionID: saved.ID, Database: "FREEPDB1", Schema: "SALES",
+		SQL: "SELECT 1 FROM DUAL", RunMode: "all",
+	})
+	if err != nil || sibResp2.Error != nil || len(sibResp2.Statements) != 1 || !sibResp2.Statements[0].IsResultSet || sibConn.closed.Load() {
+		t.Fatalf("sibling tab-2 connection must remain reusable after noop cancel: resp=%+v err=%v", sibResp2, err)
 	}
 
 	// If stream.Close() fails after rows finalize (e.g. Oracle read-only rollback drops session),
