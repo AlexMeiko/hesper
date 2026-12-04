@@ -13,7 +13,7 @@
 ### 多引擎统一工作台
 
 - **MySQL / MariaDB / PostgreSQL / SQLite**：统一操作习惯，并按引擎原生能力自动展现层级结构 (PostgreSQL 展示 Database → Schema → Table / View / Sequence；MariaDB 支持原生 Sequence；SQLite 直接打开本地数据库文件)。
-- **Oracle (只读查询版)**：纯 Go 驱动直连 TCP 访问单个固定 `service` 的业务 PDB，支持多 `owner` 目录浏览、普通表只读分页浏览与结构查看、视图声明查看/复制，以及独占会话内的受限单条 `SELECT` 查询 (含 `Execute-Once` 快照翻页、38 位 `NUMBER` 无损展示与显式中断断线；网格写入、对象清理、TCPS 与 SSH 隧道将在后续阶段开放)。
+- **Oracle (只读查询版)**：纯 Go 驱动访问单个固定 `service` 的业务 PDB，支持直连 TCP、SSH 隧道与 TCPS `verify-full` / mTLS 加密传输 (`prefer`/`require`/`verify-ca` 严格拒绝，校验失败绝不降级 TCP)，支持多 `owner` 目录浏览 (普通表、视图、物化视图与序列)、普通表只读分页浏览与结构查看、视图与物化视图声明查看/复制、只读序列元数据展示 (绝不调用 `NEXTVAL`)，以及独占会话内的受限单条 `SELECT` 查询 (支持表别名、`JOIN`、非递归 `WITH` CTE、`DISTINCT`、安全聚合 `COUNT`/`SUM`/`AVG`/`MIN`/`MAX`、`GROUP BY`/`HAVING`、`IN`/`BETWEEN`/`LIKE`/`CASE`、`OFFSET ... FETCH ...`、`Execute-Once` 快照翻页、38 位 `NUMBER` 无损展示与显式中断断线；网格写入、对象清理、优雅取消与 PL/SQL 尚未开放)。
 - **多方言 SQL 编辑器**：基于 CodeMirror 6，支持语法高亮 (含 Oracle PL/SQL 方言)、表与列自动补全，切换标签保留编辑历史、光标与分屏比例。
 - **高效浏览与导航**：虚拟滚动对象树与数据网格，双击表开启实时浏览 (支持 `WHERE` 过滤、排序与 DDL 查看)，内置浅色 / 深色 / 跟随系统主题及多档字号。
 
@@ -25,8 +25,8 @@
 
 ### 安全连接与加密传输
 
-- **SSH 隧道**：支持密码、私钥文件 (含口令) 与本机 SSH Agent (Linux / macOS `SSH_AUTH_SOCK` 与 Windows OpenSSH Agent)，内置主机指纹首次确认与变更警示。
-- **完整 TLS / mTLS**：支持 `disable`、`prefer`、`require`、`verify-ca`、`verify-full` 五种模式，支持自定义 CA 根证书与双向客户端证书，严格模式禁止明文降级。
+- **SSH 隧道**：支持 MySQL / MariaDB / PostgreSQL / Oracle 的密码、私钥文件 (含口令) 与本机 SSH Agent (Linux / macOS `SSH_AUTH_SOCK` 与 Windows OpenSSH Agent)，内置主机指纹首次确认与变更警示。
+- **完整 TLS / mTLS**：MySQL / MariaDB / PostgreSQL 支持 `disable`、`prefer`、`require`、`verify-ca`、`verify-full` 五种模式；Oracle 支持 `disable` (TCP) 与 `verify-full` (TCPS / 可选双向 mTLS)，支持自定义 CA 根证书与客户端证书，严格模式校验目标数据库主机名且禁止明文降级。
 - **安全凭据存储**：优先写入系统钥匙串 (Windows 凭据管理器 / Linux Secret Service)，无钥匙串环境自动降级至本地 AES-256-GCM 加密库。
 
 ### 独立会话与安全执行

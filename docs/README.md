@@ -14,7 +14,7 @@
 | **后端语言与分层** | **Go 1.27.4+** (以 `go.mod` 为准) (`bootstrap → binding → service → repository / driver`) | Wails 锁死在 `bootstrap`/`binding`；`repository` 管本地配置库，`driver`/`session` 访问用户库 |
 | **前端框架** | **Vue 3 + TypeScript + Vite + Pinia** | `<script setup>` 高效构建复杂桌面表单与工作台 |
 | **工作台与重型组件** | **Tailwind CSS 4 + 自建轻量基础组件与标签栏/分屏 + CodeMirror 6 + `@tanstack/vue-virtual`** | 紧凑桌面 IDE 风格、方言 SQL 补全、行/列双虚拟滚动网格 |
-| **数据库驱动** | `go-sql-driver/mysql` / `pgx/v5` / `modernc.org/sqlite` | 静态显式注册，底层驱动直连 (非 ORM)，SQLite 纯 Go 免 CGO |
+| **数据库驱动** | `go-sql-driver/mysql` / `pgx/v5` / `modernc.org/sqlite` / `go-ora/v3` | 静态显式注册，底层驱动直连 (非 ORM)，SQLite 与 Oracle 纯 Go 免 CGO |
 | **Linux 运行基线** | **GTK4 + WebKitGTK 6.0** | 覆盖 Ubuntu 24.04+、Debian 13+、CachyOS；AppImage 缺库时弹出原生图形错误窗口，内置 Wayland/NVIDIA 图形降级保护 |
 
 ---
@@ -27,11 +27,11 @@
 
 ### Oracle 只读查询版
 
-Oracle 连接目前已开放首个只读查询版本: 使用普通密码账号通过直连 TCP 访问单个固定 `service` 的业务 PDB，支持按 `owner` 浏览可见普通表与视图、查看表结构/索引与视图声明、带受限 `WHERE` 与稳定键排序的只读表分页浏览、以及独立查询标签中的受限单条 `SELECT` 查询 (含 `Execute-Once` 快照翻页、owner 切换、自动补全、无损 38 位 `NUMBER`/日期时间/RAW 展示与显式"中断并断开该标签")。网格写入、对象清理、TCPS 加密、SSH 隧道、优雅取消、PL/SQL 与 19c 兼容认证留待后续增量开放。
+Oracle 连接目前已开放只读查询版本: 使用普通密码账号访问单个固定 `service` 的业务 PDB，支持直连 TCP、SSH 隧道 (复用密码/私钥/SSH Agent、指纹确认与隧道代次失效) 与 TCPS `verify-full` / mTLS (严格校验目标数据库主机名且绝不降级 TCP，不支持 `prefer`/`require`/`verify-ca`)；支持按 `owner` 浏览可见普通表、视图、物化视图与序列，查看表结构/索引与视图/物化视图声明 (只读查看与复制，不开放浏览编辑或删除)，查看 `ALL_SEQUENCES` 只读序列元数据 (不调用 `NEXTVAL`)，带受限 `WHERE` 与稳定键排序的只读表分页浏览，以及独立查询标签中的受限单条 `SELECT` 查询 (支持表别名、`INNER`/`LEFT`/`RIGHT`/`FULL`/`CROSS JOIN`、非递归 `WITH` CTE、`DISTINCT`、安全聚合、`GROUP BY`/`HAVING`、`IN`/`BETWEEN`/`LIKE`/`CASE`、`OFFSET ... FETCH ...`、`Execute-Once` 快照翻页、owner 切换、自动补全、无损 38 位 `NUMBER`/日期时间/RAW 展示与显式"中断并断开该标签")。网格写入、对象清理 (`TRUNCATE`/`DROP`)、SQL 文件导入导出、优雅取消、PL/SQL 与 19c 兼容认证留待后续增量开放。
 
 | 实测数据库 | 账号与场景 | 验证结果 |
 | --- | --- | --- |
-| Oracle AI Database 26ai Free (`23.26.4.0.0`, Linux amd64, 固定镜像 digest) | 受限只读读者 (`HESPER_QA`, 仅对象级 `READ`) 与业务所有者 (`HESPER_OWNER`) | CI 实库 `-race` 覆盖身份核验、多 owner 目录与 `MV_ORDERS`/`IOT_OVERFLOW` 排除、表浏览与类型矩阵 (含非默认欧洲 NLS/时区)、受限 `SELECT` 与负例拦截、视图 `query_text`/`GET_DDL`、以及前端 → Wails → Oracle Free 全链路 E2E |
+| Oracle AI Database 26ai Free (`23.26.4.0.0`, Linux amd64, 固定镜像 digest) | 受限只读读者 (`HESPER_QA`, 仅对象级 `READ`) 与业务所有者 (`HESPER_OWNER`) | CI 实库 `-race` 覆盖身份核验、SSH 隧道与 TCPS `verify-full`/mTLS 传输、多 owner 目录 (普通表、视图、物化视图、序列及 `IOT_OVERFLOW` 排除)、表浏览与类型矩阵 (含非默认欧洲 NLS/时区)、受限 `SELECT` (含 `JOIN`/CTE/聚合/负例拦截)、视图与物化视图 `query_text`/`GET_DDL`、只读序列目录、以及前端 → Wails → Oracle Free 全链路 E2E |
 
 权限、受限语法、类型规则与边界详见[数据库引擎设计](./02-database-engine-design.md#oracle-只读查询版)。
 

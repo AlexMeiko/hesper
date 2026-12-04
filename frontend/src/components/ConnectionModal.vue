@@ -59,8 +59,13 @@ const formError = ref('')
 
 const isSQLite = computed(() => form.driver === EngineType.EngineSQLite)
 const isOracle = computed(() => form.driver === EngineType.EngineOracle)
-const showTLSCa = computed(() => form.tlsMode === 'verify-ca' || form.tlsMode === 'verify-full')
-const showTLSMtls = computed(() => form.tlsMode !== 'disable')
+const isOracleUnsupportedTls = computed(
+  () => isOracle.value && form.tlsMode !== 'disable' && form.tlsMode !== 'verify-full',
+)
+const showTLSCa = computed(() =>
+  isOracle.value ? form.tlsMode === 'verify-full' : form.tlsMode === 'verify-ca' || form.tlsMode === 'verify-full',
+)
+const showTLSMtls = computed(() => (isOracle.value ? form.tlsMode === 'verify-full' : form.tlsMode !== 'disable'))
 
 const driverOptions: { value: EngineType; label: string }[] = [
   { value: EngineType.EngineMySQL, label: 'MySQL' },
@@ -191,8 +196,23 @@ watch(
   { immediate: true },
 )
 
+watch(
+  () => form.tlsMode,
+  (nextMode) => {
+    if (form.id || !isOracle.value) return
+    if (nextMode === 'verify-full' && form.port === 1521) {
+      form.port = 2484
+    } else if (nextMode === 'disable' && form.port === 2484) {
+      form.port = 1521
+    }
+  },
+)
+
 function onDriverChange(drv: EngineType) {
-  const prevDefaultPort = defaultPortForEngine(form.driver)
+  const prevDefaultPort =
+    form.driver === EngineType.EngineOracle && form.tlsMode === 'verify-full'
+      ? 2484
+      : defaultPortForEngine(form.driver)
   form.driver = drv
   testResult.value = null
   formError.value = ''
@@ -201,12 +221,14 @@ function onDriverChange(drv: EngineType) {
   }
   if (drv === EngineType.EngineOracle) {
     form.readOnly = true
-    form.sshEnabled = false
-    form.tlsMode = 'disable'
+    if (form.tlsMode !== 'disable' && form.tlsMode !== 'verify-full') {
+      form.tlsMode = 'disable'
+    }
     if (!form.id && (form.username === 'root' || form.username === 'postgres')) form.username = ''
   }
   if (!form.id) {
-    const nextDefaultPort = defaultPortForEngine(drv)
+    const nextDefaultPort =
+      drv === EngineType.EngineOracle && form.tlsMode === 'verify-full' ? 2484 : defaultPortForEngine(drv)
     if (nextDefaultPort > 0 && (form.port === prevDefaultPort || form.port === 0)) {
       form.port = nextDefaultPort
     }
@@ -216,6 +238,20 @@ function onDriverChange(drv: EngineType) {
       form.username = 'root'
     }
   }
+}
+
+function validateTransportForm(): string {
+  if (isOracleUnsupportedTls.value) {
+    return 'Oracle 仅支持 disable (TCP) 与 verify-full (TCPS / mTLS) 模式，请先切换 TLS 加密模式'
+  }
+  if (isOracle.value && showTLSMtls.value) {
+    const hasCert = Boolean(form.tlsCertPath.trim())
+    const hasKey = Boolean(form.tlsKeyPath.trim())
+    if (hasCert !== hasKey) {
+      return '启用 Oracle mTLS 双向认证时，客户端证书路径与客户端私钥路径必须成对填写'
+    }
+  }
+  return ''
 }
 
 async function pickSQLiteFile() {
@@ -304,6 +340,11 @@ function buildRequest(runtimeOverride?: { sshSecret?: string }): SaveConnectionR
       ? runtimeOverride.sshSecret
       : form.sshPassphrase
 
+  const defaultPort =
+    form.driver === EngineType.EngineOracle && form.tlsMode === 'verify-full'
+      ? 2484
+      : defaultPortForEngine(form.driver)
+
   return {
     id: form.id || undefined,
     name: form.name.trim() || `${engineLabel(form.driver)} ${form.host}:${form.port}`,
@@ -312,7 +353,7 @@ function buildRequest(runtimeOverride?: { sshSecret?: string }): SaveConnectionR
     readOnly: form.readOnly,
     params: {
       host: form.host.trim() || '127.0.0.1',
-      port: Number(form.port) || defaultPortForEngine(form.driver),
+      port: Number(form.port) || defaultPort,
       username: form.username.trim(),
       defaultDatabase: form.defaultDatabase.trim(),
       filePath: '',
@@ -346,6 +387,11 @@ function buildRequest(runtimeOverride?: { sshSecret?: string }): SaveConnectionR
 }
 
 async function runTest() {
+  const validationErr = validateTransportForm()
+  if (validationErr) {
+    formError.value = validationErr
+    return
+  }
   const seq = ++testSeq
   const startTargetKey = testTargetKey.value
   testing.value = true
@@ -401,6 +447,11 @@ async function runTest() {
 
 async function onSubmit() {
   if (saving.value) return
+  const validationErr = validateTransportForm()
+  if (validationErr) {
+    formError.value = validationErr
+    return
+  }
   if (form.id) {
     if (wsStore.hasSubmittingTabs(form.id)) {
       formError.value = '该连接有表格变更正在提交中，请等待提交结果返回后再修改连接配置'
@@ -571,14 +622,40 @@ const envColors = ['default', 'green', 'amber', 'red'] as const
           </label>
           <label class="flex flex-col gap-1 text-xs">
             <span class="text-ink-secondary">TLS 加密模式</span>
-            <select v-model="form.tlsMode" :disabled="isOracle" data-testid="tls-mode-select" class="input-field">
-              <option value="disable">关闭 (disable)</option>
-              <option value="prefer">优先 (prefer)</option>
-              <option value="require">强制加密 (require)</option>
-              <option value="verify-ca">校验 CA 证书链 (verify-ca)</option>
-              <option value="verify-full">严格校验 CA 与主机名 (verify-full)</option>
+            <select v-model="form.tlsMode" data-testid="tls-mode-select" class="input-field">
+              <option value="disable">{{ isOracle ? '关闭 - TCP (disable)' : '关闭 (disable)' }}</option>
+              <option value="prefer" :disabled="isOracle">
+                {{ isOracle ? '优先 (prefer - Oracle 不支持)' : '优先 (prefer)' }}
+              </option>
+              <option value="require" :disabled="isOracle">
+                {{ isOracle ? '强制加密 (require - Oracle 不支持)' : '强制加密 (require)' }}
+              </option>
+              <option value="verify-ca" :disabled="isOracle">
+                {{ isOracle ? '校验 CA 证书链 (verify-ca - Oracle 不支持)' : '校验 CA 证书链 (verify-ca)' }}
+              </option>
+              <option value="verify-full">
+                {{ isOracle ? 'TCPS 严格校验 CA 与主机名 / mTLS (verify-full)' : '严格校验 CA 与主机名 (verify-full)' }}
+              </option>
             </select>
           </label>
+        </div>
+
+        <div
+          v-if="isOracle"
+          data-testid="oracle-tls-helper"
+          class="rounded-md border px-3 py-2 text-[11px] leading-relaxed"
+          :class="
+            isOracleUnsupportedTls
+              ? 'border-danger bg-danger-soft text-danger'
+              : 'border-border bg-surface text-ink-muted'
+          "
+        >
+          <template v-if="isOracleUnsupportedTls">
+            当前配置的 TLS 模式 ({{ form.tlsMode }}) 不受 Oracle 支持，请切换为关闭 (disable / TCP) 或严格校验 (verify-full / TCPS)。
+          </template>
+          <template v-else>
+            Oracle 仅开放关闭 (TCP / disable) 与 TCPS 严格校验 (verify-full，支持自定义 CA 与可选客户端证书 mTLS)，不支持 prefer / require / verify-ca。启用 verify-full 时严格校验服务端证书链与上方 Oracle 主机名 (即使经 SSH 隧道转发也校验数据库主机名)，校验失败绝不降级为 TCP。
+          </template>
         </div>
 
         <!-- TLS Certificate Paths (CA / mTLS) -->
@@ -589,7 +666,15 @@ const envColors = ['default', 'green', 'amber', 'red'] as const
         >
           <div class="font-medium text-ink flex items-center gap-1.5">
             <Lock class="w-3.5 h-3.5 text-accent" />
-            <span>TLS 证书配置 ({{ showTLSCa ? 'CA 校验 / 可选双向 mTLS' : '可选双向 mTLS 客户端证书' }})</span>
+            <span>{{
+              isOracle
+                ? 'Oracle TCPS 证书配置 (verify-full CA 校验 / 可选双向 mTLS)'
+                : `TLS 证书配置 (${showTLSCa ? 'CA 校验 / 可选双向 mTLS' : '可选双向 mTLS 客户端证书'})`
+            }}</span>
+          </div>
+
+          <div v-if="isOracle && form.sshEnabled" data-testid="oracle-ssh-tcps-note" class="text-[11px] text-ink-muted">
+            SSH 隧道 + TCPS 模式下，TLS 证书主机名仍严格校验上方 Oracle 主机地址 ({{ form.host.trim() || 'Host' }})，不会使用 SSH 跳板机地址。
           </div>
 
           <div v-if="showTLSCa" class="flex flex-col gap-1">
@@ -661,7 +746,7 @@ const envColors = ['default', 'green', 'amber', 'red'] as const
         </div>
 
         <!-- SSH Bastion Tunnel Section -->
-        <div v-if="!isOracle" data-testid="ssh-tunnel-section" class="rounded-lg border border-border bg-surface overflow-hidden text-xs">
+        <div data-testid="ssh-tunnel-section" class="rounded-lg border border-border bg-surface overflow-hidden text-xs">
           <label class="px-3 py-2.5 flex items-center justify-between gap-2 cursor-pointer select-none">
             <span class="flex items-center gap-1.5 font-medium text-ink">
               <KeyRound class="w-3.5 h-3.5 text-accent" />
@@ -864,7 +949,7 @@ const envColors = ['default', 'green', 'amber', 'red'] as const
             </template>
           </div>
           <div class="text-[11px] leading-relaxed text-ink-muted">
-            <template v-if="isOracle">通过直连 TCP 访问指定 service，支持对象目录、表数据浏览、视图声明查看与受限只读 SELECT 查询；数据权限始终由数据库账号权限决定。</template>
+            <template v-if="isOracle">支持直连 TCP、SSH 隧道及 TCPS verify-full / mTLS 访问指定 service，提供对象目录 (表、视图、物化视图与序列)、表数据浏览、视图与物化视图声明查看及受限只读 SELECT 查询；网格写入与对象清理暂未开放，数据权限始终由数据库账号权限决定。</template>
             <template v-else-if="isSQLite">
               SQLite 引擎将以只读权限打开文件并启用 query_only，从底层拦截所有写入与 DDL 操作。
             </template>

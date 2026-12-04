@@ -68,6 +68,7 @@ const viewsDefinitionOnly = computed(() => Boolean(caps.value?.viewDefinitionsOn
 const isMultiDb = computed(() => caps.value?.hasDatabases !== false)
 const hasSchemas = computed(() => Boolean(caps.value?.hasSchemas))
 const supportsViews = computed(() => caps.value?.supportsViews !== false)
+const supportsMatViews = computed(() => Boolean(caps.value?.supportsMatViews))
 const supportsSequences = computed(() => Boolean(caps.value?.supportsSequences))
 
 const dbInfo = computed<DatabaseInfo | undefined>(() => {
@@ -558,6 +559,7 @@ onBeforeUnmount(() => {
           :aria-selected="tab.activeSection === 'views'"
           :aria-controls="`overview-tabpanel-${tab.id}`"
           data-testid="overview-section-views"
+          :title="supportsMatViews ? '视图与物化视图' : '视图'"
           class="px-3 py-1.5 rounded-md text-xs font-medium border-0 cursor-pointer transition-colors flex items-center gap-1.5"
           :class="
             tab.activeSection === 'views'
@@ -632,7 +634,7 @@ onBeforeUnmount(() => {
       <div v-if="tab.activeSection === 'tables'" class="w-24 shrink-0">引擎</div>
       <div v-if="tab.activeSection === 'tables'" class="w-24 text-right shrink-0">估算行数</div>
       <div v-if="tab.activeSection === 'views'" class="w-24 shrink-0">类型</div>
-      <div class="flex-1 min-w-0">注释</div>
+      <div class="flex-1 min-w-0">{{ tab.activeSection === 'sequences' ? '元数据 / 注释' : '注释' }}</div>
       <div class="w-44 text-right shrink-0">操作</div>
     </div>
 
@@ -707,6 +709,7 @@ onBeforeUnmount(() => {
           :key="`${row.section}::${row.name}`"
           data-testid="overview-object-row"
           :data-object-name="row.name"
+          :data-object-kind="row.kind"
           class="absolute left-0 top-0 w-full px-4 border-b border-border/60 flex items-center gap-3 text-xs transition-colors"
           :class="selectedSet.has(row.name) ? 'bg-accent-soft/50' : 'hover:bg-subtle/60'"
           :style="{
@@ -775,7 +778,7 @@ onBeforeUnmount(() => {
               type="button"
               :data-testid="`overview-row-view-def-${row.name}`"
               class="btn btn-ghost btn-xs"
-              title="查看视图声明"
+              :title="row.kind === ObjectKind.ObjectMatView ? '查看物化视图声明' : '查看视图声明'"
               @click="openViewDef(row.name)"
             >
               查看声明
@@ -811,6 +814,7 @@ onBeforeUnmount(() => {
             <button
               v-if="row.section === 'sequences'"
               type="button"
+              :data-testid="`overview-row-copy-seq-${row.name}`"
               class="btn btn-ghost btn-xs"
               title="复制序列名"
               @click="copyNames([row.name])"
@@ -820,10 +824,12 @@ onBeforeUnmount(() => {
             <button
               v-if="row.section === 'sequences'"
               type="button"
-              class="btn btn-ghost btn-xs text-danger"
+              :data-testid="`overview-row-drop-seq-${row.name}`"
+              class="btn btn-ghost btn-xs"
+              :class="cleanupDisabled ? 'text-ink-faint cursor-not-allowed' : 'text-danger'"
               :disabled="cleanupDisabled"
               :title="cleanupDisabled ? '当前连接处于只读模式，已禁用破坏性操作' : '删除序列'"
-              @click="requestDrop([{ kind: row.kind, name: row.name }])"
+              @click="!cleanupDisabled && requestDrop([{ kind: row.kind, name: row.name }])"
             >
               删除
             </button>
