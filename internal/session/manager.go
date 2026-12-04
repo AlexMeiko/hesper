@@ -1353,6 +1353,39 @@ func ParsePGEffectiveSearchPath(pathSig string) []string {
 	return schemas
 }
 
+// pgUnqualifiedDDLSchemaUnambiguous reports whether an unqualified PostgreSQL object DDL
+// can be uniquely attributed to currentSchema. When search_path resolves to more than one
+// non-pg_catalog schema (e.g. "public, archive" or SwitchSchema's "analytics, public"),
+// PostgreSQL resolves existing targets across the full search_path, so callers must leave
+// TargetSchema unset and mark SchemaUnknown=true to refresh all loaded schemas of the database.
+func pgUnqualifiedDDLSchemaUnambiguous(currentSchema string, currentSchemaKnown bool, currentSearchPath string, hasPathInspector bool) bool {
+	if !currentSchemaKnown || currentSchema == "" {
+		return false
+	}
+	if currentSearchPath == "" {
+		// Real PostgreSQL connections implement LiveSearchPathInspector and always report
+		// CurrentSearchPath; fail closed if it is missing. Allow simple non-path-inspecting
+		// unit test mocks that only populate CurrentSchema.
+		return !hasPathInspector
+	}
+	resolved := ParsePGEffectiveSearchPath(currentSearchPath)
+	if len(resolved) == 0 {
+		return false
+	}
+	single := ""
+	for _, s := range resolved {
+		if s == "" || s == "pg_catalog" {
+			continue
+		}
+		if single == "" {
+			single = s
+		} else if single != s {
+			return false
+		}
+	}
+	return single != "" && single == currentSchema
+}
+
 // InspectLiveContextForHighRisk verifies the physical session's live current_schema() and full effective
 // search_path (including pg_temp and any external schema visibility changes from other connections) while
 // the caller already holds the tab operation lock via AcquireBatch.
@@ -3236,11 +3269,14 @@ func (ts *TabSession) applyPostStatementLocked(
 		ts.stateMu.Lock()
 		if ts.conn == execConn && ts.state != dto.SessionLost && ts.state != dto.SessionCommitUnknown {
 			scoped := ddl
+			_, hasPathInspector := execConn.(driver.LiveSearchPathInspector)
+			singleSchemaOK := dialect == dto.EnginePostgres &&
+				pgUnqualifiedDDLSchemaUnambiguous(ts.currentSchema, ts.currentSchemaKnown, ts.currentSearchPath, hasPathInspector)
 			if scoped.TargetDB == "" {
 				scoped.TargetDB = ts.currentDB
 			}
 			if scoped.TargetSchema == "" && dialect == dto.EnginePostgres {
-				if ts.currentSchemaKnown && ts.currentSchema != "" {
+				if singleSchemaOK {
 					scoped.TargetSchema = ts.currentSchema
 				} else if scoped.Scope == sqlsplit.DDLScopeObject {
 					scoped.SchemaUnknown = true
@@ -3254,7 +3290,7 @@ func (ts *TabSession) applyPostStatementLocked(
 						extras[i].DB = ts.currentDB
 					}
 					if extras[i].Schema == "" && dialect == dto.EnginePostgres {
-						if ts.currentSchemaKnown && ts.currentSchema != "" {
+						if singleSchemaOK {
 							extras[i].Schema = ts.currentSchema
 						} else if scoped.Scope == sqlsplit.DDLScopeObject {
 							extras[i].SchemaUnknown = true

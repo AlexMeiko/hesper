@@ -1522,3 +1522,231 @@ func TestExecuteStatementDispatchBoundaryLifecycleFence(t *testing.T) {
 		}
 	})
 }
+
+type pgSearchPathSimConn struct {
+	*pgSimConn
+	mu        sync.Mutex
+	curSchema string
+	pathSig   string
+}
+
+func (c *pgSearchPathSimConn) ServerFact(ctx context.Context) (driver.ServerFact, error) {
+	f, err := c.pgSimConn.ServerFact(ctx)
+	if err != nil {
+		return f, err
+	}
+	c.mu.Lock()
+	f.CurrentSchema = c.curSchema
+	f.CurrentSearchPath = c.pathSig
+	c.mu.Unlock()
+	return f, nil
+}
+
+func (c *pgSearchPathSimConn) CurrentSearchPathLive(_ context.Context) (string, string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.curSchema, c.pathSig, nil
+}
+
+func (c *pgSearchPathSimConn) CurrentSchemaLive(_ context.Context) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.curSchema, nil
+}
+
+type pgSearchPathSimOpener struct {
+	inner     *pgSimOpener
+	mu        sync.Mutex
+	curSchema string
+	pathSig   string
+	lastConn  *pgSearchPathSimConn
+}
+
+func (o *pgSearchPathSimOpener) Type() dto.EngineType { return dto.EnginePostgres }
+
+func (o *pgSearchPathSimOpener) Open(ctx context.Context, cfg driver.ResolvedConfig) (driver.Conn, error) {
+	base, err := o.inner.Open(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	o.mu.Lock()
+	sc := &pgSearchPathSimConn{
+		pgSimConn: base.(*pgSimConn),
+		curSchema: o.curSchema,
+		pathSig:   o.pathSig,
+	}
+	o.lastConn = sc
+	o.mu.Unlock()
+	return sc, nil
+}
+
+func TestExecuteSQL_PGMultiSchemaSearchPathMarksUnqualifiedObjectDDLUnknown(t *testing.T) {
+	ctx := context.Background()
+	baseOpener := newPGSimOpener("16.4", "app_db")
+	pathOpener := &pgSearchPathSimOpener{
+		inner:     baseOpener,
+		curSchema: "public",
+		pathSig:   `schemas=["pg_catalog","public","archive"]|raw=15:public, archive`,
+	}
+	reg := driver.NewRegistry()
+	reg.Register(pathOpener)
+	dbPath := filepath.Join(t.TempDir(), "pg_searchpath_ddl.db")
+	repo, err := repository.OpenLocalDB(dbPath)
+	if err != nil {
+		t.Fatalf("OpenLocalDB: %v", err)
+	}
+	t.Cleanup(func() { _ = repo.Close() })
+	_ = repo.UpsertConnection(ctx, entity.ConnectionEntity{
+		ID:         "pg-sp",
+		Name:       "PG Multi SearchPath",
+		Driver:     string(dto.EnginePostgres),
+		ConfigJSON: `{"host":"127.0.0.1","port":5432,"defaultDatabase":"app_db","username":"postgres"}`,
+		CreatedAt:  time.Now().Unix(),
+		UpdatedAt:  time.Now().Unix(),
+	})
+	mgr := session.NewManager(reg, func(_ context.Context, connID string, overrideDB string) (driver.ResolvedConfig, error) {
+		db := overrideDB
+		if db == "" {
+			db = "app_db"
+		}
+		return driver.ResolvedConfig{ConnectionID: connID, Engine: dto.EnginePostgres, Host: "127.0.0.1", Port: 5432, Database: db, Username: "postgres"}, nil
+	})
+	t.Cleanup(mgr.CloseAll)
+	qSvc := service.NewQueryService(mgr, resultbuf.NewManager(resultbuf.Options{}), repo)
+
+	if _, err := qSvc.OpenTabSession(ctx, "tab-sp", "pg-sp", "app_db", ""); err != nil {
+		t.Fatalf("OpenTabSession: %v", err)
+	}
+
+	// 1. Multi-schema search_path (public, archive): unqualified DROP TABLE orders may hit archive.orders,
+	// so ChangedObjects MUST report Schema: "" (refresh all loaded schemas) instead of only "public".
+	rMulti, err := qSvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		TabID:        "tab-sp",
+		ExecID:       "e-multi",
+		ConnectionID: "pg-sp",
+		Database:     "app_db",
+		Schema:       "public",
+		SQL:          "DROP TABLE orders;",
+		RunMode:      "all",
+	})
+	if err != nil || rMulti.Error != nil {
+		t.Fatalf("multi-schema DROP failed: err=%v respErr=%+v", err, rMulti.Error)
+	}
+	if rMulti.SchemaChanges == nil || len(rMulti.SchemaChanges.ChangedObjects) != 1 ||
+		rMulti.SchemaChanges.ChangedObjects[0].Database != "app_db" || rMulti.SchemaChanges.ChangedObjects[0].Schema != "" {
+		t.Fatalf("expected ChangedObjects=[{app_db, \"\"}] under multi-schema search_path, got %+v", rMulti.SchemaChanges)
+	}
+
+	// 2. Mixed qualified + unqualified targets under multi-schema search_path keep explicit schema
+	// AND add empty Schema for the unqualified target.
+	rMixed, err := qSvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		TabID:        "tab-sp",
+		ExecID:       "e-mixed",
+		ConnectionID: "pg-sp",
+		Database:     "app_db",
+		Schema:       "public",
+		SQL:          "DROP TABLE public.t1, orders;",
+		RunMode:      "all",
+	})
+	if err != nil || rMixed.Error != nil {
+		t.Fatalf("mixed DROP failed: err=%v respErr=%+v", err, rMixed.Error)
+	}
+	var sawPublic, sawAll bool
+	if rMixed.SchemaChanges != nil {
+		for _, sc := range rMixed.SchemaChanges.ChangedObjects {
+			if sc.Database == "app_db" && sc.Schema == "public" {
+				sawPublic = true
+			}
+			if sc.Database == "app_db" && sc.Schema == "" {
+				sawAll = true
+			}
+		}
+	}
+	if !sawPublic || !sawAll {
+		t.Fatalf("expected both explicit public and wildcard \"\" scopes, got %+v", rMixed.SchemaChanges)
+	}
+
+	// 3. Qualified target under multi-schema search_path preserves its exact explicit schema.
+	rQual, err := qSvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		TabID:        "tab-sp",
+		ExecID:       "e-qual",
+		ConnectionID: "pg-sp",
+		Database:     "app_db",
+		Schema:       "public",
+		SQL:          "DROP TABLE archive.orders;",
+		RunMode:      "all",
+	})
+	if err != nil || rQual.Error != nil {
+		t.Fatalf("qualified DROP failed: err=%v respErr=%+v", err, rQual.Error)
+	}
+	if rQual.SchemaChanges == nil || len(rQual.SchemaChanges.ChangedObjects) != 1 ||
+		rQual.SchemaChanges.ChangedObjects[0].Schema != "archive" {
+		t.Fatalf("expected exact archive scope for qualified DROP, got %+v", rQual.SchemaChanges)
+	}
+
+	// 4. Transactional unqualified DDL under multi-schema search_path keeps Schema: "" across COMMIT.
+	rTx, err := qSvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		TabID:        "tab-sp",
+		ExecID:       "e-tx",
+		ConnectionID: "pg-sp",
+		Database:     "app_db",
+		Schema:       "public",
+		SQL:          "BEGIN; DROP TABLE orders; COMMIT;",
+		RunMode:      "all",
+	})
+	if err != nil || rTx.Error != nil {
+		t.Fatalf("tx DROP failed: err=%v respErr=%+v", err, rTx.Error)
+	}
+	if rTx.SchemaChanges == nil || len(rTx.SchemaChanges.ChangedObjects) != 1 ||
+		rTx.SchemaChanges.ChangedObjects[0].Schema != "" {
+		t.Fatalf("expected Schema: \"\" on COMMIT for multi-schema tx DDL, got %+v", rTx.SchemaChanges)
+	}
+
+	// 5. Single user schema in search_path (pg_catalog + public only) still narrows attribution to "public".
+	pathOpener.mu.Lock()
+	sc := pathOpener.lastConn
+	pathOpener.mu.Unlock()
+	sc.mu.Lock()
+	sc.curSchema = "public"
+	sc.pathSig = `schemas=["pg_catalog","public"]|raw=6:public`
+	sc.mu.Unlock()
+
+	rSingle, err := qSvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		TabID:        "tab-sp",
+		ExecID:       "e-single",
+		ConnectionID: "pg-sp",
+		Database:     "app_db",
+		Schema:       "public",
+		SQL:          "DROP TABLE orders;",
+		RunMode:      "all",
+	})
+	if err != nil || rSingle.Error != nil {
+		t.Fatalf("single-schema DROP failed: err=%v respErr=%+v", err, rSingle.Error)
+	}
+	if rSingle.SchemaChanges == nil || len(rSingle.SchemaChanges.ChangedObjects) != 1 ||
+		rSingle.SchemaChanges.ChangedObjects[0].Schema != "public" {
+		t.Fatalf("expected exact public scope when search_path has only public, got %+v", rSingle.SchemaChanges)
+	}
+
+	// 6. Missing search_path signature on a LiveSearchPathInspector connection fails closed to Schema: "".
+	sc.mu.Lock()
+	sc.pathSig = ""
+	sc.mu.Unlock()
+
+	rEmptyPath, err := qSvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		TabID:        "tab-sp",
+		ExecID:       "e-empty-path",
+		ConnectionID: "pg-sp",
+		Database:     "app_db",
+		Schema:       "public",
+		SQL:          "DROP TABLE orders;",
+		RunMode:      "all",
+	})
+	if err != nil || rEmptyPath.Error != nil {
+		t.Fatalf("empty-path DROP failed: err=%v respErr=%+v", err, rEmptyPath.Error)
+	}
+	if rEmptyPath.SchemaChanges == nil || len(rEmptyPath.SchemaChanges.ChangedObjects) != 1 ||
+		rEmptyPath.SchemaChanges.ChangedObjects[0].Schema != "" {
+		t.Fatalf("expected fail-closed Schema: \"\" when LiveSearchPathInspector reports empty path, got %+v", rEmptyPath.SchemaChanges)
+	}
+}

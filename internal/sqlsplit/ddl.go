@@ -222,8 +222,23 @@ func InspectDDL(stmt string, dialect Dialect) DDLAction {
 		}
 		assignQualifiedObjectTarget(&act, parts, dialect)
 		if verb == "DROP" {
+			cur := next
+			for cur < len(tokens) && tokens[cur].depth == 0 && tokens[cur].kind == ddlTokOther && tokens[cur].raw == "," {
+				cur++
+				extraParts, after := parseQualifiedIdent(tokens, cur, dialect)
+				if len(extraParts) == 0 {
+					break
+				}
+				var tmp DDLAction
+				assignQualifiedObjectTarget(&tmp, extraParts, dialect)
+				act.ExtraObjects = append(act.ExtraObjects, DDLObjectTarget{
+					DB:     tmp.TargetDB,
+					Schema: tmp.TargetSchema,
+				})
+				cur = after
+			}
 			// Missing the modifier in a truncated prefix is ambiguous, so invalidate conservatively.
-			act.HasCascade = truncated || hasTopLevelKeyword(tokens[next:], "CASCADE")
+			act.HasCascade = truncated || hasTopLevelKeyword(tokens[cur:], "CASCADE")
 		}
 		if verb == "RENAME" && objKind == "TABLE" {
 			parseRenameTableExtraTargets(tokens, next, dialect, &act)
