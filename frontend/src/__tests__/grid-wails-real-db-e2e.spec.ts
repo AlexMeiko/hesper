@@ -11,13 +11,17 @@ import {
   type CellValue,
   type ColumnMeta,
   type ExecuteSQLResponse,
+  type SaveConnectionRequest,
   type TLSConfig,
 } from '@/api/types'
 import ChangePlanModal from '@/components/ChangePlanModal.vue'
+import ExplorerSidebar from '@/components/ExplorerSidebar.vue'
 import TableBrowseView from '@/components/TableBrowseView.vue'
+import TableDdlModal from '@/components/TableDdlModal.vue'
 import ValueInspector from '@/components/ValueInspector.vue'
 import { useConnectionsStore } from '@/stores/connections'
 import { useGridEditStore } from '@/stores/gridEdit'
+import { useSchemaStore } from '@/stores/schema'
 import { useUiStore } from '@/stores/ui'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { rowsToInsertSQL } from '@/utils/format'
@@ -220,6 +224,94 @@ function setupE2EEnv(): () => void {
     document.body.innerHTML = ''
   }
 }
+
+describe.runIf(nodeEnv.HESPER_E2E_ORACLE === '1')('Real Frontend -> Wails -> Oracle view definitions', () => {
+  let teardown: () => void
+  beforeEach(() => {
+    if (!E2E_URL) throw new Error('HESPER_E2E_URL is required for the Oracle E2E')
+    teardown = setupE2EEnv()
+  })
+  afterEach(() => teardown?.())
+
+  it('tests and saves a profile, expands service and owner, and copies the view source', async () => {
+    const required = (key: string) => {
+      if (!nodeEnv[key]) throw new Error(`Oracle fixture requires ${key}`)
+      return nodeEnv[key]
+    }
+    const db = required('ORACLE_SERVICE')
+    const owner = required('HESPER_ORACLE_TEST_OWNER')
+    const view = required('HESPER_ORACLE_TEST_VIEW')
+    const kind = required('HESPER_ORACLE_EXPECT_KIND')
+    const name = `oracle-e2e-${uniqueSuffix()}`
+    const req: SaveConnectionRequest = {
+      name, driver: EngineType.EngineOracle, envColor: 'green', readOnly: false,
+      params: {
+        host: required('ORACLE_HOST'), port: Number(required('ORACLE_PORT')),
+        username: required('ORACLE_USER'), defaultDatabase: db, tls: { mode: 'disable' },
+      },
+      password: required('ORACLE_PASSWORD'), updatePassword: true,
+    }
+    const tested = await api.testConnection(req)
+    expect(tested.error?.code).toBeUndefined()
+    expect(tested.success).toBe(true)
+    expect(tested.capabilities.viewDefinitionsOnly).toBe(true)
+    const conns = useConnectionsStore()
+    const schema = useSchemaStore()
+    const saved = await conns.saveConnection(req)
+    let wrapper: ReturnType<typeof mount> | undefined
+    try {
+      expect(saved.readOnly && saved.hasPassword).toBe(true)
+      wrapper = mount({
+        components: { ExplorerSidebar, TableDdlModal },
+        template: '<div><ExplorerSidebar /><TableDdlModal /></div>',
+      })
+      const tree = wrapper.getComponent(ExplorerSidebar)
+      await tree.get(`[title="${name}"]`).trigger('click')
+      const dbKey = schema.dbKey(saved.id, db)
+      await waitUntil(() => {
+        const owners = schema.schemasMap[dbKey]
+        return Boolean(owners?.length && schema.objectsMap[schema.objKey(saved.id, db, schema.resolveDefaultSchema(owners))]?.loaded)
+      }, 'Oracle service and initial owner', 400)
+      expect(schema.databasesMap[saved.id].map((d) => d.name)).toEqual([db])
+      expect(schema.schemasMap[dbKey]).toContain(owner)
+      const key = schema.objKey(saved.id, db, owner)
+      if (!schema.objectsMap[key]?.loaded) {
+        const ownerNode = tree.findAll('span.truncate').find((el) => el.text() === owner)
+        expect(ownerNode).toBeDefined()
+        await ownerNode!.trigger('click')
+      }
+      await waitUntil(() => Boolean(schema.objectsMap[key]?.loaded), 'visible Oracle views', 400)
+      const row = tree.findAll('[title]').find((el) => el.attributes('title') === `${view} - 双击查看视图声明`)
+      expect(row).toBeDefined()
+      await row!.trigger('dblclick')
+      const modal = wrapper.getComponent(TableDdlModal)
+      if (kind === 'unsupported') {
+        await waitUntil(() => modal.text().includes('无法核实查询正文完整性'), 'unverified source rejected', 400)
+        expect(modal.find('pre').exists()).toBe(false)
+      } else {
+        expect(['ddl', 'query_text']).toContain(kind)
+        await waitUntil(() => modal.find('pre').exists(), 'Oracle view definition', 400)
+        const def = await api.getViewDefinition(saved.id, db, owner, view)
+        expect(def.kind).toBe(kind)
+        expect(modal.get('pre').element.textContent).toBe(def.text)
+        if (nodeEnv.HESPER_ORACLE_TEST_MARKER) expect(def.text).toContain(nodeEnv.HESPER_ORACLE_TEST_MARKER)
+        const label = kind === 'ddl' ? '复制 DDL' : '复制查询正文'
+        await modal.findAll('button').find((button) => button.text() === label)!.trigger('click')
+        await flushPromises()
+        expect(await navigator.clipboard.readText()).toBe(def.text)
+      }
+      expect(useWorkspaceStore().tabs).toHaveLength(0)
+      await expect(api.openTabSession(`tab-${name}`, saved.id, db, owner)).rejects.toMatchObject({ code: ErrorCode.ErrUnsupported })
+    } finally {
+      wrapper?.unmount()
+      try {
+        await api.disconnect(saved.id)
+      } finally {
+        await api.deleteConnection(saved.id)
+      }
+    }
+  }, 30_000)
+})
 
 /**
  * Real full-stack Gate 2 E2E tests for MySQL 8.4, PostgreSQL 16, and MariaDB 11.4:

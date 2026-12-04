@@ -40,6 +40,7 @@ export interface InspectedCell extends InspectedCellEditOptions {
 }
 
 export interface DdlTarget {
+  kind?: 'view'
   connectionId: string
   database: string
   schema: string

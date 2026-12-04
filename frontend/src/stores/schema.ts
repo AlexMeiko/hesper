@@ -843,7 +843,7 @@ export const useSchemaStore = defineStore('schema', () => {
         }
         try {
           const [tables, views, sequences] = await Promise.all([
-            api.listTables(connId, effectiveDb, schema),
+            caps?.viewDefinitionsOnly ? Promise.resolve([]) : api.listTables(connId, effectiveDb, schema),
             caps?.supportsViews ? api.listViews(connId, effectiveDb, schema) : Promise.resolve([]),
             caps?.supportsSequences ? api.listSequences(connId, effectiveDb, schema) : Promise.resolve([]),
           ])

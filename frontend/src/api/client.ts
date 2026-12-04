@@ -35,6 +35,7 @@ import {
   type TabSessionInfo,
   type TestConnectionResult,
   type TruncateTablesRequest,
+  type ViewDefinition,
 } from './types'
 
 export * from './types'
@@ -216,6 +217,9 @@ export const api = {
   },
   getTableDDL(connID: string, db: string, schema: string, table: string): Promise<string> {
     return call(async () => (await schemaBinding()).GetTableDDL(connID, db, schema, table))
+  },
+  getViewDefinition(connID: string, db: string, schema: string, view: string): Promise<ViewDefinition> {
+    return call(async () => (await schemaBinding()).GetViewDefinition(connID, db, schema, view))
   },
   fetchCompletionCatalog(connID: string, db: string, schema: string): Promise<CompletionCatalog | null> {
     return call(async () => (await schemaBinding()).FetchCompletionCatalog(connID, db, schema))

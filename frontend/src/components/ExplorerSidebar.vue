@@ -86,6 +86,24 @@ function matchesFilter(name: string): boolean {
   return !filterQuery.value || name.toLowerCase().includes(filterQuery.value)
 }
 
+function viewDefinitionsOnly(connId: string): boolean {
+  return Boolean(connStore.getActive(connId)?.capabilities.viewDefinitionsOnly)
+}
+
+function openView(node: Extract<TreeNode, { kind: 'view' }>) {
+  if (viewDefinitionsOnly(node.connId)) {
+    uiStore.openTableDdl({
+      kind: 'view',
+      connectionId: node.connId,
+      database: node.db,
+      schema: node.schema,
+      table: node.view.name,
+    })
+    return
+  }
+  void wsStore.openTableBrowse(node.connId, node.db, node.schema, node.view.name)
+}
+
 function pushObjectNodes(
   nodes: TreeNode[],
   connId: string,
@@ -110,7 +128,7 @@ function pushObjectNodes(
     nodes.push({ kind: 'table', key: `tbl::${key}::${table.name}`, depth, connId, db, schema, table })
   }
   for (const view of views) {
-    nodes.push({ kind: 'view', key: `vw::${key}::${view.name}`, depth, connId, db, schema, view })
+    nodes.push({ kind: 'view', key: JSON.stringify(['view', connId, db, schema, view.name]), depth, connId, db, schema, view })
   }
   for (const sequence of sequences) {
     nodes.push({ kind: 'sequence', key: `seq::${key}::${sequence.name}`, depth, connId, db, schema, sequence })
@@ -124,7 +142,12 @@ function pushObjectNodes(
     views.length === 0 &&
     sequences.length === 0
   ) {
-    nodes.push({ kind: 'empty', key: `empty::${key}`, depth, label: '暂无用户表或视图' })
+    nodes.push({
+      kind: 'empty',
+      key: `empty::${key}`,
+      depth,
+      label: viewDefinitionsOnly(connId) ? '暂无可见视图' : '暂无用户表或视图',
+    })
   }
 }
 
@@ -423,6 +446,10 @@ async function toggleDatabase(connId: string, dbName: string) {
 }
 
 async function openDatabaseNode(connId: string, dbName: string) {
+  if (viewDefinitionsOnly(connId)) {
+    await toggleDatabase(connId, dbName)
+    return
+  }
   const key = schemaStore.dbKey(connId, dbName)
   const shouldExpand = !expandedDbs.value[key]
   if (shouldExpand) {
@@ -449,6 +476,10 @@ async function toggleSchema(connId: string, dbName: string, schemaName: string) 
 }
 
 async function openSchemaNode(connId: string, dbName: string, schemaName: string) {
+  if (viewDefinitionsOnly(connId)) {
+    await toggleSchema(connId, dbName, schemaName)
+    return
+  }
   const tab = await wsStore.openDatabaseOverview(connId, dbName, schemaName)
   if (tab?.schema === schemaName) {
     const key = schemaStore.objKey(connId, dbName, schemaName)
@@ -805,6 +836,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
             <!-- Hover Quick Actions -->
             <div class="hidden group-hover:flex items-center gap-0.5 shrink-0" @click.stop>
               <button
+                v-if="node.conn.driver !== 'oracle'"
                 type="button"
                 class="btn btn-ghost btn-icon-xs"
                 title="新建 SQL 查询"
@@ -900,6 +932,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
             </button>
             <div class="hidden group-hover:flex items-center gap-0.5 shrink-0" @click.stop>
               <button
+                v-if="!viewDefinitionsOnly(node.connId)"
                 type="button"
                 data-testid="explorer-db-new-query-btn"
                 class="btn btn-ghost btn-icon-xs"
@@ -959,6 +992,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
             </button>
             <div class="hidden group-hover:flex items-center gap-0.5 shrink-0" @click.stop>
               <button
+                v-if="!viewDefinitionsOnly(node.connId)"
                 type="button"
                 data-testid="explorer-schema-new-query-btn"
                 class="btn btn-ghost btn-icon-xs"
@@ -1026,13 +1060,22 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
             class="w-full h-full flex items-center gap-1.5 pr-2 rounded-md cursor-pointer transition-colors"
             :class="isActiveBrowseNode(node) ? 'bg-accent-soft text-accent-text font-medium' : 'hover:bg-subtle'"
             :style="{ paddingLeft: `${indentPx(node.depth)}px` }"
-            :title="`${node.view.name} - 双击实时浏览视图`"
-            @dblclick="wsStore.openTableBrowse(node.connId, node.db, node.schema, node.view.name)"
+            :title="viewDefinitionsOnly(node.connId) ? `${node.view.name} - 双击查看视图声明` : `${node.view.name} - 双击实时浏览视图`"
+            @dblclick="openView(node)"
           >
             <Eye class="w-3.5 h-3.5 shrink-0 text-accent-text" />
             <span class="truncate flex-1" :class="isActiveBrowseNode(node) ? 'text-accent-text' : 'text-ink-secondary'">
               {{ node.view.name }}
             </span>
+            <button
+              v-if="viewDefinitionsOnly(node.connId)"
+              type="button"
+              class="btn btn-ghost btn-icon-xs shrink-0"
+              title="查看视图声明"
+              @click.stop="openView(node)"
+            >
+              <FileCode2 class="w-3 h-3" />
+            </button>
           </div>
 
           <!-- 6. Sequence Node -->

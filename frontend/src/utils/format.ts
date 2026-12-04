@@ -475,6 +475,8 @@ export function engineLabel(driver?: string): string {
       return 'MariaDB'
     case 'sqlite':
       return 'SQLite'
+    case 'oracle':
+      return 'Oracle'
     default:
       return (driver || '').toUpperCase()
   }
@@ -489,12 +491,16 @@ export function fileBaseName(filePath?: string): string {
 
 export function connectionEndpointSummary(conn: {
   driver: string
-  params: { host?: string; port?: number; filePath?: string }
+  params: { host?: string; port?: number; filePath?: string; defaultDatabase?: string }
 }): string {
   if (conn.driver === 'sqlite') {
     return fileBaseName(conn.params.filePath) || conn.params.filePath || 'SQLite 文件'
   }
   const host = conn.params.host || '127.0.0.1'
   const port = conn.params.port || defaultPortForEngine(conn.driver)
+  if (conn.driver === 'oracle') {
+    const listener = host.includes(':') && !host.startsWith('[') ? `[${host}]:${port}` : `${host}:${port}`
+    return conn.params.defaultDatabase ? `${listener}/${conn.params.defaultDatabase}` : listener
+  }
   return port > 0 ? `${host}:${port}` : host
 }

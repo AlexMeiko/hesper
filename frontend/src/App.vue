@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted } from 'vue'
+import { computed, onMounted, onUnmounted } from 'vue'
 import { Database, FilePlus2, Loader2, Plus, Table2, TerminalSquare, X } from 'lucide-vue-next'
 import { api } from '@/api/client'
 import { useDragResize } from '@/composables/useDragResize'
@@ -31,6 +31,7 @@ const connStore = useConnectionsStore()
 const wsStore = useWorkspaceStore()
 const settings = useSettingsStore()
 const uiStore = useUiStore()
+const firstQueryConnection = computed(() => connStore.connections.find((conn) => conn.driver !== 'oracle'))
 
 const { dragging: draggingSidebar, startDrag } = useDragResize()
 useShortcuts()
@@ -196,13 +197,13 @@ onUnmounted(() => {
                     新建数据库连接
                   </button>
                   <button
-                    v-if="connStore.connections.length > 0"
+                    v-if="firstQueryConnection"
                     type="button"
                     class="btn h-9 px-4"
-                    @click="wsStore.openQueryTab(connStore.connections[0].id)"
+                    @click="wsStore.openQueryTab(firstQueryConnection.id)"
                   >
                     <FilePlus2 class="w-4 h-4" />
-                    在「{{ connStore.connections[0].name }}」新建查询
+                    在「{{ firstQueryConnection.name }}」新建查询
                   </button>
                 </div>
               </div>
