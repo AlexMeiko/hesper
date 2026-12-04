@@ -678,6 +678,73 @@ func TestCompileRestrictedSelectCodeRabbitRegressions(t *testing.T) {
 			requireCode(t, err, dto.ErrInvalidArgument)
 		}
 	})
+
+	t.Run("SELECT DISTINCT ORDER BY matches canonical expressions and rejects mismatched bound literals", func(t *testing.T) {
+		for _, badSQL := range []string{
+			// Wrapped temporal DISTINCT: mismatched literal in CASE must NOT match via :1 placeholder raw SQL.
+			`SELECT DISTINCT CASE WHEN "ID" = 1 THEN "DT_COL" ELSE NULL END AS "D" FROM "SALES"."TEMPORAL" ORDER BY CASE WHEN "ID" = 2 THEN "DT_COL" ELSE NULL END`,
+			// Unwrapped non-temporal DISTINCT: mismatched literal in CASE must also be rejected.
+			`SELECT DISTINCT CASE WHEN "ID" = 1 THEN "STATE" ELSE NULL END AS "S" FROM "SALES"."TEMPORAL" ORDER BY CASE WHEN "ID" = 2 THEN "STATE" ELSE NULL END`,
+		} {
+			ast, err := sqlsplit.ParseOracleRestrictedSelect(badSQL)
+			if err != nil {
+				t.Fatalf("parse %s: %v", badSQL, err)
+			}
+			if _, err := compileRestrictedSelectWithCatalog(ast, "SALES", metas); err == nil {
+				t.Fatalf("expected ErrInvalidArgument for mismatched literal in DISTINCT ORDER BY: %s", badSQL)
+			} else {
+				requireCode(t, err, dto.ErrInvalidArgument)
+			}
+		}
+
+		// Matching CASE (with qualified vs unqualified same column) succeeds with single bind.
+		matchAST, err := sqlsplit.ParseOracleRestrictedSelect(
+			`SELECT DISTINCT CASE WHEN "ID" = 1 THEN "DT_COL" ELSE NULL END AS "D" FROM "SALES"."TEMPORAL" ORDER BY CASE WHEN "TEMPORAL"."ID" = 1 THEN "DT_COL" ELSE NULL END ASC`,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		matchComp, err := compileRestrictedSelectWithCatalog(matchAST, "SALES", metas)
+		if err != nil {
+			t.Fatalf("matching CASE in wrapped DISTINCT ORDER BY should compile: %v", err)
+		}
+		assertSequentialPositionalBinds(t, matchComp.SQL, matchComp.Args)
+		if len(matchComp.Args) != 1 || !strings.Contains(matchComp.SQL, `ORDER BY "d0" ASC) t_fmt ORDER BY t_fmt."d0" ASC`) {
+			t.Fatalf("unexpected matching CASE SQL: %s args=%#v", matchComp.SQL, matchComp.Args)
+		}
+
+		// Preserves explicit alias and unaliased base column ordering in wrapped and unwrapped DISTINCT.
+		for _, tc := range []struct {
+			sql      string
+			wantFrag string
+		}{
+			{
+				sql:      `SELECT DISTINCT "DT_COL" AS "X" FROM "SALES"."TEMPORAL" ORDER BY "DT_COL" ASC`,
+				wantFrag: `ORDER BY "d0" ASC) t_fmt ORDER BY t_fmt."d0" ASC`,
+			},
+			{
+				sql:      `SELECT DISTINCT "DT_COL" AS "X" FROM "SALES"."TEMPORAL" ORDER BY "X" DESC`,
+				wantFrag: `ORDER BY "d0" DESC) t_fmt ORDER BY t_fmt."d0" DESC`,
+			},
+			{
+				sql:      `SELECT DISTINCT "ORDER_ID" AS "X" FROM "SALES"."ORDERS" ORDER BY "ORDER_ID" ASC`,
+				wantFrag: `ORDER BY "X" ASC`,
+			},
+		} {
+			ast, err := sqlsplit.ParseOracleRestrictedSelect(tc.sql)
+			if err != nil {
+				t.Fatalf("parse %s: %v", tc.sql, err)
+			}
+			comp, err := compileRestrictedSelectWithCatalog(ast, "SALES", metas)
+			if err != nil {
+				t.Fatalf("compile %s: %v", tc.sql, err)
+			}
+			assertSequentialPositionalBinds(t, comp.SQL, comp.Args)
+			if !strings.Contains(comp.SQL, tc.wantFrag) {
+				t.Fatalf("SQL for %s missing %q:\n%s", tc.sql, tc.wantFrag, comp.SQL)
+			}
+		}
+	})
 }
 
 type scriptedOracleQueryStep struct {

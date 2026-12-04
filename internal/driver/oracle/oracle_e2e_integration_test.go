@@ -525,9 +525,10 @@ ORDER BY sum_amt DESC
 
 	// SELECT DISTINCT on TIMESTAMP WITH TIME ZONE must sort chronologically (04:30 UTC in +05:30
 	// before 14:00 UTC in America/New_York) rather than lexicographically on formatted text (.000000 < .123456).
+	// Restrict to ID IN (1, 2) to compare the two July 1 rows without row 3's January timestamp.
 	distinctTZResp, err := querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
 		TabID: "oracle-ext-tab", ConnectionID: saved.ID, Database: svc, Schema: owner,
-		SQL:     `SELECT DISTINCT t."TSTZ_COL" FROM "` + owner + `"."TYPE_MATRIX" t ORDER BY t."TSTZ_COL" ASC FETCH FIRST 1 ROW ONLY`,
+		SQL:     `SELECT DISTINCT t."TSTZ_COL" FROM "` + owner + `"."TYPE_MATRIX" t WHERE t."ID" IN (1, 2) ORDER BY t."TSTZ_COL" ASC FETCH FIRST 1 ROW ONLY`,
 		RunMode: "all",
 	})
 	if err != nil || distinctTZResp.Error != nil || len(distinctTZResp.Statements) != 1 || distinctTZResp.Statements[0].Error != nil ||

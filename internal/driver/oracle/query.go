@@ -1760,8 +1760,6 @@ func (sc *oracleSelectCompiler) compileSelectCore(core *sqlsplit.OracleSelectCor
 
 	aliasMap := make(map[string]projectedAliasEntry)
 	aliasAmbiguous := make(map[string]bool)
-	projectedRawToProj := make(map[string]string)
-	projectedRawToIdx := make(map[string]int)
 	projectedCanonicalToAlias := make(map[string]string)
 	projectedCanonicalToIdx := make(map[string]int)
 	emittedSQLAliases := make(map[string]bool)
@@ -1850,10 +1848,6 @@ func (sc *oracleSelectCompiler) compileSelectCore(core *sqlsplit.OracleSelectCor
 						outerFmtProjParts = append(outerFmtProjParts, spec.projectionExpr(distinctFmtAlias+"."+innerAlias)+" AS "+emitAlias)
 					} else {
 						projParts = append(projParts, projExpr+" AS "+emitAlias)
-					}
-					projectedRawToProj[rawExpr] = projExpr
-					if _, exists := projectedRawToIdx[rawExpr]; !exists {
-						projectedRawToIdx[rawExpr] = colIdx
 					}
 					canonKey := canonicalResolvedColKey(entIdx, spec.Detail.Name)
 					if _, exists := projectedCanonicalToAlias[canonKey]; !exists {
@@ -1950,10 +1944,6 @@ func (sc *oracleSelectCompiler) compileSelectCore(core *sqlsplit.OracleSelectCor
 		}
 		if _, exists := projectedCanonicalToIdx[canonKey]; !exists {
 			projectedCanonicalToIdx[canonKey] = colIdx
-		}
-		projectedRawToProj[compiledVal.RawSQL] = projExpr
-		if _, exists := projectedRawToIdx[compiledVal.RawSQL]; !exists {
-			projectedRawToIdx[compiledVal.RawSQL] = colIdx
 		}
 		if item.Alias.Name != "" || compiledVal.IsPlainColumn {
 			recordAlias(outName, projectedAliasEntry{
@@ -2104,8 +2094,9 @@ func (sc *oracleSelectCompiler) compileSelectCore(core *sqlsplit.OracleSelectCor
 					if err != nil {
 						return "", nil, nil, err
 					}
+					canonKey := canonicalValueExprKey(ord.Expr, outerScope)
 					if wrapDistinctFormat {
-						colIdx, isProj := projectedRawToIdx[cv.RawSQL]
+						colIdx, isProj := projectedCanonicalToIdx[canonKey]
 						if !isProj {
 							return "", nil, nil, dto.NewAppError(dto.ErrInvalidArgument,
 								fmt.Sprintf("SELECT DISTINCT 的 ORDER BY 列 %q 必须出现在 SELECT 投影列表中", colName), "")
@@ -2113,12 +2104,12 @@ func (sc *oracleSelectCompiler) compileSelectCore(core *sqlsplit.OracleSelectCor
 						ordExpr = fmt.Sprintf(`"d%d"`, colIdx)
 						outerOrdIdx = colIdx
 					} else if core.Distinct {
-						proj, isProj := projectedRawToProj[cv.RawSQL]
+						alias, isProj := projectedCanonicalToAlias[canonKey]
 						if !isProj {
 							return "", nil, nil, dto.NewAppError(dto.ErrInvalidArgument,
 								fmt.Sprintf("SELECT DISTINCT 的 ORDER BY 列 %q 必须出现在 SELECT 投影列表中", colName), "")
 						}
-						ordExpr = proj
+						ordExpr = alias
 					} else {
 						ordExpr = cv.RawSQL
 					}
@@ -2126,47 +2117,28 @@ func (sc *oracleSelectCompiler) compileSelectCore(core *sqlsplit.OracleSelectCor
 			} else {
 				// Direct qualified column, aggregate, arithmetic, or CASE expression in ORDER BY.
 				if wrapDistinctFormat {
-					if colIdx, matched := projectedCanonicalToIdx[canonicalValueExprKey(ord.Expr, outerScope)]; matched {
-						tmpBB := &oracleBindBuilder{}
-						if _, err := compileOracleValueExpr(ord.Expr, outerScope, 0, tmpBB, true, true); err != nil {
-							return "", nil, nil, err
-						}
-						ordExpr = fmt.Sprintf(`"d%d"`, colIdx)
-						outerOrdIdx = colIdx
-					} else {
-						tmpBB := &oracleBindBuilder{}
-						cv, err := compileOracleValueExpr(ord.Expr, outerScope, 0, tmpBB, true, true)
-						if err != nil {
-							return "", nil, nil, err
-						}
-						colIdx, isProj := projectedRawToIdx[cv.RawSQL]
-						if !isProj {
-							return "", nil, nil, dto.NewAppError(dto.ErrInvalidArgument,
-								"SELECT DISTINCT 的 ORDER BY 表达式必须出现在 SELECT 投影列表中", "")
-						}
-						ordExpr = fmt.Sprintf(`"d%d"`, colIdx)
-						outerOrdIdx = colIdx
+					tmpBB := &oracleBindBuilder{}
+					if _, err := compileOracleValueExpr(ord.Expr, outerScope, 0, tmpBB, true, true); err != nil {
+						return "", nil, nil, err
 					}
+					colIdx, matched := projectedCanonicalToIdx[canonicalValueExprKey(ord.Expr, outerScope)]
+					if !matched {
+						return "", nil, nil, dto.NewAppError(dto.ErrInvalidArgument,
+							"SELECT DISTINCT 的 ORDER BY 表达式必须出现在 SELECT 投影列表中", "")
+					}
+					ordExpr = fmt.Sprintf(`"d%d"`, colIdx)
+					outerOrdIdx = colIdx
 				} else if core.Distinct {
-					if alias, matched := projectedCanonicalToAlias[canonicalValueExprKey(ord.Expr, outerScope)]; matched {
-						// Still validate columns/sortability without emitting duplicate binds.
-						tmpBB := &oracleBindBuilder{}
-						if _, err := compileOracleValueExpr(ord.Expr, outerScope, 0, tmpBB, true, true); err != nil {
-							return "", nil, nil, err
-						}
-						ordExpr = alias
-					} else {
-						cv, err := compileOracleValueExpr(ord.Expr, outerScope, 0, sc.bb, true, true)
-						if err != nil {
-							return "", nil, nil, err
-						}
-						proj, isProj := projectedRawToProj[cv.RawSQL]
-						if !isProj {
-							return "", nil, nil, dto.NewAppError(dto.ErrInvalidArgument,
-								"SELECT DISTINCT 的 ORDER BY 表达式必须出现在 SELECT 投影列表中", "")
-						}
-						ordExpr = proj
+					tmpBB := &oracleBindBuilder{}
+					if _, err := compileOracleValueExpr(ord.Expr, outerScope, 0, tmpBB, true, true); err != nil {
+						return "", nil, nil, err
 					}
+					alias, matched := projectedCanonicalToAlias[canonicalValueExprKey(ord.Expr, outerScope)]
+					if !matched {
+						return "", nil, nil, dto.NewAppError(dto.ErrInvalidArgument,
+							"SELECT DISTINCT 的 ORDER BY 表达式必须出现在 SELECT 投影列表中", "")
+					}
+					ordExpr = alias
 				} else {
 					cv, err := compileOracleValueExpr(ord.Expr, outerScope, 0, sc.bb, true, true)
 					if err != nil {
