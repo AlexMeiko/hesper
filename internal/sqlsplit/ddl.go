@@ -181,7 +181,7 @@ func InspectDDL(stmt string, dialect Dialect) DDLAction {
 				Verb:  verb,
 			}
 		}
-		name, next := parseSingleIdent(tokens, idx, dialect)
+		name, next, _ := parseSchemaIdent(tokens, idx, dialect)
 		act := DDLAction{
 			Scope:      DDLScopeSchema,
 			Verb:       verb,
@@ -192,22 +192,25 @@ func InspectDDL(stmt string, dialect Dialect) DDLAction {
 			cur := next
 			for cur < len(tokens) && tokens[cur].depth == 0 && tokens[cur].kind == ddlTokOther && tokens[cur].raw == "," {
 				cur++
-				extraName, after := parseSingleIdent(tokens, cur, dialect)
-				if extraName == "" {
+				extraName, after, extraOpaque := parseSchemaIdent(tokens, cur, dialect)
+				if extraName == "" && !extraOpaque {
 					break
 				}
-				act.ExtraObjects = append(act.ExtraObjects, DDLObjectTarget{Schema: extraName})
+				if extraName != "" {
+					act.ExtraObjects = append(act.ExtraObjects, DDLObjectTarget{Schema: extraName})
+				}
 				cur = after
 			}
 			// The token prefix may end before the modifier. Conservatively request cross-schema
-			// invalidation when the statement was truncated and CASCADE vs RESTRICT is unknown.
-			act.HasCascade = truncated || hasTopLevelKeyword(tokens[cur:], "CASCADE")
+			// invalidation when the statement was truncated or stopped at an unrecognized token.
+			unparsedTail := cur < len(tokens) && !isDropModifierTail(tokens[cur:])
+			act.HasCascade = truncated || unparsedTail || hasTopLevelKeyword(tokens[cur:], "CASCADE")
 		} else if verb == "ALTER" {
 			// ALTER SCHEMA old RENAME TO new
 			if next+2 < len(tokens) &&
 				tokens[next].kind == ddlTokWord && tokens[next].upper == "RENAME" &&
 				tokens[next+1].kind == ddlTokWord && tokens[next+1].upper == "TO" {
-				if newName, _ := parseSingleIdent(tokens, next+2, dialect); newName != "" {
+				if newName, _, _ := parseSchemaIdent(tokens, next+2, dialect); newName != "" {
 					act.ExtraObjects = append(act.ExtraObjects, DDLObjectTarget{Schema: newName})
 				}
 			}
@@ -561,6 +564,16 @@ func parsePGUnicodeEscapedIdent(tokens []ddlToken, idx int) (int, bool) {
 		next += 2
 	}
 	return next, true
+}
+
+func parseSchemaIdent(tokens []ddlToken, idx int, dialect Dialect) (string, int, bool) {
+	if dialect == DialectPostgres {
+		if next, ok := parsePGUnicodeEscapedIdent(tokens, idx); ok {
+			return "", next, true
+		}
+	}
+	name, next := parseSingleIdent(tokens, idx, dialect)
+	return name, next, false
 }
 
 func parseDDLObjectIdent(tokens []ddlToken, idx int, dialect Dialect) ([]string, uint8, int) {

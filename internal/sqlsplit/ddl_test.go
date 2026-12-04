@@ -397,6 +397,23 @@ func TestClassifyPGSchemaDDLTargets(t *testing.T) {
 		t.Fatalf("expected public in ExtraObjects after U& schema ident, got %+v", uniSch.ExtraObjects)
 	}
 
+	// PG Unicode-escaped DROP SCHEMA must NOT misreport "u" as TargetName and must continue parsing list.
+	uniDropSch := InspectDDL(`DROP SCHEMA U&"arch\0069ve", s2 CASCADE;`, DialectPostgres)
+	if uniDropSch.Scope != DDLScopeSchema || uniDropSch.TargetName != "" || !uniDropSch.HasCascade {
+		t.Fatalf("unicode DROP SCHEMA must omit opaque TargetName (not 'u') and keep HasCascade=true, got %+v", uniDropSch)
+	}
+	if len(uniDropSch.ExtraObjects) != 1 || uniDropSch.ExtraObjects[0].Schema != "s2" {
+		t.Fatalf("expected s2 in ExtraObjects after U& schema name, got %+v", uniDropSch.ExtraObjects)
+	}
+
+	uniDropSchEsc := InspectDDL(`DROP SCHEMA U&"arch!0069ve" UESCAPE '!', s2 RESTRICT;`, DialectPostgres)
+	if uniDropSchEsc.Scope != DDLScopeSchema || uniDropSchEsc.TargetName != "" || uniDropSchEsc.HasCascade {
+		t.Fatalf("unicode UESCAPE DROP SCHEMA RESTRICT unexpected result: %+v", uniDropSchEsc)
+	}
+	if len(uniDropSchEsc.ExtraObjects) != 1 || uniDropSchEsc.ExtraObjects[0].Schema != "s2" {
+		t.Fatalf("expected s2 in ExtraObjects after U& UESCAPE schema name, got %+v", uniDropSchEsc.ExtraObjects)
+	}
+
 	// Long MySQL cross-DB DROP TABLE (>128 tokens) must preserve trailing database scopes.
 	var mysqlTargets []string
 	for i := 0; i < 40; i++ {
