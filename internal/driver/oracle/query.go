@@ -115,27 +115,27 @@ func (c *Conn) Query(ctx context.Context, stmt driver.BoundStatement) (driver.Ro
 	physicalCtx := context.WithoutCancel(ctx)
 
 	failCleanup := func(tx *sql.Tx, rows *sql.Rows, rawErr error) (driver.RowStream, error) {
-		if !stopInterrupt() {
-			<-interruptDone
-		}
 		if rows != nil {
 			_ = rows.Close()
 		}
 		if tx != nil {
 			_ = c.rollbackReadOnlyTx(tx)
 		}
+		if !stopInterrupt() {
+			<-interruptDone
+		}
+		ctxErr := ctx.Err()
+		appErr := classify(rawErr, false)
+		if ctxErr != nil || appErr.Code == dto.ErrSessionLost {
+			c.AbortInFlight()
+		}
 		<-c.active
 
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			c.AbortInFlight()
+		if ctxErr != nil {
 			return nil, classify(ctxErr, false)
 		}
-		appErr := classify(rawErr, false)
 		if c.closed.Load() && appErr.Code != dto.ErrSessionLost {
 			return nil, classify(net.ErrClosed, false)
-		}
-		if appErr.Code == dto.ErrSessionLost {
-			c.AbortInFlight()
 		}
 		return nil, appErr
 	}
@@ -249,19 +249,47 @@ func (s *oracleRowStream) classifyStreamErr(err error) error {
 func (s *oracleRowStream) Close() error {
 	s.closeOnce.Do(func() {
 		s.closed = true
+		var rowsErr error
+		if s.rows != nil {
+			rowsErr = s.rows.Close()
+		}
+		rbErr := s.conn.rollbackReadOnlyTx(s.tx)
 		if s.stopInterrupt != nil && !s.stopInterrupt() {
 			<-s.interruptDone
 		}
 		var err error
-		if s.rows != nil {
-			err = s.rows.Close()
-		}
-		if rbErr := s.conn.rollbackReadOnlyTx(s.tx); rbErr != nil && err == nil {
+		if rbErr != nil {
 			err = rbErr
+		} else if rowsErr != nil {
+			err = rowsErr
+		}
+		var ctxErr error
+		if s.ctx != nil {
+			ctxErr = s.ctx.Err()
+		}
+		var appErr *dto.AppError
+		if err != nil {
+			appErr = classify(err, false)
+		}
+		if ctxErr != nil || (appErr != nil && appErr.Code == dto.ErrSessionLost) {
+			s.conn.AbortInFlight()
 		}
 		<-s.conn.active
-		if err != nil && !s.conn.closed.Load() {
-			s.closeErr = classify(err, false)
+
+		if ctxErr != nil {
+			s.closeErr = classify(ctxErr, false)
+			return
+		}
+		if appErr != nil {
+			if s.conn.closed.Load() && appErr.Code != dto.ErrSessionLost {
+				s.closeErr = classify(net.ErrClosed, false)
+				return
+			}
+			s.closeErr = appErr
+			return
+		}
+		if s.conn.closed.Load() {
+			s.closeErr = classify(net.ErrClosed, false)
 		}
 	})
 	return s.closeErr
@@ -574,6 +602,11 @@ func compileRestrictedSelect(ast *sqlsplit.OracleRestrictedSelect, meta *oracleT
 				exprSQL := spec.projectionExpr(oracleTableAlias + "." + qCol)
 				projParts = append(projParts, exprSQL+" AS "+qCol)
 				projectedColExpr[spec.Detail.Name] = exprSQL
+				if prev, exists := aliasToCol[spec.Detail.Name]; exists && prev != spec.Detail.Name {
+					aliasAmbiguous[spec.Detail.Name] = true
+				} else {
+					aliasToCol[spec.Detail.Name] = spec.Detail.Name
+				}
 				cols = append(cols, dto.ColumnMeta{
 					Name:         spec.Detail.Name,
 					DatabaseType: spec.Detail.ColumnType,
@@ -600,11 +633,11 @@ func compileRestrictedSelect(ast *sqlsplit.OracleRestrictedSelect, meta *oracleT
 			outName := spec.Detail.Name
 			if item.Alias.Name != "" {
 				outName = item.Alias.Name
-				if prev, exists := aliasToCol[outName]; exists && prev != spec.Detail.Name {
-					aliasAmbiguous[outName] = true
-				} else {
-					aliasToCol[outName] = spec.Detail.Name
-				}
+			}
+			if prev, exists := aliasToCol[outName]; exists && prev != spec.Detail.Name {
+				aliasAmbiguous[outName] = true
+			} else {
+				aliasToCol[outName] = spec.Detail.Name
 			}
 			qOut, err := quoteOracleIdent(outName)
 			if err != nil {
@@ -651,15 +684,20 @@ func compileRestrictedSelect(ast *sqlsplit.OracleRestrictedSelect, meta *oracleT
 		orderParts := make([]string, 0, len(ast.OrderBy))
 		for _, ord := range ast.OrderBy {
 			colName := ord.Column.Column.Name
-			idx, ok := meta.ColumnByName[colName]
-			if !ok && ord.Column.Qualifier.Name == "" {
+			var idx int
+			var ok bool
+			if ord.Column.Qualifier.Name == "" {
 				if aliasAmbiguous[colName] {
 					return nil, dto.NewAppError(dto.ErrInvalidArgument,
 						fmt.Sprintf("ORDER BY 中的列别名 %q 存在歧义", colName), "")
 				}
 				if mapped, found := aliasToCol[colName]; found {
 					idx, ok = meta.ColumnByName[mapped]
+				} else {
+					idx, ok = meta.ColumnByName[colName]
 				}
+			} else {
+				idx, ok = meta.ColumnByName[colName]
 			}
 			if !ok {
 				return nil, dto.NewAppError(dto.ErrInvalidArgument,

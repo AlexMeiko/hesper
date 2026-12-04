@@ -420,6 +420,70 @@ func TestOracleServiceReadOnlyQueryBrowseAndGuards(t *testing.T) {
 	}
 
 	// Multi-statement script, PL/SQL, DML, DDL, WITH FUNCTION, FOR UPDATE must ALL be rejected upfront with 0 driver calls!
+	// However, RunMode="current" selects a single statement at cursor so multi-query worksheets work as expected.
+	multiWorksheet := "SELECT 1 FROM DUAL;\nSELECT \"ORDER_ID\" FROM \"SALES\".\"ORDERS\";"
+	curBeforeQ := tabConn.queryCalls.Load()
+	curResp1, err := querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		TabID:        "tab-1",
+		ConnectionID: saved.ID,
+		Database:     "FREEPDB1",
+		Schema:       "APP_USER",
+		SQL:          multiWorksheet,
+		RunMode:      "current",
+		CursorOffset: 5,
+	})
+	if err != nil || curResp1.Error != nil || len(curResp1.Statements) != 1 || !curResp1.Statements[0].IsResultSet {
+		t.Fatalf("RunMode=current on first statement failed: resp=%+v err=%v", curResp1, err)
+	}
+	curResp2, err := querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		TabID:        "tab-1",
+		ConnectionID: saved.ID,
+		Database:     "FREEPDB1",
+		Schema:       "APP_USER",
+		SQL:          multiWorksheet,
+		RunMode:      "current",
+		CursorOffset: len("SELECT 1 FROM DUAL;\nSELECT "),
+	})
+	if err != nil || curResp2.Error != nil || len(curResp2.Statements) != 1 || !curResp2.Statements[0].IsResultSet {
+		t.Fatalf("RunMode=current on second statement failed: resp=%+v err=%v", curResp2, err)
+	}
+	if tabConn.queryCalls.Load() != curBeforeQ+2 {
+		t.Fatalf("expected 2 Query calls for two RunMode=current executions, got delta %d", tabConn.queryCalls.Load()-curBeforeQ)
+	}
+
+	// RunMode="current" still rejects a disallowed statement at cursor with accurate 1-based editor line and 0 driver calls.
+	blockedCurBeforeQ := tabConn.queryCalls.Load()
+	blockedCurResp, err := querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		TabID:        "tab-1",
+		ConnectionID: saved.ID,
+		Database:     "FREEPDB1",
+		Schema:       "APP_USER",
+		SQL:          "SELECT 1 FROM DUAL;\nDELETE FROM orders WHERE id = 1;",
+		RunMode:      "current",
+		CursorOffset: len("SELECT 1 FROM DUAL;\nDELETE "),
+	})
+	if err != nil || blockedCurResp.Error == nil || blockedCurResp.Error.Code != dto.ErrUnsupported ||
+		!strings.Contains(blockedCurResp.Error.Message, "第 2 行") {
+		t.Fatalf("RunMode=current on disallowed line 2 should fail with line 2 ErrUnsupported: resp=%+v err=%v", blockedCurResp, err)
+	}
+	if tabConn.queryCalls.Load() != blockedCurBeforeQ {
+		t.Fatal("disallowed RunMode=current dispatched to driver")
+	}
+
+	// RunMode="selection" with multiple selected statements still fails closed with 0 driver calls.
+	selResp, err := querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		TabID:        "tab-1",
+		ConnectionID: saved.ID,
+		Database:     "FREEPDB1",
+		Schema:       "APP_USER",
+		SQL:          multiWorksheet,
+		RunMode:      "selection",
+	})
+	if err != nil || selResp.Error == nil || selResp.Error.Code != dto.ErrUnsupported ||
+		!strings.Contains(selResp.Error.Message, "第 2 行") {
+		t.Fatalf("RunMode=selection with 2 statements should fail with line 2 ErrUnsupported: resp=%+v err=%v", selResp, err)
+	}
+
 	blockedScripts := []struct {
 		name string
 		sql  string

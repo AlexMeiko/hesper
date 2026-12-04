@@ -366,15 +366,29 @@ func TestOracleRealCatalogAndStructure(t *testing.T) {
 	for i, tbl := range tables {
 		names[i] = tbl.Name
 	}
-	for _, want := range []string{"ORDERS", "Sales.Orders", "Mixed Case", "KEYLESS_LOGS", "TYPE_MATRIX", "WITH_LOB_AND_VIRT"} {
+	for _, want := range []string{"ORDERS", "Sales.Orders", "Mixed Case", "KEYLESS_LOGS", "TYPE_MATRIX", "WITH_LOB_AND_VIRT", "IOT_DOCS"} {
 		if !slices.Contains(names, want) {
 			t.Fatalf("missing table %q in %v", want, names)
 		}
 	}
-	for _, forbidden := range []string{"MV_ORDERS", "SECRET_UNGRANTED_TBL"} {
-		if slices.Contains(names, forbidden) {
-			t.Fatalf("ListTables must not include %q: %v", forbidden, names)
+	for _, tbl := range tables {
+		if tbl.Name == "IOT_DOCS" && tbl.Engine != "IOT" {
+			t.Fatalf("IOT_DOCS expected Engine=IOT, got %q", tbl.Engine)
 		}
+		if strings.HasPrefix(tbl.Name, "SYS_IOT_OVER_") {
+			t.Fatalf("ListTables must not expose IOT overflow table %q", tbl.Name)
+		}
+	}
+	if slices.Contains(names, "SECRET_UNGRANTED_TBL") {
+		t.Fatalf("ListTables must not include ungranted table SECRET_UNGRANTED_TBL: %v", names)
+	}
+
+	// Real IOT with overflow segment is browsable through its ordinary table name.
+	iotPage, err := c.BrowseTableAtomic(ctx, dto.BrowseTableRequest{
+		Database: cfg.Database, Schema: owner, Table: "IOT_DOCS", Page: 1, PageSize: 10,
+	}, true)
+	if err != nil || !iotPage.StableOrderUsed || len(iotPage.Rows) != 1 || iotPage.Rows[0][2].Text != "iot-overflow-summary" {
+		t.Fatalf("BrowseTableAtomic(IOT_DOCS) failed: resp=%+v err=%v", iotPage, err)
 	}
 
 	// Ungranted table lookup returns ErrNotFound.
@@ -451,9 +465,65 @@ func TestOracleRealCatalogAndStructure(t *testing.T) {
 		t.Fatalf("failed SwitchSchema mutated schema: live=%q err=%v", live2, err)
 	}
 
-	// Owner connection can fetch bounded TABLE DDL via GetTableDDL.
-	if ownerCfg, ok := ownerConfigOptional(t, cfg); ok {
+	// Owner connection can fetch bounded TABLE DDL via GetTableDDL and directly proves that
+	// MV_ORDERS and IOT_OVERFLOW tables exist in SYS.ALL_TABLES yet are excluded by catalog APIs.
+	ownerCfg, hasOwner := ownerConfigOptional(t, cfg)
+	if !hasOwner && os.Getenv("HESPER_REQUIRE_ORACLE") == "1" {
+		t.Fatal("HESPER_REQUIRE_ORACLE=1 requires ORACLE_OWNER_USER and ORACLE_OWNER_PASSWORD to verify MV/IOT exclusion and owner DDL")
+	}
+	if hasOwner {
 		oc := openReal(t, NewOpener(), ownerCfg)
+		var mvInAllTables int
+		if err := oc.session.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM SYS.ALL_TABLES WHERE owner = :1 AND table_name = 'MV_ORDERS'`, owner).Scan(&mvInAllTables); err != nil || mvInAllTables != 1 {
+			t.Fatalf("fixture prerequisite failed: MV_ORDERS container must exist in SYS.ALL_TABLES for %s (count=%d, err=%v)", owner, mvInAllTables, err)
+		}
+		var iotOverflowName string
+		if err := oc.session.QueryRowContext(ctx,
+			`SELECT table_name FROM SYS.ALL_TABLES WHERE owner = :1 AND iot_type = 'IOT_OVERFLOW' FETCH FIRST 1 ROW ONLY`, owner).Scan(&iotOverflowName); err != nil || iotOverflowName == "" {
+			t.Fatalf("fixture prerequisite failed: IOT_OVERFLOW table must exist in SYS.ALL_TABLES for %s (name=%q, err=%v)", owner, iotOverflowName, err)
+		}
+
+		ownerTables, err := oc.ListTables(ctx, ownerCfg.Database, owner)
+		if err != nil {
+			t.Fatalf("owner ListTables(%s): %v", owner, err)
+		}
+		ownerNames := make([]string, len(ownerTables))
+		for i, tbl := range ownerTables {
+			ownerNames[i] = tbl.Name
+		}
+		if !slices.Contains(ownerNames, "IOT_DOCS") {
+			t.Fatalf("owner ListTables missing real IOT IOT_DOCS: %v", ownerNames)
+		}
+		for _, excluded := range []string{"MV_ORDERS", iotOverflowName} {
+			if slices.Contains(ownerNames, excluded) {
+				t.Fatalf("owner ListTables must exclude %q: %v", excluded, ownerNames)
+			}
+		}
+
+		ownerCat, err := oc.FetchCompletionCatalog(ctx, ownerCfg.Database, owner)
+		if err != nil {
+			t.Fatalf("owner FetchCompletionCatalog(%s): %v", owner, err)
+		}
+		if len(ownerCat.Tables["IOT_DOCS"]) < 3 {
+			t.Fatalf("owner completion catalog missing IOT_DOCS columns: %+v", ownerCat.Tables)
+		}
+		for _, excluded := range []string{"MV_ORDERS", iotOverflowName} {
+			if _, present := ownerCat.Tables[excluded]; present {
+				t.Fatalf("owner completion catalog must exclude %q", excluded)
+			}
+		}
+
+		for _, excluded := range []string{"MV_ORDERS", iotOverflowName} {
+			if _, err := oc.BrowseTableAtomic(ctx, dto.BrowseTableRequest{
+				Database: ownerCfg.Database, Schema: owner, Table: excluded, Page: 1, PageSize: 10,
+			}, true); err == nil {
+				t.Fatalf("owner BrowseTableAtomic must reject %q", excluded)
+			} else {
+				requireCode(t, err, dto.ErrUnsupported)
+			}
+		}
+
 		tableDDL, err := oc.GetTableDDL(ctx, ownerCfg.Database, owner, "ORDERS")
 		if err != nil || !strings.Contains(strings.ToUpper(tableDDL), "CREATE TABLE") || !strings.Contains(tableDDL, `"ORDERS"`) {
 			t.Fatalf("GetTableDDL(ORDERS) as owner failed: err=%v ddl=%q", err, tableDDL)

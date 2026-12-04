@@ -359,7 +359,7 @@ func (s *QueryService) ExecuteSQL(ctx context.Context, req dto.ExecuteSQLRequest
 				Error:              dto.NewAppError(dto.ErrUnsupported, msg, ""),
 			}
 		}
-		if req.RunMode != "selection" && len(allStmts) > 1 {
+		if req.RunMode != "selection" && req.RunMode != "current" && len(allStmts) > 1 {
 			return failOracle(fmt.Sprintf("第 %d 行起存在多条语句: Oracle 受限只读模式每次仅支持执行单条完整 SELECT 查询，请选中单条语句后重新执行", allStmts[1].StartLine)), nil
 		}
 		if len(stmts) > 1 {

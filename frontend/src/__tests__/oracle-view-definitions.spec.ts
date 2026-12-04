@@ -3,7 +3,7 @@ import { nextTick } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { api } from '@/api/client'
-import { EngineType } from '@/api/types'
+import { EngineType, SessionState } from '@/api/types'
 import ConnectionModal from '@/components/ConnectionModal.vue'
 import ExplorerSidebar from '@/components/ExplorerSidebar.vue'
 import TableDdlModal from '@/components/TableDdlModal.vue'
@@ -133,5 +133,72 @@ describe('Oracle view definitions', () => {
     await flushPromises()
     expect(ui.ddlTarget).toBeNull()
     expect(modal.find('pre').exists()).toBe(false)
+  })
+
+  it('invalidates stale Oracle capabilities when an active profile changes driver to MySQL', async () => {
+    const conns = useConnectionsStore()
+    const ws = useWorkspaceStore()
+    conns.connections = [makeConn({ id: connectionId, driver: EngineType.EngineOracle, readOnly: true })]
+    conns.activeMap[connectionId] = oracleConnection()
+
+    // While active as Oracle viewDefinitionsOnly, openQueryTab is blocked.
+    expect(await ws.openQueryTab(connectionId)).toBeNull()
+
+    const updatedMySQL = makeConn({
+      id: connectionId,
+      name: 'switched-mysql',
+      driver: EngineType.EngineMySQL,
+      envColor: 'green',
+      readOnly: false,
+      params: { host: '127.0.0.1', port: 3306, username: 'root', defaultDatabase: 'app', tls: { mode: 'disable' } },
+    })
+    vi.spyOn(api, 'saveConnection').mockResolvedValueOnce(updatedMySQL)
+    vi.spyOn(api, 'listConnections').mockResolvedValueOnce([updatedMySQL])
+
+    const epochBefore = conns.getConnectionEpoch(connectionId)
+    await conns.saveConnection({
+      id: connectionId,
+      name: updatedMySQL.name,
+      driver: EngineType.EngineMySQL,
+      envColor: 'green',
+      readOnly: false,
+      params: updatedMySQL.params,
+      password: '',
+      updatePassword: false,
+    })
+
+    // Driver change must invalidate activeMap so stale Oracle viewDefinitionsOnly is dropped.
+    expect(conns.getConnectionEpoch(connectionId)).toBeGreaterThan(epochBefore)
+    expect(conns.getActive(connectionId)).toBeUndefined()
+
+    const mysqlConnect = vi.spyOn(api, 'connect').mockResolvedValueOnce(
+      makeConnectResult({
+        connectionId,
+        detectedType: EngineType.EngineMySQL,
+        currentDb: 'app',
+        capabilities: { ...makeConnectResult().capabilities, hasSchemas: false, viewDefinitionsOnly: false },
+      }),
+    )
+    vi.spyOn(api, 'listDatabases').mockResolvedValueOnce([{ name: 'app', isSystem: false }])
+    vi.spyOn(api, 'openTabSession').mockResolvedValueOnce({
+      tabId: 'q-1',
+      connectionId,
+      currentDb: 'app',
+      currentDbKnown: true,
+      currentSchema: '',
+      currentSchemaKnown: true,
+      contextVersion: 1,
+      sessionState: SessionState.SessionAliveIdle,
+      sessionEpoch: 1,
+      serverConnId: '77',
+      readOnly: false,
+    })
+    vi.spyOn(api, 'fetchCompletionCatalog').mockResolvedValueOnce({ database: 'app', schema: '', tables: {} })
+
+    const tab = await ws.openQueryTab(connectionId, 'app')
+    await flushPromises()
+    expect(mysqlConnect).toHaveBeenCalledWith(connectionId)
+    expect(tab).not.toBeNull()
+    expect(tab?.connectionId).toBe(connectionId)
   })
 })

@@ -269,6 +269,7 @@ func (c *Conn) beginReadOnlyTx(ctx context.Context) (*sql.Tx, error) {
 
 // rollbackReadOnlyTx ends a read-only transaction and aborts the physical socket if
 // rollback fails while the session is still open so no dirty transaction leaks.
+// When rollback discards the physical connection, it returns ErrSessionLost.
 func (c *Conn) rollbackReadOnlyTx(tx *sql.Tx) error {
 	if tx == nil {
 		return nil
@@ -276,7 +277,11 @@ func (c *Conn) rollbackReadOnlyTx(tx *sql.Tx) error {
 	err := tx.Rollback()
 	if err != nil && !errors.Is(err, sql.ErrTxDone) {
 		c.AbortInFlight()
-		return err
+		appErr := classify(err, false)
+		if appErr.Code != dto.ErrSessionLost {
+			return classify(net.ErrClosed, false)
+		}
+		return appErr
 	}
 	return nil
 }

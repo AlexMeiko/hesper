@@ -45,6 +45,7 @@ func (c *Conn) ListSchemas(ctx context.Context, db string) ([]string, error) {
 		WHERE u.oracle_maintained = 'N'
 		  AND t.nested = 'NO'
 		  AND t.secondary = 'N'
+		  AND (t.iot_type IS NULL OR t.iot_type = 'IOT')
 		  AND NVL(t.dropped, 'NO') = 'NO'
 		  AND t.table_name NOT LIKE 'BIN$%'
 		UNION
@@ -95,6 +96,7 @@ func (c *Conn) ListTables(ctx context.Context, db, owner string) ([]dto.TableSum
 		WHERE t.owner = :1
 		  AND t.nested = 'NO'
 		  AND t.secondary = 'N'
+		  AND (t.iot_type IS NULL OR t.iot_type = 'IOT')
 		  AND NVL(t.dropped, 'NO') = 'NO'
 		  AND t.table_name NOT LIKE 'BIN$%'
 		  AND NOT EXISTS (
@@ -219,6 +221,7 @@ func (c *Conn) loadTableMeta(ctx context.Context, q sqlQuerier, owner, table str
 		  AND t.table_name = :2
 		  AND t.nested = 'NO'
 		  AND t.secondary = 'N'
+		  AND (t.iot_type IS NULL OR t.iot_type = 'IOT')
 		  AND NVL(t.dropped, 'NO') = 'NO'
 		  AND t.table_name NOT LIKE 'BIN$%'
 		  AND NOT EXISTS (
@@ -670,6 +673,7 @@ func (c *Conn) FetchCompletionCatalog(ctx context.Context, db, owner string) (*d
 				  AND t.table_name = c.table_name
 				  AND t.nested = 'NO'
 				  AND t.secondary = 'N'
+				  AND (t.iot_type IS NULL OR t.iot_type = 'IOT')
 				  AND NVL(t.dropped, 'NO') = 'NO'
 				  AND t.table_name NOT LIKE 'BIN$%'
 				  AND NOT EXISTS (

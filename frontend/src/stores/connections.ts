@@ -1,11 +1,19 @@
 import { defineStore } from 'pinia'
 import { reactive, ref } from 'vue'
 import { api, parseAppError } from '@/api/client'
-import type { ConnectionDTO, ConnectResult, SaveConnectionRequest } from '@/api/types'
+import { EngineType, type ConnectionDTO, type ConnectResult, type SaveConnectionRequest } from '@/api/types'
 import { runWithSSHChallenges } from '@/utils/sshChallenge'
 import { useSchemaStore } from './schema'
 import { useUiStore } from './ui'
 import { useWorkspaceStore } from './workspace'
+
+function isSameEngineFamily(a: EngineType, b: EngineType): boolean {
+  return (
+    a === b ||
+    ((a === EngineType.EngineMySQL || a === EngineType.EngineMariaDB) &&
+      (b === EngineType.EngineMySQL || b === EngineType.EngineMariaDB))
+  )
+}
 
 export const useConnectionsStore = defineStore('connections', () => {
   const connections = ref<ConnectionDTO[]>([])
@@ -96,6 +104,7 @@ export const useConnectionsStore = defineStore('connections', () => {
   async function saveConnection(req: SaveConnectionRequest): Promise<ConnectionDTO> {
     const uiStore = useUiStore()
     const targetId = req.id
+    const prevDriver = targetId ? getConnection(targetId)?.driver : undefined
     if (targetId) {
       savingConnectionMap.value[targetId] = true
     }
@@ -108,8 +117,18 @@ export const useConnectionsStore = defineStore('connections', () => {
       if (targetId) {
         // Synchronously bump lifecycle epoch & invalidate old browse tabs/caches BEFORE
         // releasing the saving lock or awaiting connection list refresh.
-        bumpConnectionEpoch(saved.id)
-        useSchemaStore().clearConnectionCache(saved.id)
+        // When the driver changes (e.g. Oracle <-> MySQL), also drop the stale activeMap entry
+        // so engine capabilities like viewDefinitionsOnly never carry over to the new driver.
+        const active = activeMap.value[saved.id]
+        const driverChanged =
+          (prevDriver !== undefined && prevDriver !== saved.driver) ||
+          (active !== undefined && !isSameEngineFamily(active.detectedType, saved.driver))
+        if (driverChanged) {
+          invalidateConnection(saved.id)
+        } else {
+          bumpConnectionEpoch(saved.id)
+          useSchemaStore().clearConnectionCache(saved.id)
+        }
         useWorkspaceStore().invalidateBrowseTabsForConnection(saved.id)
       }
     } finally {

@@ -3,12 +3,17 @@ package oracle
 import (
 	"context"
 	"database/sql"
+	sqldriver "database/sql/driver"
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"net/url"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -420,6 +425,55 @@ func TestCompileRestrictedSelect(t *testing.T) {
 			t.Fatalf("unexpected DUAL SQL: %s args=%#v", compiled.SQL, compiled.Args)
 		}
 	})
+
+	t.Run("ORDER BY resolves select-list aliases before table columns", func(t *testing.T) {
+		astShadow, err := sqlsplit.ParseOracleRestrictedSelect(
+			`SELECT "ORDER_ID" AS "TOTAL" FROM "SALES"."ORDERS" ORDER BY "TOTAL" DESC`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		compiledShadow, err := compileRestrictedSelect(astShadow, metaScalar)
+		if err != nil {
+			t.Fatalf("alias shadowing table column should compile: %v", err)
+		}
+		if !strings.Contains(compiledShadow.SQL, `ORDER BY t_hesper."ORDER_ID" DESC`) {
+			t.Fatalf("unqualified ORDER BY must resolve alias before table column, got: %s", compiledShadow.SQL)
+		}
+
+		astDistinct, err := sqlsplit.ParseOracleRestrictedSelect(
+			`SELECT DISTINCT "ORDER_ID" AS "TOTAL" FROM "SALES"."ORDERS" ORDER BY "TOTAL" ASC`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		compiledDistinct, err := compileRestrictedSelect(astDistinct, metaScalar)
+		if err != nil {
+			t.Fatalf("SELECT DISTINCT with shadowing alias in ORDER BY should compile: %v", err)
+		}
+		if !strings.Contains(compiledDistinct.SQL, `ORDER BY t_hesper."ORDER_ID" ASC`) {
+			t.Fatalf("unexpected DISTINCT ORDER BY SQL: %s", compiledDistinct.SQL)
+		}
+
+		astQual, err := sqlsplit.ParseOracleRestrictedSelect(
+			`SELECT "ORDER_ID" AS "TOTAL" FROM "SALES"."ORDERS" ORDER BY "ORDERS"."TOTAL" DESC`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		compiledQual, err := compileRestrictedSelect(astQual, metaScalar)
+		if err != nil {
+			t.Fatalf("qualified ORDER BY should resolve table column: %v", err)
+		}
+		if !strings.Contains(compiledQual.SQL, `ORDER BY t_hesper."TOTAL" DESC`) {
+			t.Fatalf("qualified ORDER BY must resolve table column, got: %s", compiledQual.SQL)
+		}
+
+		astAmbig, err := sqlsplit.ParseOracleRestrictedSelect(
+			`SELECT "ORDER_ID" AS "TOTAL", "TOTAL" FROM "SALES"."ORDERS" ORDER BY "TOTAL"`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = compileRestrictedSelect(astAmbig, metaScalar)
+		requireCode(t, err, dto.ErrInvalidArgument)
+	})
 }
 
 func TestDecodeOracleCell(t *testing.T) {
@@ -478,6 +532,15 @@ func TestOfflineWriteAndQueryGuards(t *testing.T) {
 	requireCode(t, err, dto.ErrInvalidArgument)
 	_, err = c.BrowseTableAtomic(t.Context(), dto.BrowseTableRequest{Database: "FREEPDB1", Table: "ORDERS", FilterWhere: "1 = 1 OR (SELECT 1 FROM DUAL) = 1"}, true)
 	requireCode(t, err, dto.ErrUnsupported)
+	if strconv.IntSize >= 64 {
+		_, err = c.BrowseTableAtomic(t.Context(), dto.BrowseTableRequest{
+			Database: "FREEPDB1",
+			Table:    "ORDERS",
+			Page:     math.MaxInt,
+			PageSize: 5000,
+		}, true)
+		requireCode(t, err, dto.ErrInvalidArgument)
+	}
 
 	// ORA-01456 and ORA-01435 classification without leaking arbitrary server text.
 	const secret = "untrusted-server-detail"
@@ -489,4 +552,285 @@ func TestOfflineWriteAndQueryGuards(t *testing.T) {
 	if strings.Contains(ae.Error(), secret) || ae.Detail != "ORA-01435" {
 		t.Fatalf("unexpected ORA-01435 classification: %+v", ae)
 	}
+}
+
+type fakeWireNetConn struct {
+	closeOnce sync.Once
+	closedCh  chan struct{}
+	closed    atomic.Bool
+}
+
+func newFakeWireNetConn() *fakeWireNetConn {
+	return &fakeWireNetConn{closedCh: make(chan struct{})}
+}
+
+func (f *fakeWireNetConn) Read([]byte) (int, error)         { return 0, io.EOF }
+func (f *fakeWireNetConn) Write(p []byte) (int, error)      { return len(p), nil }
+func (f *fakeWireNetConn) LocalAddr() net.Addr              { return &net.TCPAddr{} }
+func (f *fakeWireNetConn) RemoteAddr() net.Addr             { return &net.TCPAddr{} }
+func (f *fakeWireNetConn) SetDeadline(time.Time) error      { return nil }
+func (f *fakeWireNetConn) SetReadDeadline(time.Time) error  { return nil }
+func (f *fakeWireNetConn) SetWriteDeadline(time.Time) error { return nil }
+func (f *fakeWireNetConn) Close() error {
+	f.closed.Store(true)
+	f.closeOnce.Do(func() { close(f.closedCh) })
+	return nil
+}
+
+type mockOracleSQLDriver struct {
+	wire              *fakeWireNetConn
+	queryErr          error
+	rollbackErr       error
+	blockRollback     bool
+	rollbackEnteredCh chan struct{}
+	rollbackEntered   sync.Once
+	rollbackReleaseCh chan struct{}
+}
+
+func (d *mockOracleSQLDriver) Connect(context.Context) (sqldriver.Conn, error) {
+	return &mockOracleSQLConn{drv: d}, nil
+}
+func (d *mockOracleSQLDriver) Driver() sqldriver.Driver { return d }
+func (d *mockOracleSQLDriver) Open(string) (sqldriver.Conn, error) {
+	return &mockOracleSQLConn{drv: d}, nil
+}
+
+type mockOracleSQLConn struct{ drv *mockOracleSQLDriver }
+
+func (c *mockOracleSQLConn) Prepare(string) (sqldriver.Stmt, error) {
+	return nil, errors.New("unused")
+}
+func (c *mockOracleSQLConn) Close() error                 { return nil }
+func (c *mockOracleSQLConn) Begin() (sqldriver.Tx, error) { return &mockOracleSQLTx{drv: c.drv}, nil }
+func (c *mockOracleSQLConn) BeginTx(context.Context, sqldriver.TxOptions) (sqldriver.Tx, error) {
+	return &mockOracleSQLTx{drv: c.drv}, nil
+}
+func (c *mockOracleSQLConn) Ping(context.Context) error { return nil }
+func (c *mockOracleSQLConn) CheckNamedValue(*sqldriver.NamedValue) error {
+	return nil
+}
+func (c *mockOracleSQLConn) ExecContext(_ context.Context, _ string, _ []sqldriver.NamedValue) (sqldriver.Result, error) {
+	return sqldriver.RowsAffected(0), nil
+}
+func (c *mockOracleSQLConn) QueryContext(_ context.Context, _ string, _ []sqldriver.NamedValue) (sqldriver.Rows, error) {
+	if c.drv.queryErr != nil {
+		return nil, c.drv.queryErr
+	}
+	return &mockOracleSQLRows{vals: []sqldriver.Value{int64(1)}}, nil
+}
+
+type mockOracleSQLTx struct{ drv *mockOracleSQLDriver }
+
+func (tx *mockOracleSQLTx) Commit() error { return nil }
+func (tx *mockOracleSQLTx) Rollback() error {
+	if tx.drv.rollbackEnteredCh != nil {
+		tx.drv.rollbackEntered.Do(func() { close(tx.drv.rollbackEnteredCh) })
+	}
+	if tx.drv.rollbackReleaseCh != nil {
+		<-tx.drv.rollbackReleaseCh
+	}
+	if tx.drv.blockRollback {
+		<-tx.drv.wire.closedCh
+		return net.ErrClosed
+	}
+	return tx.drv.rollbackErr
+}
+
+type mockOracleSQLRows struct {
+	vals []sqldriver.Value
+	done bool
+}
+
+func (r *mockOracleSQLRows) Columns() []string { return []string{"C1"} }
+func (r *mockOracleSQLRows) Close() error      { return nil }
+func (r *mockOracleSQLRows) Next(dest []sqldriver.Value) error {
+	if r.done {
+		return io.EOF
+	}
+	r.done = true
+	copy(dest, r.vals)
+	return nil
+}
+
+func newMockOracleConn(t *testing.T, drv *mockOracleSQLDriver) *Conn {
+	t.Helper()
+	db := sql.OpenDB(drv)
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(0)
+	sess, err := db.Conn(t.Context())
+	if err != nil {
+		t.Fatalf("open mock sql.Conn: %v", err)
+	}
+	c := &Conn{
+		route:   "FREEPDB1",
+		active:  make(chan struct{}, 1),
+		db:      db,
+		session: sess,
+	}
+	c.wire.Store(driver.NewTrackedConn(drv.wire))
+	t.Cleanup(func() {
+		_ = sess.Close()
+		_ = db.Close()
+	})
+	return c
+}
+
+func TestQueryCleanupInterruptAndRollbackErrors(t *testing.T) {
+	t.Run("stream Close returns ErrSessionLost when rollback fails after rows drain", func(t *testing.T) {
+		wire := newFakeWireNetConn()
+		drv := &mockOracleSQLDriver{
+			wire:        wire,
+			rollbackErr: errors.New("rollback failed"),
+		}
+		c := newMockOracleConn(t, drv)
+
+		stream, err := c.Query(t.Context(), driver.BoundStatement{SQL: "SELECT 1 FROM DUAL"})
+		if err != nil {
+			t.Fatalf("Query failed: %v", err)
+		}
+		cells, ok, err := stream.Next(nil)
+		if err != nil || !ok || len(cells) != 1 {
+			t.Fatalf("first Next: cells=%+v ok=%v err=%v", cells, ok, err)
+		}
+		_, ok, err = stream.Next(nil)
+		if err != nil || ok {
+			t.Fatalf("EOF Next: ok=%v err=%v", ok, err)
+		}
+
+		// Rollback fails and discards the wire: Close must report ErrSessionLost instead of nil.
+		requireCode(t, stream.Close(), dto.ErrSessionLost)
+		if !c.closed.Load() || !wire.closed.Load() {
+			t.Fatalf("connection and wire must be marked closed after rollback failure")
+		}
+		requireCode(t, c.Ping(t.Context()), dto.ErrSessionLost)
+	})
+
+	t.Run("stream Close keeps query interrupt armed through stalled rollback", func(t *testing.T) {
+		wire := newFakeWireNetConn()
+		entered := make(chan struct{})
+		drv := &mockOracleSQLDriver{
+			wire:              wire,
+			blockRollback:     true,
+			rollbackEnteredCh: entered,
+		}
+		c := newMockOracleConn(t, drv)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		stream, err := c.Query(ctx, driver.BoundStatement{SQL: "SELECT 1 FROM DUAL"})
+		if err != nil {
+			t.Fatalf("Query failed: %v", err)
+		}
+		_, _, _ = stream.Next(nil)
+
+		closeDone := make(chan error, 1)
+		go func() {
+			closeDone <- stream.Close()
+		}()
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("stream Close did not enter Rollback")
+		}
+
+		cancel()
+		select {
+		case closeErr := <-closeDone:
+			requireCode(t, closeErr, dto.ErrSessionLost)
+		case <-time.After(2 * time.Second):
+			t.Fatal("canceling ctx did not interrupt stalled rollback in stream Close")
+		}
+		if !c.closed.Load() || !wire.closed.Load() {
+			t.Fatal("cancel during stalled rollback must abort wire and mark connection closed")
+		}
+		// Active slot must be released once Close returns.
+		select {
+		case c.active <- struct{}{}:
+			<-c.active
+		default:
+			t.Fatal("active slot leaked after interrupted stream Close")
+		}
+	})
+
+	t.Run("failCleanup keeps interrupt armed during rollback and aborts before releasing slot", func(t *testing.T) {
+		wire := newFakeWireNetConn()
+		entered := make(chan struct{})
+		drv := &mockOracleSQLDriver{
+			wire:              wire,
+			queryErr:          &network.OracleError{ErrCode: 942, ErrMsg: "missing"},
+			blockRollback:     true,
+			rollbackEnteredCh: entered,
+		}
+		c := newMockOracleConn(t, drv)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		queryDone := make(chan error, 1)
+		go func() {
+			_, err := c.Query(ctx, driver.BoundStatement{SQL: "SELECT 1 FROM DUAL"})
+			queryDone <- err
+		}()
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("failCleanup did not enter Rollback")
+		}
+
+		cancel()
+		select {
+		case qErr := <-queryDone:
+			requireCode(t, qErr, dto.ErrSessionLost)
+		case <-time.After(2 * time.Second):
+			t.Fatal("canceling ctx did not interrupt stalled rollback in failCleanup")
+		}
+
+		// Verify AbortInFlight runs BEFORE releasing c.active when rollback succeeds on a session-loss query error.
+		wire2 := newFakeWireNetConn()
+		entered2 := make(chan struct{})
+		releaseRb := make(chan struct{})
+		drv2 := &mockOracleSQLDriver{
+			wire:              wire2,
+			queryErr:          io.EOF,
+			rollbackErr:       nil,
+			rollbackEnteredCh: entered2,
+			rollbackReleaseCh: releaseRb,
+		}
+		c2 := newMockOracleConn(t, drv2)
+
+		query2Done := make(chan error, 1)
+		go func() {
+			_, err := c2.Query(t.Context(), driver.BoundStatement{SQL: "SELECT 1 FROM DUAL"})
+			query2Done <- err
+		}()
+		select {
+		case <-entered2:
+		case <-time.After(2 * time.Second):
+			t.Fatal("second failCleanup did not enter Rollback")
+		}
+		if c2.closed.Load() || wire2.closed.Load() {
+			t.Fatal("connection should not yet be closed before failCleanup runs AbortInFlight")
+		}
+
+		waiterStarted := make(chan struct{})
+		waiterResult := make(chan bool, 1)
+		go func() {
+			close(waiterStarted)
+			// Blocks until failCleanup releases c2.active; once acquired, AbortInFlight must already have run.
+			c2.active <- struct{}{}
+			waiterResult <- (c2.closed.Load() && wire2.closed.Load())
+			<-c2.active
+		}()
+		<-waiterStarted
+		close(releaseRb)
+
+		select {
+		case err := <-query2Done:
+			requireCode(t, err, dto.ErrSessionLost)
+		case <-time.After(2 * time.Second):
+			t.Fatal("second Query did not return")
+		}
+		if !<-waiterResult {
+			t.Fatal("failCleanup released active slot before AbortInFlight marked connection and wire closed")
+		}
+	})
 }
