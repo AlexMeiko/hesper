@@ -1702,4 +1702,119 @@ func TestOracleSQLFormatExportAndImport(t *testing.T) {
 			t.Fatalf("Oracle PL/SQL BEGIN lost response must return outcome_unknown, got %+v", resBegin)
 		}
 	})
+
+	t.Run("oracle_open_tx_plsql_safety_and_labels", func(t *testing.T) {
+		// 1. Safe labeled PL/SQL blocks (NULL, UPDATE SET, q-quote literal, and generated DBMS_LOB insert) allowed inside open tx.
+		lobBlock, err := formatOracleRowStatement(
+			`"APP"."NOTES"`,
+			`"ID", "COMMENT", "PAYLOAD"`,
+			[]dto.CellValue{
+				{Kind: dto.KindInt, Text: "2"},
+				{Kind: dto.KindString, Text: "safe"},
+				{Kind: dto.KindBinary, StreamRef: "b1"},
+			},
+			[]dto.ColumnMeta{
+				{Name: "ID", DatabaseType: "NUMBER(10)"},
+				{Name: "COMMENT", DatabaseType: "VARCHAR2(40)"},
+				{Name: "PAYLOAD", DatabaseType: "BLOB"},
+			},
+			map[string][]byte{"b1": bytes.Repeat([]byte{0x55}, 2000)},
+		)
+		if err != nil {
+			t.Fatalf("formatOracleRowStatement: %v", err)
+		}
+
+		safeCases := []struct {
+			name   string
+			script string
+			wantOK int64
+		}{
+			{
+				name:   "labeled_null_block",
+				script: "INSERT INTO t VALUES (1);\n<<safe_block>> BEGIN NULL; END;\n/\nCOMMIT;\n",
+				wantOK: 3,
+			},
+			{
+				name:   "chained_labels_update_set_and_qquote",
+				script: "INSERT INTO t VALUES (q'[COMMIT]');\n<<outer>> <<inner>> BEGIN UPDATE t SET v = q'[DROP TABLE]'; NULL; END outer;\n/\nCOMMIT;\n",
+				wantOK: 3,
+			},
+			{
+				name:   "generated_dbms_lob_block_with_quoted_keyword_col",
+				script: "INSERT INTO \"APP\".\"NOTES\" (\"ID\", \"COMMENT\") VALUES (1, 'seed');\n" + lobBlock + "COMMIT;\n",
+				wantOK: 3,
+			},
+			{
+				name:   "top_level_unrestricted_proc_when_idle",
+				script: "BEGIN custom_proc(); END;\n/\nCOMMIT;\n",
+				wantOK: 2,
+			},
+		}
+		for _, tc := range safeCases {
+			conn := newMockOracleTransferConn()
+			res, err := ImportSQLFile(context.Background(), conn, ImportOptions{
+				TaskID: "ora-safe-" + tc.name, Dialect: dto.EngineOracle, Schema: "APP",
+				FilePath: writeFile("ora_safe_"+tc.name+".sql", tc.script),
+			})
+			if err != nil {
+				t.Fatalf("%s transport error: %v", tc.name, err)
+			}
+			if res.Status != dto.TransferStatusSucceeded || res.ExecutedSucceededStmts != tc.wantOK {
+				t.Fatalf("%s expected succeeded (%d stmts), got %+v", tc.name, tc.wantOK, res)
+			}
+		}
+
+		// 2. Unsafe PL/SQL blocks inside open tx rejected BEFORE dispatch + open tx rolled back.
+		unsafeCases := []struct {
+			name  string
+			block string
+		}{
+			{"execute_immediate", "BEGIN EXECUTE IMMEDIATE 'CREATE TABLE leak (id NUMBER)'; END;\n/"},
+			{"labeled_commit", "<<lbl>> BEGIN COMMIT; END;\n/"},
+			{"custom_proc_parens", "BEGIN custom_proc(); END;\n/"},
+			{"custom_proc_no_parens", "BEGIN custom_proc; END;\n/"},
+			{"pragma_autonomous", "DECLARE PRAGMA AUTONOMOUS_TRANSACTION; BEGIN NULL; END;\n/"},
+			{"set_transaction_in_block", "BEGIN SET TRANSACTION READ WRITE; END;\n/"},
+			{"dbms_sql_call", "BEGIN DBMS_SQL.PARSE(1, 'DROP TABLE t', 1); END;\n/"},
+		}
+		for _, tc := range unsafeCases {
+			conn := newMockOracleTransferConn()
+			script := "INSERT INTO t VALUES (1);\n" + tc.block + "\nCOMMIT;\n"
+			res, err := ImportSQLFile(context.Background(), conn, ImportOptions{
+				TaskID: "ora-unsafe-" + tc.name, Dialect: dto.EngineOracle, Schema: "APP",
+				FilePath: writeFile("ora_unsafe_"+tc.name+".sql", script),
+			})
+			if err != nil {
+				t.Fatalf("%s transport error: %v", tc.name, err)
+			}
+			if res.Status != dto.TransferStatusFailed || !res.TxRolledBackOnError ||
+				len(res.Errors) != 1 || res.Errors[0].ErrorCode != dto.ErrUnsupported || res.Errors[0].Line != 2 {
+				t.Fatalf("%s expected ERR_UNSUPPORTED at line 2 + rollback, got %+v", tc.name, res)
+			}
+			if conn.importRollbacks.Load() != 1 || len(conn.importExecuted) != 1 {
+				t.Fatalf("%s unsafe PL/SQL block must NEVER be dispatched (rollbacks=%d exec=%v)", tc.name, conn.importRollbacks.Load(), conn.importExecuted)
+			}
+		}
+
+		// 3. Labeled PL/SQL block at top-level marks inTx=true (even without TxStateInspector) so following DDL is pre-rejected.
+		connLabeled := newMockOracleTransferConn()
+		connLabeled.importExecFn = func(sql string) (driver.ExecFact, bool, error) {
+			// Intentionally leave txState=ConnTxUnknown to verify advanceTxStateAfterSuccess skips <<lbl>>.
+			connLabeled.mu.Lock()
+			connLabeled.txState = driver.ConnTxUnknown
+			connLabeled.mu.Unlock()
+			return driver.ExecFact{AffectedRows: 1}, true, nil
+		}
+		resLbl, err := ImportSQLFile(context.Background(), connLabeled, ImportOptions{
+			TaskID: "ora-labeled-intx", Dialect: dto.EngineOracle, Schema: "APP",
+			FilePath: writeFile("ora_labeled_intx.sql", "<<lbl>>\nBEGIN\n  INSERT INTO t VALUES (1);\nEND;\n/\nCREATE TABLE leak (id NUMBER);\n"),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resLbl.Status != dto.TransferStatusFailed || len(resLbl.Errors) != 1 ||
+			resLbl.Errors[0].ErrorCode != dto.ErrUnsupported || resLbl.Errors[0].Line != 6 || len(connLabeled.importExecuted) != 1 {
+			t.Fatalf("labeled PL/SQL block must set inTx=true and pre-reject DDL at line 6, got res=%+v exec=%v", resLbl, connLabeled.importExecuted)
+		}
+	})
 }
