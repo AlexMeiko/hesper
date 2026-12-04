@@ -1514,7 +1514,7 @@ export interface ImportSQLPreview {
     "targetSnapshot": OperationTargetSnapshot;
     "filePath": string;
     "fileSizeBytes": number;
-    "fileModTimeNs"?: number;
+    "fileModTimeNs"?: string;
     "fileHeadSha256"?: string;
     "startingDb": string;
     "startingSchema"?: string;
@@ -1536,7 +1536,7 @@ export interface ImportSQLRequest {
     "continueOnError"?: boolean;
     "targetSnapshot": OperationTargetSnapshot;
     "expectedFileSizeBytes"?: number;
-    "expectedFileModTimeNs"?: number;
+    "expectedFileModTimeNs"?: string;
     "expectedFileHeadSha256"?: string;
 }
 

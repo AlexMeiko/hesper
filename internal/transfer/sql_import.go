@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -35,7 +36,7 @@ type ImportOptions struct {
 	Schema                 string
 	FilePath               string
 	ExpectedFileSizeBytes  int64
-	ExpectedFileModTimeNs  int64
+	ExpectedFileModTimeNs  string
 	ExpectedFileHeadSHA256 string
 	ContinueOnError        bool
 	MaxStmtBytes           int
@@ -91,7 +92,7 @@ func ImportSQLFile(ctx context.Context, conn driver.Conn, opts ImportOptions) (d
 	defer func() { _ = f.Close() }()
 
 	totalBytes := stat.Size()
-	if opts.ExpectedFileSizeBytes > 0 || opts.ExpectedFileModTimeNs != 0 || opts.ExpectedFileHeadSHA256 != "" {
+	if opts.ExpectedFileSizeBytes > 0 || opts.ExpectedFileModTimeNs != "" || opts.ExpectedFileHeadSHA256 != "" {
 		if opts.ExpectedFileSizeBytes > 0 && totalBytes != opts.ExpectedFileSizeBytes {
 			return result, dto.NewAppError(
 				dto.ErrPlanInvalidated,
@@ -99,11 +100,12 @@ func ImportSQLFile(ctx context.Context, conn driver.Conn, opts ImportOptions) (d
 				fmt.Sprintf("expected_size=%d actual_size=%d", opts.ExpectedFileSizeBytes, totalBytes),
 			)
 		}
-		if opts.ExpectedFileModTimeNs != 0 && stat.ModTime().UnixNano() != opts.ExpectedFileModTimeNs {
+		actualModTimeNs := strconv.FormatInt(stat.ModTime().UnixNano(), 10)
+		if opts.ExpectedFileModTimeNs != "" && actualModTimeNs != opts.ExpectedFileModTimeNs {
 			return result, dto.NewAppError(
 				dto.ErrPlanInvalidated,
 				"所选 SQL 文件修改时间在预览后已发生变化，为确保安全已拒绝导入，请重新预览",
-				fmt.Sprintf("expected_mtime=%d actual_mtime=%d", opts.ExpectedFileModTimeNs, stat.ModTime().UnixNano()),
+				fmt.Sprintf("expected_mtime=%s actual_mtime=%s", opts.ExpectedFileModTimeNs, actualModTimeNs),
 			)
 		}
 		if opts.ExpectedFileHeadSHA256 != "" {
@@ -1257,11 +1259,11 @@ func truncateSQLPreview(s string, maxRunes int) string {
 
 // BoundedSQLPreview holds bounded preview text and file-identity metadata captured on one open handle.
 type BoundedSQLPreview struct {
-	PreviewText   string
-	FileSizeBytes int64
-	FileModTimeNs int64
+	PreviewText    string
+	FileSizeBytes  int64
+	FileModTimeNs  string
 	FileHeadSHA256 string
-	Truncated     bool
+	Truncated      bool
 }
 
 // ReadBoundedSQLPreview opens path as a regular file (never blocking on FIFOs), captures file
@@ -1282,7 +1284,7 @@ func ReadBoundedSQLPreview(path string, maxBytes, maxLines int) (BoundedSQLPrevi
 
 	out := BoundedSQLPreview{
 		FileSizeBytes: st.Size(),
-		FileModTimeNs: st.ModTime().UnixNano(),
+		FileModTimeNs: strconv.FormatInt(st.ModTime().UnixNano(), 10),
 	}
 
 	readCap := importFileHeadHashBytes

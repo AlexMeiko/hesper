@@ -752,7 +752,7 @@ func TestImportSQLFileGuardsTransactionsAndOutcomeUnknown(t *testing.T) {
 	}
 	pPath := writeFile("bom_preview.sql", previewContent.String())
 	prev, err := ReadBoundedSQLPreview(pPath, PreviewMaxBytes, PreviewMaxLines)
-	if err != nil || !prev.Truncated || prev.FileSizeBytes <= 0 || prev.FileModTimeNs == 0 || len(prev.FileHeadSHA256) != 64 ||
+	if err != nil || !prev.Truncated || prev.FileSizeBytes <= 0 || prev.FileModTimeNs == "" || len(prev.FileHeadSHA256) != 64 ||
 		strings.HasPrefix(prev.PreviewText, "\xEF\xBB\xBF") || len(strings.Split(prev.PreviewText, "\n")) != 20 {
 		t.Fatalf("unexpected ReadBoundedSQLPreview result: %+v err=%v", prev, err)
 	}
@@ -928,12 +928,43 @@ func TestRound1Hardening_LocksAutoZeroTriggerModeGeneratedCommitGateExplainAnaly
 		}
 	})
 
-	// 6. Import file-identity mismatch rejected with ERR_PLAN_INVALIDATED before touching DB.
+	// 6. Import file-identity mismatch rejected with ERR_PLAN_INVALIDATED before touching DB (including 1ns string mtime precision).
 	t.Run("import_file_identity_mismatch_rejected", func(t *testing.T) {
 		fPath := writeFile("bound.sql", "INSERT INTO t VALUES (1);\n")
 		prev, err := ReadBoundedSQLPreview(fPath, PreviewMaxBytes, PreviewMaxLines)
 		if err != nil {
 			t.Fatal(err)
+		}
+		// Exact decimal string mtime succeeds without float64 rounding loss.
+		okConn := newMockTransferConn(dto.EnginePostgres)
+		okRes, err := ImportSQLFile(context.Background(), okConn, ImportOptions{
+			TaskID:                 "bound-match",
+			Dialect:                dto.EnginePostgres,
+			FilePath:               fPath,
+			ExpectedFileSizeBytes:  prev.FileSizeBytes,
+			ExpectedFileModTimeNs:  prev.FileModTimeNs,
+			ExpectedFileHeadSHA256: prev.FileHeadSHA256,
+		})
+		if err != nil || okRes.Status != dto.TransferStatusSucceeded {
+			t.Fatalf("expected matching decimal string FileModTimeNs to succeed, got res=%+v err=%v", okRes, err)
+		}
+		// Single-digit tail mismatch in 19-digit ns string is caught with ERR_PLAN_INVALIDATED.
+		badMtime := prev.FileModTimeNs[:len(prev.FileModTimeNs)-1] + "9"
+		if badMtime == prev.FileModTimeNs {
+			badMtime = prev.FileModTimeNs[:len(prev.FileModTimeNs)-1] + "8"
+		}
+		mtimeConn := newMockTransferConn(dto.EnginePostgres)
+		_, err = ImportSQLFile(context.Background(), mtimeConn, ImportOptions{
+			TaskID:                 "bound-mtime-mismatch",
+			Dialect:                dto.EnginePostgres,
+			FilePath:               fPath,
+			ExpectedFileSizeBytes:  prev.FileSizeBytes,
+			ExpectedFileModTimeNs:  badMtime,
+			ExpectedFileHeadSHA256: prev.FileHeadSHA256,
+		})
+		var ae *dto.AppError
+		if !errors.As(err, &ae) || ae.Code != dto.ErrPlanInvalidated {
+			t.Fatalf("expected ERR_PLAN_INVALIDATED on 1ns mtime mismatch, got %v", err)
 		}
 		// Replace file content with same length to prove head SHA-256 catches silent edits!
 		if err := os.WriteFile(fPath, []byte("INSERT INTO t VALUES (9);\n"), 0o600); err != nil {
@@ -947,7 +978,6 @@ func TestRound1Hardening_LocksAutoZeroTriggerModeGeneratedCommitGateExplainAnaly
 			ExpectedFileSizeBytes:  prev.FileSizeBytes,
 			ExpectedFileHeadSHA256: prev.FileHeadSHA256,
 		})
-		var ae *dto.AppError
 		if !errors.As(err, &ae) || ae.Code != dto.ErrPlanInvalidated {
 			t.Fatalf("expected ERR_PLAN_INVALIDATED on modified import file, got %v", err)
 		}

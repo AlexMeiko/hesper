@@ -307,7 +307,7 @@ describe('Phase 3.2 Streaming SQL Export & Import UI (Gate 3)', () => {
       targetSnapshot: pgSnapshot({ connectionId: connId, database: 'prod_db', schema: 'public' }),
       filePath: '/tmp/dump.sql',
       fileSizeBytes: 12_288,
-      fileModTimeNs: 1_733_300_000_000_000_000,
+      fileModTimeNs: '1733300000123456789',
       fileHeadSha256: 'deadbeef0123456789abcdef',
       startingDb: 'prod_db',
       startingSchema: 'public',
@@ -415,7 +415,7 @@ describe('Phase 3.2 Streaming SQL Export & Import UI (Gate 3)', () => {
     expect(importSpy).toHaveBeenCalledTimes(2)
     const sentReq = importSpy.mock.calls[1][0]
     expect(sentReq.expectedFileSizeBytes).toBe(12_288)
-    expect(sentReq.expectedFileModTimeNs).toBe(1_733_300_000_000_000_000)
+    expect(sentReq.expectedFileModTimeNs).toBe('1733300000123456789')
     expect(sentReq.expectedFileHeadSha256).toBe('deadbeef0123456789abcdef')
     transferStore.applyProgressEvent({
       taskId: sentReq.taskId,
@@ -980,7 +980,7 @@ describe('Phase 3.2 Streaming SQL Export & Import UI (Gate 3)', () => {
       targetSnapshot: { ...oraSnap, readOnly: false },
       filePath: '/tmp/oracle_bad.sql',
       fileSizeBytes: 512,
-      fileModTimeNs: 1_733_400_000_000_000_000,
+      fileModTimeNs: '1733400000987654321',
       fileHeadSha256: 'cafebabe1234',
       startingDb: 'FREEPDB1',
       startingSchema: 'HESPER_OWNER',
@@ -988,7 +988,7 @@ describe('Phase 3.2 Streaming SQL Export & Import UI (Gate 3)', () => {
       previewTruncated: false,
       confirmTarget: 'FREEPDB1',
     })
-    vi.spyOn(api, 'importSQLFile').mockResolvedValueOnce({
+    const oraImpExecSpy = vi.spyOn(api, 'importSQLFile').mockResolvedValueOnce({
       taskId: 'ora-imp-1',
       kind: TransferKind.TransferKindImportSQL,
       status: TransferStatus.TransferStatusFailed,
@@ -1018,6 +1018,8 @@ describe('Phase 3.2 Streaming SQL Export & Import UI (Gate 3)', () => {
     expect((impModal.get('[data-testid="import-submit-btn"]').element as HTMLButtonElement).disabled).toBe(false)
     await impModal.get('[data-testid="import-submit-btn"]').trigger('click')
     await flushPromises()
+    expect(oraImpExecSpy).toHaveBeenCalledTimes(1)
+    expect(oraImpExecSpy.mock.calls[0][0].expectedFileModTimeNs).toBe('1733400000987654321')
 
     const impResText = impModal.get('[data-testid="import-result-panel"]').text()
     expect(impResText).toContain('执行成功语句数: 1')

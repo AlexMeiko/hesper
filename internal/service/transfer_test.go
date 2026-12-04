@@ -640,7 +640,7 @@ func TestTransferServiceCancelDualOutcomeAndRaceClean(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if prev.FileModTimeNs == 0 || len(prev.FileHeadSHA256) != 64 {
+		if prev.FileModTimeNs == "" || len(prev.FileHeadSHA256) != 64 {
 			t.Fatalf("expected FileModTimeNs and FileHeadSHA256 populated on ImportSQLPreview, got %+v", prev)
 		}
 
