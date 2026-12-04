@@ -422,12 +422,14 @@ END;`, owner, tblParent, wantBigNum, wantPrice, wantDate, wantTS, wantTSTZ, want
 		createParentIdx := strings.Index(exportedSQL, fmt.Sprintf(`CREATE TABLE "%s"."%s"`, owner, tblParent))
 		createChildIdx := strings.Index(exportedSQL, fmt.Sprintf(`CREATE TABLE "%s"."%s"`, owner, tblChild))
 		commitIdx := strings.Index(exportedSQL, "COMMIT;\n")
-		limitValIdx := strings.Index(exportedSQL, "START WITH LIMIT VALUE")
+		triggerIdx := strings.Index(exportedSQL, fmt.Sprintf(`CREATE OR REPLACE TRIGGER "%s"."%s"`, owner, trgParentAud))
+		alterLimitIdx := strings.Index(exportedSQL, fmt.Sprintf(`ALTER TABLE "%s"."%s" MODIFY ("ID" GENERATED ALWAYS AS IDENTITY (START WITH LIMIT VALUE));`, owner, tblParent))
 		if dropChildIdx < 0 || dropParentIdx < 0 || dropChildIdx >= dropParentIdx ||
 			createParentIdx < 0 || createChildIdx < 0 || createParentIdx >= createChildIdx ||
-			commitIdx < 0 || limitValIdx < 0 || commitIdx >= limitValIdx {
-			t.Fatalf("unexpected Oracle 4-phase SQL ordering (dropC=%d dropP=%d createP=%d createC=%d commit=%d limit=%d)",
-				dropChildIdx, dropParentIdx, createParentIdx, createChildIdx, commitIdx, limitValIdx)
+			commitIdx < 0 || triggerIdx < 0 || alterLimitIdx < 0 ||
+			commitIdx >= triggerIdx || triggerIdx >= alterLimitIdx {
+			t.Fatalf("unexpected Oracle 4-phase SQL ordering (dropC=%d dropP=%d createP=%d createC=%d commit=%d trigger=%d alterLimit=%d)",
+				dropChildIdx, dropParentIdx, createParentIdx, createChildIdx, commitIdx, triggerIdx, alterLimitIdx)
 		}
 
 		// Read-only Oracle connection MUST reject both PreviewImportSQL and ImportSQLFile.
