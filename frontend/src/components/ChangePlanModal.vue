@@ -16,10 +16,12 @@ import {
 } from 'lucide-vue-next'
 import { api } from '@/api/client'
 import {
+  EngineType,
   ErrorCode,
   GridApplyOutcome,
   type AppError,
   type PreviewGridChangesResponse,
+  type TableIdentity,
 } from '@/api/types'
 import { useConnectionsStore } from '@/stores/connections'
 import { useGridEditStore, type CommitUnknownContext } from '@/stores/gridEdit'
@@ -53,6 +55,9 @@ const targetPath = computed(() => {
 })
 
 const envHex = computed(() => envColorHex(conn.value?.envColor))
+const isOracleTarget = computed(
+  () => (activeConn.value?.detectedType ?? conn.value?.driver) === EngineType.EngineOracle,
+)
 
 const previewLoading = ref(false)
 const previewError = ref<AppError | null>(null)
@@ -304,7 +309,7 @@ interface FrozenApplyTarget {
   database: string
   schema: string
   table: string
-  tableIdentity?: { databaseOid?: number; schemaOid?: number; relationOid?: number }
+  tableIdentity?: TableIdentity
   deleteCount: number
   updateCount: number
   insertCount: number
@@ -881,6 +886,15 @@ function handleClose() {
               当前连接标记为生产环境 (红标)。提交将在单个数据库事务内按顺序执行下方全部变更，请逐条核对后再确认。
             </p>
           </div>
+        </div>
+
+        <!-- Oracle Transactional Write Notice -->
+        <div
+          v-if="isOracleTarget"
+          data-testid="change-plan-oracle-notice"
+          class="rounded-lg border border-border bg-subtle px-3 py-2 text-[11px] text-ink-secondary leading-relaxed"
+        >
+          Oracle 事务写入提示：本次提交在单事务内先取得表锁并复核物理对象 ID 与结构指纹，按 :1/:2 参数化绑定顺序执行；字符列空字符串 "" 在 Oracle 服务端等价于 NULL，需显式选择 NULL 模式。
         </div>
 
         <!-- Summary Bar -->

@@ -35,6 +35,20 @@ type cleanupExecStep struct {
 	dependencyOrdered bool
 }
 
+// oracleCleanupRiskInspector is an optional driver capability implemented by Oracle to inspect
+// live inbound foreign keys, dependent object invalidations, identity columns, and triggers
+// without creating any stateful PlanStore.
+type oracleCleanupRiskInspector interface {
+	InspectOracleCleanupRisks(ctx context.Context, db, owner string, action dto.CleanupAction, targets []dto.ObjectRef) (mayAffectOtherTables bool, warnings []string, err error)
+}
+
+// oracleCleanupExecutor is an optional driver capability implemented by Oracle to execute one
+// allowlisted, dictionary-verified TRUNCATE/DROP step while keeping Conn.Exec fail-closed for
+// free-form SQL Editor requests.
+type oracleCleanupExecutor interface {
+	ExecOracleCleanupStep(ctx context.Context, db, owner string, action dto.CleanupAction, kind dto.ObjectKind, name string) (writeSent bool, err error)
+}
+
 type cleanupBuildInput struct {
 	action          dto.CleanupAction
 	database        string
@@ -93,6 +107,10 @@ func (s *SchemaService) PreviewCleanup(ctx context.Context, req dto.CleanupPrevi
 	})
 	if appErr != nil {
 		return dto.CleanupPreview{}, appErr
+	}
+
+	if plan.dialect == dto.EngineOracle && s.sessMgr != nil {
+		s.enrichOracleCleanupRisks(ctx, req.ConnectionID, info.Snapshot.Database, info.Snapshot.Schema, info.Snapshot.LifecycleEpoch, plan.action, cleanupTargetRefs(&plan), &plan)
 	}
 
 	previewSteps := make([]dto.CleanupPreviewStep, len(plan.steps))
@@ -380,6 +398,22 @@ func (s *SchemaService) executeCleanupInternal(
 		return dto.MigrationReport{}, capErr
 	}
 
+	var oraExec oracleCleanupExecutor
+	if dialect == dto.EngineOracle {
+		oe, ok := lease.Conn().(oracleCleanupExecutor)
+		if !ok {
+			oraErr := dto.NewAppError(dto.ErrUnsupported, "当前 Oracle 驱动不支持受控对象清理执行", string(dialect))
+			attachSaveOutcomeToError(oraErr, carrier)
+			return dto.MigrationReport{}, oraErr
+		}
+		oraExec = oe
+		if riskInsp, ok := lease.Conn().(oracleCleanupRiskInspector); ok {
+			if mayAffect, _, rerr := riskInsp.InspectOracleCleanupRisks(lease.Context(), buildIn.database, buildIn.schema, plan.action, cleanupTargetRefs(&plan)); rerr == nil && mayAffect {
+				plan.mayAffectOtherTables = true
+			}
+		}
+	}
+
 	report := dto.MigrationReport{
 		Action:               plan.action,
 		PlanAtomicity:        plan.planAtomicity,
@@ -502,11 +536,21 @@ func (s *SchemaService) executeCleanupInternal(
 			continue
 		}
 
-		lease.Conn().ResetWireTracker()
-		execErr := execStmtWithLease(step.stmt)
-		// Capture WriteSent() BEFORE any follow-up call so partial response bytes followed by disconnect
-		// are still faithfully classified as outcome_unknown.
-		writeSent := lease.Conn().WriteSent()
+		var execErr error
+		var writeSent bool
+		if oraExec != nil {
+			stepKind := dto.ObjectTable
+			if plan.action == dto.CleanupActionDrop {
+				stepKind = step.dropKind
+			}
+			writeSent, execErr = oraExec.ExecOracleCleanupStep(lease.Context(), buildIn.database, buildIn.schema, plan.action, stepKind, step.preview.Targets[0])
+		} else {
+			lease.Conn().ResetWireTracker()
+			execErr = execStmtWithLease(step.stmt)
+			// Capture WriteSent() BEFORE any follow-up call so partial response bytes followed by disconnect
+			// are still faithfully classified as outcome_unknown.
+			writeSent = lease.Conn().WriteSent()
+		}
 
 		if execErr == nil {
 			res.Outcome = dto.StepApplied
@@ -529,7 +573,7 @@ func (s *SchemaService) executeCleanupInternal(
 
 		classified := lease.Conn().ClassifyError(execErr, false)
 		if isCleanupOutcomeUnknown(dialect, execErr, classified, writeSent) ||
-			(writeSent && lease.Context().Err() != nil && (classified == nil || classified.SQLState == "")) {
+			(writeSent && lease.Context().Err() != nil && !hasDefinitiveServerRejection(dialect, classified)) {
 			res.Outcome = dto.StepOutcomeUnknown
 			res.ErrorCode = dto.ErrCommitOutcomeUnknown
 			res.RawDBError = formatCleanupRawError(execErr, classified)
@@ -1749,6 +1793,47 @@ func buildTruncateSteps(dialect dto.EngineType, in cleanupBuildInput) (cleanupPl
 		plan.mayAffectOtherTables = false
 		plan.warnings = append(plan.warnings, "MySQL / MariaDB 的 TRUNCATE 属于 DDL，会触发隐式提交且无法回滚，并将重置自增计数")
 
+	case dto.EngineOracle:
+		if schema == "" {
+			return cleanupPlan{}, dto.NewAppError(dto.ErrInvalidArgument, "Oracle 清空表必须指定目标 Schema (owner)", "")
+		}
+		if err := validateOracleCleanupIdent(schema, "Schema (owner)"); err != nil {
+			return cleanupPlan{}, err
+		}
+		if in.cascade {
+			return cleanupPlan{}, dto.NewAppError(dto.ErrUnsupported, "Oracle 受限清理暂不支持 TRUNCATE ... CASCADE，请先单独处理子表外键引用", "")
+		}
+		if in.restartIdentity {
+			return cleanupPlan{}, dto.NewAppError(dto.ErrUnsupported, "Oracle 受限清理不支持通用 RESTART IDENTITY 选项", "")
+		}
+		plan.steps = make([]cleanupExecStep, len(tables))
+		for i, t := range tables {
+			if err := validateOracleCleanupIdent(t, "表名"); err != nil {
+				return cleanupPlan{}, err
+			}
+			sqlStr := fmt.Sprintf("TRUNCATE TABLE %s.%s", quoteDoubleIdent(schema), quoteDoubleIdent(t))
+			plan.steps[i] = cleanupExecStep{
+				preview: dto.CleanupPreviewStep{
+					Index:   i,
+					Targets: []string{t},
+					Title:   fmt.Sprintf("清空表 %s", t),
+					SQL:     sqlStr,
+				},
+				dropKind: dto.ObjectTable,
+				stmt:     driver.BoundStatement{SQL: sqlStr},
+			}
+		}
+		if len(tables) == 1 {
+			plan.planAtomicity = dto.AtomicitySingleStmt
+		} else {
+			plan.planAtomicity = dto.AtomicityNonAtomic
+		}
+		plan.mayAffectOtherTables = false
+		plan.warnings = append(plan.warnings,
+			"Oracle 的 TRUNCATE TABLE 属于自动提交 DDL，无法在失败后回滚，且不会重置 IDENTITY 自增序列值；执行时按 \"OWNER\".\"NAME\" 解析目标且无法在 DDL 期间跨语句持锁，请避免并发执行 DDL 或同名重建",
+			"若存在其他表指向目标表的启用外键，不带 CASCADE 的 TRUNCATE 将被数据库拒绝 (ORA-02266)",
+		)
+
 	default:
 		return cleanupPlan{}, dto.NewAppError(dto.ErrUnsupported, "当前引擎暂不支持清空表操作", string(dialect))
 	}
@@ -1971,6 +2056,45 @@ func buildDropSteps(dialect dto.EngineType, in cleanupBuildInput) (cleanupPlan, 
 		plan.mayAffectOtherTables = false
 		plan.warnings = append(plan.warnings, "MySQL / MariaDB 的 DROP 属于 DDL，会触发隐式提交且无法回滚")
 
+	case dto.EngineOracle:
+		if schema == "" {
+			return cleanupPlan{}, dto.NewAppError(dto.ErrInvalidArgument, "Oracle 删除对象必须指定目标 Schema (owner)", "")
+		}
+		if err := validateOracleCleanupIdent(schema, "Schema (owner)"); err != nil {
+			return cleanupPlan{}, err
+		}
+		if in.cascade {
+			return cleanupPlan{}, dto.NewAppError(dto.ErrUnsupported, "Oracle 受限清理暂不支持 DROP ... CASCADE CONSTRAINTS / PURGE，请先手动处理依赖对象", "")
+		}
+		plan.steps = make([]cleanupExecStep, len(objs))
+		for i, o := range objs {
+			if err := validateOracleCleanupIdent(o.Name, "对象名"); err != nil {
+				return cleanupPlan{}, err
+			}
+			kw := pgDropKeyword(o.Kind)
+			sqlStr := fmt.Sprintf("DROP %s %s.%s", kw, quoteDoubleIdent(schema), quoteDoubleIdent(o.Name))
+			plan.steps[i] = cleanupExecStep{
+				preview: dto.CleanupPreviewStep{
+					Index:   i,
+					Targets: []string{o.Name},
+					Title:   fmt.Sprintf("删除%s %s", objectKindLabel(o.Kind), o.Name),
+					SQL:     sqlStr,
+				},
+				dropKind: o.Kind,
+				stmt:     driver.BoundStatement{SQL: sqlStr},
+			}
+		}
+		if len(plan.steps) == 1 {
+			plan.planAtomicity = dto.AtomicitySingleStmt
+		} else {
+			plan.planAtomicity = dto.AtomicityNonAtomic
+		}
+		plan.mayAffectOtherTables = false
+		plan.warnings = append(plan.warnings, "Oracle 的 DROP 属于自动提交 DDL，无法在失败后回滚；多目标清理如中途失败，已完成步骤不会撤销；执行时按 \"OWNER\".\"NAME\" 解析目标且无法在 DDL 期间跨语句持锁，请避免并发执行 DDL 或同名重建")
+		if hasTable {
+			plan.warnings = append(plan.warnings, "不带 PURGE 的 DROP TABLE 可能将表移入 Oracle 回收站 (RECYCLEBIN)，同时会删除附属索引与触发器；若存在其他表的外键引用 (包括已禁用的外键) 将被数据库拒绝 (ORA-02449)")
+		}
+
 	default:
 		return cleanupPlan{}, dto.NewAppError(dto.ErrUnsupported, "当前引擎暂不支持删除对象操作", string(dialect))
 	}
@@ -2029,12 +2153,12 @@ func validateObjectKindForDialect(dialect dto.EngineType, kind dto.ObjectKind) *
 	case dto.ObjectTable, dto.ObjectView:
 		return nil
 	case dto.ObjectMatView:
-		if dialect == dto.EnginePostgres {
+		if dialect == dto.EnginePostgres || dialect == dto.EngineOracle {
 			return nil
 		}
 		return dto.NewAppError(dto.ErrUnsupported, fmt.Sprintf("当前引擎 (%s) 不支持物化视图", dialect), string(kind))
 	case dto.ObjectSequence:
-		if dialect == dto.EnginePostgres || dialect == dto.EngineMariaDB {
+		if dialect == dto.EnginePostgres || dialect == dto.EngineMariaDB || dialect == dto.EngineOracle {
 			return nil
 		}
 		return dto.NewAppError(dto.ErrUnsupported, fmt.Sprintf("当前引擎 (%s) 不支持序列对象", dialect), string(kind))
@@ -2139,6 +2263,9 @@ func isCleanupOutcomeUnknown(dialect dto.EngineType, rawErr error, appErr *dto.A
 	case dto.ErrSessionLost, dto.ErrConnectionFailed, dto.ErrTunnelFailed, dto.ErrCommitOutcomeUnknown:
 		return true
 	}
+	if dialect == dto.EngineOracle && appErr.Code == dto.ErrStatementCanceled {
+		return true
+	}
 	if errors.Is(rawErr, io.EOF) || errors.Is(rawErr, io.ErrUnexpectedEOF) ||
 		errors.Is(rawErr, context.DeadlineExceeded) || errors.Is(rawErr, context.Canceled) {
 		return true
@@ -2158,10 +2285,113 @@ func isCleanupOutcomeUnknown(dialect dto.EngineType, rawErr error, appErr *dto.A
 		return true
 	}
 	// Unclassified non-SQL internal/protocol error after wire write is treated conservatively as unknown.
-	if appErr.Code == dto.ErrInternal && appErr.SQLState == "" {
+	if appErr.Code == dto.ErrInternal && !hasDefinitiveServerRejection(dialect, appErr) {
 		return true
 	}
 	return false
+}
+
+func hasDefinitiveServerRejection(dialect dto.EngineType, appErr *dto.AppError) bool {
+	if appErr == nil {
+		return false
+	}
+	if appErr.SQLState != "" {
+		return true
+	}
+	if dialect == dto.EngineOracle {
+		return isDefinitiveOracleCleanupRejection(appErr.Detail)
+	}
+	return false
+}
+
+// isDefinitiveOracleCleanupRejection strictly whitelists Oracle ORA codes that prove
+// a TRUNCATE/DROP DDL statement was rejected by the server and did NOT execute.
+// Unexpected internal or crash errors (e.g. ORA-00600, ORA-07445) and interrupts
+// (ORA-01013) are intentionally excluded so they classify conservatively as outcome_unknown.
+func isDefinitiveOracleCleanupRejection(detail string) bool {
+	switch detail {
+	case "ORA-00054", // resource busy (NOWAIT)
+		"ORA-00942", // table or view does not exist
+		"ORA-01031", // insufficient privileges
+		"ORA-01435", // user/schema does not exist
+		"ORA-01456", // read-only transaction rejected write
+		"ORA-02266", // unique/primary keys in table referenced by enabled foreign keys
+		"ORA-02289", // sequence does not exist
+		"ORA-02449", // unique/primary keys in table referenced by foreign keys
+		"ORA-04043", // object does not exist
+		"ORA-12003", // materialized view does not exist
+		"ORA-12081", // update operation not allowed on read-only table
+		"ORA-14452": // attempt to drop/alter temporary table in use
+		return true
+	default:
+		return false
+	}
+}
+
+func cleanupTargetRefs(plan *cleanupPlan) []dto.ObjectRef {
+	refs := make([]dto.ObjectRef, 0, len(plan.steps))
+	for _, st := range plan.steps {
+		kind := st.dropKind
+		if plan.action == dto.CleanupActionTruncate || kind == "" {
+			kind = dto.ObjectTable
+		}
+		for _, name := range st.preview.Targets {
+			refs = append(refs, dto.ObjectRef{Kind: kind, Name: name})
+		}
+	}
+	return refs
+}
+
+const maxOracleCleanupIdentBytes = 128
+
+func validateOracleCleanupIdent(ident, label string) *dto.AppError {
+	if ident == "" {
+		return dto.NewAppError(dto.ErrInvalidArgument, fmt.Sprintf("Oracle %s不能为空", label), "")
+	}
+	if strings.ContainsRune(ident, '\x00') {
+		return dto.NewAppError(dto.ErrInvalidArgument, fmt.Sprintf("Oracle %s包含非法空字符", label), "")
+	}
+	if strings.ContainsRune(ident, '"') {
+		return dto.NewAppError(dto.ErrInvalidArgument, fmt.Sprintf("Oracle %s不允许包含双引号字符 (\")", label), "")
+	}
+	if len(ident) > maxOracleCleanupIdentBytes {
+		return dto.NewAppError(dto.ErrInvalidArgument, fmt.Sprintf("Oracle %s长度超过 %d 字节限制", label, maxOracleCleanupIdentBytes), "")
+	}
+	return nil
+}
+
+func (s *SchemaService) enrichOracleCleanupRisks(
+	ctx context.Context,
+	connID string,
+	db string,
+	owner string,
+	expectedLifecycle uint64,
+	action dto.CleanupAction,
+	targets []dto.ObjectRef,
+	plan *cleanupPlan,
+) {
+	if s.sessMgr == nil || len(targets) == 0 || owner == "" {
+		return
+	}
+	var mayAffect bool
+	var extraWarnings []string
+	used, err := s.sessMgr.TryWithIdleMetaConn(ctx, connID, db, expectedLifecycle, func(conn driver.Conn) error {
+		insp, ok := conn.(oracleCleanupRiskInspector)
+		if !ok {
+			return nil
+		}
+		var ierr error
+		mayAffect, extraWarnings, ierr = insp.InspectOracleCleanupRisks(ctx, db, owner, action, targets)
+		return ierr
+	})
+	if !used || err != nil {
+		plan.warnings = append(plan.warnings, "当前未复用在线 Oracle 目录会话，暂未自动探测入向外键与依赖失效对象；执行时仍由数据库服务端校验外键与权限")
+		return
+	}
+	if mayAffect {
+		plan.mayAffectOtherTables = true
+	}
+	plan.warnings = append(plan.warnings, extraWarnings...)
 }
 
 func formatCleanupStepError(conn driver.Conn, rawErr error, rollbackErr error) (*dto.AppError, string) {

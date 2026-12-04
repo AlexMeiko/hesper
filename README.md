@@ -4,7 +4,7 @@
 
 > 一个纯粹、利落的跨平台数据库工作台。
 
-基于 **Go + Wails v3 + Vue 3** 构建，面向 **MySQL、PostgreSQL、MariaDB 与 SQLite**，专注流畅的日常查询、表数据浏览、安全网格行内编辑与远程加密连接体验。
+基于 **Go + Wails v3 + Vue 3** 构建，面向 **MySQL、PostgreSQL、MariaDB、SQLite 与 Oracle**，专注流畅的日常查询、表数据浏览、安全网格行内编辑与远程加密连接体验。
 
 ---
 
@@ -13,7 +13,7 @@
 ### 多引擎统一工作台
 
 - **MySQL / MariaDB / PostgreSQL / SQLite**：统一操作习惯，并按引擎原生能力自动展现层级结构 (PostgreSQL 展示 Database → Schema → Table / View / Sequence；MariaDB 支持原生 Sequence；SQLite 直接打开本地数据库文件)。
-- **Oracle (只读查询版)**：纯 Go 驱动访问单个固定 `service` 的业务 PDB，支持直连 TCP、SSH 隧道与 TCPS `verify-full` / mTLS 加密传输 (`prefer`/`require`/`verify-ca` 严格拒绝，校验失败绝不降级 TCP)，支持多 `owner` 目录浏览 (普通表、视图、物化视图与序列)、普通表只读分页浏览与结构查看、视图与物化视图声明查看/复制、只读序列元数据展示 (绝不调用 `NEXTVAL`)，以及独占会话内的受限单条 `SELECT` 查询 (支持表别名、`JOIN`、非递归 `WITH` CTE、`DISTINCT`、安全聚合 `COUNT`/`SUM`/`AVG`/`MIN`/`MAX`、`GROUP BY`/`HAVING`、`IN`/`BETWEEN`/`LIKE`/`CASE`、`OFFSET ... FETCH ...`、`Execute-Once` 快照翻页、38 位 `NUMBER` 无损展示与显式中断断线；网格写入、对象清理、优雅取消与 PL/SQL 尚未开放)。
+- **Oracle (受限查询 + 可选事务网格编辑与对象清理)**：纯 Go 驱动访问单个固定 `service` 的业务 PDB，支持直连 TCP、SSH 隧道与 TCPS `verify-full` / mTLS 加密传输 (`prefer`/`require`/`verify-ca` 严格拒绝，校验失败绝不降级 TCP)，支持多 `owner` 目录浏览 (普通表、视图、物化视图与序列)、普通表只读分页浏览与结构查看、视图与物化视图声明查看/复制、只读序列元数据展示 (绝不调用 `NEXTVAL`)，以及独占会话内的受限单条 `SELECT` 查询 (支持表别名、`JOIN`、非递归 `WITH` CTE、`DISTINCT`、安全聚合、`GROUP BY`/`HAVING`、`IN`/`BETWEEN`/`LIKE`/`CASE`、`OFFSET ... FETCH ...`、`Execute-Once` 快照翻页、38 位 `NUMBER` 无损展示与显式中断断线)。新建 Oracle 配置默认只读；显式取消只读后开放参数化 (`:1`/`:2`) 事务网格编辑 (`INSERT`/`UPDATE`/`DELETE`，含表锁与物理对象身份/结构指纹复核、无稳定键仅新增、虚拟/自增/LOB 列只读保护与空字符串等价 `NULL` 提示) 与对象清理 (`TRUNCATE TABLE` / `DROP TABLE|VIEW|MATERIALIZED VIEW|SEQUENCE` 五态报告与事后只读核对)。自由 SQL 编辑器写入/DDL/PL/SQL、SQL 文件导入导出与优雅取消尚未开放。
 - **多方言 SQL 编辑器**：基于 CodeMirror 6，支持语法高亮 (含 Oracle PL/SQL 方言)、表与列自动补全，切换标签保留编辑历史、光标与分屏比例。
 - **高效浏览与导航**：虚拟滚动对象树与数据网格，双击表开启实时浏览 (支持 `WHERE` 过滤、排序与 DDL 查看)，内置浅色 / 深色 / 跟随系统主题及多档字号。
 

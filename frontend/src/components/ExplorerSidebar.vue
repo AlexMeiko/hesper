@@ -699,7 +699,7 @@ const ctxMenuReadOnly = computed(() => {
   if (!ctxMenu.value) return false
   const conn = connStore.getConnection(ctxMenu.value.connId)
   const active = connStore.getActive(ctxMenu.value.connId)
-  return Boolean(conn?.readOnly || active?.capabilities.restrictedReadOnlyQuery)
+  return Boolean(conn?.readOnly || active?.capabilities.viewDefinitionsOnly)
 })
 
 function evaluateContextMenuTarget(target: NonNullable<typeof ctxMenu.value>) {
@@ -855,7 +855,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
                     node.conn.driver === 'sqlite'
                       ? 'SQLite 引擎级只读模式 (mode=ro)'
                       : node.conn.driver === 'oracle'
-                        ? 'Oracle 受限只读模式，数据库权限由账号决定'
+                        ? 'Oracle 只读连接 (已拦截网格写入与对象清理，数据库权限由账号决定)'
                         : '已开启客户端只读保护'
                   "
                 />

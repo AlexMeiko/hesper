@@ -220,6 +220,21 @@ jobs:
             MAXVALUE 999999
             CACHE 20
             NOCYCLE;
+          CREATE TABLE HESPER_OWNER.E2E_WRITE_SCRATCH (
+            ID     NUMBER(18) NOT NULL,
+            TITLE  VARCHAR2(100 CHAR) NOT NULL,
+            AMOUNT NUMBER(12, 2),
+            NOTE   VARCHAR2(200 CHAR),
+            CONSTRAINT PK_E2E_WRITE_SCRATCH PRIMARY KEY (ID)
+          );
+          INSERT INTO HESPER_OWNER.E2E_WRITE_SCRATCH VALUES (1, 'Alpha', 10.50, 'seed one');
+          INSERT INTO HESPER_OWNER.E2E_WRITE_SCRATCH VALUES (2, 'Beta',  20.00, NULL);
+          CREATE TABLE HESPER_OWNER.E2E_DROP_SCRATCH (
+            ID    NUMBER(10) NOT NULL,
+            LABEL VARCHAR2(50 CHAR),
+            CONSTRAINT PK_E2E_DROP_SCRATCH PRIMARY KEY (ID)
+          );
+          INSERT INTO HESPER_OWNER.E2E_DROP_SCRATCH VALUES (1, 'to drop');
           COMMIT;
           GRANT READ ON HESPER_OWNER.ORDER_ITEMS TO HESPER_QA;
           GRANT READ ON HESPER_OWNER.MV_ORDER_SUMMARY TO HESPER_QA;
@@ -248,7 +263,7 @@ jobs:
           HESPER_ORACLE_EXPECT_KIND: "query_text"
           HESPER_ORACLE_INVISIBLE_VIEW: "SECRET_UNGRANTED_VIEW"
         run: |
-          go test -tags "server purego" -v -race -count=1 ./internal/driver/oracle ./internal/sqlsplit ./internal/session ./internal/service
+          go test -tags "server purego" -v -race -count=1 ./internal/driver/oracle ./internal/changeset ./internal/sqlsplit ./internal/session ./internal/service
 
       - name: Verify Oracle owner full GET_DDL view declaration (-race)
         env:

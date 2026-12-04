@@ -1803,9 +1803,20 @@ defineExpose({
         <span v-else class="truncate">
           {{
             editAdapter
-              ? '双击可编辑单元格弹出贴附气泡 · Space 大窗查看/编辑 · 双击列分隔线自动适配列宽'
+              ? dialect === EngineType.EngineOracle && editAdapter.caps.canInsert
+                ? '双击可编辑单元格编辑 · Oracle 字符列 "" 等价于 NULL · Space 大窗查看/编辑'
+                : '双击可编辑单元格弹出贴附气泡 · Space 大窗查看/编辑 · 双击列分隔线自动适配列宽'
               : '双击单元格弹出浮窗查看完整内容 · 双击列分隔线自动适配列宽'
           }}
+        </span>
+
+        <span
+          v-if="editAdapter && dialect === EngineType.EngineOracle && editAdapter.caps.canInsert && singleSelectedCell"
+          data-testid="grid-oracle-empty-null-hint"
+          class="shrink-0 px-1.5 py-0.5 rounded bg-subtle text-[11px] text-ink-secondary"
+          title="Oracle 中 VARCHAR2 / CHAR / NVARCHAR2 / NCHAR 的空字符串 &quot;&quot; 在数据库层等价于 NULL；为防静默转 NULL，预览阶段会拦截空串文本，请显式使用 NULL 模式。"
+        >
+          Oracle: 字符列 "" 等价 NULL
         </span>
       </div>
 

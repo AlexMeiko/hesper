@@ -303,7 +303,7 @@ func catalogCheckToDropResult(name string, item driver.CatalogObjectCheck) dto.D
 }
 
 func catalogErrorToDropResult(name string, checkErr error, classified *dto.AppError) dto.DropVerifyTargetResult {
-	if classified != nil && (classified.Code == dto.ErrReadOnlyDenied || classified.SQLState == "42501") {
+	if classified != nil && (classified.Code == dto.ErrReadOnlyDenied || classified.SQLState == "42501" || classified.Detail == "ORA-01031") {
 		raw := formatCleanupRawError(checkErr, classified)
 		if classified.Detail != "" {
 			raw = classified.Detail

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"hesper/internal/driver"
@@ -57,6 +58,18 @@ func ExecutePlan(
 		}
 	}
 
+	if liveSchema.Dialect == dto.EngineOracle && plan.DeleteCount > 0 && slices.Contains(liveSchema.Editability.Reasons, "no_delete_privilege") {
+		rollbackWithTimeout(tx)
+		return ExecuteResult{
+			Outcome: dto.GridApplyNotCommitted,
+			Err: dto.NewAppError(
+				dto.ErrReadOnlyDenied,
+				"当前 Oracle 账号缺少该表的 DELETE 权限，已中止并回滚事务",
+				"no_delete_privilege",
+			),
+		}
+	}
+
 	if !liveSchema.Editability.BatchTransactional {
 		rollbackWithTimeout(tx)
 		return ExecuteResult{
@@ -69,7 +82,7 @@ func ExecutePlan(
 		}
 	}
 
-	if plan.Source.Target.Engine == dto.EnginePostgres {
+	if plan.Source.Target.Engine == dto.EnginePostgres || plan.Source.Target.Engine == dto.EngineOracle {
 		if !isCompleteTableIdentity(plan.ExpectedIdentity) || !isCompleteTableIdentity(liveSchema.Identity) || !sameTableIdentity(plan.ExpectedIdentity, liveSchema.Identity) {
 			rollbackWithTimeout(tx)
 			return ExecuteResult{

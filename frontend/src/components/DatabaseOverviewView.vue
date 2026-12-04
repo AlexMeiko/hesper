@@ -63,7 +63,7 @@ const caps = computed(() => activeConn.value?.capabilities)
 const dialect = computed(() => activeConn.value?.detectedType || conn.value?.driver)
 const isReadOnly = computed(() => Boolean(conn.value?.readOnly))
 const isRestrictedReadOnly = computed(() => Boolean(caps.value?.restrictedReadOnlyQuery))
-const cleanupDisabled = computed(() => isReadOnly.value || isRestrictedReadOnly.value)
+const cleanupDisabled = computed(() => isReadOnly.value || Boolean(caps.value?.viewDefinitionsOnly))
 const viewsDefinitionOnly = computed(() => Boolean(caps.value?.viewDefinitionsOnly || caps.value?.viewsDefinitionOnly))
 const isMultiDb = computed(() => caps.value?.hasDatabases !== false)
 const hasSchemas = computed(() => Boolean(caps.value?.hasSchemas))
@@ -493,14 +493,24 @@ onBeforeUnmount(() => {
           {{ [activeConn.serverPdb ? `PDB ${activeConn.serverPdb}` : '', activeConn.transportMode || ''].filter(Boolean).join(' · ') }}
         </span>
 
-        <!-- Read-only Badge -->
+        <!-- Read-only / Query-Restricted Badge -->
         <span
           v-if="cleanupDisabled"
+          data-testid="overview-readonly-badge"
           class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-warning-soft text-warning shrink-0"
-          :title="isRestrictedReadOnly ? '受限查询，数据库权限由账号决定' : '只读连接'"
+          :title="isRestrictedReadOnly ? '只读连接：已禁用网格写入与对象清理，查询工作台为受限只读' : '只读连接'"
         >
           <Shield class="w-3 h-3" />
           {{ isRestrictedReadOnly ? '受限只读' : '只读连接' }}
+        </span>
+        <span
+          v-else-if="isRestrictedReadOnly"
+          data-testid="overview-writable-restricted-sql-badge"
+          class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-subtle text-ink-secondary shrink-0"
+          title="已开放参数化网格编辑与对象清理 (受数据库账号权限决定)；SQL 查询工作台仍保持受限只读"
+        >
+          <Shield class="w-3 h-3 text-accent" />
+          网格与清理可写 · 查询受限
         </span>
       </div>
 

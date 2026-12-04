@@ -89,7 +89,7 @@ func TestOracleProfileAndQueryTab(t *testing.T) {
 	t.Cleanup(func() { _ = repo.Close() })
 	svc := service.NewConnectionService(repo, secret.NewFileOnlyStore(tmp), nil, nil)
 	req := dto.SaveConnectionRequest{
-		Name: "Oracle catalog", Driver: dto.EngineOracle,
+		Name: "Oracle catalog", Driver: dto.EngineOracle, ReadOnly: true,
 		Params:   dto.ConnectionParams{Host: "[::1]", Username: "app_user", DefaultDatabase: "pdb.example"},
 		Password: "fixture-password", UpdatePassword: true,
 	}
@@ -129,6 +129,20 @@ func TestOracleProfileAndQueryTab(t *testing.T) {
 	cfg, err := svc.ResolveConfig(ctx, saved.ID, req.Params.DefaultDatabase)
 	if err != nil || cfg.Password != "fixture-password" || cfg.Database != req.Params.DefaultDatabase || !cfg.ReadOnly {
 		t.Fatalf("edited profile lost its service, read-only setting or password: %v", err)
+	}
+	// Explicit writable opt-in (ReadOnly: false) persists through Save, Resolve, and InspectTargetSnapshot.
+	req.ReadOnly = false
+	savedRW, err := svc.SaveConnection(ctx, req)
+	if err != nil || savedRW.ReadOnly {
+		t.Fatalf("Oracle writable opt-in (ReadOnly=false) was not preserved: saved=%+v err=%v", savedRW, err)
+	}
+	cfgRW, err := svc.ResolveConfig(ctx, saved.ID, req.Params.DefaultDatabase)
+	if err != nil || cfgRW.ReadOnly || cfgRW.Password != "fixture-password" {
+		t.Fatalf("ResolveConfig did not preserve Oracle ReadOnly=false opt-in: cfg=%+v err=%v", cfgRW, err)
+	}
+	snapRW, err := svc.InspectTargetSnapshot(ctx, saved.ID, req.Params.DefaultDatabase, "APP_USER")
+	if err != nil || snapRW.Snapshot.ReadOnly {
+		t.Fatalf("InspectTargetSnapshot did not preserve Oracle ReadOnly=false opt-in: snap=%+v err=%v", snapRW, err)
 	}
 	var ae *dto.AppError
 	if _, err := svc.ResolveConfig(ctx, saved.ID, "OTHER_SERVICE"); !errors.As(err, &ae) || ae.Code != dto.ErrInvalidArgument {
@@ -341,11 +355,11 @@ func TestOracleSSHAndTCPSServiceFlowAndLegacyRejection(t *testing.T) {
 	t.Cleanup(tunMgr.CloseAll)
 	svc.SetTunnelManager(tunMgr)
 
-	// 1. Save Oracle SSH + TCPS (mTLS) profile with SaveCredential=false so runtime prompt is exercised.
+	// 1. Save Oracle SSH + TCPS (mTLS) profile with writable opt-in (ReadOnly=false) and SaveCredential=false.
 	req := dto.SaveConnectionRequest{
 		Name:     "Oracle SSH mTLS",
 		Driver:   dto.EngineOracle,
-		ReadOnly: false, // Must still be forced true!
+		ReadOnly: false, // Explicit writable opt-in must be preserved in PR #14.
 		Params: dto.ConnectionParams{
 			Host:            "oracle-db.internal",
 			Port:            0, // Must default to 2484 for verify-full!
@@ -373,7 +387,7 @@ func TestOracleSSHAndTCPSServiceFlowAndLegacyRejection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SaveConnection Oracle SSH+TCPS: %v", err)
 	}
-	if !saved.ReadOnly || saved.Params.Port != 2484 || saved.Params.TLS.Mode != "verify-full" ||
+	if saved.ReadOnly || saved.Params.Port != 2484 || saved.Params.TLS.Mode != "verify-full" ||
 		saved.Params.TLS.CACertPath != "/etc/ssl/oracle-ca.pem" || saved.Params.TLS.CertPath != "/etc/ssl/client.pem" ||
 		saved.Params.SSH == nil || !saved.Params.SSH.Enabled {
 		t.Fatalf("unexpected normalized Oracle SSH+TCPS profile: %+v", saved)

@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"math"
+	"net"
 	"slices"
 	"strconv"
 	"strings"
@@ -12,7 +14,13 @@ import (
 
 	"github.com/sijms/go-ora/v3/network"
 
+	"hesper/internal/driver"
 	"hesper/internal/dto"
+)
+
+var (
+	_ driver.TableRowChecker      = (*Conn)(nil)
+	_ driver.CatalogObjectChecker = (*Conn)(nil)
 )
 
 type sqlQuerier interface {
@@ -339,17 +347,19 @@ func formatOracleSequenceComment(minVal, maxVal, incBy, cycleFlag, cacheSize, la
 }
 
 type oracleTableMeta struct {
-	Owner           string
-	Name            string
-	ObjectID        uint32
-	IsOrdinaryTable bool
-	IsView          bool
-	Engine          string
-	Comment         string
-	Columns         []oracleColumnSpec
-	ColumnByName    map[string]int
-	Indexes         []dto.IndexDetail
-	Editability     dto.TableEditability
+	Owner              string
+	Name               string
+	ObjectID           uint32
+	IsOrdinaryTable    bool
+	IsView             bool
+	Engine             string
+	Comment            string
+	Columns            []oracleColumnSpec
+	ColumnByName       map[string]int
+	Indexes            []dto.IndexDetail
+	ValidUniqueKeys    [][]string
+	SortableKeyColumns []string
+	Editability        dto.TableEditability
 }
 
 func (c *Conn) loadTableMeta(ctx context.Context, q sqlQuerier, owner, table string, clientReadOnly bool, allowView bool) (*oracleTableMeta, error) {
@@ -610,7 +620,32 @@ func (c *Conn) loadTableMeta(ctx context.Context, q sqlQuerier, owner, table str
 		}
 
 		// Indexes (uses ie.column_position without touching LONG column_expression).
+		// Partitioned Oracle indexes report ALL_INDEXES.STATUS = 'N/A', with partition usability
+		// tracked in ALL_IND_PARTITIONS / ALL_IND_SUBPARTITIONS; normalize usable partitioned
+		// indexes to 'VALID' while keeping the 6-column scan shape.
 		const idxSQL = `SELECT i.index_name, i.uniqueness, i.index_type,
+				CASE
+					WHEN i.status = 'VALID' THEN 'VALID'
+					WHEN i.status = 'N/A' AND i.partitioned = 'YES'
+					 AND EXISTS (
+						SELECT 1 FROM SYS.ALL_IND_PARTITIONS ip
+						WHERE ip.index_owner = i.owner
+						  AND ip.index_name = i.index_name
+					 )
+					 AND NOT EXISTS (
+						SELECT 1 FROM SYS.ALL_IND_PARTITIONS ip
+						WHERE ip.index_owner = i.owner
+						  AND ip.index_name = i.index_name
+						  AND ip.status NOT IN ('USABLE', 'N/A')
+					 )
+					 AND NOT EXISTS (
+						SELECT 1 FROM SYS.ALL_IND_SUBPARTITIONS isp
+						WHERE isp.index_owner = i.owner
+						  AND isp.index_name = i.index_name
+						  AND isp.status != 'USABLE'
+					 ) THEN 'VALID'
+					ELSE i.status
+				END AS effective_status,
 				ic.column_name,
 				CASE WHEN ie.column_position IS NOT NULL THEN 1 ELSE 0 END AS is_expr
 			FROM SYS.ALL_INDEXES i
@@ -636,6 +671,7 @@ func (c *Conn) loadTableMeta(ctx context.Context, q sqlQuerier, owner, table str
 		type idxAcc struct {
 			detail  dto.IndexDetail
 			hasExpr bool
+			valid   bool
 		}
 		idxMap := make(map[string]*idxAcc)
 		var idxOrder []string
@@ -644,10 +680,11 @@ func (c *Conn) loadTableMeta(ctx context.Context, q sqlQuerier, owner, table str
 				idxName    string
 				uniqueness sql.NullString
 				idxType    sql.NullString
+				idxStatus  sql.NullString
 				colName    string
 				isExpr     int
 			)
-			if scanErr := idxRows.Scan(&idxName, &uniqueness, &idxType, &colName, &isExpr); scanErr != nil {
+			if scanErr := idxRows.Scan(&idxName, &uniqueness, &idxType, &idxStatus, &colName, &isExpr); scanErr != nil {
 				_ = idxRows.Close()
 				return nil, scanErr
 			}
@@ -660,6 +697,7 @@ func (c *Conn) loadTableMeta(ctx context.Context, q sqlQuerier, owner, table str
 						Primary:   pkIndexName != "" && idxName == pkIndexName,
 						IndexType: idxType.String,
 					},
+					valid: strings.EqualFold(strings.TrimSpace(idxStatus.String), "VALID"),
 				}
 				idxMap[idxName] = acc
 				idxOrder = append(idxOrder, idxName)
@@ -684,8 +722,31 @@ func (c *Conn) loadTableMeta(ctx context.Context, q sqlQuerier, owner, table str
 				acc.detail.Primary = true
 			}
 			meta.Indexes = append(meta.Indexes, acc.detail)
-			if acc.detail.Unique && !acc.hasExpr && len(acc.detail.Columns) > 0 {
+			if acc.detail.Unique && !acc.hasExpr && acc.valid && len(acc.detail.Columns) > 0 {
 				uniqueCandidates = append(uniqueCandidates, uniqueCandidate{name: name, cols: acc.detail.Columns})
+			}
+		}
+		// Sort validated unique candidates deterministically (fewest columns first, then name)
+		// and deduplicate identical column lists for write.go fallback selection.
+		slices.SortFunc(uniqueCandidates, func(a, b uniqueCandidate) int {
+			if len(a.cols) != len(b.cols) {
+				return len(a.cols) - len(b.cols)
+			}
+			return strings.Compare(a.name, b.name)
+		})
+		for _, cand := range uniqueCandidates {
+			if len(cand.cols) == 0 {
+				continue
+			}
+			dup := false
+			for _, existing := range meta.ValidUniqueKeys {
+				if slices.Equal(existing, cand.cols) {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				meta.ValidUniqueKeys = append(meta.ValidUniqueKeys, append([]string(nil), cand.cols...))
 			}
 		}
 	}
@@ -741,6 +802,9 @@ func (c *Conn) loadTableMeta(ctx context.Context, q sqlQuerier, owner, table str
 			edit.Reasons = append(edit.Reasons, oracleNoKeyNote)
 		}
 	}
+	if len(edit.KeyColumns) > 0 {
+		meta.SortableKeyColumns = append([]string(nil), edit.KeyColumns...)
+	}
 	meta.Editability = edit
 	return meta, nil
 }
@@ -757,8 +821,11 @@ func (c *Conn) GetTableDetail(ctx context.Context, db, owner, table string) (*dt
 	}
 	var detail *dto.TableDetail
 	err := c.use(ctx, func(ctx context.Context) error {
-		meta, err := c.loadTableMeta(ctx, c.session, owner, table, true, true)
+		meta, err := c.loadTableMeta(ctx, c.session, owner, table, c.readOnly, true)
 		if err != nil {
+			return err
+		}
+		if err := c.applyOracleWriteEditability(ctx, c.session, meta, c.readOnly); err != nil {
 			return err
 		}
 		cols := make([]dto.ColumnDetail, len(meta.Columns))
@@ -790,10 +857,14 @@ func (c *Conn) InspectTableEditability(ctx context.Context, db, owner, table str
 	if owner == "" {
 		owner = c.currentSchema()
 	}
+	effectiveRO := clientReadOnly || c.readOnly
 	var edit dto.TableEditability
 	err := c.use(ctx, func(ctx context.Context) error {
-		meta, err := c.loadTableMeta(ctx, c.session, owner, table, clientReadOnly, true)
+		meta, err := c.loadTableMeta(ctx, c.session, owner, table, effectiveRO, true)
 		if err != nil {
+			return err
+		}
+		if err := c.applyOracleWriteEditability(ctx, c.session, meta, effectiveRO); err != nil {
 			return err
 		}
 		edit = meta.Editability
@@ -1106,4 +1177,790 @@ func (c *Conn) GetTableDDL(ctx context.Context, db, owner, name string) (string,
 		return nil
 	})
 	return ddl, err
+}
+
+func oracleObjectTypeToKind(objType string) dto.ObjectKind {
+	switch strings.ToUpper(strings.TrimSpace(objType)) {
+	case "TABLE":
+		return dto.ObjectTable
+	case "VIEW":
+		return dto.ObjectView
+	case "MATERIALIZED VIEW":
+		return dto.ObjectMatView
+	case "SEQUENCE":
+		return dto.ObjectSequence
+	default:
+		return ""
+	}
+}
+
+func oracleKindToObjectType(kind dto.ObjectKind) string {
+	switch kind {
+	case dto.ObjectTable:
+		return "TABLE"
+	case dto.ObjectView:
+		return "VIEW"
+	case dto.ObjectMatView:
+		return "MATERIALIZED VIEW"
+	case dto.ObjectSequence:
+		return "SEQUENCE"
+	default:
+		return ""
+	}
+}
+
+func oracleKindLabel(kind dto.ObjectKind) string {
+	switch kind {
+	case dto.ObjectView:
+		return "视图"
+	case dto.ObjectMatView:
+		return "物化视图"
+	case dto.ObjectSequence:
+		return "序列"
+	default:
+		return "表"
+	}
+}
+
+func summarizeOracleRiskList(items []string, maxShow int) string {
+	if len(items) <= maxShow {
+		return strings.Join(items, ", ")
+	}
+	return fmt.Sprintf("%s 等共 %d 项", strings.Join(items[:maxShow], ", "), len(items))
+}
+
+// InspectOracleCleanupRisks inspects live Oracle dictionary metadata (inbound enabled foreign keys,
+// dependent object invalidations, identity columns, and DELETE triggers) in a read-only transaction
+// to populate CleanupPreview.MayAffectOtherTables and actionable warnings.
+func (c *Conn) InspectOracleCleanupRisks(
+	ctx context.Context,
+	db, owner string,
+	action dto.CleanupAction,
+	targets []dto.ObjectRef,
+) (bool, []string, error) {
+	if err := c.checkRoute(db); err != nil {
+		return false, nil, err
+	}
+	if len(targets) == 0 {
+		return false, nil, nil
+	}
+	if owner == "" {
+		owner = c.currentSchema()
+	}
+
+	// Oracle TRUNCATE TABLE is blocked (ORA-02266) by ENABLED foreign keys from other tables;
+	// self-referencing FKs are permitted. Oracle DROP TABLE (without CASCADE CONSTRAINTS) is
+	// blocked (ORA-02449) by ANY foreign key from other tables, including DISABLED foreign keys.
+	const inboundEnabledFKSQL = `SELECT fk.owner, fk.table_name, fk.constraint_name
+		FROM SYS.ALL_CONSTRAINTS pk
+		JOIN SYS.ALL_CONSTRAINTS fk
+		  ON fk.r_owner = pk.owner
+		 AND fk.r_constraint_name = pk.constraint_name
+		WHERE pk.owner = :1
+		  AND pk.table_name = :2
+		  AND pk.constraint_type IN ('P', 'U')
+		  AND fk.constraint_type = 'R'
+		  AND fk.status = 'ENABLED'
+		ORDER BY fk.owner, fk.table_name, fk.constraint_name`
+
+	const inboundAllFKSQL = `SELECT fk.owner, fk.table_name, fk.constraint_name
+		FROM SYS.ALL_CONSTRAINTS pk
+		JOIN SYS.ALL_CONSTRAINTS fk
+		  ON fk.r_owner = pk.owner
+		 AND fk.r_constraint_name = pk.constraint_name
+		WHERE pk.owner = :1
+		  AND pk.table_name = :2
+		  AND pk.constraint_type IN ('P', 'U')
+		  AND fk.constraint_type = 'R'
+		ORDER BY fk.owner, fk.table_name, fk.constraint_name`
+
+	const depsSQL = `SELECT d.owner, d.name, d.type
+		FROM SYS.ALL_DEPENDENCIES d
+		WHERE d.referenced_owner = :1
+		  AND d.referenced_name = :2
+		  AND d.referenced_type = :3
+		  AND NOT (d.owner = :4 AND d.name = :5 AND d.type = :6)
+		ORDER BY d.owner, d.type, d.name`
+
+	const identColsSQL = `SELECT column_name
+		FROM SYS.ALL_TAB_IDENTITY_COLS
+		WHERE owner = :1 AND table_name = :2
+		ORDER BY column_name`
+
+	const delTriggersSQL = `SELECT owner, trigger_name
+		FROM SYS.ALL_TRIGGERS
+		WHERE table_owner = :1
+		  AND table_name = :2
+		  AND UPPER(triggering_event) LIKE '%DELETE%'
+		ORDER BY owner, trigger_name`
+
+	mayAffectOtherTables := false
+	var warnings []string
+
+	err := c.use(ctx, func(ctx context.Context) error {
+		tx, err := c.beginReadOnlyTx(ctx)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			_ = c.rollbackReadOnlyTx(tx)
+		}()
+
+		for _, target := range targets {
+			kind := target.Kind
+			if action == dto.CleanupActionTruncate || kind == "" {
+				kind = dto.ObjectTable
+			}
+			if kind == dto.ObjectTable {
+				fkQuery := inboundEnabledFKSQL
+				if action == dto.CleanupActionDrop {
+					fkQuery = inboundAllFKSQL
+				}
+				fkRows, fkErr := tx.QueryContext(ctx, fkQuery, owner, target.Name)
+				if fkErr != nil {
+					return fkErr
+				}
+				var fkLabels []string
+				for fkRows.Next() {
+					var fkOwner, fkTable, fkName string
+					if scanErr := fkRows.Scan(&fkOwner, &fkTable, &fkName); scanErr != nil {
+						_ = fkRows.Close()
+						return scanErr
+					}
+					// Self-referencing FKs do not block Oracle TRUNCATE TABLE or DROP TABLE.
+					if fkOwner == owner && fkTable == target.Name {
+						continue
+					}
+					mayAffectOtherTables = true
+					fkLabels = append(fkLabels, fmt.Sprintf("%s.%s (%s)", fkOwner, fkTable, fkName))
+				}
+				if err := fkRows.Err(); err != nil {
+					_ = fkRows.Close()
+					return err
+				}
+				if err := fkRows.Close(); err != nil {
+					return err
+				}
+				if len(fkLabels) > 0 {
+					if action == dto.CleanupActionTruncate {
+						warnings = append(warnings, fmt.Sprintf(
+							"表 %s 存在其他表启用的入向外键引用 (%s)：不带 CASCADE 的 TRUNCATE TABLE 将被数据库拒绝 (ORA-02266)",
+							target.Name, summarizeOracleRiskList(fkLabels, 8),
+						))
+					} else {
+						warnings = append(warnings, fmt.Sprintf(
+							"表 %s 存在其他表的入向外键引用 (%s)：不带 CASCADE CONSTRAINTS 的 DROP TABLE 将被数据库拒绝 (ORA-02449)",
+							target.Name, summarizeOracleRiskList(fkLabels, 8),
+						))
+					}
+				}
+			}
+
+			if action == dto.CleanupActionTruncate {
+				idRows, idErr := tx.QueryContext(ctx, identColsSQL, owner, target.Name)
+				if idErr != nil {
+					return idErr
+				}
+				var idCols []string
+				for idRows.Next() {
+					var col string
+					if scanErr := idRows.Scan(&col); scanErr != nil {
+						_ = idRows.Close()
+						return scanErr
+					}
+					idCols = append(idCols, col)
+				}
+				if err := idRows.Err(); err != nil {
+					_ = idRows.Close()
+					return err
+				}
+				if err := idRows.Close(); err != nil {
+					return err
+				}
+				if len(idCols) > 0 {
+					warnings = append(warnings, fmt.Sprintf(
+						"表 %s 包含 IDENTITY 列 (%s)：Oracle TRUNCATE TABLE 不会重置其底层序列值",
+						target.Name, summarizeOracleRiskList(idCols, 8),
+					))
+				}
+
+				trigRows, trigErr := tx.QueryContext(ctx, delTriggersSQL, owner, target.Name)
+				if trigErr != nil {
+					return trigErr
+				}
+				var trigs []string
+				for trigRows.Next() {
+					var tOwner, tName string
+					if scanErr := trigRows.Scan(&tOwner, &tName); scanErr != nil {
+						_ = trigRows.Close()
+						return scanErr
+					}
+					trigs = append(trigs, fmt.Sprintf("%s.%s", tOwner, tName))
+				}
+				if err := trigRows.Err(); err != nil {
+					_ = trigRows.Close()
+					return err
+				}
+				if err := trigRows.Close(); err != nil {
+					return err
+				}
+				if len(trigs) > 0 {
+					warnings = append(warnings, fmt.Sprintf(
+						"表 %s 存在 DELETE 触发器 (%s)：Oracle TRUNCATE TABLE 不会触发这些触发器",
+						target.Name, summarizeOracleRiskList(trigs, 8),
+					))
+				}
+			}
+
+			if action == dto.CleanupActionDrop {
+				refType := oracleKindToObjectType(kind)
+				if refType != "" {
+					depRows, depErr := tx.QueryContext(ctx, depsSQL, owner, target.Name, refType, owner, target.Name, refType)
+					if depErr != nil {
+						return depErr
+					}
+					var deps []string
+					for depRows.Next() {
+						var dOwner, dName, dType string
+						if scanErr := depRows.Scan(&dOwner, &dName, &dType); scanErr != nil {
+							_ = depRows.Close()
+							return scanErr
+						}
+						// Skip a materialized view's own container table row.
+						if kind == dto.ObjectMatView && dOwner == owner && dName == target.Name && strings.EqualFold(dType, "TABLE") {
+							continue
+						}
+						deps = append(deps, fmt.Sprintf("%s %s.%s", dType, dOwner, dName))
+					}
+					if err := depRows.Err(); err != nil {
+						_ = depRows.Close()
+						return err
+					}
+					if err := depRows.Close(); err != nil {
+						return err
+					}
+					if len(deps) > 0 {
+						warnings = append(warnings, fmt.Sprintf(
+							"删除%s %s 将导致以下依赖对象变为 INVALID 状态: %s",
+							oracleKindLabel(kind), target.Name, summarizeOracleRiskList(deps, 8),
+						))
+					}
+				}
+			}
+		}
+
+		return c.rollbackReadOnlyTx(tx)
+	})
+	if err != nil {
+		return false, nil, err
+	}
+	return mayAffectOtherTables, warnings, nil
+}
+
+// isOracleOrdinaryTable verifies that (owner, table) is a local ordinary table (not a view,
+// materialized view container, external table, nested/secondary table, or recyclebin entry).
+func isOracleOrdinaryTable(ctx context.Context, q sqlQuerier, owner, table string) (int64, bool, error) {
+	const ordinarySQL = `SELECT o.object_id
+		FROM SYS.ALL_TABLES t
+		JOIN SYS.ALL_OBJECTS o
+		  ON o.owner = t.owner
+		 AND o.object_name = t.table_name
+		 AND o.object_type = 'TABLE'
+		 AND o.subobject_name IS NULL
+		WHERE t.owner = :1
+		  AND t.table_name = :2
+		  AND t.nested = 'NO'
+		  AND t.secondary = 'N'
+		  AND (t.iot_type IS NULL OR t.iot_type = 'IOT')
+		  AND NVL(t.dropped, 'NO') = 'NO'
+		  AND t.table_name NOT LIKE 'BIN$%'
+		  AND NOT EXISTS (
+			SELECT 1 FROM SYS.ALL_MVIEWS mv
+			WHERE mv.owner = t.owner AND mv.container_name = t.table_name
+		  )
+		  AND NOT EXISTS (
+			SELECT 1 FROM SYS.ALL_EXTERNAL_TABLES et
+			WHERE et.owner = t.owner AND et.table_name = t.table_name
+		  )`
+	var objID int64
+	err := q.QueryRowContext(ctx, ordinarySQL, owner, table).Scan(&objID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return objID, true, nil
+}
+
+// lookupOracleObjectType returns the highest-priority object_type visible in SYS.ALL_OBJECTS for
+// (owner, name), prioritizing MATERIALIZED VIEW ahead of its same-named underlying TABLE container.
+func lookupOracleObjectType(ctx context.Context, q sqlQuerier, owner, name string) (string, bool, error) {
+	const objSQL = `SELECT object_type
+		FROM SYS.ALL_OBJECTS
+		WHERE owner = :1
+		  AND object_name = :2
+		  AND subobject_name IS NULL
+		ORDER BY CASE object_type
+			WHEN 'MATERIALIZED VIEW' THEN 1
+			WHEN 'TABLE' THEN 2
+			WHEN 'VIEW' THEN 3
+			WHEN 'SEQUENCE' THEN 4
+			ELSE 5
+		END
+		FETCH FIRST 1 ROW ONLY`
+	var objType string
+	err := q.QueryRowContext(ctx, objSQL, owner, name).Scan(&objType)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return objType, true, nil
+}
+
+// ExecOracleCleanupStep executes one allowlisted, dictionary-verified Oracle cleanup statement
+// (TRUNCATE TABLE or DROP TABLE/VIEW/MATERIALIZED VIEW/SEQUENCE without CASCADE/PURGE) while
+// keeping Conn.Exec fail-closed for free-form SQL Editor requests.
+func (c *Conn) ExecOracleCleanupStep(
+	ctx context.Context,
+	db, owner string,
+	action dto.CleanupAction,
+	kind dto.ObjectKind,
+	name string,
+) (writeSent bool, err error) {
+	if c.readOnly {
+		return false, dto.NewAppError(dto.ErrReadOnlyDenied, "当前连接处于只读模式，已拦截清理操作", "")
+	}
+	if err := c.checkRoute(db); err != nil {
+		return false, err
+	}
+	if owner == "" || name == "" {
+		return false, dto.NewAppError(dto.ErrInvalidArgument, "Oracle 清理目标的 Schema (owner) 和对象名不能为空", "")
+	}
+	if strings.ContainsRune(owner, '"') || strings.ContainsRune(name, '"') {
+		return false, dto.NewAppError(dto.ErrInvalidArgument, "Oracle 清理目标标识符不允许包含双引号字符 (\")", "")
+	}
+	if len(owner) > 128 || len(name) > 128 {
+		return false, dto.NewAppError(dto.ErrInvalidArgument, "Oracle 清理目标标识符长度超过 128 字节限制", "")
+	}
+	qOwner, err := quoteOracleIdent(owner)
+	if err != nil {
+		return false, err
+	}
+	qName, err := quoteOracleIdent(name)
+	if err != nil {
+		return false, err
+	}
+
+	var sqlStr string
+	switch action {
+	case dto.CleanupActionTruncate:
+		if kind != "" && kind != dto.ObjectTable {
+			return false, dto.NewAppError(dto.ErrUnsupported, "Oracle TRUNCATE 仅支持本地普通表", string(kind))
+		}
+		sqlStr = fmt.Sprintf("TRUNCATE TABLE %s.%s", qOwner, qName)
+	case dto.CleanupActionDrop:
+		kw := oracleKindToObjectType(kind)
+		if kw == "" {
+			return false, dto.NewAppError(dto.ErrUnsupported, "Oracle DROP 不支持该对象类型", string(kind))
+		}
+		sqlStr = fmt.Sprintf("DROP %s %s.%s", kw, qOwner, qName)
+	default:
+		return false, dto.NewAppError(dto.ErrInvalidArgument, "不支持的 Oracle 清理操作类型", string(action))
+	}
+
+	acked := false
+	err = c.use(ctx, func(ctx context.Context) error {
+		// Pre-dispatch dictionary verification (writeSent remains false if rejected here).
+		if action == dto.CleanupActionTruncate {
+			_, isOrd, ordErr := isOracleOrdinaryTable(ctx, c.session, owner, name)
+			if ordErr != nil {
+				return ordErr
+			}
+			if !isOrd {
+				objType, found, lerr := lookupOracleObjectType(ctx, c.session, owner, name)
+				if lerr != nil {
+					return lerr
+				}
+				if found {
+					return dto.NewAppError(dto.ErrUnsupported,
+						fmt.Sprintf("目标 %q (%s) 不是可清空的本地普通表，已拒绝 TRUNCATE", name, objType), objType)
+				}
+				return dto.NewAppError(dto.ErrNotFound, "目标表不存在或当前账号无权查看", "ORA-00942")
+			}
+		} else if action == dto.CleanupActionDrop && kind == dto.ObjectTable {
+			_, isOrd, ordErr := isOracleOrdinaryTable(ctx, c.session, owner, name)
+			if ordErr != nil {
+				return ordErr
+			}
+			if !isOrd {
+				var mvFound int
+				mvErr := c.session.QueryRowContext(ctx,
+					`SELECT 1 FROM SYS.ALL_MVIEWS WHERE owner = :1 AND container_name = :2 FETCH FIRST 1 ROW ONLY`,
+					owner, name).Scan(&mvFound)
+				if mvErr == nil {
+					return dto.NewAppError(dto.ErrUnsupported,
+						fmt.Sprintf("目标 %q 是物化视图的底层容器表，请通过删除物化视图操作执行", name), "MATERIALIZED VIEW")
+				}
+				if !errors.Is(mvErr, sql.ErrNoRows) {
+					return mvErr
+				}
+				objType, found, lerr := lookupOracleObjectType(ctx, c.session, owner, name)
+				if lerr != nil {
+					return lerr
+				}
+				if found {
+					return dto.NewAppError(dto.ErrUnsupported,
+						fmt.Sprintf("目标 %q (%s) 不是可删除的本地普通表，已拒绝 DROP TABLE", name, objType), objType)
+				}
+				return dto.NewAppError(dto.ErrNotFound, "目标表不存在或当前账号无权查看", "ORA-00942")
+			}
+		}
+
+		c.ResetWireTracker()
+		_, execErr := c.session.ExecContext(ctx, sqlStr)
+		writeSent = c.WriteSent()
+		if execErr == nil {
+			acked = true
+		}
+		return execErr
+	})
+	if acked {
+		return writeSent, nil
+	}
+	return writeSent, err
+}
+
+// CheckTableRows implements driver.TableRowChecker for post-unknown Oracle TRUNCATE verification.
+// Inside a dedicated READ COMMITTED transaction (always rolled back), it confirms the target is a
+// local ordinary table (never reading through a view, materialized view, synonym, or external table),
+// reads at most one constant row (SELECT 1 ... FETCH FIRST 1 ROW ONLY), and re-verifies live OBJECT_ID
+// after rollback. Using READ COMMITTED avoids ORA-01466 ("table definition has changed") when checking
+// a table within the same 1-second timestamp tick after TRUNCATE TABLE updates OBJ$.MTIME.
+func (c *Conn) CheckTableRows(ctx context.Context, db, owner, table string) (driver.TableRowCheck, error) {
+	if err := ctx.Err(); err != nil {
+		return driver.TableRowCheck{}, err
+	}
+	if err := c.checkRoute(db); err != nil {
+		return driver.TableRowCheck{}, err
+	}
+	if owner == "" {
+		owner = c.currentSchema()
+	}
+	if owner == "" || table == "" {
+		return driver.TableRowCheck{}, dto.NewAppError(dto.ErrInvalidArgument, "必须指定目标 Schema (owner) 与表名", "")
+	}
+	qOwner, err := quoteOracleIdent(owner)
+	if err != nil {
+		return driver.TableRowCheck{}, err
+	}
+	qTable, err := quoteOracleIdent(table)
+	if err != nil {
+		return driver.TableRowCheck{}, err
+	}
+
+	select {
+	case c.active <- struct{}{}:
+		defer func() { <-c.active }()
+	case <-ctx.Done():
+		return driver.TableRowCheck{}, ctx.Err()
+	}
+	if c.closed.Load() {
+		return driver.TableRowCheck{}, classify(net.ErrClosed, false)
+	}
+	if err := ctx.Err(); err != nil {
+		return driver.TableRowCheck{}, err
+	}
+
+	var check driver.TableRowCheck
+	var checkErr error
+	var rbErr error
+	runErr := c.withInterrupt(ctx, func() error {
+		physCtx := context.WithoutCancel(ctx)
+		tx, beginErr := c.session.BeginTx(physCtx, nil)
+		if beginErr != nil {
+			checkErr = beginErr
+			return nil
+		}
+		defer func() {
+			if tx != nil {
+				err := tx.Rollback()
+				if err != nil && !errors.Is(err, sql.ErrTxDone) {
+					c.AbortInFlight()
+					rbErr = err
+				}
+			}
+		}()
+
+		objIDBefore, isOrd, ordErr := isOracleOrdinaryTable(physCtx, tx, owner, table)
+		if ordErr != nil {
+			checkErr = ordErr
+			return nil
+		}
+		if !isOrd {
+			objType, found, lerr := lookupOracleObjectType(physCtx, tx, owner, table)
+			if lerr != nil {
+				checkErr = lerr
+				return nil
+			}
+			if found {
+				check = driver.TableRowCheck{
+					Finding: driver.TableOtherKind,
+					Kind:    oracleObjectTypeToKind(objType),
+				}
+				return nil
+			}
+			// ALL_OBJECTS lists only objects visible to the current account. For the schema's own
+			// user (exact case-sensitive match because Oracle quoted usernames are case-sensitive),
+			// absence proves the object does not exist; for a cross-owner account, absence cannot
+			// distinguish missing from unprivileged.
+			if owner == c.Identity().SessionUser {
+				check = driver.TableRowCheck{Finding: driver.TableMissing}
+			} else {
+				check = driver.TableRowCheck{Finding: driver.TableKindUnconfirmed}
+			}
+			return nil
+		}
+
+		c.ResetWireTracker()
+		rows, qErr := tx.QueryContext(physCtx, fmt.Sprintf("SELECT 1 FROM %s.%s FETCH FIRST 1 ROW ONLY", qOwner, qTable))
+		if qErr != nil {
+			var oraErr *network.OracleError
+			if errors.As(qErr, &oraErr) {
+				switch oraErr.ErrCode {
+				case 1031:
+					check = driver.TableRowCheck{Finding: driver.TableNoPrivilege, Err: qErr}
+					return nil
+				case 942:
+					if owner == c.Identity().SessionUser {
+						check = driver.TableRowCheck{Finding: driver.TableMissing, Err: qErr}
+					} else {
+						check = driver.TableRowCheck{Finding: driver.TableKindUnconfirmed}
+					}
+					return nil
+				}
+			}
+			checkErr = qErr
+			return nil
+		}
+		hasRow := rows.Next()
+		closeErr := rows.Close()
+		iterErr := rows.Err()
+		if iterErr != nil {
+			checkErr = iterErr
+			return nil
+		}
+		if closeErr != nil {
+			checkErr = closeErr
+			return nil
+		}
+
+		// Close the READ COMMITTED verification transaction explicitly before verifying live OBJECT_ID,
+		// so a concurrent DROP + CREATE VIEW/TABLE during the read cannot silently pass off rows
+		// from a replacement object. (TRUNCATE changes DATA_OBJECT_ID, not OBJECT_ID.)
+		if endErr := tx.Rollback(); endErr != nil && !errors.Is(endErr, sql.ErrTxDone) {
+			tx = nil
+			c.AbortInFlight()
+			rbErr = endErr
+			return nil
+		}
+		tx = nil
+
+		objIDAfter, isOrdAfter, afterErr := isOracleOrdinaryTable(physCtx, c.session, owner, table)
+		if afterErr != nil {
+			checkErr = afterErr
+			return nil
+		}
+		if !isOrdAfter {
+			objType, found, lerr := lookupOracleObjectType(physCtx, c.session, owner, table)
+			if lerr != nil {
+				checkErr = lerr
+				return nil
+			}
+			if found {
+				check = driver.TableRowCheck{
+					Finding: driver.TableOtherKind,
+					Kind:    oracleObjectTypeToKind(objType),
+				}
+				return nil
+			}
+			if owner == c.Identity().SessionUser {
+				check = driver.TableRowCheck{Finding: driver.TableMissing}
+			} else {
+				check = driver.TableRowCheck{Finding: driver.TableKindUnconfirmed}
+			}
+			return nil
+		}
+		if objIDAfter != objIDBefore {
+			checkErr = dto.NewAppError(dto.ErrPlanInvalidated, "核对期间目标表对象身份 (OBJECT_ID) 发生变化，请重新核对", "")
+			return nil
+		}
+		if hasRow {
+			check = driver.TableRowCheck{Finding: driver.TableHasRows}
+		} else {
+			check = driver.TableRowCheck{Finding: driver.TableNoRows}
+		}
+		return nil
+	})
+	if rbErr != nil {
+		baseErr := checkErr
+		if baseErr == nil {
+			baseErr = runErr
+		}
+		return driver.TableRowCheck{}, &driver.TableRowCheckError{Err: baseErr, RollbackErr: rbErr}
+	}
+	if runErr != nil {
+		return driver.TableRowCheck{}, runErr
+	}
+	if checkErr != nil {
+		appErr := classify(checkErr, false)
+		if appErr.Code == dto.ErrSessionLost {
+			c.AbortInFlight()
+		}
+		return driver.TableRowCheck{}, appErr
+	}
+	return check, nil
+}
+
+// CheckCatalogObjects implements driver.CatalogObjectChecker for post-unknown Oracle DROP
+// verification by inspecting SYS.ALL_OBJECTS in a dedicated read-only transaction, preserving
+// completed observations on mid-batch failure and never treating an invalid/invisible owner
+// as proof that objects were deleted.
+func (c *Conn) CheckCatalogObjects(ctx context.Context, db, owner string, names []string) driver.CatalogObjectBatchResult {
+	if err := ctx.Err(); err != nil {
+		return driver.CatalogObjectBatchResult{FailedIndex: -1, Err: err}
+	}
+	if err := c.checkRoute(db); err != nil {
+		return driver.CatalogObjectBatchResult{FailedIndex: -1, Err: err}
+	}
+	if owner == "" {
+		owner = c.currentSchema()
+	}
+	if owner == "" {
+		return driver.CatalogObjectBatchResult{
+			FailedIndex: -1,
+			Err:         dto.NewAppError(dto.ErrInvalidArgument, "缺少目标 Oracle Schema (owner)", ""),
+		}
+	}
+	checked := make(map[string]driver.CatalogObjectCheck, len(names))
+	if len(names) == 0 {
+		return driver.CatalogObjectBatchResult{Checked: checked, FailedIndex: -1}
+	}
+
+	select {
+	case c.active <- struct{}{}:
+		defer func() { <-c.active }()
+	case <-ctx.Done():
+		return driver.CatalogObjectBatchResult{Checked: checked, FailedIndex: -1, Err: ctx.Err()}
+	}
+	if c.closed.Load() {
+		return driver.CatalogObjectBatchResult{Checked: checked, FailedIndex: -1, Err: classify(net.ErrClosed, false)}
+	}
+	if err := ctx.Err(); err != nil {
+		return driver.CatalogObjectBatchResult{Checked: checked, FailedIndex: -1, Err: err}
+	}
+
+	failedIdx := -1
+	var loopErr error
+	var rbErr error
+
+	runErr := c.withInterrupt(ctx, func() error {
+		physCtx := context.WithoutCancel(ctx)
+		tx, beginErr := c.beginReadOnlyTx(physCtx)
+		if beginErr != nil {
+			loopErr = beginErr
+			return nil
+		}
+		defer func() {
+			if tx != nil {
+				err := tx.Rollback()
+				if err != nil && !errors.Is(err, sql.ErrTxDone) {
+					c.AbortInFlight()
+					rbErr = err
+				}
+			}
+		}()
+
+		// Verify owner exists/is visible before inspecting SYS.ALL_OBJECTS.
+		// Note: ALL_USERS visibility does NOT guarantee full ALL_OBJECTS visibility across schemas.
+		// For own-schema targets, absence in ALL_OBJECTS proves CatalogObjectNotFound; for
+		// cross-owner targets, visible objects are still reported as CatalogObjectVisible, while
+		// invisible ones are omitted from Checked and surfaced as an indeterminate privilege error.
+		isOwnSchema := owner == c.Identity().SessionUser
+		if !isOwnSchema {
+			var foundOwner string
+			ownerErr := tx.QueryRowContext(physCtx,
+				`SELECT username FROM SYS.ALL_USERS WHERE username = :1`, owner).Scan(&foundOwner)
+			if errors.Is(ownerErr, sql.ErrNoRows) {
+				loopErr = dto.NewAppError(dto.ErrNotFound, "指定的 Oracle Schema (owner) 不存在或当前账号不可见", "ORA-01435")
+				return nil
+			}
+			if ownerErr != nil {
+				loopErr = ownerErr
+				return nil
+			}
+		}
+
+		hasCrossOwnerUnconfirmed := false
+		for i, name := range names {
+			if cerr := ctx.Err(); cerr != nil {
+				failedIdx = i
+				loopErr = cerr
+				return nil
+			}
+			objType, found, lerr := lookupOracleObjectType(physCtx, tx, owner, name)
+			if lerr != nil {
+				failedIdx = i
+				loopErr = lerr
+				return nil
+			}
+			if found {
+				checked[name] = driver.CatalogObjectCheck{
+					Finding: driver.CatalogObjectVisible,
+					Kind:    oracleObjectTypeToKind(objType),
+				}
+			} else if isOwnSchema {
+				checked[name] = driver.CatalogObjectCheck{
+					Finding: driver.CatalogObjectNotFound,
+				}
+			} else {
+				hasCrossOwnerUnconfirmed = true
+			}
+		}
+		if hasCrossOwnerUnconfirmed {
+			failedIdx = -1
+			loopErr = dto.NewAppError(
+				dto.ErrReadOnlyDenied,
+				"无法确认跨 Schema 目标对象是否已被删除：当前账号在 SYS.ALL_OBJECTS 中仅能看到有权限访问的对象，不可见并不代表对象已被删除",
+				"",
+			)
+		}
+		return nil
+	})
+
+	finalErr := loopErr
+	if finalErr == nil && runErr != nil {
+		finalErr = runErr
+	}
+	if finalErr == nil && rbErr != nil {
+		finalErr = rbErr
+		failedIdx = -1
+	}
+	if finalErr != nil {
+		if c.closed.Load() {
+			finalErr = classify(finalErr, false)
+		} else if appErr := classify(finalErr, false); appErr != nil {
+			if appErr.Code == dto.ErrSessionLost {
+				c.AbortInFlight()
+			}
+			finalErr = appErr
+		}
+	}
+	return driver.CatalogObjectBatchResult{
+		Checked:     checked,
+		FailedIndex: failedIdx,
+		Err:         finalErr,
+	}
 }

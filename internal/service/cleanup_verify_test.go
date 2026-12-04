@@ -858,3 +858,119 @@ func (c *triggerableDeadlineCtx) Err() error {
 }
 
 func (c *triggerableDeadlineCtx) Value(_ any) any { return nil }
+
+func TestOracleVerifyCleanupAndDropTargets(t *testing.T) {
+	ctx := context.Background()
+	oraNoPriv := dto.NewAppError(dto.ErrUnsupported, "当前 Oracle 账号缺少执行此操作的权限", "ORA-01031")
+	oraOp := &mockOracleCleanupOpener{
+		rowChecks: map[string]driver.TableRowCheck{
+			"T_EMPTY":  {Finding: driver.TableNoRows},
+			"T_FULL":   {Finding: driver.TableHasRows},
+			"V_VIEW":   {Finding: driver.TableOtherKind, Kind: dto.ObjectView},
+			"MV_SUM":   {Finding: driver.TableOtherKind, Kind: dto.ObjectMatView},
+			"T_HIDDEN": {Finding: driver.TableKindUnconfirmed},
+			"T_DENIED": {Finding: driver.TableNoPrivilege, Err: oraNoPriv},
+		},
+		catBatch: driver.CatalogObjectBatchResult{
+			Checked: map[string]driver.CatalogObjectCheck{
+				"T_KEPT":  {Finding: driver.CatalogObjectVisible, Kind: dto.ObjectTable},
+				"MV_KEPT": {Finding: driver.CatalogObjectVisible, Kind: dto.ObjectMatView},
+				"SEQ_OK":  {Finding: driver.CatalogObjectVisible, Kind: dto.ObjectSequence},
+				"GONE_T":  {Finding: driver.CatalogObjectNotFound},
+			},
+			FailedIndex: -1,
+		},
+	}
+	st := newCleanupTestStack(t, fake.FaultBehavior{}, func(*fake.Opener) driver.Opener { return oraOp })
+	rwConn := saveTestConn(t, st.connSvc, dto.SaveConnectionRequest{
+		Name:     "oracle-verify",
+		Driver:   dto.EngineOracle,
+		ReadOnly: false,
+		Params:   dto.ConnectionParams{Host: "127.0.0.1", Port: 1521, Username: "HESPER_OWNER", DefaultDatabase: "FREEPDB1"},
+		Password: "secret", UpdatePassword: true,
+	})
+
+	prev, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action: dto.CleanupActionTruncate, ConnectionID: rwConn.ID, Database: "FREEPDB1", Schema: "SALES",
+		Tables: []string{"T_EMPTY", "T_FULL", "V_VIEW", "MV_SUM", "T_HIDDEN", "T_DENIED"},
+	})
+	if err != nil {
+		t.Fatalf("Oracle PreviewCleanup: %v", err)
+	}
+
+	verifyRes, err := st.schemaSvc.VerifyCleanupTargets(ctx, dto.CleanupVerifyRequest{
+		ConnectionID: rwConn.ID, Database: "FREEPDB1", Schema: "SALES",
+		Tables:         []string{"T_EMPTY", "T_FULL", "V_VIEW", "MV_SUM", "T_HIDDEN", "T_DENIED"},
+		TargetSnapshot: prev.TargetSnapshot,
+	})
+	if err != nil {
+		t.Fatalf("VerifyCleanupTargets: %v", err)
+	}
+	got := verifyStatuses(verifyRes)
+	if got["T_EMPTY"].Status != dto.VerifyNoVisibleRows ||
+		got["T_FULL"].Status != dto.VerifyHasVisibleRows ||
+		got["V_VIEW"].Status != dto.VerifyKindChanged || got["V_VIEW"].ActualKind != dto.ObjectView ||
+		got["MV_SUM"].Status != dto.VerifyKindChanged || got["MV_SUM"].ActualKind != dto.ObjectMatView ||
+		got["T_HIDDEN"].Status != dto.VerifyKindUnconfirmed ||
+		got["T_DENIED"].Status != dto.VerifyNoPrivilege {
+		t.Fatalf("unexpected Oracle VerifyCleanupTargets statuses: %+v", got)
+	}
+
+	dropRes, err := st.schemaSvc.VerifyDropTargets(ctx, dto.DropVerifyRequest{
+		ConnectionID: rwConn.ID, Database: "FREEPDB1", Schema: "SALES",
+		Targets:        []string{"T_KEPT", "MV_KEPT", "SEQ_OK", "GONE_T"},
+		TargetSnapshot: prev.TargetSnapshot,
+	})
+	if err != nil {
+		t.Fatalf("VerifyDropTargets: %v", err)
+	}
+	if len(dropRes.Targets) != 4 ||
+		dropRes.Targets[0].Status != dto.DropVerifyVisible || dropRes.Targets[0].ActualKind != dto.ObjectTable ||
+		dropRes.Targets[1].Status != dto.DropVerifyVisible || dropRes.Targets[1].ActualKind != dto.ObjectMatView ||
+		dropRes.Targets[2].Status != dto.DropVerifyVisible || dropRes.Targets[2].ActualKind != dto.ObjectSequence ||
+		dropRes.Targets[3].Status != dto.DropVerifyNotFound {
+		t.Fatalf("unexpected Oracle VerifyDropTargets result: %+v", dropRes.Targets)
+	}
+
+	// ORA-01031 on CheckCatalogObjects must classify as DropVerifyNoPrivilege (never not_found).
+	oraOp.catBatch = driver.CatalogObjectBatchResult{
+		Checked:     map[string]driver.CatalogObjectCheck{},
+		FailedIndex: 0,
+		Err:         oraNoPriv,
+	}
+	deniedDrop, err := st.schemaSvc.VerifyDropTargets(ctx, dto.DropVerifyRequest{
+		ConnectionID: rwConn.ID, Database: "FREEPDB1", Schema: "SALES",
+		Targets:        []string{"SECRET_OBJ"},
+		TargetSnapshot: prev.TargetSnapshot,
+	})
+	if err != nil {
+		t.Fatalf("VerifyDropTargets(ORA-01031): %v", err)
+	}
+	if len(deniedDrop.Targets) != 1 || deniedDrop.Targets[0].Status != dto.DropVerifyNoPrivilege {
+		t.Fatalf("ORA-01031 must map to DropVerifyNoPrivilege, got %+v", deniedDrop.Targets)
+	}
+
+	// Cross-owner CheckCatalogObjects returning visible targets plus batch-level ErrReadOnlyDenied
+	// for invisible targets must preserve DropVerifyVisible and classify unconfirmed absence as
+	// DropVerifyNoPrivilege (NEVER DropVerifyNotFound).
+	oraOp.catBatch = driver.CatalogObjectBatchResult{
+		Checked: map[string]driver.CatalogObjectCheck{
+			"T_VISIBLE": {Finding: driver.CatalogObjectVisible, Kind: dto.ObjectTable},
+		},
+		FailedIndex: -1,
+		Err:         dto.NewAppError(dto.ErrReadOnlyDenied, "跨 Schema 对象在 ALL_OBJECTS 中不可见并不代表已被删除", ""),
+	}
+	crossDrop, err := st.schemaSvc.VerifyDropTargets(ctx, dto.DropVerifyRequest{
+		ConnectionID: rwConn.ID, Database: "FREEPDB1", Schema: "SALES",
+		Targets:        []string{"T_VISIBLE", "T_UNCONFIRMED"},
+		TargetSnapshot: prev.TargetSnapshot,
+	})
+	if err != nil {
+		t.Fatalf("VerifyDropTargets(cross-owner): %v", err)
+	}
+	if len(crossDrop.Targets) != 2 ||
+		crossDrop.Targets[0].Status != dto.DropVerifyVisible || crossDrop.Targets[0].ActualKind != dto.ObjectTable ||
+		crossDrop.Targets[1].Status != dto.DropVerifyNoPrivilege || crossDrop.BatchWarning != "" {
+		t.Fatalf("cross-owner verify must preserve visible and report no_privilege for unconfirmed absence, got %+v", crossDrop)
+	}
+}
