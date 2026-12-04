@@ -566,10 +566,22 @@ func parsePGUnicodeEscapedIdent(tokens []ddlToken, idx int) (int, bool) {
 	return next, true
 }
 
+// isPGIncompleteUnicodeIdentPrefix detects a truncated or unclosed PostgreSQL U&... prefix
+// (e.g. when the 128-token DDL prefix scan retains U and & but omits the quoted body) so callers
+// never fall through to parseSingleIdent and misreport schema/object name "u".
+func isPGIncompleteUnicodeIdentPrefix(tokens []ddlToken, idx int) bool {
+	return idx+1 < len(tokens) &&
+		tokens[idx].kind == ddlTokWord && tokens[idx].upper == "U" &&
+		tokens[idx+1].kind == ddlTokOther && tokens[idx+1].raw == "&"
+}
+
 func parseSchemaIdent(tokens []ddlToken, idx int, dialect Dialect) (string, int, bool) {
 	if dialect == DialectPostgres {
 		if next, ok := parsePGUnicodeEscapedIdent(tokens, idx); ok {
 			return "", next, true
+		}
+		if isPGIncompleteUnicodeIdentPrefix(tokens, idx) {
+			return "", idx, false
 		}
 	}
 	name, next := parseSingleIdent(tokens, idx, dialect)
@@ -591,6 +603,13 @@ func parseDDLObjectIdent(tokens []ddlToken, idx int, dialect Dialect) ([]string,
 					idx++
 					continue
 				}
+				break
+			}
+			if isPGIncompleteUnicodeIdentPrefix(tokens, idx) {
+				if len(parts) < 8 {
+					opaqueMask |= 1 << uint(len(parts))
+				}
+				parts = append(parts, "")
 				break
 			}
 		}

@@ -689,6 +689,20 @@ func tokenizeSQL(s string, dialect Dialect) []sqlToken {
 	return out
 }
 
+// HasTopLevelKeyword reports whether stmt contains keyword (ASCII case-insensitive) at
+// parenthesis depth 0 outside comments, string literals, quoted identifiers, and PostgreSQL
+// dollar-quoted blocks, using the dialect's exact lexical identifier rules (including '$'
+// inside PostgreSQL unquoted identifiers such as report$tag$).
+func HasTopLevelKeyword(stmt string, dialect Dialect, keyword string) bool {
+	upper := strings.ToUpper(keyword)
+	for _, tok := range tokenizeSQL(stmt, dialect) {
+		if tok.kind == tokWord && tok.depth == 0 && tok.upper == upper {
+			return true
+		}
+	}
+	return false
+}
+
 // unwrapExplainOrMariaAnalyze checks whether tokens represent a wrapper command that ACTUALLY executes
 // its inner statement and returns an execution plan:
 //   - EXPLAIN ANALYZE [VERBOSE] [FORMAT=...] <stmt>

@@ -414,6 +414,46 @@ func TestClassifyPGSchemaDDLTargets(t *testing.T) {
 		t.Fatalf("expected s2 in ExtraObjects after U& UESCAPE schema name, got %+v", uniDropSchEsc.ExtraObjects)
 	}
 
+	// CodeRabbit r8 #5: 128-token prefix truncation ending on incomplete U& prefix must NOT emit schema "u",
+	// while an ordinary complete schema named "u" preserves exact attribution.
+	var truncSchemas []string
+	for i := 1; i <= 62; i++ {
+		truncSchemas = append(truncSchemas, fmt.Sprintf("s_%d", i))
+	}
+	truncSchemas = append(truncSchemas, `U&"arch\0069ve"`)
+	truncDrop := InspectDDL("DROP SCHEMA "+strings.Join(truncSchemas, ", ")+" RESTRICT;", DialectPostgres)
+	if truncDrop.Scope != DDLScopeSchema || truncDrop.TargetName != "s_1" || !truncDrop.HasCascade {
+		t.Fatalf("truncated DROP SCHEMA ending in U& must keep conservative HasCascade=true, got %+v", truncDrop)
+	}
+	for _, extra := range truncDrop.ExtraObjects {
+		if extra.Schema == "u" {
+			t.Fatalf("truncated U& prefix MUST NOT emit false schema target 'u', got %+v", truncDrop.ExtraObjects)
+		}
+	}
+	plainU := InspectDDL(`DROP SCHEMA u RESTRICT;`, DialectPostgres)
+	if plainU.Scope != DDLScopeSchema || plainU.TargetName != "u" || plainU.HasCascade {
+		t.Fatalf("ordinary schema named 'u' must keep exact TargetName='u', got %+v", plainU)
+	}
+	plainUList := InspectDDL(`DROP SCHEMA s1, u, s2 RESTRICT;`, DialectPostgres)
+	if plainUList.Scope != DDLScopeSchema || plainUList.TargetName != "s1" || len(plainUList.ExtraObjects) != 2 ||
+		plainUList.ExtraObjects[0].Schema != "u" || plainUList.ExtraObjects[1].Schema != "s2" {
+		t.Fatalf("ordinary schema 'u' in list must keep exact ExtraObjects, got %+v", plainUList)
+	}
+
+	// CodeRabbit r8 #4: HasTopLevelKeyword keeps '$' inside PG identifiers while still skipping dollar-quoted strings.
+	if !HasTopLevelKeyword(`CREATE TABLE report$tag$ AS SELECT set_config('search_path', 'public', false)`, DialectPostgres, "AS") {
+		t.Fatalf("expected HasTopLevelKeyword to find AS after identifier report$tag$")
+	}
+	if !HasTopLevelKeyword(`CREATE TABLE report AS SELECT 1`, DialectPostgres, "AS") {
+		t.Fatalf("expected HasTopLevelKeyword to find AS after identifier report")
+	}
+	if HasTopLevelKeyword(`CREATE TABLE t (x text DEFAULT $tag$ AS $tag$)`, DialectPostgres, "AS") {
+		t.Fatalf("expected HasTopLevelKeyword to ignore AS inside dollar-quoted string")
+	}
+	if HasTopLevelKeyword(`CREATE TABLE t (x text DEFAULT $$ AS $$)`, DialectPostgres, "AS") {
+		t.Fatalf("expected HasTopLevelKeyword to ignore AS inside $$ dollar-quoted string")
+	}
+
 	// Long MySQL cross-DB DROP TABLE (>128 tokens) must preserve trailing database scopes.
 	var mysqlTargets []string
 	for i := 0; i < 40; i++ {
