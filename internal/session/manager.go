@@ -765,6 +765,7 @@ type TabSession struct {
 	// stateMu guards live state inspected concurrently by CancelExecution / Info / ForceAbort / MarkConnectionLost.
 	stateMu              sync.Mutex
 	conn                 driver.Conn
+	connGen              int64
 	tunnelGen            uint64
 	state                dto.SessionState
 	sessionEpoch         int64
@@ -1847,6 +1848,7 @@ func (ts *TabSession) connectFresh(ctx context.Context, db, schema string) error
 
 	old := ts.conn
 	ts.conn = c
+	ts.connGen++
 	ts.connLifecycle = startLifecycle
 	ts.tunnelGen = cfg.TunnelGen
 	ts.state = dto.SessionAliveIdle
@@ -2375,12 +2377,33 @@ type StatementOutcome struct {
 	Error              *dto.AppError
 }
 
+// ConnGen returns the monotonic physical connection generation of this tab session.
+// Unlike sessionEpoch (which also advances on in-connection state transitions such as FailedTx),
+// connGen advances strictly whenever connectFresh installs a new physical driver.Conn.
+func (ts *TabSession) ConnGen() int64 {
+	ts.stateMu.Lock()
+	defer ts.stateMu.Unlock()
+	return ts.connGen
+}
+
 // ExecuteStatement runs one classified SQL statement on this tab's dedicated physical connection.
 // For row-returning statements, onStream is called while execMu is held and MUST drain/close the stream
 // before returning — guaranteeing stream closure and cancel-fence completion BEFORE any queued query B runs.
 func (ts *TabSession) ExecuteStatement(
 	ctx context.Context,
 	execID string,
+	stmt sqlsplit.Statement,
+	onStream func(stream driver.RowStream) error,
+) StatementOutcome {
+	return ts.ExecuteStatementForConnGen(ctx, execID, 0, stmt, onStream)
+}
+
+// ExecuteStatementForConnGen runs one classified SQL statement while enforcing that the session's
+// physical connection generation has not changed away from expectedConnGen (when > 0) before acquiring execMu.
+func (ts *TabSession) ExecuteStatementForConnGen(
+	ctx context.Context,
+	execID string,
+	expectedConnGen int64,
 	stmt sqlsplit.Statement,
 	onStream func(stream driver.RowStream) error,
 ) (outcome StatementOutcome) {
@@ -2407,6 +2430,24 @@ func (ts *TabSession) ExecuteStatement(
 			SessionState: staleInfo.SessionState,
 			SessionEpoch: staleInfo.SessionEpoch,
 			Error:        staleErr,
+		}
+	}
+	if expectedConnGen > 0 && ts.connGen != expectedConnGen {
+		info := ts.infoLocked()
+		ts.stateMu.Unlock()
+		return StatementOutcome{
+			SessionState:       info.SessionState,
+			SessionEpoch:       info.SessionEpoch,
+			ContextVersion:     info.ContextVersion,
+			CurrentDB:          info.CurrentDB,
+			CurrentDBKnown:     info.CurrentDBKnown,
+			CurrentSchema:      info.CurrentSchema,
+			CurrentSchemaKnown: info.CurrentSchemaKnown,
+			Error: &dto.AppError{
+				Code:      dto.ErrSessionLost,
+				Message:   "原物理会话已结束或已重新连接，已停止执行旧批次的剩余语句",
+				RetrySafe: false,
+			},
 		}
 	}
 	if ts.closed || ts.conn == nil || ts.state == dto.SessionLost {

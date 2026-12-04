@@ -1112,6 +1112,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     connectionId: string,
     connEpoch: number,
     schemaChanges: ExecuteSQLResponse['schemaChanges'],
+    applyDroppedNotices: boolean,
   ) {
     if (!schemaChanges) return
     const connStore = useConnectionsStore()
@@ -1120,6 +1121,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
     const schemaStore = useSchemaStore()
     void schemaStore.applySchemaChanges(connectionId, schemaChanges)
+    if (!applyDroppedNotices) {
+      return
+    }
     const droppedDbs = schemaChanges.droppedDatabases ?? []
     if (droppedDbs.length > 0) {
       const droppedSet = new Set(droppedDbs)
@@ -1197,6 +1201,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         tab.connectionId,
         connEpoch ?? connStore.getConnectionEpoch(tab.connectionId),
         resp.schemaChanges,
+        true,
       )
     }
 
@@ -1272,10 +1277,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         })
         if (!ownsExecution()) {
           // Superseded by abort/reconnect or a newer execution: never mutate the newer execution's
-          // results/flags/banner, while preserving epoch-gated terminal state escalation and
-          // committed DDL notifications for the still-active connection.
+          // results/flags/banner or stamp historical deletion notices onto possibly recreated browse tabs;
+          // invalidate caches and reconcile live metadata while preserving epoch-gated terminal state.
           if (resp?.schemaChanges) {
-            applySchemaChangesForConnection(tab.connectionId, startConnEpoch, resp.schemaChanges)
+            applySchemaChangesForConnection(tab.connectionId, startConnEpoch, resp.schemaChanges, false)
           }
           if (resp?.sessionState && isTerminalSessionState(resp.sessionState)) {
             applySessionState(tab, resp.sessionState, resp.sessionEpoch, {

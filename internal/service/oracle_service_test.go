@@ -637,6 +637,31 @@ func TestOracleServiceReadOnlyQueryBrowseAndGuards(t *testing.T) {
 		t.Fatal("timed out waiting for tab-3 ExecuteSQL to return after CancelExecution")
 	}
 
+	// Reconnect tab-3 onto a fresh physical connection; ExecuteStatementForConnGen bound to the
+	// retired physical connection generation must refuse to dispatch onto the replacement connection.
+	t3TSBefore, ok := mgr.GetTabSession("tab-3")
+	if !ok {
+		t.Fatal("expected tab-3 session to exist before reconnect")
+	}
+	retiredConnGen := t3TSBefore.ConnGen()
+	t3Reconn, err := querySvc.ReconnectTabSession(ctx, "tab-3", "FREEPDB1", "SALES")
+	if err != nil || t3Reconn.SessionState != dto.SessionAliveIdle || t3Reconn.SessionEpoch <= liveCancel.SessionEpoch {
+		t.Fatalf("ReconnectTabSession on tab-3 failed: info=%+v err=%v", t3Reconn, err)
+	}
+	opener.mu.Lock()
+	t3ReplacementConn := opener.conns[len(opener.conns)-1]
+	opener.mu.Unlock()
+	if t3TS, ok := mgr.GetTabSession("tab-3"); !ok {
+		t.Fatal("expected tab-3 session to exist after reconnect")
+	} else {
+		staleOut := t3TS.ExecuteStatementForConnGen(ctx, "ora-exec-1", retiredConnGen, sqlsplit.Statement{
+			Text: "SELECT 1 FROM DUAL", Kind: sqlsplit.KindQuery, ReturnsRows: true, StartLine: 1,
+		}, nil)
+		if staleOut.Error == nil || staleOut.Error.Code != dto.ErrSessionLost || t3ReplacementConn.queryCalls.Load() != 0 {
+			t.Fatalf("retired batch connGen must not dispatch onto replacement conn: out=%+v calls=%d", staleOut, t3ReplacementConn.queryCalls.Load())
+		}
+	}
+
 	// Sibling tab-2 still executes cleanly; a late CancelExecution returning noop after completion
 	// must NOT leave cancelSent behind or retire the reusable connection.
 	sibResp, err := querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{

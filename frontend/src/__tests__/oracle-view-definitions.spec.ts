@@ -1045,7 +1045,8 @@ describe('Oracle Read-Only Query Edition UI', () => {
     expect(ui.toasts.length).toBe(toastsBefore)
 
     // 3. Superseded exec A finally resolves with committed DROP DATABASE schemaChanges:
-    // result rows are ignored, but schemaChanges STILL invalidate Explorer & mark browseTab dropped!
+    // Explorer caches are still invalidated & reconciled, WITHOUT stamping historical droppedNotice
+    // onto a browse tab that may belong to a recreated replacement database.
     resolveExecA({
       tabId: qTab.id,
       execId: execAId,
@@ -1066,7 +1067,7 @@ describe('Oracle Read-Only Query Edition UI', () => {
     })
     await execAPromise
     expect(applyChangesSpy).toHaveBeenCalledWith(mysqlConnId, { databasesChanged: true, droppedDatabases: ['olddb'] })
-    expect(browseTab.droppedNotice).toContain('olddb')
+    expect(browseTab.droppedNotice).toBe('')
     expect(qTab.running).toBe(true)
 
     resolveExecB({
