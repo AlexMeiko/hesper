@@ -8,9 +8,11 @@ import (
 	"errors"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/sijms/go-ora/v3/converters"
 	"github.com/sijms/go-ora/v3/network"
@@ -242,6 +244,7 @@ type scriptedOracleFixture struct {
 	tabPrivs        []string
 	colPrivs        [][]sqldriver.Value
 	lockErr         error
+	lockHook        func()
 	execErr         error
 	execAffected    int64
 	commitErr       error
@@ -288,11 +291,15 @@ func (c *scriptedWriteDriverConn) ExecContext(_ context.Context, query string, a
 	}
 	c.fix.executedArgs = append(c.fix.executedArgs, rawArgs)
 	lockErr := c.fix.lockErr
+	lockHook := c.fix.lockHook
 	execErr := c.fix.execErr
 	affected := c.fix.execAffected
 	c.fix.mu.Unlock()
 
 	if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(query)), "LOCK TABLE") {
+		if lockHook != nil {
+			lockHook()
+		}
 		if lockErr != nil {
 			return nil, lockErr
 		}
@@ -610,6 +617,12 @@ func TestOracleInspectWriteSchemaPrivilegesAndIdentity(t *testing.T) {
 		if !ws.Editability.CanWrite {
 			t.Fatalf("expected CanWrite=true with column UPDATE grant, got %+v", ws.Editability)
 		}
+		if !slices.Contains(ws.Editability.Reasons, "no_delete_privilege") {
+			t.Fatalf("expected no_delete_privilege reason when DELETE is not granted, got %+v", ws.Editability.Reasons)
+		}
+		if !strings.Contains(ws.TableDefinition, "|del=false") {
+			t.Fatalf("expected del=false in TableDefinition, got %q", ws.TableDefinition)
+		}
 		colByName := make(map[string]driver.WriteColumn)
 		for _, wc := range ws.Columns {
 			colByName[wc.Detail.Name] = wc
@@ -619,6 +632,19 @@ func TestOracleInspectWriteSchemaPrivilegesAndIdentity(t *testing.T) {
 		}
 		if colByName["AMOUNT"].Detail.Updatable || colByName["AMOUNT"].Detail.Insertable {
 			t.Fatalf("AMOUNT should be non-writable without grant, got %+v", colByName["AMOUNT"].Detail)
+		}
+
+		// Granting table DELETE removes no_delete_privilege and updates TableDefinition (invalidating old fingerprints).
+		fix.tabPrivs = []string{"DELETE"}
+		wsWithDel, err := c.InspectWriteSchema(ctx, driver.WriteTarget{Database: "FREEPDB1", Schema: "HESPER_OWNER", Table: "ORDERS"}, false)
+		if err != nil {
+			t.Fatalf("InspectWriteSchema with DELETE grant: %v", err)
+		}
+		if slices.Contains(wsWithDel.Editability.Reasons, "no_delete_privilege") || !strings.Contains(wsWithDel.TableDefinition, "|del=true") {
+			t.Fatalf("expected DELETE grant reflected in editability & fingerprint, got reasons=%v def=%q", wsWithDel.Editability.Reasons, wsWithDel.TableDefinition)
+		}
+		if wsWithDel.TableDefinition == ws.TableDefinition {
+			t.Fatalf("expected TableDefinition to change when DELETE privilege changes")
 		}
 	})
 
@@ -721,6 +747,7 @@ func TestOracleBeginTableWriteLockExecAndCommitOutcomes(t *testing.T) {
 		if err != nil {
 			t.Fatalf("BeginTableWrite: %v", err)
 		}
+		t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
 		const exact38 = "12345678901234567890.123456789012345678"
 		fact, err := tx.Exec(ctx, driver.BoundStatement{
 			SQL:  `UPDATE "HESPER_OWNER"."ORDERS" SET "AMOUNT" = :1 WHERE "ID" = :2`,
@@ -761,6 +788,7 @@ func TestOracleBeginTableWriteLockExecAndCommitOutcomes(t *testing.T) {
 		if err != nil {
 			t.Fatalf("BeginTableWrite: %v", err)
 		}
+		t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
 		res := tx.Commit(ctx)
 		if res.Outcome != driver.CommitOutcomeUnknown || res.Err == nil || res.Err.Code != dto.ErrCommitOutcomeUnknown || res.Err.RetrySafe {
 			t.Fatalf("expected CommitOutcomeUnknown (RetrySafe=false), got %+v", res)
@@ -780,6 +808,7 @@ func TestOracleBeginTableWriteLockExecAndCommitOutcomes(t *testing.T) {
 		if err != nil {
 			t.Fatalf("BeginTableWrite: %v", err)
 		}
+		t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
 		res := tx.Commit(ctx)
 		if res.Outcome != driver.CommitOutcomeNotCommitted || res.Err == nil || res.Err.Code != dto.ErrTxAborted {
 			t.Fatalf("expected NotCommitted + ErrTxAborted for ORA-02091, got %+v", res)
@@ -797,6 +826,7 @@ func TestOracleBeginTableWriteLockExecAndCommitOutcomes(t *testing.T) {
 		if err != nil {
 			t.Fatalf("BeginTableWrite: %v", err)
 		}
+		t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
 		canceledCtx, cancel := context.WithCancel(ctx)
 		cancel()
 
@@ -822,9 +852,65 @@ func TestOracleBeginTableWriteLockExecAndCommitOutcomes(t *testing.T) {
 		if err != nil {
 			t.Fatalf("BeginTableWrite: %v", err)
 		}
+		t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
 		res := tx.Commit(commitCtx)
 		if res.Outcome != driver.CommitOutcomeCommitted || res.Err != nil {
 			t.Fatalf("expected Committed when driver confirmed nil before cancel race, got %+v", res)
 		}
+	})
+
+	t.Run("closed-socket setup error, Rollback, and Commit always finish sql.Tx so Close never hangs", func(t *testing.T) {
+		assertClosePrompt := func(t *testing.T, c *Conn, fix *scriptedOracleFixture) {
+			t.Helper()
+			if fix.rollbackCount == 0 {
+				t.Fatalf("expected sql.Tx.Rollback() called to release database/sql conn pin even when wire was closed")
+			}
+			closedCh := make(chan error, 1)
+			go func() { closedCh <- c.Close() }()
+			select {
+			case <-closedCh:
+			case <-time.After(1 * time.Second):
+				t.Fatal("c.Close() hung due to unfinished sql.Tx")
+			}
+		}
+
+		// (a) BeginTableWrite setup fails after BeginTx when wire is already aborted.
+		fixSetup := defaultScriptedOrdersFixture()
+		cSetup := newScriptedOracleConn(t, fixSetup, false)
+		fixSetup.lockHook = func() { cSetup.AbortInFlight() }
+		fixSetup.lockErr = net.ErrClosed
+		if _, err := cSetup.BeginTableWrite(ctx, driver.WriteTarget{Database: "FREEPDB1", Schema: "HESPER_OWNER", Table: "ORDERS"}, false); err == nil {
+			t.Fatal("expected BeginTableWrite setup error")
+		}
+		assertClosePrompt(t, cSetup, fixSetup)
+
+		// (b) Rollback called after AbortInFlight() still finishes sql.Tx.
+		fixRB := defaultScriptedOrdersFixture()
+		cRB := newScriptedOracleConn(t, fixRB, false)
+		txRB, err := cRB.BeginTableWrite(ctx, driver.WriteTarget{Database: "FREEPDB1", Schema: "HESPER_OWNER", Table: "ORDERS"}, false)
+		if err != nil {
+			t.Fatalf("BeginTableWrite (rb): %v", err)
+		}
+		t.Cleanup(func() { _ = txRB.Rollback(context.Background()) })
+		cRB.AbortInFlight()
+		if err := txRB.Rollback(ctx); err != nil {
+			t.Fatalf("Rollback after closed wire: %v", err)
+		}
+		assertClosePrompt(t, cRB, fixRB)
+
+		// (c) Commit called after AbortInFlight() returns NotCommitted and still finishes sql.Tx.
+		fixCommit := defaultScriptedOrdersFixture()
+		cCommit := newScriptedOracleConn(t, fixCommit, false)
+		txCommit, err := cCommit.BeginTableWrite(ctx, driver.WriteTarget{Database: "FREEPDB1", Schema: "HESPER_OWNER", Table: "ORDERS"}, false)
+		if err != nil {
+			t.Fatalf("BeginTableWrite (commit): %v", err)
+		}
+		t.Cleanup(func() { _ = txCommit.Rollback(context.Background()) })
+		cCommit.AbortInFlight()
+		res := txCommit.Commit(ctx)
+		if res.Outcome != driver.CommitOutcomeNotCommitted || res.Err == nil || res.Err.Code != dto.ErrSessionLost {
+			t.Fatalf("expected NotCommitted + ErrSessionLost when closed before Commit, got %+v", res)
+		}
+		assertClosePrompt(t, cCommit, fixCommit)
 	})
 }

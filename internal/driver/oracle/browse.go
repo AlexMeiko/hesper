@@ -139,7 +139,11 @@ func (c *Conn) BrowseTableAtomic(ctx context.Context, req dto.BrowseTableRequest
 			orderCols = append(orderCols, spec.Detail.Name)
 			seenOrder[spec.Detail.Name] = true
 		}
-		for _, k := range meta.Editability.KeyColumns {
+		browseKeyCols := meta.SortableKeyColumns
+		if len(browseKeyCols) == 0 && meta.Editability.RowIdentity != dto.RowIdentityNone {
+			browseKeyCols = meta.Editability.KeyColumns
+		}
+		for _, k := range browseKeyCols {
 			if seenOrder[k] {
 				continue
 			}
@@ -223,7 +227,7 @@ func (c *Conn) BrowseTableAtomic(ctx context.Context, req dto.BrowseTableRequest
 			return err
 		}
 
-		stableOrderUsed := meta.Editability.RowIdentity != dto.RowIdentityNone && len(meta.Editability.KeyColumns) > 0
+		stableOrderUsed := len(browseKeyCols) > 0
 		resp = &dto.BrowseTableResponse{
 			Columns:         cols,
 			Rows:            resultRows,

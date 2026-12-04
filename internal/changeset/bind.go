@@ -728,26 +728,30 @@ func bindOracleNewValue(col driver.WriteColumn, raw string) (any, error) {
 	}
 }
 
-// validateOracleNumberLiteral validates an exact decimal or scientific literal against
-// Oracle NUMBER wire precision (<=40 significant digits, scientific exponent in [-130, 125]).
-func validateOracleNumberLiteral(colName, raw string) (driver.OracleNumberParam, error) {
-	trimmed := strings.TrimSpace(raw)
+// parseCanonicalOracleNumber parses and validates an Oracle NUMBER decimal/scientific literal,
+// returning its exact canonical form (neg, stripped mantissa digits, scientific exponent)
+// without float64 conversion and enforcing Oracle's 20-byte base-100 mantissa alignment limit.
+func parseCanonicalOracleNumber(colName, raw string) (trimmed string, neg bool, digits string, sciExp int, err error) {
+	trimmed = strings.TrimSpace(raw)
 	if trimmed == "" {
-		return "", dto.NewAppError(dto.ErrInvalidArgument, fmt.Sprintf("Oracle 数值列 %s 不能为空，如需写入空值请使用 NULL 模式", colName), "")
+		return "", false, "", 0, dto.NewAppError(dto.ErrInvalidArgument, fmt.Sprintf("Oracle 数值列 %s 不能为空，如需写入空值请使用 NULL 模式", colName), "")
 	}
 	s := trimmed
-	if s[0] == '+' || s[0] == '-' {
+	if s[0] == '-' {
+		neg = true
+		s = s[1:]
+	} else if s[0] == '+' {
 		s = s[1:]
 	}
 	if s == "" {
-		return "", dto.NewAppError(dto.ErrInvalidArgument, fmt.Sprintf("Oracle 数值列 %s 的值 %q 格式无效", colName, raw), "")
+		return "", false, "", 0, dto.NewAppError(dto.ErrInvalidArgument, fmt.Sprintf("Oracle 数值列 %s 的值 %q 格式无效", colName, raw), "")
 	}
 
 	var exp10 int
 	if eIdx := strings.IndexAny(s, "eE"); eIdx >= 0 {
-		parsedExp, err := strconv.Atoi(s[eIdx+1:])
-		if err != nil {
-			return "", dto.NewAppError(dto.ErrInvalidArgument, fmt.Sprintf("Oracle 数值列 %s 的指数格式无效: %q", colName, raw), "")
+		parsedExp, parseErr := strconv.Atoi(s[eIdx+1:])
+		if parseErr != nil {
+			return "", false, "", 0, dto.NewAppError(dto.ErrInvalidArgument, fmt.Sprintf("Oracle 数值列 %s 的指数格式无效: %q", colName, raw), "")
 		}
 		exp10 = parsedExp
 		s = s[:eIdx]
@@ -760,49 +764,86 @@ func validateOracleNumberLiteral(colName, raw string) (driver.OracleNumberParam,
 		c := s[i]
 		if c == '.' {
 			if dotSeen {
-				return "", dto.NewAppError(dto.ErrInvalidArgument, fmt.Sprintf("Oracle 数值列 %s 的值 %q 包含多个小数点", colName, raw), "")
+				return "", false, "", 0, dto.NewAppError(dto.ErrInvalidArgument, fmt.Sprintf("Oracle 数值列 %s 的值 %q 包含多个小数点", colName, raw), "")
 			}
 			dotSeen = true
 			continue
 		}
 		if c < '0' || c > '9' {
-			return "", dto.NewAppError(dto.ErrInvalidArgument, fmt.Sprintf("Oracle 数值列 %s 的值 %q 不是有效十进制数", colName, raw), "")
+			return "", false, "", 0, dto.NewAppError(dto.ErrInvalidArgument, fmt.Sprintf("Oracle 数值列 %s 的值 %q 不是有效十进制数", colName, raw), "")
 		}
 		digitsBuf.WriteByte(c)
 		if dotSeen {
 			fracDigits++
 		}
 	}
-	digits := digitsBuf.String()
+	digits = digitsBuf.String()
 	if digits == "" {
-		return "", dto.NewAppError(dto.ErrInvalidArgument, fmt.Sprintf("Oracle 数值列 %s 的值 %q 缺少有效数字", colName, raw), "")
+		return "", false, "", 0, dto.NewAppError(dto.ErrInvalidArgument, fmt.Sprintf("Oracle 数值列 %s 的值 %q 缺少有效数字", colName, raw), "")
 	}
 	exp10 -= fracDigits
 
 	digits = strings.TrimLeft(digits, "0")
 	if digits == "" {
-		return driver.OracleNumberParam(trimmed), nil
+		return trimmed, false, "0", 0, nil
 	}
 	stripped := strings.TrimRight(digits, "0")
 	exp10 += len(digits) - len(stripped)
 	digits = stripped
 
 	if len(digits) > 40 {
-		return "", dto.NewAppError(
+		return "", false, "", 0, dto.NewAppError(
 			dto.ErrPrecisionUnsupported,
 			fmt.Sprintf("Oracle 数值列 %s 的值 %q 超过 Oracle NUMBER 40 位有效数字上限", colName, raw),
 			"",
 		)
 	}
-	sciExp := exp10 + len(digits) - 1
+	sciExp = exp10 + len(digits) - 1
 	if sciExp < -130 || sciExp > 125 {
-		return "", dto.NewAppError(
+		return "", false, "", 0, dto.NewAppError(
 			dto.ErrPrecisionUnsupported,
 			fmt.Sprintf("Oracle 数值列 %s 的值 %q 超出 Oracle NUMBER 指数范围 [-130, 125]", colName, raw),
 			"",
 		)
 	}
+	// Mirror Oracle's base-100 mantissa byte alignment (20 pairs max):
+	// even scientific exponents prepend a leading '0' to place the first digit in the units place.
+	alignedDigits := len(digits)
+	if sciExp%2 == 0 {
+		alignedDigits++
+	}
+	if (alignedDigits+1)/2 > 20 {
+		return "", false, "", 0, dto.NewAppError(
+			dto.ErrPrecisionUnsupported,
+			fmt.Sprintf("Oracle 数值列 %s 的值 %q 超出 Oracle NUMBER 20 字节尾数编码上限", colName, raw),
+			"",
+		)
+	}
+	return trimmed, neg, digits, sciExp, nil
+}
+
+// validateOracleNumberLiteral validates an exact decimal or scientific literal against
+// Oracle NUMBER wire precision (<=40 significant digits, 20-byte base-100 alignment, exponent in [-130, 125]).
+func validateOracleNumberLiteral(colName, raw string) (driver.OracleNumberParam, error) {
+	trimmed, _, _, _, err := parseCanonicalOracleNumber(colName, raw)
+	if err != nil {
+		return "", err
+	}
 	return driver.OracleNumberParam(trimmed), nil
+}
+
+// equalOracleNumberValues compares two Oracle NUMBER decimal strings by exact canonical value
+// (e.g. "10.50" == "10.5", "-0.0" == "0", "1e2" == "100").
+func equalOracleNumberValues(colName, a, b string) bool {
+	_, negA, digA, expA, errA := parseCanonicalOracleNumber(colName, a)
+	if errA != nil {
+		return false
+	}
+	_, negB, digB, expB, errB := parseCanonicalOracleNumber(colName, b)
+	if errB != nil {
+		return false
+	}
+	return negA == negB && digA == digB && expA == expB
 }
 
 func parseOracleBoolLiteral(colName, raw string) (bool, error) {
@@ -834,13 +875,36 @@ func parseOracleDatePart(colName, s string) (string, error) {
 	year, errY := strconv.Atoi(parts[0])
 	month, errM := strconv.Atoi(parts[1])
 	day, errD := strconv.Atoi(parts[2])
-	if errY != nil || errM != nil || errD != nil || year < 1 || year > 9999 || month < 1 || month > 12 || day < 1 || day > 31 {
+	if errY != nil || errM != nil || errD != nil || year < 1 || year > 9999 || month < 1 || month > 12 || day < 1 {
 		return "", dto.NewAppError(dto.ErrInvalidArgument, fmt.Sprintf("Oracle 日期列 %s 的日期超出合法范围: %q", colName, s), "")
+	}
+	maxDay := oracleMaxDayOfMonth(year, month, neg)
+	if day > maxDay {
+		return "", dto.NewAppError(dto.ErrInvalidArgument, fmt.Sprintf("Oracle 日期列 %s 的日期无效: %q", colName, s), "")
 	}
 	if neg {
 		return fmt.Sprintf("-%04d-%02d-%02d", year, month, day), nil
 	}
 	return fmt.Sprintf("%04d-%02d-%02d", year, month, day), nil
+}
+
+func oracleMaxDayOfMonth(year, month int, bc bool) int {
+	switch month {
+	case 4, 6, 9, 11:
+		return 30
+	case 2:
+		if bc {
+			// Oracle's historical BC calendar (4712 BC..1 BC) allows Feb 29 on BC leap years;
+			// defer BC leap edge cases to Oracle while rejecting Feb 30/31.
+			return 29
+		}
+		if (year%4 == 0 && year%100 != 0) || year%400 == 0 {
+			return 29
+		}
+		return 28
+	default:
+		return 31
+	}
 }
 
 func parseOracleTimePart(colName, s string, allowFrac bool) (string, bool, error) {
@@ -1006,6 +1070,9 @@ func parseOracleTimestampTZText(colName, raw string, requireZone bool) (dtBase s
 	case 3:
 		if normOff, ok := isValidOracleTZOffset(fields[2]); ok {
 			return dtBase, hasFrac, normOff, "", nil
+		}
+		if strings.HasPrefix(fields[2], "+") || strings.HasPrefix(fields[2], "-") {
+			return "", false, "", "", dto.NewAppError(dto.ErrInvalidArgument, fmt.Sprintf("Oracle 带时区时间列 %s 的时区偏移无效: %q", colName, fields[2]), "")
 		}
 		if isValidOracleTZRegion(fields[2]) {
 			return dtBase, hasFrac, "", fields[2], nil

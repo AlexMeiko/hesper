@@ -335,9 +335,9 @@ Oracle 适配器使用纯 Go 驱动 `go-ora/v3 v3.0.1` (`CGO_ENABLED=0` 兼容)�
   - 写前重置 wire tracker；在 `WriteSent()` 后遭遇断线或未收到明确最终回执 (含部分响应断线或 `COMMIT` 不确定) 时一律返回 `ERR_COMMIT_OUTCOME_UNKNOWN`，禁止自动重试。
 - **对象清理 (`TRUNCATE` / `DROP` 与五态报告)**:
   - 当 `!readOnly` 时开放 `PreviewCleanup`、`TruncateTables`、`DropObjects` 以及事后只读核对 (`VerifyCleanupTargets`、`VerifyDropTargets`)，严格共用单源 SQL 生成：
-    - `TRUNCATE`: 仅对已验证普通本地表生成 `TRUNCATE TABLE "OWNER"."TABLE"`，明确拒绝 `CASCADE`、`PURGE`、`RESTART IDENTITY` 等未开放后缀；
-    - `DROP`: 支持 `DROP TABLE|VIEW|MATERIALIZED VIEW|SEQUENCE "OWNER"."NAME"`，明确拒绝 `CASCADE CONSTRAINTS`、`PURGE` 等未开放后缀。
-  - 执行单位与原子性：单目标为 `single_stmt`，多目标为 `non_atomic` (Oracle DDL 会自动隐式提交，绝不宣称多步整体回滚，仅在存在真实回滚证据时报告 `rolled_back`)；预览与执行阶段检查入向启用外键 (`MayAffectOtherTables`) 与依赖对象失效风险并给出明确提示；出现 `WriteSent()` 无明确回执时置 `StepOutcomeUnknown` 停止后续步骤，并分别通过表行核对 (`VerifyCleanupTargets`) 与 `ALL_OBJECTS` 存在/类型核对 (`VerifyDropTargets`) 查看现状 (绝不把无权限或错目标当成已删除)。
+    - `TRUNCATE`: 离线预览阶段在不查库/不拨号前提下静态校验标识并生成 `TRUNCATE TABLE "OWNER"."TABLE"` (明确拒绝 `CASCADE`、`PURGE`、`RESTART IDENTITY` 等未开放后缀)；真实执行派发前再核验目标为本地普通表 (拒绝视图、物化视图容器表、外部表、回收站表等非普通表)；
+    - `DROP`: 支持 `DROP TABLE|VIEW|MATERIALIZED VIEW|SEQUENCE "OWNER"."NAME"` (明确拒绝 `CASCADE CONSTRAINTS`、`PURGE` 等未开放后缀)，执行 `DROP TABLE` 派发前同样核验目标为本地普通表。
+  - 预览与执行风险核查、执行单位与原子性：单目标为 `single_stmt`，多目标为 `non_atomic`。Oracle DDL 会在执行前自动隐式提交并按 `"OWNER"."NAME"` 名称解析目标，无法像 PostgreSQL 一样跨 DDL 持有表锁，也不存在多步整体回滚 (绝不宣称未发生的回滚，仅在存在真实回滚证据时报告 `rolled_back`)。预览阶段严格保持无密/无拨号契约：仅当已有空闲连接时复用空闲连接执行只读风险探测 (检查其他表入向阻断外键并设置 `MayAffectOtherTables`、依赖对象失效与 IDENTITY/触发器提示)；无空闲连接时跳过实时探测并输出相应提示，而不会主动读密或拨号。执行阶段基于 `OperationLease` 复核目标类型与外键/依赖风险 (保留 `MayAffectOtherTables` 布尔语义)；若 `WriteSent()` 后断线或未收到明确回执则置 `StepOutcomeUnknown` 并立即中止后续步骤，再由 `VerifyCleanupTargets` (核对目标表是否仍含数据行且排除非普通表与跨 owner 无权误判) 与 `VerifyDropTargets` (基于 `ALL_OBJECTS` 核对对象存在性与类型，对跨 owner 不可见对象绝不误判为已删除) 分别查看现状。
 - **目录、物化视图声明与只读序列**: 全部目录查询仅访问 `SYS.ALL_*`，表列表排除物化视图底层容器表、外部表、回收站表与 IOT 溢出/映射辅助表 (`IOT_OVERFLOW`/`IOT_MAPPING`)。普通表支持结构/索引查看 (含函数索引 `<expression>`)、`OFFSET :n ROWS FETCH NEXT :m ROWS ONLY` 实时分页浏览与受限 `FilterWhere` 绑定过滤。`ListViews` 返回并区分普通视图 (`view`, `SYS.ALL_VIEWS`) 与物化视图 (`matview`, `SYS.ALL_MVIEWS`)，两者均通过 `GetViewDefinition` 读取声明而不开放浏览编辑。`ListSequences` 查询 `SYS.ALL_SEQUENCES` 返回只读元数据 (`min`/`max`/`inc`/`cache`/`cycle`/`last`)，绝不执行 `NEXTVAL`。
 
 | 类别 | 数据来源与完整性 |

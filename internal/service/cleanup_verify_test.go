@@ -949,4 +949,28 @@ func TestOracleVerifyCleanupAndDropTargets(t *testing.T) {
 	if len(deniedDrop.Targets) != 1 || deniedDrop.Targets[0].Status != dto.DropVerifyNoPrivilege {
 		t.Fatalf("ORA-01031 must map to DropVerifyNoPrivilege, got %+v", deniedDrop.Targets)
 	}
+
+	// Cross-owner CheckCatalogObjects returning visible targets plus batch-level ErrReadOnlyDenied
+	// for invisible targets must preserve DropVerifyVisible and classify unconfirmed absence as
+	// DropVerifyNoPrivilege (NEVER DropVerifyNotFound).
+	oraOp.catBatch = driver.CatalogObjectBatchResult{
+		Checked: map[string]driver.CatalogObjectCheck{
+			"T_VISIBLE": {Finding: driver.CatalogObjectVisible, Kind: dto.ObjectTable},
+		},
+		FailedIndex: -1,
+		Err:         dto.NewAppError(dto.ErrReadOnlyDenied, "跨 Schema 对象在 ALL_OBJECTS 中不可见并不代表已被删除", ""),
+	}
+	crossDrop, err := st.schemaSvc.VerifyDropTargets(ctx, dto.DropVerifyRequest{
+		ConnectionID: rwConn.ID, Database: "FREEPDB1", Schema: "SALES",
+		Targets:        []string{"T_VISIBLE", "T_UNCONFIRMED"},
+		TargetSnapshot: prev.TargetSnapshot,
+	})
+	if err != nil {
+		t.Fatalf("VerifyDropTargets(cross-owner): %v", err)
+	}
+	if len(crossDrop.Targets) != 2 ||
+		crossDrop.Targets[0].Status != dto.DropVerifyVisible || crossDrop.Targets[0].ActualKind != dto.ObjectTable ||
+		crossDrop.Targets[1].Status != dto.DropVerifyNoPrivilege || crossDrop.BatchWarning != "" {
+		t.Fatalf("cross-owner verify must preserve visible and report no_privilege for unconfirmed absence, got %+v", crossDrop)
+	}
 }

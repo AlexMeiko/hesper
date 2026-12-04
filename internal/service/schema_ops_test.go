@@ -5,11 +5,13 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -3945,6 +3947,7 @@ type mockOracleCleanupOpener struct {
 	rowChecks     map[string]driver.TableRowCheck
 	rowCheckErrs  map[string]error
 	catBatch      driver.CatalogObjectBatchResult
+	pingFn        func(ctx context.Context, closeCh <-chan struct{}) error
 
 	openCount atomic.Int64
 	stepCount atomic.Int64
@@ -3959,17 +3962,32 @@ func (o *mockOracleCleanupOpener) Open(_ context.Context, cfg driver.ResolvedCon
 		parent:   o,
 		route:    cfg.Database,
 		readOnly: cfg.ReadOnly,
+		closeCh:  make(chan struct{}),
 	}, nil
 }
 
 type mockOracleCleanupConn struct {
-	parent   *mockOracleCleanupOpener
-	route    string
-	readOnly bool
+	parent    *mockOracleCleanupOpener
+	route     string
+	readOnly  bool
+	closeOnce sync.Once
+	closeCh   chan struct{}
 }
 
-func (c *mockOracleCleanupConn) Ping(context.Context) error { return nil }
-func (c *mockOracleCleanupConn) Close() error               { return nil }
+func (c *mockOracleCleanupConn) Ping(ctx context.Context) error {
+	if c.parent.pingFn != nil {
+		return c.parent.pingFn(ctx, c.closeCh)
+	}
+	return nil
+}
+func (c *mockOracleCleanupConn) Close() error {
+	c.closeOnce.Do(func() {
+		if c.closeCh != nil {
+			close(c.closeCh)
+		}
+	})
+	return nil
+}
 func (c *mockOracleCleanupConn) Dialect() dto.EngineType    { return dto.EngineOracle }
 func (c *mockOracleCleanupConn) ServerFact(context.Context) (driver.ServerFact, error) {
 	return driver.ServerFact{
@@ -4158,12 +4176,16 @@ func TestOracleCleanupPreviewExecutionRisksAndUnknownOutcome(t *testing.T) {
 	if !strings.Contains(strings.Join(truncPrev.Warnings, "\n"), "FK_CHILD_PARENT") {
 		t.Fatalf("expected inbound FK warning, got %v", truncPrev.Warnings)
 	}
+	truncWarnText := strings.Join(truncPrev.Warnings, "\n")
+	if !strings.Contains(truncWarnText, `"OWNER"."NAME"`) || !strings.Contains(truncWarnText, "其他表指向目标表的启用外键") {
+		t.Fatalf("Oracle TRUNCATE warnings missing name-based DDL or cross-table FK caveats: %v", truncPrev.Warnings)
+	}
 
 	// 4. PreviewCleanup DROP across all 4 Oracle kinds -> non_atomic, exact double-quoted SQL, production confirm target.
 	dropObjs := []dto.ObjectRef{
 		{Kind: dto.ObjectView, Name: "V_A"},
 		{Kind: dto.ObjectMatView, Name: "MV_B"},
-		{Kind: dto.ObjectTable, Name: `T"C`},
+		{Kind: dto.ObjectTable, Name: "Mixed Name"},
 		{Kind: dto.ObjectSequence, Name: "SEQ_D"},
 	}
 	dropPrev, err := st.schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
@@ -4179,12 +4201,31 @@ func TestOracleCleanupPreviewExecutionRisksAndUnknownOutcome(t *testing.T) {
 	wantSQL := []string{
 		`DROP VIEW "SALES"."V_A"`,
 		`DROP MATERIALIZED VIEW "SALES"."MV_B"`,
-		`DROP TABLE "SALES"."T""C"`,
+		`DROP TABLE "SALES"."Mixed Name"`,
 		`DROP SEQUENCE "SALES"."SEQ_D"`,
 	}
 	for i, want := range wantSQL {
 		if dropPrev.Steps[i].SQL != want {
 			t.Fatalf("step %d SQL = %q, want %q", i, dropPrev.Steps[i].SQL, want)
+		}
+	}
+	dropWarnText := strings.Join(dropPrev.Warnings, "\n")
+	if !strings.Contains(dropWarnText, `"OWNER"."NAME"`) || !strings.Contains(dropWarnText, "包括已禁用的外键") {
+		t.Fatalf("Oracle DROP warnings missing name-based DDL or disabled-FK caveats: %v", dropPrev.Warnings)
+	}
+
+	// 4b. Oracle identifier validation rejects embedded double-quotes and >128-byte identifiers at Preview.
+	for _, badReq := range []dto.CleanupPreviewRequest{
+		{Action: dto.CleanupActionDrop, ConnectionID: rwConn.ID, Database: "FREEPDB1", Schema: "SALES", Objects: []dto.ObjectRef{{Kind: dto.ObjectTable, Name: `T"C`}}},
+		{Action: dto.CleanupActionDrop, ConnectionID: rwConn.ID, Database: "FREEPDB1", Schema: `BAD"OWNER`, Objects: []dto.ObjectRef{{Kind: dto.ObjectTable, Name: "OK_TBL"}}},
+		{Action: dto.CleanupActionDrop, ConnectionID: rwConn.ID, Database: "FREEPDB1", Schema: "SALES", Objects: []dto.ObjectRef{{Kind: dto.ObjectTable, Name: strings.Repeat("X", 129)}}},
+		{Action: dto.CleanupActionTruncate, ConnectionID: rwConn.ID, Database: "FREEPDB1", Schema: "SALES", Tables: []string{`T"C`}},
+		{Action: dto.CleanupActionTruncate, ConnectionID: rwConn.ID, Database: "FREEPDB1", Schema: strings.Repeat("O", 129), Tables: []string{"OK_TBL"}},
+	} {
+		if _, badErr := st.schemaSvc.PreviewCleanup(ctx, badReq); badErr == nil {
+			t.Fatalf("PreviewCleanup should reject invalid Oracle identifier request %+v", badReq)
+		} else {
+			assertAppErrorCode(t, badErr, dto.ErrInvalidArgument)
 		}
 	}
 
@@ -4251,5 +4292,52 @@ func TestOracleCleanupPreviewExecutionRisksAndUnknownOutcome(t *testing.T) {
 		repUnk.StepResults[2].Outcome != dto.StepNotRun ||
 		repUnk.StepResults[3].Outcome != dto.StepNotRun {
 		t.Fatalf("unexpected outcome_unknown report: %+v", repUnk)
+	}
+
+	// 8. TryWithIdleMetaConn skips stale expectedLifecycle AND tracks inUse before Ping so
+	// DisconnectConnection immediately interrupts a stalled Ping socket.
+	curEpoch := st.sessMgr.CurrentLifecycleEpoch(rwConn.ID)
+	staleUsed, staleErr := st.sessMgr.TryWithIdleMetaConn(ctx, rwConn.ID, "FREEPDB1", curEpoch+99, func(driver.Conn) error {
+		t.Fatal("callback must not execute on mismatched lifecycle epoch")
+		return nil
+	})
+	if staleUsed || staleErr != nil {
+		t.Fatalf("stale expectedLifecycle must skip immediately: used=%v err=%v", staleUsed, staleErr)
+	}
+
+	pingStarted := make(chan struct{})
+	oraOp.pingFn = func(pCtx context.Context, closeCh <-chan struct{}) error {
+		select {
+		case <-pingStarted:
+		default:
+			close(pingStarted)
+		}
+		select {
+		case <-closeCh:
+			return net.ErrClosed
+		case <-pCtx.Done():
+			return pCtx.Err()
+		}
+	}
+	tryDone := make(chan bool, 1)
+	go func() {
+		used, _ := st.sessMgr.TryWithIdleMetaConn(ctx, rwConn.ID, "FREEPDB1", curEpoch, func(driver.Conn) error {
+			return nil
+		})
+		tryDone <- used
+	}()
+	select {
+	case <-pingStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for TryWithIdleMetaConn Ping to start")
+	}
+	st.sessMgr.CloseConnection(rwConn.ID)
+	select {
+	case used := <-tryDone:
+		if used {
+			t.Fatal("TryWithIdleMetaConn must not report borrowed when Ping was closed by CloseConnection")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("CloseConnection failed to close stalled Ping socket tracked in p.inUse")
 	}
 }

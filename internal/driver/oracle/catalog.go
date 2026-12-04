@@ -347,18 +347,19 @@ func formatOracleSequenceComment(minVal, maxVal, incBy, cycleFlag, cacheSize, la
 }
 
 type oracleTableMeta struct {
-	Owner           string
-	Name            string
-	ObjectID        uint32
-	IsOrdinaryTable bool
-	IsView          bool
-	Engine          string
-	Comment         string
-	Columns         []oracleColumnSpec
-	ColumnByName    map[string]int
-	Indexes         []dto.IndexDetail
-	ValidUniqueKeys [][]string
-	Editability     dto.TableEditability
+	Owner              string
+	Name               string
+	ObjectID           uint32
+	IsOrdinaryTable    bool
+	IsView             bool
+	Engine             string
+	Comment            string
+	Columns            []oracleColumnSpec
+	ColumnByName       map[string]int
+	Indexes            []dto.IndexDetail
+	ValidUniqueKeys    [][]string
+	SortableKeyColumns []string
+	Editability        dto.TableEditability
 }
 
 func (c *Conn) loadTableMeta(ctx context.Context, q sqlQuerier, owner, table string, clientReadOnly bool, allowView bool) (*oracleTableMeta, error) {
@@ -775,6 +776,9 @@ func (c *Conn) loadTableMeta(ctx context.Context, q sqlQuerier, owner, table str
 		} else {
 			edit.Reasons = append(edit.Reasons, oracleNoKeyNote)
 		}
+	}
+	if len(edit.KeyColumns) > 0 {
+		meta.SortableKeyColumns = append([]string(nil), edit.KeyColumns...)
 	}
 	meta.Editability = edit
 	return meta, nil
@@ -1219,7 +1223,10 @@ func (c *Conn) InspectOracleCleanupRisks(
 		owner = c.currentSchema()
 	}
 
-	const inboundFKSQL = `SELECT fk.owner, fk.table_name, fk.constraint_name
+	// Oracle TRUNCATE TABLE is blocked (ORA-02266) by ENABLED foreign keys from other tables;
+	// self-referencing FKs are permitted. Oracle DROP TABLE (without CASCADE CONSTRAINTS) is
+	// blocked (ORA-02449) by ANY foreign key from other tables, including DISABLED foreign keys.
+	const inboundEnabledFKSQL = `SELECT fk.owner, fk.table_name, fk.constraint_name
 		FROM SYS.ALL_CONSTRAINTS pk
 		JOIN SYS.ALL_CONSTRAINTS fk
 		  ON fk.r_owner = pk.owner
@@ -1229,6 +1236,17 @@ func (c *Conn) InspectOracleCleanupRisks(
 		  AND pk.constraint_type IN ('P', 'U')
 		  AND fk.constraint_type = 'R'
 		  AND fk.status = 'ENABLED'
+		ORDER BY fk.owner, fk.table_name, fk.constraint_name`
+
+	const inboundAllFKSQL = `SELECT fk.owner, fk.table_name, fk.constraint_name
+		FROM SYS.ALL_CONSTRAINTS pk
+		JOIN SYS.ALL_CONSTRAINTS fk
+		  ON fk.r_owner = pk.owner
+		 AND fk.r_constraint_name = pk.constraint_name
+		WHERE pk.owner = :1
+		  AND pk.table_name = :2
+		  AND pk.constraint_type IN ('P', 'U')
+		  AND fk.constraint_type = 'R'
 		ORDER BY fk.owner, fk.table_name, fk.constraint_name`
 
 	const depsSQL = `SELECT d.owner, d.name, d.type
@@ -1269,7 +1287,11 @@ func (c *Conn) InspectOracleCleanupRisks(
 				kind = dto.ObjectTable
 			}
 			if kind == dto.ObjectTable {
-				fkRows, fkErr := tx.QueryContext(ctx, inboundFKSQL, owner, target.Name)
+				fkQuery := inboundEnabledFKSQL
+				if action == dto.CleanupActionDrop {
+					fkQuery = inboundAllFKSQL
+				}
+				fkRows, fkErr := tx.QueryContext(ctx, fkQuery, owner, target.Name)
 				if fkErr != nil {
 					return fkErr
 				}
@@ -1280,9 +1302,11 @@ func (c *Conn) InspectOracleCleanupRisks(
 						_ = fkRows.Close()
 						return scanErr
 					}
-					if !(fkOwner == owner && fkTable == target.Name) {
-						mayAffectOtherTables = true
+					// Self-referencing FKs do not block Oracle TRUNCATE TABLE or DROP TABLE.
+					if fkOwner == owner && fkTable == target.Name {
+						continue
 					}
+					mayAffectOtherTables = true
 					fkLabels = append(fkLabels, fmt.Sprintf("%s.%s (%s)", fkOwner, fkTable, fkName))
 				}
 				if err := fkRows.Err(); err != nil {
@@ -1295,12 +1319,12 @@ func (c *Conn) InspectOracleCleanupRisks(
 				if len(fkLabels) > 0 {
 					if action == dto.CleanupActionTruncate {
 						warnings = append(warnings, fmt.Sprintf(
-							"表 %s 存在启用的入向外键引用 (%s)：不带 CASCADE 的 TRUNCATE TABLE 将被数据库拒绝 (ORA-02266)",
+							"表 %s 存在其他表启用的入向外键引用 (%s)：不带 CASCADE 的 TRUNCATE TABLE 将被数据库拒绝 (ORA-02266)",
 							target.Name, summarizeOracleRiskList(fkLabels, 8),
 						))
 					} else {
 						warnings = append(warnings, fmt.Sprintf(
-							"表 %s 存在启用的入向外键引用 (%s)：不带 CASCADE CONSTRAINTS 的 DROP TABLE 将被数据库拒绝 (ORA-02449)",
+							"表 %s 存在其他表的入向外键引用 (%s)：不带 CASCADE CONSTRAINTS 的 DROP TABLE 将被数据库拒绝 (ORA-02449)",
 							target.Name, summarizeOracleRiskList(fkLabels, 8),
 						))
 					}
@@ -1490,6 +1514,12 @@ func (c *Conn) ExecOracleCleanupStep(
 	if owner == "" || name == "" {
 		return false, dto.NewAppError(dto.ErrInvalidArgument, "Oracle 清理目标的 Schema (owner) 和对象名不能为空", "")
 	}
+	if strings.ContainsRune(owner, '"') || strings.ContainsRune(name, '"') {
+		return false, dto.NewAppError(dto.ErrInvalidArgument, "Oracle 清理目标标识符不允许包含双引号字符 (\")", "")
+	}
+	if len(owner) > 128 || len(name) > 128 {
+		return false, dto.NewAppError(dto.ErrInvalidArgument, "Oracle 清理目标标识符长度超过 128 字节限制", "")
+	}
 	qOwner, err := quoteOracleIdent(owner)
 	if err != nil {
 		return false, err
@@ -1516,6 +1546,7 @@ func (c *Conn) ExecOracleCleanupStep(
 		return false, dto.NewAppError(dto.ErrInvalidArgument, "不支持的 Oracle 清理操作类型", string(action))
 	}
 
+	acked := false
 	err = c.use(ctx, func(ctx context.Context) error {
 		// Pre-dispatch dictionary verification (writeSent remains false if rejected here).
 		if action == dto.CleanupActionTruncate {
@@ -1566,8 +1597,14 @@ func (c *Conn) ExecOracleCleanupStep(
 		c.ResetWireTracker()
 		_, execErr := c.session.ExecContext(ctx, sqlStr)
 		writeSent = c.WriteSent()
+		if execErr == nil {
+			acked = true
+		}
 		return execErr
 	})
+	if acked {
+		return writeSent, nil
+	}
 	return writeSent, err
 }
 
@@ -1818,8 +1855,13 @@ func (c *Conn) CheckCatalogObjects(ctx context.Context, db, owner string, names 
 			}
 		}()
 
-		// Verify owner exists/is visible before attributing missing rows to CatalogObjectNotFound.
-		if !strings.EqualFold(owner, c.Identity().SessionUser) {
+		// Verify owner exists/is visible before inspecting SYS.ALL_OBJECTS.
+		// Note: ALL_USERS visibility does NOT guarantee full ALL_OBJECTS visibility across schemas.
+		// For own-schema targets, absence in ALL_OBJECTS proves CatalogObjectNotFound; for
+		// cross-owner targets, visible objects are still reported as CatalogObjectVisible, while
+		// invisible ones are omitted from Checked and surfaced as an indeterminate privilege error.
+		isOwnSchema := strings.EqualFold(owner, c.Identity().SessionUser)
+		if !isOwnSchema {
 			var foundOwner string
 			ownerErr := tx.QueryRowContext(physCtx,
 				`SELECT username FROM SYS.ALL_USERS WHERE username = :1`, owner).Scan(&foundOwner)
@@ -1833,6 +1875,7 @@ func (c *Conn) CheckCatalogObjects(ctx context.Context, db, owner string, names 
 			}
 		}
 
+		hasCrossOwnerUnconfirmed := false
 		for i, name := range names {
 			if cerr := ctx.Err(); cerr != nil {
 				failedIdx = i
@@ -1850,11 +1893,21 @@ func (c *Conn) CheckCatalogObjects(ctx context.Context, db, owner string, names 
 					Finding: driver.CatalogObjectVisible,
 					Kind:    oracleObjectTypeToKind(objType),
 				}
-			} else {
+			} else if isOwnSchema {
 				checked[name] = driver.CatalogObjectCheck{
 					Finding: driver.CatalogObjectNotFound,
 				}
+			} else {
+				hasCrossOwnerUnconfirmed = true
 			}
+		}
+		if hasCrossOwnerUnconfirmed {
+			failedIdx = -1
+			loopErr = dto.NewAppError(
+				dto.ErrReadOnlyDenied,
+				"无法确认跨 Schema 目标对象是否已被删除：当前账号在 SYS.ALL_OBJECTS 中仅能看到有权限访问的对象，不可见并不代表对象已被删除",
+				"",
+			)
 		}
 		return nil
 	})

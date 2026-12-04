@@ -44,6 +44,7 @@ type oraclePhysicalTarget struct {
 	DataObjectID  uint64
 	TableReadOnly bool
 	Temporary     bool
+	CanDelete     bool
 }
 
 func nonZeroFNV32a(s string) uint32 {
@@ -75,10 +76,10 @@ func (t oraclePhysicalTarget) tableIdentity() *dto.TableIdentity {
 
 func (t oraclePhysicalTarget) fingerprintDefinition() string {
 	return fmt.Sprintf(
-		"oracle|db=%s|con=%s|svc=%s|global=%s|user=%s|owner=%s(uid=%d)|table=%s|obj=%d|data_obj=%d|ro=%t|temp=%t",
+		"oracle|db=%s|con=%s|svc=%s|global=%s|user=%s|owner=%s(uid=%d)|table=%s|obj=%d|data_obj=%d|ro=%t|temp=%t|del=%t",
 		t.DBUniqueName, t.ConName, t.ServiceName, t.GlobalName, t.SessionUser,
 		t.Owner, t.OwnerUserID, t.Table, t.ObjectID, t.DataObjectID,
-		t.TableReadOnly, t.Temporary,
+		t.TableReadOnly, t.Temporary, t.CanDelete,
 	)
 }
 
@@ -584,6 +585,7 @@ func (c *Conn) evaluateOracleWriteSchema(
 
 	canWrite := !effectiveRO && !tableReadOnly && !temporary && privs.hasAnyDML()
 	batchTx := !temporary
+	pt.CanDelete = canWrite && privs.TableDelete
 
 	var reasons []string
 	if effectiveRO {
@@ -597,6 +599,8 @@ func (c *Conn) evaluateOracleWriteSchema(
 	}
 	if !effectiveRO && !tableReadOnly && !temporary && !privs.hasAnyDML() {
 		reasons = append(reasons, "no_write_privilege")
+	} else if !effectiveRO && !tableReadOnly && !temporary && privs.hasAnyDML() && !privs.TableDelete {
+		reasons = append(reasons, "no_delete_privilege")
 	}
 
 	writeCols := make([]driver.WriteColumn, len(meta.Columns))
@@ -869,12 +873,18 @@ func (c *Conn) BeginTableWrite(
 
 	if setupErr != nil {
 		appErr := classify(setupErr, false)
-		if tx != nil && !c.closed.Load() {
-			rbCtx, rbCancel := context.WithTimeout(context.Background(), oracleRollbackCleanupTimeout)
-			rbErr := c.withInterrupt(rbCtx, func() error { return tx.Rollback() })
-			rbCancel()
-			if rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
-				c.AbortInFlight()
+		if tx != nil {
+			if !c.closed.Load() {
+				rbCtx, rbCancel := context.WithTimeout(context.Background(), oracleRollbackCleanupTimeout)
+				rbErr := c.withInterrupt(rbCtx, func() error { return tx.Rollback() })
+				rbCancel()
+				if rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+					c.AbortInFlight()
+				}
+			} else {
+				// Always finish the sql.Tx even when the wire is already closed so
+				// database/sql releases its internal conn pin and sql.Conn.Close() never hangs.
+				_ = tx.Rollback()
 			}
 		}
 		if ctx.Err() != nil || appErr.Code == dto.ErrSessionLost {
@@ -991,6 +1001,8 @@ func (t *oracleTableWriteTx) Rollback(ctx context.Context) error {
 		return err
 	}
 	if t.conn.closed.Load() {
+		// Finish the sql.Tx so database/sql releases its conn pin before sql.Conn.Close().
+		_ = t.tx.Rollback()
 		t.done = true
 		t.releaseActive()
 		return nil
@@ -1046,7 +1058,9 @@ func (t *oracleTableWriteTx) Commit(ctx context.Context) driver.CommitResult {
 	}
 
 	// 2. Physical session already closed BEFORE COMMIT -> zero COMMIT bytes sent.
+	//    Always finish the sql.Tx via Rollback() so database/sql releases its conn pin.
 	if t.conn.closed.Load() {
+		_ = t.tx.Rollback()
 		t.done = true
 		t.releaseActive()
 		return driver.CommitResult{

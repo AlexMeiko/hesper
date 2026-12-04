@@ -1841,3 +1841,147 @@ func TestOracleRequiresCompleteTableIdentityAndFingerprintInPlanAndExecute(t *te
 		t.Fatalf("expected 0 SQL statements executed on DATA_OBJECT_ID drift, got %d", len(opener.ExecutedStatements()))
 	}
 }
+
+func TestOracleDeletePrivilegeValidationDateTZNumberAndNoop(t *testing.T) {
+	ws := sampleOracleWriteSchema()
+	src := sampleOracleSourceRef()
+
+	// 1. no_delete_privilege rejects DELETE in both BuildChangePlan and ExecutePlan while allowing UPDATE.
+	wsNoDel := sampleOracleWriteSchema()
+	wsNoDel.Editability.Reasons = append([]string(nil), "no_delete_privilege")
+	_, _, err := changeset.BuildChangePlan(src, wsNoDel, dto.PreviewGridChangesRequest{
+		ConnectionID: "ora-1", Database: "FREEPDB1", Schema: "HESPER_OWNER", Table: "ORDERS", TableIdentity: wsNoDel.Identity,
+		Deletes: []dto.GridRowDelete{{
+			RowKey:    "del-nodel",
+			KeyValues: map[string]dto.OriginalCellValue{"ID": {Kind: dto.KindInt, Text: "1"}},
+		}},
+	})
+	assertAppErrorCode(t, err, dto.ErrReadOnlyDenied)
+
+	// UPDATE on granted column still succeeds when only DELETE privilege is absent.
+	updPlan, _, err := changeset.BuildChangePlan(src, wsNoDel, dto.PreviewGridChangesRequest{
+		ConnectionID: "ora-1", Database: "FREEPDB1", Schema: "HESPER_OWNER", Table: "ORDERS", TableIdentity: wsNoDel.Identity,
+		Updates: []dto.GridRowUpdate{{
+			RowKey:         "upd-nodel",
+			KeyValues:      map[string]dto.OriginalCellValue{"ID": {Kind: dto.KindInt, Text: "1"}},
+			OriginalValues: map[string]dto.OriginalCellValue{"TITLE": {Kind: dto.KindString, Text: "Old"}},
+			NewValues:      map[string]dto.NewCellValue{"TITLE": {Mode: dto.CellInputLiteral, Text: "New"}},
+		}},
+	})
+	if err != nil || updPlan.UpdateCount != 1 {
+		t.Fatalf("UPDATE should remain allowed when only DELETE privilege is missing: plan=%+v err=%v", updPlan, err)
+	}
+
+	// Revoking DELETE between Preview and Apply rejects in ExecutePlan with ErrReadOnlyDenied before Exec.
+	delPlan, _, err := changeset.BuildChangePlan(src, ws, dto.PreviewGridChangesRequest{
+		ConnectionID: "ora-1", Database: "FREEPDB1", Schema: "HESPER_OWNER", Table: "ORDERS", TableIdentity: ws.Identity,
+		Deletes: []dto.GridRowDelete{{
+			RowKey:    "del-revoked",
+			KeyValues: map[string]dto.OriginalCellValue{"ID": {Kind: dto.KindInt, Text: "1"}},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("build DELETE plan: %v", err)
+	}
+	opener := fake.NewOpener(fake.FaultBehavior{WriteSchema: &wsNoDel, ExecAffectedRows: []int64{1}})
+	conn, _ := opener.Open(context.Background(), driver.ResolvedConfig{})
+	tx, _ := conn.(driver.TableWriteStarter).BeginTableWrite(context.Background(), driver.WriteTarget{
+		Database: "FREEPDB1", Schema: "HESPER_OWNER", Table: "ORDERS",
+	}, false)
+	execRes := changeset.ExecutePlan(context.Background(), tx, delPlan, nil)
+	if execRes.Outcome != dto.GridApplyNotCommitted {
+		t.Fatalf("expected NotCommitted when DELETE revoked, got %+v", execRes)
+	}
+	assertAppErrorCode(t, execRes.Err, dto.ErrReadOnlyDenied)
+	if len(opener.ExecutedStatements()) != 0 {
+		t.Fatalf("expected 0 SQL statements executed when DELETE privilege revoked, got %d", len(opener.ExecutedStatements()))
+	}
+
+	// 2. Calendar date validation: reject 2026-04-31, 2026-02-29, 1900-02-29; allow 2026-04-30, 2024-02-29, -0044-03-15.
+	for _, badDate := range []string{"2026-04-31", "2026-02-29", "1900-02-29", "2026-06-31 12:00:00"} {
+		_, _, err := changeset.BuildChangePlan(src, ws, dto.PreviewGridChangesRequest{
+			ConnectionID: "ora-1", Database: "FREEPDB1", Schema: "HESPER_OWNER", Table: "ORDERS", TableIdentity: ws.Identity,
+			Inserts: []dto.GridRowInsert{{
+				RowKey: "bad-date",
+				Values: map[string]dto.NewCellValue{"CREATED_ON": {Mode: dto.CellInputLiteral, Text: badDate}},
+			}},
+		})
+		assertAppErrorCode(t, err, dto.ErrInvalidArgument)
+	}
+	for _, goodDate := range []string{"2026-04-30", "2024-02-29", "2000-02-29 23:59:59", "-0044-03-15 00:00:00"} {
+		if _, _, err := changeset.BuildChangePlan(src, ws, dto.PreviewGridChangesRequest{
+			ConnectionID: "ora-1", Database: "FREEPDB1", Schema: "HESPER_OWNER", Table: "ORDERS", TableIdentity: ws.Identity,
+			Inserts: []dto.GridRowInsert{{
+				RowKey: "good-date",
+				Values: map[string]dto.NewCellValue{"CREATED_ON": {Mode: dto.CellInputLiteral, Text: goodDate}},
+			}},
+		}); err != nil {
+			t.Fatalf("valid Oracle date %q rejected: %v", goodDate, err)
+		}
+	}
+
+	// 3. Invalid signed TZ offset (+08:99, -25:00) MUST NOT fall through to region parser.
+	for _, badTZ := range []string{"2026-11-29 10:00:00 +08:99", "2026-11-29 10:00:00 -25:00", "2026-11-29 10:00:00 +8:00"} {
+		_, _, err := changeset.BuildChangePlan(src, ws, dto.PreviewGridChangesRequest{
+			ConnectionID: "ora-1", Database: "FREEPDB1", Schema: "HESPER_OWNER", Table: "ORDERS", TableIdentity: ws.Identity,
+			Inserts: []dto.GridRowInsert{{
+				RowKey: "bad-tz",
+				Values: map[string]dto.NewCellValue{"EVENT_TZ": {Mode: dto.CellInputLiteral, Text: badTZ}},
+			}},
+		})
+		assertAppErrorCode(t, err, dto.ErrInvalidArgument)
+	}
+
+	// 4. Oracle NUMBER base-100 alignment limit: 40-digit even-exponent fails at Preview with ErrPrecisionUnsupported.
+	_, _, err = changeset.BuildChangePlan(src, ws, dto.PreviewGridChangesRequest{
+		ConnectionID: "ora-1", Database: "FREEPDB1", Schema: "HESPER_OWNER", Table: "ORDERS", TableIdentity: ws.Identity,
+		Inserts: []dto.GridRowInsert{{
+			RowKey: "even-40",
+			Values: map[string]dto.NewCellValue{"AMOUNT": {Mode: dto.CellInputLiteral, Text: "123456789012345678901234567890123456789.1"}},
+		}},
+	})
+	assertAppErrorCode(t, err, dto.ErrPrecisionUnsupported)
+
+	// 40-digit odd-exponent fits in exactly 20 base-100 bytes and succeeds.
+	if _, _, err := changeset.BuildChangePlan(src, ws, dto.PreviewGridChangesRequest{
+		ConnectionID: "ora-1", Database: "FREEPDB1", Schema: "HESPER_OWNER", Table: "ORDERS", TableIdentity: ws.Identity,
+		Inserts: []dto.GridRowInsert{{
+			RowKey: "odd-40",
+			Values: map[string]dto.NewCellValue{"AMOUNT": {Mode: dto.CellInputLiteral, Text: "1234567890123456789012345678901234567891"}},
+		}},
+	}); err != nil {
+		t.Fatalf("40-digit odd-exponent Oracle NUMBER should succeed, got %v", err)
+	}
+
+	// 5. Canonical Oracle NUMBER no-op stripping: 10.50==10.5, -0.0==0, 1e2==100 -> 0 steps; 10.5->10.51 -> 1 step.
+	for _, pair := range [][2]string{{"10.50", "10.5"}, {"-0.0", "0"}, {"1e2", "100"}} {
+		noopPlan, _, err := changeset.BuildChangePlan(src, ws, dto.PreviewGridChangesRequest{
+			ConnectionID: "ora-1", Database: "FREEPDB1", Schema: "HESPER_OWNER", Table: "ORDERS", TableIdentity: ws.Identity,
+			Updates: []dto.GridRowUpdate{{
+				RowKey:         "noop-num",
+				KeyValues:      map[string]dto.OriginalCellValue{"ID": {Kind: dto.KindInt, Text: "1"}},
+				OriginalValues: map[string]dto.OriginalCellValue{"AMOUNT": {Kind: dto.KindDecimal, Text: pair[0]}},
+				NewValues:      map[string]dto.NewCellValue{"AMOUNT": {Mode: dto.CellInputLiteral, Text: pair[1]}},
+			}},
+		})
+		if err != nil {
+			t.Fatalf("canonical NUMBER noop %v: %v", pair, err)
+		}
+		if len(noopPlan.Steps) != 0 {
+			t.Fatalf("expected canonical NUMBER %q -> %q stripped as no-op, got %d steps", pair[0], pair[1], len(noopPlan.Steps))
+		}
+	}
+
+	realEditPlan, _, err := changeset.BuildChangePlan(src, ws, dto.PreviewGridChangesRequest{
+		ConnectionID: "ora-1", Database: "FREEPDB1", Schema: "HESPER_OWNER", Table: "ORDERS", TableIdentity: ws.Identity,
+		Updates: []dto.GridRowUpdate{{
+			RowKey:         "real-num-edit",
+			KeyValues:      map[string]dto.OriginalCellValue{"ID": {Kind: dto.KindInt, Text: "1"}},
+			OriginalValues: map[string]dto.OriginalCellValue{"AMOUNT": {Kind: dto.KindDecimal, Text: "10.5"}},
+			NewValues:      map[string]dto.NewCellValue{"AMOUNT": {Mode: dto.CellInputLiteral, Text: "10.51"}},
+		}},
+	})
+	if err != nil || len(realEditPlan.Steps) != 1 {
+		t.Fatalf("expected real NUMBER edit 10.5 -> 10.51 to produce 1 step, got plan=%+v err=%v", realEditPlan, err)
+	}
+}

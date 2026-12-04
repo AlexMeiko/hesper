@@ -231,7 +231,8 @@ watch(
 )
 
 function onDriverChange(drv: EngineType) {
-  const prevDefaultPort = defaultPortForDriverAndTls(form.driver, form.tlsMode)
+  const prevDriver = form.driver
+  const prevDefaultPort = defaultPortForDriverAndTls(prevDriver, form.tlsMode)
   form.driver = drv
   testResult.value = null
   formError.value = ''
@@ -239,7 +240,7 @@ function onDriverChange(drv: EngineType) {
     form.sshEnabled = false
   }
   if (drv === EngineType.EngineOracle) {
-    if (!form.id) {
+    if (prevDriver !== EngineType.EngineOracle) {
       form.readOnly = true
     }
     const mode = normalizeTlsMode(form.tlsMode)

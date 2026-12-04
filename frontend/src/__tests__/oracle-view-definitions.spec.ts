@@ -1665,6 +1665,27 @@ describe('Oracle Read-Only Query Edition UI', () => {
     await nextTick()
     expect((modal.get('[data-testid="connection-readonly-checkbox"]').element as HTMLInputElement).checked).toBe(false)
     ui.closeConnectionModal()
+
+    // Editing an existing non-Oracle writable profile and switching driver to Oracle resets readOnly to true,
+    // while still allowing the user to explicitly uncheck to opt into writable Oracle mode.
+    ui.openEditConnectionModal(
+      makeConn({
+        id: 'pg-rw-1',
+        name: 'PG Writable',
+        driver: EngineType.EnginePostgres,
+        readOnly: false,
+        params: { host: '127.0.0.1', port: 5432, username: 'postgres', defaultDatabase: 'postgres', tls: { mode: 'disable' } },
+      }),
+    )
+    await nextTick()
+    expect((modal.get('[data-testid="connection-readonly-checkbox"]').element as HTMLInputElement).checked).toBe(false)
+    await modal.findAll('button').find((button) => button.text() === 'Oracle')!.trigger('click')
+    await nextTick()
+    const switchedRoCheckbox = modal.get('[data-testid="connection-readonly-checkbox"]')
+    expect((switchedRoCheckbox.element as HTMLInputElement).checked).toBe(true)
+    await switchedRoCheckbox.setValue(false)
+    expect((switchedRoCheckbox.element as HTMLInputElement).checked).toBe(false)
+    ui.closeConnectionModal()
   })
 
   it('enables transactional grid editing, ChangePlan :1/:2 preview & commit, empty-string=NULL hints, and keyless insert-only on writable Oracle while locking read-only Oracle', async () => {
@@ -1765,34 +1786,42 @@ describe('Oracle Read-Only Query Edition UI', () => {
       durationMs: 4,
       executedSql: 'SELECT "ORDER_ID", "NOTE", "VIRT_COL" FROM "HESPER_OWNER"."ORDERS"',
       stableOrderUsed: true,
+      tableIdentity: {
+        databaseOid: 1001,
+        schemaOid: 2002,
+        relationOid: 3003,
+      },
       editability: keyedEditability,
     }
     vi.spyOn(api, 'browseTable').mockResolvedValue(browseResp)
     vi.spyOn(api, 'getTableDetail').mockResolvedValue(keyedDetail)
-    const previewSpy = vi.spyOn(api, 'previewGridChanges').mockResolvedValueOnce({
-      planId: 'ora-plan-1',
-      isProduction: false,
-      deleteCount: 0,
-      updateCount: 1,
-      insertCount: 1,
-      steps: [
-        {
-          index: 0,
-          op: 'update',
-          rowKey: 'row-1',
-          sql: 'UPDATE "HESPER_OWNER"."ORDERS" SET "NOTE" = :1 WHERE "ORDER_ID" = :2 AND "NOTE" = :3',
-          previewSql: 'UPDATE "HESPER_OWNER"."ORDERS" SET "NOTE" = \'updated\' WHERE "ORDER_ID" = 1 AND "NOTE" = \'initial\'',
-          params: ['updated', '1', 'initial'],
-        },
-        {
-          index: 1,
-          op: 'insert',
-          rowKey: 'insert-1',
-          sql: 'INSERT INTO "HESPER_OWNER"."ORDERS" ("NOTE") VALUES (:1)',
-          previewSql: 'INSERT INTO "HESPER_OWNER"."ORDERS" ("NOTE") VALUES (\'new-row\')',
-          params: ['new-row'],
-        },
-      ],
+    const previewSpy = vi.spyOn(api, 'previewGridChanges').mockImplementationOnce(async (req) => {
+      expect(req.tableIdentity).toEqual(browseResp.tableIdentity)
+      return {
+        planId: 'ora-plan-1',
+        isProduction: false,
+        deleteCount: 0,
+        updateCount: 1,
+        insertCount: 1,
+        steps: [
+          {
+            index: 0,
+            op: 'update',
+            rowKey: 'row-1',
+            sql: 'UPDATE "HESPER_OWNER"."ORDERS" SET "NOTE" = :1 WHERE "ORDER_ID" = :2 AND "NOTE" = :3',
+            previewSql: 'UPDATE "HESPER_OWNER"."ORDERS" SET "NOTE" = \'updated\' WHERE "ORDER_ID" = 1 AND "NOTE" = \'initial\'',
+            params: ['updated', '1', 'initial'],
+          },
+          {
+            index: 1,
+            op: 'insert',
+            rowKey: 'insert-1',
+            sql: 'INSERT INTO "HESPER_OWNER"."ORDERS" ("NOTE") VALUES (:1)',
+            previewSql: 'INSERT INTO "HESPER_OWNER"."ORDERS" ("NOTE") VALUES (\'new-row\')',
+            params: ['new-row'],
+          },
+        ],
+      }
     })
     const applySpy = vi.spyOn(api, 'applyGridChanges').mockResolvedValueOnce({
       planId: 'ora-plan-1',
@@ -1914,6 +1943,7 @@ describe('Oracle Read-Only Query Edition UI', () => {
     ])
     vi.spyOn(api, 'listSequences').mockResolvedValue([
       { database, schema: 'HESPER_OWNER', name: 'SEQ_SCRATCH', oid: 1003, kind: 'sequence', comment: 'min=1, max=999, inc=1, cache=20, cycle=N, last=1' },
+      { database, schema: 'HESPER_OWNER', name: 'SEQ_SCRATCH_2', oid: 1004, kind: 'sequence', comment: 'min=1, max=999, inc=1, cache=20, cycle=N, last=1' },
     ])
     vi.spyOn(api, 'fetchCompletionCatalog').mockResolvedValue({ database, schema: 'HESPER_OWNER', tables: {} })
     vi.spyOn(api, 'openTabSession').mockResolvedValueOnce({
@@ -1978,13 +2008,36 @@ describe('Oracle Read-Only Query Edition UI', () => {
           schema: 'HESPER_OWNER',
           readOnly: false,
         },
-        planAtomicity: DDLAtomicity.AtomicityNonAtomic,
+        planAtomicity: DDLAtomicity.AtomicitySingleStmt,
         steps: [
           { index: 0, targets: ['SEQ_SCRATCH'], title: '删除序列 SEQ_SCRATCH', sql: 'DROP SEQUENCE "HESPER_OWNER"."SEQ_SCRATCH"' },
         ],
-        warnings: ['Oracle DDL 会自动隐式提交，不支持整批回滚'],
+        warnings: ['Oracle DDL 会自动隐式提交，无法回滚'],
         mayAffectOtherTables: false,
         confirmTarget: 'SEQ_SCRATCH',
+      })
+      .mockResolvedValueOnce({
+        action: CleanupAction.CleanupActionDrop,
+        engine: EngineType.EngineOracle,
+        targetSnapshot: {
+          connectionId: rwConnId,
+          configVersion: 1,
+          lifecycleEpoch: 1,
+          engine: EngineType.EngineOracle,
+          host: '127.0.0.1',
+          port: 1521,
+          database,
+          schema: 'HESPER_OWNER',
+          readOnly: false,
+        },
+        planAtomicity: DDLAtomicity.AtomicityNonAtomic,
+        steps: [
+          { index: 0, targets: ['SEQ_SCRATCH'], title: '删除序列 SEQ_SCRATCH', sql: 'DROP SEQUENCE "HESPER_OWNER"."SEQ_SCRATCH"' },
+          { index: 1, targets: ['SEQ_SCRATCH_2'], title: '删除序列 SEQ_SCRATCH_2', sql: 'DROP SEQUENCE "HESPER_OWNER"."SEQ_SCRATCH_2"' },
+        ],
+        warnings: ['Oracle DDL 会自动隐式提交，不支持整批回滚'],
+        mayAffectOtherTables: false,
+        confirmTarget: 'HESPER_OWNER',
       })
     const truncateSpy = vi.spyOn(api, 'truncateTables').mockResolvedValueOnce({
       action: CleanupAction.CleanupActionTruncate,
@@ -2041,8 +2094,23 @@ describe('Oracle Read-Only Query Edition UI', () => {
     await dropSeqBtn.trigger('click')
     await flushPromises()
     expect(previewCleanupSpy).toHaveBeenCalledTimes(2)
-    expect(host.get('[data-testid="cleanup-atomicity-badge"]').text()).toContain('Oracle 非原子逐项 DDL')
+    expect(host.get('[data-testid="cleanup-atomicity-badge"]').text()).toContain('Oracle 单语句 DDL')
     expect(host.get('[data-testid="cleanup-preview-sql"]').text()).toBe('DROP SEQUENCE "HESPER_OWNER"."SEQ_SCRATCH"')
+    ui.closeCleanupModal()
+    await nextTick()
+
+    // Multi-object (2-target) DROP uses AtomicityNonAtomic and renders Oracle 非原子逐项 DDL badge.
+    await host.get('[data-testid="overview-row-check-SEQ_SCRATCH"]').trigger('change')
+    await host.get('[data-testid="overview-row-check-SEQ_SCRATCH_2"]').trigger('change')
+    await host.get('[data-testid="overview-batch-drop"]').trigger('click')
+    await flushPromises()
+    expect(previewCleanupSpy).toHaveBeenCalledTimes(3)
+    expect(host.get('[data-testid="cleanup-atomicity-badge"]').text()).toContain('Oracle 非原子逐项 DDL')
+    const multiDropSqls = host.findAll('[data-testid="cleanup-preview-sql"]').map((el) => el.text())
+    expect(multiDropSqls).toEqual([
+      'DROP SEQUENCE "HESPER_OWNER"."SEQ_SCRATCH"',
+      'DROP SEQUENCE "HESPER_OWNER"."SEQ_SCRATCH_2"',
+    ])
     ui.closeCleanupModal()
     host.unmount()
 

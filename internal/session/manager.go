@@ -145,16 +145,21 @@ func (m *Manager) WithMetaConn(ctx context.Context, connID, db string, fn func(c
 }
 
 // TryWithIdleMetaConn borrows an already-idle open connection from Track A's metaPool
-// for (connID, db) without resolving config, reading secrets, dialing SSH, or opening any
-// new DB connection. Returns (false, nil) immediately when no current idle connection exists.
+// for (connID, db) pinned to expectedLifecycle without resolving config, reading secrets,
+// dialing SSH, or opening any new DB connection. Returns (false, nil) immediately when
+// lifecycle has advanced or no current idle connection exists.
 // If fn returns an error, the borrowed connection is closed/discarded without dialing a replacement.
-func (m *Manager) TryWithIdleMetaConn(ctx context.Context, connID, db string, fn func(conn driver.Conn) error) (bool, error) {
+func (m *Manager) TryWithIdleMetaConn(ctx context.Context, connID, db string, expectedLifecycle uint64, fn func(conn driver.Conn) error) (bool, error) {
 	if ctx.Err() != nil {
 		return false, ctx.Err()
 	}
 	key := connID + "\x00" + db
 	m.mu.Lock()
 	lifecycle := m.connLifecycle[connID]
+	if lifecycle != expectedLifecycle {
+		m.mu.Unlock()
+		return false, nil
+	}
 	p := m.metaPools[key]
 	if p != nil && p.lifecycle != lifecycle {
 		p = nil
@@ -590,9 +595,8 @@ func (p *metaPool) tryAcquireIdle(ctx context.Context) (driver.Conn, uint64, boo
 		pc := p.idle[len(p.idle)-1]
 		p.idle = p.idle[:len(p.idle)-1]
 		expired := p.idleTTL > 0 && !pc.returnedAt.IsZero() && time.Since(pc.returnedAt) >= p.idleTTL
-		p.mu.Unlock()
-
 		if expired || p.mgr.isTunnelGenLost(p.connID, pc.tunnelGen) {
+			p.mu.Unlock()
 			_ = pc.conn.Close()
 			p.mu.Lock()
 			if p.closed || !p.lifecycleCurrent() {
@@ -602,20 +606,29 @@ func (p *metaPool) tryAcquireIdle(ctx context.Context) (driver.Conn, uint64, boo
 			}
 			continue
 		}
+		// Track the borrowed connection in p.inUse before releasing p.mu and calling Ping(ctx)
+		// so closeAll() or evictGeneration() can immediately interrupt a stalled Ping socket.
+		p.inUse[pc.conn] = pc.tunnelGen
+		p.mu.Unlock()
 
 		if err := pc.conn.Ping(ctx); err == nil {
 			p.mu.Lock()
 			if p.closed || !p.lifecycleCurrent() || p.mgr.isTunnelGenLost(p.connID, pc.tunnelGen) {
+				delete(p.inUse, pc.conn)
 				p.mu.Unlock()
 				_ = pc.conn.Close()
 				<-p.sem
 				return nil, 0, false
 			}
-			p.inUse[pc.conn] = pc.tunnelGen
 			p.mu.Unlock()
 			return pc.conn, pc.tunnelGen, true
 		}
+
+		p.mu.Lock()
+		delete(p.inUse, pc.conn)
+		p.mu.Unlock()
 		_ = pc.conn.Close()
+
 		p.mu.Lock()
 		if p.closed || !p.lifecycleCurrent() {
 			p.mu.Unlock()

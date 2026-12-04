@@ -110,7 +110,7 @@ func (s *SchemaService) PreviewCleanup(ctx context.Context, req dto.CleanupPrevi
 	}
 
 	if plan.dialect == dto.EngineOracle && s.sessMgr != nil {
-		s.enrichOracleCleanupRisks(ctx, req.ConnectionID, info.Snapshot.Database, info.Snapshot.Schema, plan.action, cleanupTargetRefs(&plan), &plan)
+		s.enrichOracleCleanupRisks(ctx, req.ConnectionID, info.Snapshot.Database, info.Snapshot.Schema, info.Snapshot.LifecycleEpoch, plan.action, cleanupTargetRefs(&plan), &plan)
 	}
 
 	previewSteps := make([]dto.CleanupPreviewStep, len(plan.steps))
@@ -1797,6 +1797,9 @@ func buildTruncateSteps(dialect dto.EngineType, in cleanupBuildInput) (cleanupPl
 		if schema == "" {
 			return cleanupPlan{}, dto.NewAppError(dto.ErrInvalidArgument, "Oracle 清空表必须指定目标 Schema (owner)", "")
 		}
+		if err := validateOracleCleanupIdent(schema, "Schema (owner)"); err != nil {
+			return cleanupPlan{}, err
+		}
 		if in.cascade {
 			return cleanupPlan{}, dto.NewAppError(dto.ErrUnsupported, "Oracle 受限清理暂不支持 TRUNCATE ... CASCADE，请先单独处理子表外键引用", "")
 		}
@@ -1805,6 +1808,9 @@ func buildTruncateSteps(dialect dto.EngineType, in cleanupBuildInput) (cleanupPl
 		}
 		plan.steps = make([]cleanupExecStep, len(tables))
 		for i, t := range tables {
+			if err := validateOracleCleanupIdent(t, "表名"); err != nil {
+				return cleanupPlan{}, err
+			}
 			sqlStr := fmt.Sprintf("TRUNCATE TABLE %s.%s", quoteDoubleIdent(schema), quoteDoubleIdent(t))
 			plan.steps[i] = cleanupExecStep{
 				preview: dto.CleanupPreviewStep{
@@ -1824,8 +1830,8 @@ func buildTruncateSteps(dialect dto.EngineType, in cleanupBuildInput) (cleanupPl
 		}
 		plan.mayAffectOtherTables = false
 		plan.warnings = append(plan.warnings,
-			"Oracle 的 TRUNCATE TABLE 属于自动提交 DDL，无法在失败后回滚，且不会重置 IDENTITY 自增序列值",
-			"若存在指向目标表的启用外键，不带 CASCADE 的 TRUNCATE 将被数据库拒绝 (ORA-02266)",
+			"Oracle 的 TRUNCATE TABLE 属于自动提交 DDL，无法在失败后回滚，且不会重置 IDENTITY 自增序列值；执行时按 \"OWNER\".\"NAME\" 解析目标且无法在 DDL 期间跨语句持锁，请避免并发执行 DDL 或同名重建",
+			"若存在其他表指向目标表的启用外键，不带 CASCADE 的 TRUNCATE 将被数据库拒绝 (ORA-02266)",
 		)
 
 	default:
@@ -2054,11 +2060,17 @@ func buildDropSteps(dialect dto.EngineType, in cleanupBuildInput) (cleanupPlan, 
 		if schema == "" {
 			return cleanupPlan{}, dto.NewAppError(dto.ErrInvalidArgument, "Oracle 删除对象必须指定目标 Schema (owner)", "")
 		}
+		if err := validateOracleCleanupIdent(schema, "Schema (owner)"); err != nil {
+			return cleanupPlan{}, err
+		}
 		if in.cascade {
 			return cleanupPlan{}, dto.NewAppError(dto.ErrUnsupported, "Oracle 受限清理暂不支持 DROP ... CASCADE CONSTRAINTS / PURGE，请先手动处理依赖对象", "")
 		}
 		plan.steps = make([]cleanupExecStep, len(objs))
 		for i, o := range objs {
+			if err := validateOracleCleanupIdent(o.Name, "对象名"); err != nil {
+				return cleanupPlan{}, err
+			}
 			kw := pgDropKeyword(o.Kind)
 			sqlStr := fmt.Sprintf("DROP %s %s.%s", kw, quoteDoubleIdent(schema), quoteDoubleIdent(o.Name))
 			plan.steps[i] = cleanupExecStep{
@@ -2078,9 +2090,9 @@ func buildDropSteps(dialect dto.EngineType, in cleanupBuildInput) (cleanupPlan, 
 			plan.planAtomicity = dto.AtomicityNonAtomic
 		}
 		plan.mayAffectOtherTables = false
-		plan.warnings = append(plan.warnings, "Oracle 的 DROP 属于自动提交 DDL，无法在失败后回滚；多目标清理如中途失败，已完成步骤不会撤销")
+		plan.warnings = append(plan.warnings, "Oracle 的 DROP 属于自动提交 DDL，无法在失败后回滚；多目标清理如中途失败，已完成步骤不会撤销；执行时按 \"OWNER\".\"NAME\" 解析目标且无法在 DDL 期间跨语句持锁，请避免并发执行 DDL 或同名重建")
 		if hasTable {
-			plan.warnings = append(plan.warnings, "不带 PURGE 的 DROP TABLE 可能将表移入 Oracle 回收站 (RECYCLEBIN)，同时会删除附属索引与触发器；若存在启用外键引用将被拒绝 (ORA-02449)")
+			plan.warnings = append(plan.warnings, "不带 PURGE 的 DROP TABLE 可能将表移入 Oracle 回收站 (RECYCLEBIN)，同时会删除附属索引与触发器；若存在其他表的外键引用 (包括已禁用的外键) 将被数据库拒绝 (ORA-02449)")
 		}
 
 	default:
@@ -2308,11 +2320,30 @@ func cleanupTargetRefs(plan *cleanupPlan) []dto.ObjectRef {
 	return refs
 }
 
+const maxOracleCleanupIdentBytes = 128
+
+func validateOracleCleanupIdent(ident, label string) *dto.AppError {
+	if ident == "" {
+		return dto.NewAppError(dto.ErrInvalidArgument, fmt.Sprintf("Oracle %s不能为空", label), "")
+	}
+	if strings.ContainsRune(ident, '\x00') {
+		return dto.NewAppError(dto.ErrInvalidArgument, fmt.Sprintf("Oracle %s包含非法空字符", label), "")
+	}
+	if strings.ContainsRune(ident, '"') {
+		return dto.NewAppError(dto.ErrInvalidArgument, fmt.Sprintf("Oracle %s不允许包含双引号字符 (\")", label), "")
+	}
+	if len(ident) > maxOracleCleanupIdentBytes {
+		return dto.NewAppError(dto.ErrInvalidArgument, fmt.Sprintf("Oracle %s长度超过 %d 字节限制", label, maxOracleCleanupIdentBytes), "")
+	}
+	return nil
+}
+
 func (s *SchemaService) enrichOracleCleanupRisks(
 	ctx context.Context,
 	connID string,
 	db string,
 	owner string,
+	expectedLifecycle uint64,
 	action dto.CleanupAction,
 	targets []dto.ObjectRef,
 	plan *cleanupPlan,
@@ -2322,7 +2353,7 @@ func (s *SchemaService) enrichOracleCleanupRisks(
 	}
 	var mayAffect bool
 	var extraWarnings []string
-	used, err := s.sessMgr.TryWithIdleMetaConn(ctx, connID, db, func(conn driver.Conn) error {
+	used, err := s.sessMgr.TryWithIdleMetaConn(ctx, connID, db, expectedLifecycle, func(conn driver.Conn) error {
 		insp, ok := conn.(oracleCleanupRiskInspector)
 		if !ok {
 			return nil

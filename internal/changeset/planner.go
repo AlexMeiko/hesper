@@ -2,6 +2,7 @@ package changeset
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -59,6 +60,13 @@ func BuildChangePlan(
 		return nil, nil, dto.NewAppError(
 			dto.ErrReadOnlyDenied,
 			"当前连接处于只读模式或目标对象不可写入，已拒绝生成变更计划",
+			strings.Join(ws.Editability.Reasons, "; "),
+		)
+	}
+	if ws.Dialect == dto.EngineOracle && len(req.Deletes) > 0 && slices.Contains(ws.Editability.Reasons, "no_delete_privilege") {
+		return nil, nil, dto.NewAppError(
+			dto.ErrReadOnlyDenied,
+			"当前 Oracle 账号缺少该表的 DELETE 权限，已拒绝生成删除计划",
 			strings.Join(ws.Editability.Reasons, "; "),
 		)
 	}
@@ -489,11 +497,20 @@ func isCellNoop(dialect dto.EngineType, col driver.WriteColumn, orig dto.Origina
 	if orig.Truncated || orig.Kind == dto.KindBinary {
 		return false, nil
 	}
-	if dialect == dto.EngineOracle && col.CompareStrategy == driver.CompareOracleBool {
-		origBool, err := parseOracleBoolLiteral(col.Detail.Name, orig.Text)
-		if err == nil {
-			if newBool, ok := boundVal.(bool); ok {
-				return origBool == newBool, nil
+	if dialect == dto.EngineOracle {
+		switch col.CompareStrategy {
+		case driver.CompareOracleBool:
+			origBool, err := parseOracleBoolLiteral(col.Detail.Name, orig.Text)
+			if err == nil {
+				if newBool, ok := boundVal.(bool); ok {
+					return origBool == newBool, nil
+				}
+			}
+		case driver.CompareOracleNumber:
+			if newNum, ok := boundVal.(driver.OracleNumberParam); ok {
+				if equalOracleNumberValues(col.Detail.Name, orig.Text, string(newNum)) {
+					return true, nil
+				}
 			}
 		}
 	}
