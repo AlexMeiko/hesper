@@ -5,7 +5,9 @@ import {
   AlertTriangle,
   Code2,
   Database,
+  Download,
   FileCode2,
+  FileUp,
   Filter,
   Info,
   MapPin,
@@ -55,6 +57,7 @@ const isDrawerOpen = computed(() => gridEdit.isDrawerOpen(props.tab.id))
 
 const conn = computed(() => connStore.getConnection(props.tab.connectionId))
 const activeConn = computed(() => connStore.getActive(props.tab.connectionId))
+const isReadOnly = computed(() => Boolean(conn.value?.readOnly))
 const isRestrictedReadOnly = computed(() => Boolean(activeConn.value?.capabilities.restrictedReadOnlyQuery))
 const dialect = computed<EngineType>(
   () => activeConn.value?.detectedType ?? conn.value?.driver ?? EngineType.EngineMySQL,
@@ -296,6 +299,25 @@ function openNewQueryFromTable() {
   )
 }
 
+function openDataExport() {
+  uiStore.openDataExportModal({
+    connectionId: props.tab.connectionId,
+    database: props.tab.database,
+    schema: props.tab.schema,
+    table: props.tab.table,
+  })
+}
+
+function openDataImport() {
+  if (isReadOnly.value) return
+  uiStore.openDataImportModal({
+    connectionId: props.tab.connectionId,
+    database: props.tab.database,
+    schema: props.tab.schema,
+    table: props.tab.table,
+  })
+}
+
 function onGridCopied(notice: GridCopyNotice) {
   uiStore.notify(notice.kind, notice.message, notice.detail, notice.detail ? 5500 : 3800)
 }
@@ -416,6 +438,29 @@ function onGridCopied(notice: GridCopyNotice) {
         >
           <Code2 class="w-3.5 h-3.5" />
           SQL
+        </button>
+
+        <button
+          type="button"
+          data-testid="browse-export-data-btn"
+          class="btn"
+          title="导出当前表数据为 CSV / JSON / NDJSON"
+          @click="openDataExport"
+        >
+          <Download class="w-3.5 h-3.5" />
+          导出 CSV/JSON
+        </button>
+
+        <button
+          type="button"
+          data-testid="browse-import-data-btn"
+          class="btn"
+          :disabled="isReadOnly"
+          :title="isReadOnly ? '当前连接处于只读模式，已禁用 CSV/JSON 数据导入' : '从本地 CSV / JSON / NDJSON 文件流式导入数据到当前表'"
+          @click="openDataImport"
+        >
+          <FileUp class="w-3.5 h-3.5" />
+          导入 CSV/JSON
         </button>
 
         <button type="button" class="btn" title="查看列定义、索引与 DDL" @click="openDdl">

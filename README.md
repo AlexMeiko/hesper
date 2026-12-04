@@ -13,7 +13,7 @@
 ### 多引擎统一工作台
 
 - **MySQL / MariaDB / PostgreSQL / SQLite**：统一操作习惯，并按引擎原生能力自动展现层级结构 (PostgreSQL 展示 Database → Schema → Table / View / Sequence；MariaDB 支持原生 Sequence；SQLite 直接打开本地数据库文件)。
-- **Oracle (受限查询 + 可选事务网格编辑、对象清理与流式 SQL 导入导出)**：纯 Go 驱动访问单个固定 `service` 的业务 PDB，支持直连 TCP、SSH 隧道与 TCPS `verify-full` / mTLS 加密传输 (`prefer`/`require`/`verify-ca` 严格拒绝，校验失败绝不降级 TCP)，支持多 `owner` 目录浏览 (普通表、视图、物化视图与序列)、普通表只读分页浏览与结构查看、视图与物化视图声明查看/复制、只读序列元数据展示 (绝不调用 `NEXTVAL`)，以及独占会话内的受限单条 `SELECT` 查询 (支持表别名、`JOIN`、非递归 `WITH` CTE、`DISTINCT`、安全聚合、`GROUP BY`/`HAVING`、`IN`/`BETWEEN`/`LIKE`/`CASE`、`OFFSET ... FETCH ...`、`Execute-Once` 快照翻页、38 位 `NUMBER` 无损展示与显式中断断线)。新建 Oracle 配置默认只读 (支持只读浏览、查询与流式 `.sql` 导出)；显式取消只读后开放参数化 (`:1`/`:2`) 事务网格编辑 (`INSERT`/`UPDATE`/`DELETE`，含表锁与物理对象身份/结构指纹复核、无稳定键仅新增、虚拟/自增/LOB 列只读保护与空字符串等价 `NULL` 提示)、对象清理 (`TRUNCATE TABLE` / `DROP TABLE|VIEW|MATERIALIZED VIEW|SEQUENCE` 五态报告与事后只读核对) 以及流式 `.sql` 导入 (支持含独立 `/` 终结符的 PL/SQL 块，派发前拒绝 SQL*Plus 客户端指令，活跃事务内拒绝隐式提交 DDL)。自由 SQL 编辑器写入/DDL/PL/SQL、优雅取消 (`SupportsCancel=false`) 与 Oracle 19c 实库认证留待后续版本开放。
+- **Oracle (受限查询 + 可选事务网格编辑、对象清理与流式 SQL / CSV / JSON 导入导出)**：纯 Go 驱动访问单个固定 `service` 的业务 PDB，支持直连 TCP、SSH 隧道与 TCPS `verify-full` / mTLS 加密传输 (`prefer`/`require`/`verify-ca` 严格拒绝，校验失败绝不降级 TCP)，支持多 `owner` 目录浏览 (普通表、视图、物化视图与序列)、普通表只读分页浏览与结构查看、视图与物化视图声明查看/复制、只读序列元数据展示 (绝不调用 `NEXTVAL`)，以及独占会话内的受限单条 `SELECT` 查询 (支持表别名、`JOIN`、非递归 `WITH` CTE、`DISTINCT`、安全聚合、`GROUP BY`/`HAVING`、`IN`/`BETWEEN`/`LIKE`/`CASE`、`OFFSET ... FETCH ...`、`Execute-Once` 快照翻页、38 位 `NUMBER` 无损展示与显式中断断线)。新建 Oracle 配置默认只读 (支持只读浏览、查询与流式 `.sql` / CSV / JSON 导出)；显式取消只读后开放参数化 (`:1`/`:2`) 事务网格编辑 (`INSERT`/`UPDATE`/`DELETE`，含表锁与物理对象身份/结构指纹复核、无稳定键仅新增、虚拟/自增/LOB 列只读保护与空字符串等价 `NULL` 提示)、对象清理 (`TRUNCATE TABLE` / `DROP TABLE|VIEW|MATERIALIZED VIEW|SEQUENCE` 五态报告与事后只读核对)、流式 `.sql` 导入 (支持含独立 `/` 终结符的 PL/SQL 块，派发前拒绝 SQL*Plus 客户端指令，活跃事务内拒绝隐式提交 DDL) 以及流式 CSV / JSON 数据导入 (事务内 `LOCK TABLE ... IN ROW SHARE MODE NOWAIT` 与 `:1`/`:2` 参数化无损 `NUMBER` 批量写入)。自由 SQL 编辑器写入/DDL/PL/SQL、优雅取消 (`SupportsCancel=false`) 与 Oracle 19c 实库认证留待后续版本开放。
 - **多方言 SQL 编辑器**：基于 CodeMirror 6，支持语法高亮 (含 Oracle PL/SQL 方言)、表与列自动补全，切换标签保留编辑历史、光标与分屏比例。
 - **高效浏览与导航**：虚拟滚动对象树与数据网格，双击表开启实时浏览 (支持 `WHERE` 过滤、排序与 DDL 查看)，内置浅色 / 深色 / 跟随系统主题及多档字号。
 
@@ -45,6 +45,11 @@
 
 - **同方言往返保真流式导出 (`.sql`)**：完整覆盖 MySQL / MariaDB / PostgreSQL / SQLite / Oracle 五引擎。导出前通过轻量 `PreviewExportSQL` 检查不支持特性、循环外键与同库缺失父表 (支持一键补选) 及快照边界提示；采用单连接一致性读快照 (MySQL 显式先设 `REPEATABLE READ`，PostgreSQL 采用 `REPEATABLE READ READ ONLY` 并按导出时刻同步序列真实 `(last_value, is_called)`，SQLite 使用 `query_only` 读事务并复用 1000+ 列宽表分支，Oracle 使用 `SET TRANSACTION READ ONLY` 且绝不消耗源 `NEXTVAL`)，按逆序 `DROP`、拓扑序建表与独立索引 (`StandaloneIndexes`)、数据 `INSERT` (MySQL 使用 `NO_BACKSLASH_ESCAPES` 无关的 `CONVERT(X'...' USING utf8mb4)`，PG 保留 `IDENTITY ALWAYS` 的 `OVERRIDING SYSTEM VALUE`，Oracle 支持有界完整 `CLOB`/`NCLOB`/`BLOB`/`RAW` 并区分 `NULL` 与 `EMPTY_CLOB()`/`EMPTY_BLOB()`)、以及装载后触发器 (Oracle 附独立 `/` 终结符) 与序列/自增恢复 (Oracle 采用 `START WITH LIMIT VALUE`) 四阶段写出，先落目标目录唯一临时文件并 `Sync` 后原子替换。
 - **统一 `sqlsplit.Scan` 流式导入 (`.sql`)**：与编辑器共享一套多方言切分状态机，支持大文件增量扫描、UTF-8 BOM 剥离、Oracle PL/SQL 块内 `;` 保留与独立 `/` 终结符，以及 64 MiB 单句上限；派发前直接拒绝 PG `COPY ... FROM stdin`、`psql`/MySQL 客户端元命令 (`\connect`/`SOURCE` 等) 与 Oracle SQL*Plus 指令 (`SET DEFINE`/`SPOOL`/`@script`/`&var` 等)。导入携带通用 `OperationTargetSnapshot` 防错库快照与文件身份校验，生产环境强制输入起始目标名并默认聚焦取消，只读连接直接拦截；首句即拦截 `SET autocommit` / `XA` / `PREPARE TRANSACTION`，显式事务内预拒隐式提交 DDL (MySQL 放行 `CREATE/DROP TEMPORARY TABLE`)，遇传输中断时先捕获 `WriteSent()` 诚实回报 `outcome_unknown` (精确定位语句号与行号)，支持运行中即时取消等锁/慢语句，界面严格标示「执行成功语句数」与「事务性改动已回滚」。
+
+### 流式 CSV / JSON 数据导出与导入
+
+- **五引擎统一流式数据导出 (`CSV` / `JSON Array` / `NDJSON`)**：覆盖 MySQL / MariaDB / PostgreSQL / SQLite / Oracle 五引擎 (只读与可写连接均可导出)。支持自定义列子集、CSV 分隔符 (`,` / `;` / `Tab`)、首行列名、UTF-8 BOM、`NULL` 标记、LF/CRLF 换行符及 JSON 缩进美化；采用单连接一致性读快照、超过 `2^53` 的大整数与 38 位小数无损序列化 (绝不经过 `float64`)、按行完整抓回 BLOB/长文本 (截断无流引用 fail-closed)，先写目标目录唯一临时文件并 `Sync` 后原子替换原文件，支持实时行/字节进度与运行中取消。
+- **流式数据导入与 PostgreSQL `pgx.CopyFrom` 高速通道**：前段采样预览 (`PreviewImportData`) 严格限制读取前 64 KiB / 20 行且离线不拨号不读密，提供交互式列映射 (自动禁用并标示 `VIRTUAL`/`STORED` 生成列与 `GENERATED ALWAYS` 身份列)。支持单事务原子导入 (遇错整体回滚，PostgreSQL 下自动启用 `pgx.CopyFrom` 二进制高速流式通道) 与非原子遇错继续模式 (`ContinueOnError`，PG 切入 Savepoint 行隔离参数化 INSERT，记录前 200 条 1-based 行号错误明细)；Oracle 走独立可写参数化批量导入器 (`LOCK TABLE ... IN ROW SHARE MODE NOWAIT` + `:1`/`:2` + 无损 `NUMBER`)，保持自由 SQL 编辑器只读边界不变。全链路强制 `OperationTargetSnapshot` 防错库校验、文件变更检测、只读拦截、生产环境目标名确认及 `WriteSent()` `outcome_unknown` 保护，完成后自动刷新关联 `BrowseTab` 与目录缓存。
 
 ---
 
@@ -138,7 +143,7 @@ hesper/
 │   ├── binding/            # 前端 RPC 绑定与二进制流式接口
 │   ├── service/            # 连接、查询、元数据与网格变更编排
 │   ├── changeset/          # 事务变更计划、结构指纹复核与单持有者状态机
-│   ├── transfer/           # 纯 Go 流式 SQL 导入导出引擎 (同方言保真格式化、拓扑排序与事务护栏)
+│   ├── transfer/           # 纯 Go 流式 SQL 与 CSV/JSON 导入导出引擎 (同方言保真、PG CopyFrom、拓扑排序与事务护栏)
 │   ├── tunnel/             # SSH 隧道池、通道适配、Known Hosts 与 Agent
 │   ├── session/            # 会话管理、取消栅栏与状态同步
 │   ├── driver/             # 共享 TLS/mTLS 与四库驱动实现

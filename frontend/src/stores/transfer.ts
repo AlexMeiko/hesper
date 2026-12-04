@@ -16,6 +16,7 @@ export interface ActiveTransferTask {
   connectionId: string
   database: string
   schema: string
+  table?: string
   filePath: string
   status: TransferStatus
   startedAt: number
@@ -31,6 +32,7 @@ export interface StartTransferTaskOptions {
   connectionId: string
   database: string
   schema: string
+  table?: string
   filePath: string
   totalTables?: number
   totalBytes?: number
@@ -47,7 +49,14 @@ function isTerminalTransferStatus(status: TransferStatus | undefined): boolean {
 }
 
 function makeTaskId(kind: TransferKind): string {
-  const prefix = kind === TransferKind.TransferKindExportSQL ? 'export' : 'import'
+  const prefix =
+    kind === TransferKind.TransferKindExportSQL
+      ? 'export'
+      : kind === TransferKind.TransferKindImportSQL
+        ? 'import'
+        : kind === TransferKind.TransferKindExportData
+          ? 'export-data'
+          : 'import-data'
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return `${prefix}-${crypto.randomUUID()}`
   }
@@ -55,7 +64,7 @@ function makeTaskId(kind: TransferKind): string {
 }
 
 /**
- * Tracks streaming SQL export/import tasks, live throttled Wails `transfer:progress` events,
+ * Tracks streaming SQL and CSV/JSON export/import tasks, live throttled Wails `transfer:progress` events,
  * cancellation requests, and active-transfer guards for disconnect / tab-close flows.
  */
 export const useTransferStore = defineStore('transfer', () => {
@@ -81,6 +90,7 @@ export const useTransferStore = defineStore('transfer', () => {
       connectionId: opts.connectionId,
       database: opts.database,
       schema: opts.schema,
+      table: opts.table ?? '',
       filePath: opts.filePath,
       status: TransferStatus.TransferStatusRunning,
       startedAt: Date.now(),
@@ -89,7 +99,7 @@ export const useTransferStore = defineStore('transfer', () => {
         taskId: opts.taskId,
         kind: opts.kind,
         status: TransferStatus.TransferStatusRunning,
-        currentObject: '',
+        currentObject: opts.table ?? '',
         completedTables: 0,
         totalTables: opts.totalTables ?? 0,
         rowsProcessed: 0,
@@ -98,6 +108,7 @@ export const useTransferStore = defineStore('transfer', () => {
         executedStmts: 0,
         executedSucceededStmts: 0,
         failedStmts: 0,
+        failedRows: 0,
         currentLine: 0,
       },
       result: null,
@@ -156,7 +167,9 @@ export const useTransferStore = defineStore('transfer', () => {
       rowsProcessed:
         typeof result.rowsExported === 'number' && result.rowsExported > 0
           ? result.rowsExported
-          : task.progress.rowsProcessed,
+          : typeof result.rowsImported === 'number' && result.rowsImported > 0
+            ? result.rowsImported
+            : task.progress.rowsProcessed,
       bytesProcessed:
         typeof result.bytesWritten === 'number' && result.bytesWritten > 0
           ? result.bytesWritten
@@ -168,6 +181,7 @@ export const useTransferStore = defineStore('transfer', () => {
           ? result.executedSucceededStmts
           : task.progress.executedSucceededStmts,
       failedStmts: typeof result.failedStmts === 'number' ? result.failedStmts : task.progress.failedStmts,
+      failedRows: typeof result.failedRows === 'number' ? result.failedRows : task.progress.failedRows,
     }
     lastCompletedTaskId.value = taskId
   }

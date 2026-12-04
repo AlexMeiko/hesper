@@ -14,17 +14,24 @@ import {
   type CompletionCatalog,
   type ConnectionDTO,
   type ConnectResult,
+  type DataFileFormat,
   type DatabaseInfo,
   type DropObjectsRequest,
   type DropVerifyRequest,
   type DropVerifyResult,
   type ExecuteSQLRequest,
   type ExecuteSQLResponse,
+  type ExportDataPreview,
+  type ExportDataPreviewRequest,
+  type ExportDataRequest,
   type ExportSQLPreview,
   type ExportSQLPreviewRequest,
   type ExportSQLRequest,
   type FetchResultPageRequest,
   type FetchResultPageResponse,
+  type ImportDataPreview,
+  type ImportDataPreviewRequest,
+  type ImportDataRequest,
   type ImportSQLPreview,
   type ImportSQLPreviewRequest,
   type ImportSQLRequest,
@@ -399,6 +406,47 @@ export const api = {
   },
   cancelTransfer(taskID: string): Promise<boolean> {
     return call(async () => (await transferBinding()).CancelTransfer(taskID))
+  },
+
+  // --- Streaming CSV / JSON Data Export / Import (PR #17) ---
+  pickExportDataPath(defaultFilename: string, format: DataFileFormat | string): Promise<string> {
+    return call(async () => (await transferBinding()).PickExportDataPath(defaultFilename, format))
+  },
+  pickImportDataFile(): Promise<string> {
+    return call(async () => (await transferBinding()).PickImportDataFile())
+  },
+  previewExportData(req: ExportDataPreviewRequest): Promise<ExportDataPreview> {
+    return call(async () => (await transferBinding()).PreviewExportData(req))
+  },
+  previewExportDataWithSSHSecret(
+    req: ExportDataPreviewRequest,
+    sshSecret: string,
+    saveSecret: boolean,
+  ): Promise<ExportDataPreview> {
+    return call(async () => (await transferBinding()).PreviewExportDataWithSSHSecret(req, sshSecret, saveSecret))
+  },
+  exportTableData(req: ExportDataRequest): Promise<TransferResult> {
+    return call(async () => (await transferBinding()).ExportTableData(req))
+  },
+  exportTableDataWithSSHSecret(
+    req: ExportDataRequest,
+    sshSecret: string,
+    saveSecret: boolean,
+  ): Promise<TransferResult> {
+    return call(async () => (await transferBinding()).ExportTableDataWithSSHSecret(req, sshSecret, saveSecret))
+  },
+  previewImportData(req: ImportDataPreviewRequest): Promise<ImportDataPreview> {
+    return call(async () => (await transferBinding()).PreviewImportData(req))
+  },
+  importTableData(req: ImportDataRequest): Promise<TransferResult> {
+    return call(async () => (await transferBinding()).ImportTableData(req))
+  },
+  importTableDataWithSSHSecret(
+    req: ImportDataRequest,
+    sshSecret: string,
+    saveSecret: boolean,
+  ): Promise<TransferResult> {
+    return call(async () => (await transferBinding()).ImportTableDataWithSSHSecret(req, sshSecret, saveSecret))
   },
 
   // --- Background Wails Events ---

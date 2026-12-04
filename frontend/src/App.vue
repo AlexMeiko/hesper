@@ -17,6 +17,8 @@ import CommandPalette from './components/CommandPalette.vue'
 import ConfirmDialog from './components/ConfirmDialog.vue'
 import ConnectionModal from './components/ConnectionModal.vue'
 import DatabaseOverviewView from './components/DatabaseOverviewView.vue'
+import DataExportModal from './components/DataExportModal.vue'
+import DataImportModal from './components/DataImportModal.vue'
 import DDLReportModal from './components/DDLReportModal.vue'
 import ExplorerSidebar from './components/ExplorerSidebar.vue'
 import QueryTabView from './components/QueryTabView.vue'
@@ -235,6 +237,8 @@ onUnmounted(() => {
     <DDLReportModal />
     <SqlExportModal />
     <SqlImportModal />
+    <DataExportModal />
+    <DataImportModal />
     <ValueInspector />
     <ConfirmDialog />
     <SSHSecretModal />

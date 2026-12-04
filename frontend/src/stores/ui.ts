@@ -110,6 +110,20 @@ export interface SqlImportModalRequest {
   schema: string
 }
 
+export interface DataExportModalRequest {
+  connectionId: string
+  database: string
+  schema: string
+  table: string
+}
+
+export interface DataImportModalRequest {
+  connectionId: string
+  database: string
+  schema: string
+  table: string
+}
+
 export interface DDLReportModalState {
   connectionId: string
   database: string
@@ -161,6 +175,8 @@ export const useUiStore = defineStore('ui', () => {
   const ddlReportModal = ref<DDLReportModalState | null>(null)
   const sqlExportModal = ref<SqlExportModalRequest | null>(null)
   const sqlImportModal = ref<SqlImportModalRequest | null>(null)
+  const dataExportModal = ref<DataExportModalRequest | null>(null)
+  const dataImportModal = ref<DataImportModalRequest | null>(null)
   const confirmDialog = ref<ConfirmDialogState | null>(null)
   let confirmResolver: ((ok: boolean) => void) | null = null
   const sshSecretPrompt = ref<SSHAuthPrompt | null>(null)
@@ -295,6 +311,46 @@ export const useUiStore = defineStore('ui', () => {
     sqlImportModal.value = null
   }
 
+  function openDataExportModal(req: DataExportModalRequest) {
+    dataExportModal.value = {
+      connectionId: req.connectionId,
+      database: req.database,
+      schema: req.schema,
+      table: req.table,
+    }
+  }
+
+  function closeDataExportModal() {
+    const transfer = useTransferStore()
+    if (
+      dataExportModal.value &&
+      transfer.hasActiveTransfersByKind(TransferKind.TransferKindExportData, dataExportModal.value.connectionId)
+    ) {
+      return
+    }
+    dataExportModal.value = null
+  }
+
+  function openDataImportModal(req: DataImportModalRequest) {
+    dataImportModal.value = {
+      connectionId: req.connectionId,
+      database: req.database,
+      schema: req.schema,
+      table: req.table,
+    }
+  }
+
+  function closeDataImportModal() {
+    const transfer = useTransferStore()
+    if (
+      dataImportModal.value &&
+      transfer.hasActiveTransfersByKind(TransferKind.TransferKindImportData, dataImportModal.value.connectionId)
+    ) {
+      return
+    }
+    dataImportModal.value = null
+  }
+
   function requestConfirm(opts: ConfirmOptions): Promise<boolean> {
     if (confirmResolver) {
       confirmResolver(false)
@@ -351,6 +407,8 @@ export const useUiStore = defineStore('ui', () => {
       Boolean(ddlReportModal.value) ||
       Boolean(sqlExportModal.value) ||
       Boolean(sqlImportModal.value) ||
+      Boolean(dataExportModal.value) ||
+      Boolean(dataImportModal.value) ||
       Boolean(inspectedCell.value) ||
       gridEdit.activeEditor?.surface === 'modal' ||
       commandPaletteOpen.value ||
@@ -405,6 +463,24 @@ export const useUiStore = defineStore('ui', () => {
         return true
       }
       closeSqlExportModal()
+      return true
+    }
+    if (dataImportModal.value) {
+      if (
+        useTransferStore().hasActiveTransfersByKind(TransferKind.TransferKindImportData, dataImportModal.value.connectionId)
+      ) {
+        return true
+      }
+      closeDataImportModal()
+      return true
+    }
+    if (dataExportModal.value) {
+      if (
+        useTransferStore().hasActiveTransfersByKind(TransferKind.TransferKindExportData, dataExportModal.value.connectionId)
+      ) {
+        return true
+      }
+      closeDataExportModal()
       return true
     }
     if (inspectedCell.value) {
@@ -481,6 +557,8 @@ export const useUiStore = defineStore('ui', () => {
     ddlReportModal,
     sqlExportModal,
     sqlImportModal,
+    dataExportModal,
+    dataImportModal,
     confirmDialog,
     sshSecretPrompt,
     sshSecretSaveMode,
@@ -509,6 +587,10 @@ export const useUiStore = defineStore('ui', () => {
     closeSqlExportModal,
     openSqlImportModal,
     closeSqlImportModal,
+    openDataExportModal,
+    closeDataExportModal,
+    openDataImportModal,
+    closeDataImportModal,
     requestConfirm,
     resolveConfirm,
     requestSSHSecret,

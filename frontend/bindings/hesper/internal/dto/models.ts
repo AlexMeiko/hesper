@@ -1412,7 +1412,7 @@ export enum ValueKind {
 };
 
 /**
- * TransferKind identifies a streaming SQL file transfer task direction.
+ * TransferKind identifies a streaming file transfer task direction and mode.
  */
 export enum TransferKind {
     /**
@@ -1422,7 +1422,32 @@ export enum TransferKind {
 
     TransferKindExportSQL = "export_sql",
     TransferKindImportSQL = "import_sql",
+    TransferKindExportData = "export_data",
+    TransferKindImportData = "import_data",
 };
+
+/**
+ * DataFileFormat identifies a streaming structured data file format.
+ */
+export enum DataFileFormat {
+    /**
+     * The Go zero value for the underlying type of the enum.
+     */
+    $zero = "",
+
+    DataFormatCSV = "csv",
+    DataFormatJSONArray = "json_array",
+    DataFormatNDJSON = "ndjson",
+};
+
+/**
+ * DataColumnMapping maps one source column from a CSV/JSON file onto a target table column.
+ */
+export interface DataColumnMapping {
+    "sourceColumn": string;
+    "targetColumn": string;
+    "skip": boolean;
+}
 
 /**
  * TransferStatus reports the authoritative lifecycle or terminal status of a transfer task.
@@ -1541,6 +1566,112 @@ export interface ImportSQLRequest {
 }
 
 /**
+ * ExportDataPreviewRequest previews single-table structured data exportability,
+ * available columns, and snapshot warnings without creating any temporary file.
+ */
+export interface ExportDataPreviewRequest {
+    "connectionId": string;
+    "database": string;
+    "schema"?: string;
+    "table": string;
+}
+
+/**
+ * ExportDataPreview carries target identity snapshot, table columns, blocking unsupported reasons,
+ * and snapshot consistency warnings for CSV/JSON table export.
+ */
+export interface ExportDataPreview {
+    "targetSnapshot": OperationTargetSnapshot;
+    "columns": ColumnDetail[] | null;
+    "unsupportedReasons"?: string[] | null;
+    "snapshotWarnings"?: string[] | null;
+    "canExport": boolean;
+    "credentialSaved"?: boolean;
+    "saveWarning"?: string;
+}
+
+/**
+ * ExportDataRequest runs a streaming single-table CSV/JSON export to FilePath using TargetSnapshot.
+ */
+export interface ExportDataRequest {
+    "taskId": string;
+    "connectionId": string;
+    "database": string;
+    "schema"?: string;
+    "table": string;
+    "filePath": string;
+    "format": DataFileFormat;
+    "columns"?: string[] | null;
+    "delimiter"?: string;
+    "includeHeader"?: boolean;
+    "includeBom"?: boolean;
+    "nullToken"?: string;
+    "lineEnding"?: string;
+    "prettyJson"?: boolean;
+    "targetSnapshot": OperationTargetSnapshot;
+}
+
+/**
+ * ImportDataPreviewRequest inspects local file metadata, bounded sample rows (<= 64 KiB / <= 20 rows),
+ * and credential-free target/idle-column metadata without dialing the database.
+ */
+export interface ImportDataPreviewRequest {
+    "connectionId": string;
+    "database": string;
+    "schema"?: string;
+    "table": string;
+    "filePath": string;
+    "format"?: DataFileFormat;
+    "delimiter"?: string;
+    "hasHeader": boolean;
+}
+
+/**
+ * ImportDataPreview describes the selected CSV/JSON file, bounded sample rows, target table columns
+ * (when available via idle metadata connection), and suggested column mappings before import.
+ */
+export interface ImportDataPreview {
+    "targetSnapshot": OperationTargetSnapshot;
+    "filePath": string;
+    "fileSizeBytes": number;
+    "fileModTimeNs"?: string;
+    "fileHeadSha256"?: string;
+    "detectedFormat": DataFileFormat;
+    "detectedDelimiter"?: string;
+    "detectedColumns": string[] | null;
+    "sampleRows": (string[] | null)[] | null;
+    "targetColumns"?: ColumnDetail[] | null;
+    "suggestedMappings"?: DataColumnMapping[] | null;
+    "confirmTarget": string;
+    "warnings"?: string[] | null;
+    "previewTruncated": boolean;
+}
+
+/**
+ * ImportDataRequest streams a CSV, JSON Array, or NDJSON file into one target table on a dedicated connection.
+ */
+export interface ImportDataRequest {
+    "taskId": string;
+    "connectionId": string;
+    "database": string;
+    "schema"?: string;
+    "table": string;
+    "filePath": string;
+    "format": DataFileFormat;
+    "delimiter"?: string;
+    "hasHeader": boolean;
+    "nullToken"?: string;
+    "emptyStringAsNull"?: boolean;
+    "mappings": DataColumnMapping[] | null;
+    "batchRows"?: number;
+    "continueOnError"?: boolean;
+    "targetSnapshot": OperationTargetSnapshot;
+    "expectedFileSizeBytes"?: number;
+    "expectedFileModTimeNs"?: string;
+    "expectedFileHeadSha256"?: string;
+}
+
+/**
  * TransferProgressEvent is pushed at throttled intervals (~100ms) over Wails event "transfer:progress".
  */
 export interface TransferProgressEvent {
@@ -1556,6 +1687,7 @@ export interface TransferProgressEvent {
     "executedStmts"?: number;
     "executedSucceededStmts"?: number;
     "failedStmts"?: number;
+    "failedRows"?: number;
     "currentLine"?: number;
 }
 
@@ -1572,7 +1704,18 @@ export interface ImportStatementError {
 }
 
 /**
- * TransferResult is the authoritative terminal report returned by ExportTablesSQL and ImportSQLFile.
+ * ImportRowError records one failed or outcome-unknown row during CSV/JSON data import.
+ */
+export interface ImportRowError {
+    "rowNumber": number;
+    "line": number;
+    "message": string;
+    "errorCode": ErrorCode;
+    "outcome": StepOutcome;
+}
+
+/**
+ * TransferResult is the authoritative terminal report returned by SQL and structured data transfers.
  */
 export interface TransferResult {
     "taskId": string;
@@ -1580,9 +1723,13 @@ export interface TransferResult {
     "status": TransferStatus;
     "filePath": string;
     "durationMs": number;
+    "format"?: DataFileFormat;
     "tablesExported"?: number;
     "rowsExported"?: number;
     "bytesWritten"?: number;
+    "rowsImported"?: number;
+    "failedRows"?: number;
+    "usedFastCopy"?: boolean;
     "snapshotWarnings"?: string[] | null;
     "externalFkPrerequisites"?: string[] | null;
     "executedStmts"?: number;
@@ -1594,6 +1741,7 @@ export interface TransferResult {
     "unknownStmtIndex"?: number;
     "unknownStmtLine"?: number;
     "errors"?: ImportStatementError[] | null;
+    "rowErrors"?: ImportRowError[] | null;
     "credentialSaved"?: boolean;
     "saveWarning"?: string;
 }

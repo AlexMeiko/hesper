@@ -736,6 +736,30 @@ function openExportSqlFromMenu() {
   closeContextMenu()
 }
 
+function openExportDataFromMenu() {
+  if (!ctxMenu.value) return
+  const { connId, db, schema, table } = ctxMenu.value
+  uiStore.openDataExportModal({
+    connectionId: connId,
+    database: db,
+    schema,
+    table,
+  })
+  closeContextMenu()
+}
+
+function openImportDataFromMenu() {
+  if (!ctxMenu.value || ctxMenuReadOnly.value) return
+  const { connId, db, schema, table } = ctxMenu.value
+  uiStore.openDataImportModal({
+    connectionId: connId,
+    database: db,
+    schema,
+    table,
+  })
+  closeContextMenu()
+}
+
 function evaluateContextMenuTarget(target: NonNullable<typeof ctxMenu.value>) {
   return schemaStore.evaluateCleanupTargets({
     connectionId: target.connId,
@@ -1259,6 +1283,26 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
         @click="openExportSqlFromMenu"
       >
         导出 SQL 文件
+      </button>
+      <button
+        type="button"
+        data-testid="explorer-ctx-export-data"
+        class="w-full text-left px-3 py-1.5 text-xs text-ink hover:bg-subtle border-0 bg-transparent cursor-pointer"
+        title="导出该表数据为 CSV / JSON / NDJSON"
+        @click="openExportDataFromMenu"
+      >
+        导出 CSV/JSON
+      </button>
+      <button
+        type="button"
+        data-testid="explorer-ctx-import-data"
+        class="w-full text-left px-3 py-1.5 text-xs border-0 bg-transparent"
+        :class="ctxMenuReadOnly ? 'text-ink-faint cursor-not-allowed' : 'text-ink hover:bg-subtle cursor-pointer'"
+        :disabled="ctxMenuReadOnly"
+        :title="ctxMenuReadOnly ? '当前连接处于只读模式，已禁用 CSV/JSON 数据导入' : '从本地 CSV / JSON / NDJSON 文件导入数据到该表'"
+        @click="openImportDataFromMenu"
+      >
+        导入 CSV/JSON
       </button>
       <div class="my-1 border-t border-border" />
       <button
