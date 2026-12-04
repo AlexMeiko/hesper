@@ -1561,9 +1561,31 @@ func TestExecuteStatementDispatchBoundaryLifecycleFence(t *testing.T) {
 		if !ok {
 			t.Fatal("expected TabSession")
 		}
+		// Start an explicit transaction first so we verify pre-dispatch cancel preserves
+		// an active transaction AND never sends an unconfirmed async server CancelRequest.
+		beginResp, err := qSvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+			TabID:                  "tab-df-4",
+			ExecID:                 "exec-df-4-begin",
+			ConnectionID:           conn.ID,
+			Database:               "app_db",
+			Schema:                 "public",
+			ExpectedContextVersion: openInfo.ContextVersion,
+			SQL:                    "BEGIN;",
+			RunMode:                "all",
+		})
+		if err != nil || beginResp.Error != nil || beginResp.SessionState != dto.SessionAliveInTx {
+			t.Fatalf("BEGIN failed: err=%v resp=%+v", err, beginResp)
+		}
+
 		op.mu.Lock()
 		wrapped := op.last
 		op.mu.Unlock()
+		var serverCancelCalls atomic.Int32
+		wrapped.onCancel = func() (bool, error) {
+			serverCancelCalls.Add(1)
+			// Simulate PostgreSQL async CancelRequest (confirmed=false).
+			return false, nil
+		}
 		var cancelResp dto.CancelExecutionResponse
 		var once sync.Once
 		wrapped.onResetWire = func() {
@@ -1571,6 +1593,7 @@ func TestExecuteStatementDispatchBoundaryLifecycleFence(t *testing.T) {
 				cancelResp = ts.CancelExecution(ctx, "exec-df-4")
 			})
 		}
+		wrapped.execCalls.Store(0)
 
 		resp, err := qSvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
 			TabID:                  "tab-df-4",
@@ -1578,21 +1601,44 @@ func TestExecuteStatementDispatchBoundaryLifecycleFence(t *testing.T) {
 			ConnectionID:           conn.ID,
 			Database:               "app_db",
 			Schema:                 "public",
-			ExpectedContextVersion: openInfo.ContextVersion,
+			ExpectedContextVersion: beginResp.ContextVersion,
 			SQL:                    "DELETE FROM orders;",
 			RunMode:                "all",
 		})
 		if err != nil {
 			t.Fatalf("ExecuteSQL transport err: %v", err)
 		}
-		if cancelResp.Status == "noop" {
-			t.Fatalf("CancelExecution before ResetWireTracker/dispatch MUST NOT return noop, got %+v", cancelResp)
+		if cancelResp.Status != "canceled" {
+			t.Fatalf("CancelExecution before dispatch MUST return canceled (not noop/session_lost), got %+v", cancelResp)
+		}
+		if serverCancelCalls.Load() != 0 {
+			t.Fatalf("pre-dispatch cancel MUST NOT send server-side CancelInFlight, got %d calls", serverCancelCalls.Load())
 		}
 		if resp.Error == nil || resp.Error.Code != dto.ErrStatementCanceled {
 			t.Fatalf("expected ErrStatementCanceled when canceled before dispatch, got %+v", resp)
 		}
 		if wrapped.execCalls.Load() != 0 {
 			t.Fatalf("driver Exec MUST NOT run after pre-dispatch cancel, got %d calls", wrapped.execCalls.Load())
+		}
+		if resp.SessionState != dto.SessionAliveInTx || ts.State() != dto.SessionAliveInTx || wrapped.closed.Load() {
+			t.Fatalf("pre-dispatch cancel MUST keep session and open transaction alive, got respState=%s tsState=%s closed=%v",
+				resp.SessionState, ts.State(), wrapped.closed.Load())
+		}
+
+		// Follow-up COMMIT on the surviving transaction succeeds cleanly.
+		wrapped.onResetWire = nil
+		commitResp, err := qSvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+			TabID:                  "tab-df-4",
+			ExecID:                 "exec-df-4-commit",
+			ConnectionID:           conn.ID,
+			Database:               "app_db",
+			Schema:                 "public",
+			ExpectedContextVersion: resp.ContextVersion,
+			SQL:                    "COMMIT;",
+			RunMode:                "all",
+		})
+		if err != nil || commitResp.Error != nil || commitResp.SessionState != dto.SessionAliveIdle {
+			t.Fatalf("COMMIT on surviving tx failed: err=%v resp=%+v", err, commitResp)
 		}
 	})
 }
@@ -1875,6 +1921,83 @@ func TestExecuteSQL_PGMultiSchemaSearchPathMarksUnqualifiedObjectDDLUnknown(t *t
 	if rMutPath.SchemaChanges == nil || len(rMutPath.SchemaChanges.ChangedObjects) != 1 ||
 		rMutPath.SchemaChanges.ChangedObjects[0].Schema != "" {
 		t.Fatalf("DDL mutating search_path must emit Schema: \"\" rather than post-DDL public, got %+v", rMutPath.SchemaChanges)
+	}
+
+	// 6b. Explicitly unknown schema from ddl.go (e.g. PG U&"..." schema qualifier) MUST NOT be
+	// overwritten with preSchema even under a verified single-schema search_path ("public").
+	rOpaqueUni, err := qSvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		TabID:        "tab-sp",
+		ExecID:       "e-opaque-uni",
+		ConnectionID: "pg-sp",
+		Database:     "app_db",
+		Schema:       "public",
+		SQL:          `DROP TABLE U&"arch\0069ve".backlog, public.t1 RESTRICT;`,
+		RunMode:      "all",
+	})
+	if err != nil || rOpaqueUni.Error != nil {
+		t.Fatalf("unicode schema DROP failed: err=%v respErr=%+v", err, rOpaqueUni.Error)
+	}
+	var sawOpaqueWildcard, sawExplicitPublic bool
+	if rOpaqueUni.SchemaChanges != nil {
+		for _, ch := range rOpaqueUni.SchemaChanges.ChangedObjects {
+			if ch.Database == "app_db" && ch.Schema == "" {
+				sawOpaqueWildcard = true
+			}
+			if ch.Database == "app_db" && ch.Schema == "public" {
+				sawExplicitPublic = true
+			}
+		}
+	}
+	if !sawOpaqueWildcard || !sawExplicitPublic {
+		t.Fatalf("explicitly unknown U& schema MUST keep wildcard \"\" alongside public, got %+v", rOpaqueUni.SchemaChanges)
+	}
+
+	// 6c. Inside BEGIN (txBeforeFirstQuery == true), CTAS calling set_config('search_path', ...)
+	// MUST invalidate cached search_path so neither CTAS nor a follow-up CREATE TABLE in the same
+	// transaction is misattributed to the pre-BEGIN schema ("archive").
+	sc.mu.Lock()
+	sc.curSchema = "archive"
+	sc.pathSig = `schemas=["pg_catalog","archive"]|raw=7:archive`
+	sc.mu.Unlock()
+	if rSetArch2, err := qSvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		TabID:        "tab-sp",
+		ExecID:       "e-set-archive-2",
+		ConnectionID: "pg-sp",
+		Database:     "app_db",
+		Schema:       "public",
+		SQL:          "SET search_path TO archive;",
+		RunMode:      "all",
+	}); err != nil || rSetArch2.Error != nil {
+		t.Fatalf("SET search_path archive #2 failed: err=%v respErr=%+v", err, rSetArch2.Error)
+	}
+	sc.mu.Lock()
+	sc.onExec = func(sql string) {
+		if strings.Contains(sql, "set_config") {
+			sc.mu.Lock()
+			sc.curSchema = "public"
+			sc.pathSig = `schemas=["pg_catalog","public"]|raw=6:public`
+			sc.mu.Unlock()
+		}
+	}
+	sc.mu.Unlock()
+	rTxCTAS, err := qSvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		TabID:        "tab-sp",
+		ExecID:       "e-tx-ctas-set-config",
+		ConnectionID: "pg-sp",
+		Database:     "app_db",
+		Schema:       "archive",
+		SQL:          "BEGIN; CREATE TABLE report AS SELECT set_config('search_path', 'public', false); CREATE TABLE next_report (id int); COMMIT;",
+		RunMode:      "all",
+	})
+	sc.mu.Lock()
+	sc.onExec = nil
+	sc.mu.Unlock()
+	if err != nil || rTxCTAS.Error != nil {
+		t.Fatalf("tx CTAS set_config failed: err=%v respErr=%+v", err, rTxCTAS.Error)
+	}
+	if rTxCTAS.SchemaChanges == nil || len(rTxCTAS.SchemaChanges.ChangedObjects) != 1 ||
+		rTxCTAS.SchemaChanges.ChangedObjects[0].Schema != "" {
+		t.Fatalf("unprobed tx CTAS + next_report MUST emit wildcard Schema: \"\" (never stale archive), got %+v", rTxCTAS.SchemaChanges)
 	}
 
 	// 7. Missing search_path signature on a LiveSearchPathInspector connection fails closed to Schema: "".

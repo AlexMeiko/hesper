@@ -783,6 +783,7 @@ type TabSession struct {
 	dialect              dto.EngineType
 	pendingTxFrames      []txDDLFrame
 	activeExecID         string
+	execDispatched       bool
 	inFlightCancels      int
 	cancelDoneCh         chan struct{}
 	cancelSent           bool
@@ -2453,6 +2454,7 @@ func (ts *TabSession) ExecuteStatement(
 	curDB := ts.currentDB
 	curSchema := ts.currentSchema
 	ts.activeExecID = execID
+	ts.execDispatched = false
 	ts.cancelSent = false
 	ts.cancelConfirmed = false
 	ts.cancelFailed = false
@@ -2653,6 +2655,7 @@ func (ts *TabSession) ExecuteStatement(
 			},
 		}
 	}
+	ts.execDispatched = true
 	ts.inFlightMayCommit = mayCommitOnServer
 	ts.stateMu.Unlock()
 
@@ -2767,6 +2770,7 @@ func (ts *TabSession) finishExecutionAndDrainCancelFence(execID string, interrup
 	ts.stateMu.Lock()
 	if ts.activeExecID == execID {
 		ts.activeExecID = ""
+		ts.execDispatched = false
 	}
 	ts.inFlightMayCommit = false
 	waitCh := ts.cancelDoneCh
@@ -2999,6 +3003,115 @@ func pgStatementDefinitelyTakesSnapshot(stmt sqlsplit.Statement) bool {
 	}
 }
 
+// pgHasTopLevelKeyword reports whether sqlText contains keyword (upper-case ASCII) at
+// parenthesis depth 0 outside comments, single/double quotes, and PostgreSQL dollar quotes.
+func pgHasTopLevelKeyword(sqlText, keyword string) bool {
+	n := len(sqlText)
+	depth := 0
+	for i := 0; i < n; {
+		ch := sqlText[i]
+		// Line comment --
+		if ch == '-' && i+1 < n && sqlText[i+1] == '-' {
+			i += 2
+			for i < n && sqlText[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		// Nested block comment /* ... */
+		if ch == '/' && i+1 < n && sqlText[i+1] == '*' {
+			cdepth := 1
+			i += 2
+			for i < n && cdepth > 0 {
+				if sqlText[i] == '/' && i+1 < n && sqlText[i+1] == '*' {
+					cdepth++
+					i += 2
+				} else if sqlText[i] == '*' && i+1 < n && sqlText[i+1] == '/' {
+					cdepth--
+					i += 2
+				} else {
+					i++
+				}
+			}
+			continue
+		}
+		// Single-quoted string literal
+		if ch == '\'' {
+			i++
+			for i < n {
+				if sqlText[i] == '\'' {
+					if i+1 < n && sqlText[i+1] == '\'' {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+		// Double-quoted identifier
+		if ch == '"' {
+			i++
+			for i < n {
+				if sqlText[i] == '"' {
+					if i+1 < n && sqlText[i+1] == '"' {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+		// Dollar-quoted string $tag$...$tag$
+		if ch == '$' {
+			j := i + 1
+			for j < n && ((sqlText[j] >= 'a' && sqlText[j] <= 'z') || (sqlText[j] >= 'A' && sqlText[j] <= 'Z') || (sqlText[j] >= '0' && sqlText[j] <= '9') || sqlText[j] == '_') {
+				j++
+			}
+			if j < n && sqlText[j] == '$' {
+				tag := sqlText[i : j+1]
+				i = j + 1
+				if endIdx := strings.Index(sqlText[i:], tag); endIdx >= 0 {
+					i += endIdx + len(tag)
+				} else {
+					return false
+				}
+				continue
+			}
+		}
+		if ch == '(' {
+			depth++
+			i++
+			continue
+		}
+		if ch == ')' {
+			if depth > 0 {
+				depth--
+			}
+			i++
+			continue
+		}
+		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' {
+			start := i
+			i++
+			for i < n && ((sqlText[i] >= 'a' && sqlText[i] <= 'z') || (sqlText[i] >= 'A' && sqlText[i] <= 'Z') || (sqlText[i] >= '0' && sqlText[i] <= '9') || sqlText[i] == '_') {
+				i++
+			}
+			if depth == 0 && strings.EqualFold(sqlText[start:i], keyword) {
+				return true
+			}
+			continue
+		}
+		i++
+	}
+	return false
+}
+
 // pgPreSnapshotPreservesSearchPath reports whether a deferred (not proven snapshot-taking) PostgreSQL
 // statement is guaranteed not to alter current_schema() or search_path. Statements outside this allowlist
 // clear currentSchemaKnown to false (and advance contextVersion) while STILL deferring the schema probe.
@@ -3026,6 +3139,11 @@ func pgPreSnapshotPreservesSearchPath(stmt sqlsplit.Statement, spAction sqlsplit
 			if w == "SCHEMA" || w == "TEMP" || w == "TEMPORARY" || w == "ROLE" || w == "USER" || w == "DATABASE" {
 				return false
 			}
+		}
+		// CREATE ... AS <query> (e.g. CTAS / materialized view) can execute arbitrary expressions
+		// such as set_config('search_path', ...) and alter live search_path while unprobed.
+		if kw[0] == "CREATE" && pgHasTopLevelKeyword(stmt.Text, "AS") {
+			return false
 		}
 		return true
 	default:
@@ -3307,7 +3425,7 @@ func (ts *TabSession) applyPostStatementLocked(
 			if scoped.TargetDB == "" {
 				scoped.TargetDB = ts.currentDB
 			}
-			if scoped.TargetSchema == "" && dialect == dto.EnginePostgres {
+			if scoped.TargetSchema == "" && !scoped.SchemaUnknown && dialect == dto.EnginePostgres {
 				if singleSchemaOK {
 					scoped.TargetSchema = preSchema
 				} else if scoped.Scope == sqlsplit.DDLScopeObject {
@@ -3321,7 +3439,7 @@ func (ts *TabSession) applyPostStatementLocked(
 					if extras[i].DB == "" {
 						extras[i].DB = ts.currentDB
 					}
-					if extras[i].Schema == "" && dialect == dto.EnginePostgres {
+					if extras[i].Schema == "" && !extras[i].SchemaUnknown && dialect == dto.EnginePostgres {
 						if singleSchemaOK {
 							extras[i].Schema = preSchema
 						} else if scoped.Scope == sqlsplit.DDLScopeObject {
@@ -3361,6 +3479,24 @@ func (ts *TabSession) CancelExecution(ctx context.Context, execID string) dto.Ca
 			SessionState: st,
 			SessionEpoch: ep,
 			Message:      "目标语句已结束，忽略迟到的取消请求",
+		}
+	}
+	if !ts.execDispatched {
+		// Statement was accepted by ExecuteStatement but has not crossed the dispatch-boundary
+		// lock yet: mark it canceled locally without sending a server-side cancel so an async
+		// CancelRequest cannot invalidate or close a live session/open transaction.
+		ts.cancelSent = true
+		ts.cancelConfirmed = true
+		st := ts.state
+		ep := ts.sessionEpoch
+		ts.stateMu.Unlock()
+		return dto.CancelExecutionResponse{
+			TabID:        ts.tabID,
+			ExecID:       execID,
+			Status:       "canceled",
+			SessionState: st,
+			SessionEpoch: ep,
+			Message:      "语句在派发前已取消，原会话保持存活",
 		}
 	}
 
