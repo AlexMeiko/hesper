@@ -2298,15 +2298,34 @@ func hasDefinitiveServerRejection(dialect dto.EngineType, appErr *dto.AppError) 
 	if appErr.SQLState != "" {
 		return true
 	}
-	if dialect == dto.EngineOracle && strings.HasPrefix(appErr.Detail, "ORA-") {
-		switch appErr.Code {
-		case dto.ErrSessionLost, dto.ErrConnectionFailed, dto.ErrTunnelFailed, dto.ErrCommitOutcomeUnknown, dto.ErrStatementCanceled:
-			return false
-		default:
-			return true
-		}
+	if dialect == dto.EngineOracle {
+		return isDefinitiveOracleCleanupRejection(appErr.Detail)
 	}
 	return false
+}
+
+// isDefinitiveOracleCleanupRejection strictly whitelists Oracle ORA codes that prove
+// a TRUNCATE/DROP DDL statement was rejected by the server and did NOT execute.
+// Unexpected internal or crash errors (e.g. ORA-00600, ORA-07445) and interrupts
+// (ORA-01013) are intentionally excluded so they classify conservatively as outcome_unknown.
+func isDefinitiveOracleCleanupRejection(detail string) bool {
+	switch detail {
+	case "ORA-00054", // resource busy (NOWAIT)
+		"ORA-00942", // table or view does not exist
+		"ORA-01031", // insufficient privileges
+		"ORA-01435", // user/schema does not exist
+		"ORA-01456", // read-only transaction rejected write
+		"ORA-02266", // unique/primary keys in table referenced by enabled foreign keys
+		"ORA-02289", // sequence does not exist
+		"ORA-02449", // unique/primary keys in table referenced by foreign keys
+		"ORA-04043", // object does not exist
+		"ORA-12003", // materialized view does not exist
+		"ORA-12081", // update operation not allowed on read-only table
+		"ORA-14452": // attempt to drop/alter temporary table in use
+		return true
+	default:
+		return false
+	}
 }
 
 func cleanupTargetRefs(plan *cleanupPlan) []dto.ObjectRef {

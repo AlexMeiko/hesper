@@ -2,10 +2,10 @@ package oracle
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"strings"
 	"time"
 
@@ -14,6 +14,10 @@ import (
 	"hesper/internal/dto"
 	"hesper/internal/sqlsplit"
 )
+
+// oracleReadOnlyRetryDelay waits past Oracle's 1-second OBJ$.MTIME granularity after TRUNCATE
+// before retrying a SET TRANSACTION READ ONLY snapshot that failed with ORA-01466.
+var oracleReadOnlyRetryDelay = 1100 * time.Millisecond
 
 func isOracleTableDefChangedErr(err error) bool {
 	var oraErr *network.OracleError
@@ -69,14 +73,27 @@ func (c *Conn) BrowseTableAtomic(ctx context.Context, req dto.BrowseTableRequest
 	}
 
 	var resp *dto.BrowseTableResponse
-	err := c.use(ctx, func(ctx context.Context) error {
-		r, err := c.browseTableInTx(ctx, owner, req, clientReadOnly, page, pageSize, offset, fetchCount, filterAST, true)
+	err := c.use(ctx, func(physCtx context.Context) error {
+		r, err := c.browseTableInTx(physCtx, owner, req, clientReadOnly, page, pageSize, offset, fetchCount, filterAST)
 		if err != nil && isOracleTableDefChangedErr(err) && !c.closed.Load() {
 			// TRUNCATE TABLE updates OBJ$.MTIME with 1-second granularity, so a
 			// SET TRANSACTION READ ONLY snapshot opened in the same second fails with
-			// ORA-01466. Retry once in READ COMMITTED (still strictly read-only queries
-			// plus explicit ROLLBACK cleanup) so immediate post-TRUNCATE refresh succeeds.
-			r, err = c.browseTableInTx(ctx, owner, req, clientReadOnly, page, pageSize, offset, fetchCount, filterAST, false)
+			// ORA-01466. Wait past the 1-second timestamp tick (respecting outer ctx.Done())
+			// and retry once inside a fresh SET TRANSACTION READ ONLY transaction so
+			// single-snapshot consistency between metadata, TableIdentity, and rows is preserved.
+			if oracleReadOnlyRetryDelay > 0 {
+				timer := time.NewTimer(oracleReadOnlyRetryDelay)
+				select {
+				case <-timer.C:
+				case <-ctx.Done():
+					timer.Stop()
+					return ctx.Err()
+				}
+			}
+			if c.closed.Load() {
+				return net.ErrClosed
+			}
+			r, err = c.browseTableInTx(physCtx, owner, req, clientReadOnly, page, pageSize, offset, fetchCount, filterAST)
 		}
 		if err != nil {
 			return err
@@ -98,15 +115,8 @@ func (c *Conn) browseTableInTx(
 	page, pageSize int,
 	offset, fetchCount int64,
 	filterAST sqlsplit.OracleExpr,
-	readOnlyTx bool,
 ) (resp *dto.BrowseTableResponse, retErr error) {
-	var tx *sql.Tx
-	var err error
-	if readOnlyTx {
-		tx, err = c.beginReadOnlyTx(ctx)
-	} else {
-		tx, err = c.session.BeginTx(ctx, nil)
-	}
+	tx, err := c.beginReadOnlyTx(ctx)
 	if err != nil {
 		return nil, err
 	}

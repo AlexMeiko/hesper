@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/sijms/go-ora/v3/network"
 
@@ -446,8 +447,13 @@ func TestOracleInspectCleanupRisksFKFiltering(t *testing.T) {
 }
 
 func TestBrowseTableAtomicFallsBackOnORA01466(t *testing.T) {
+	origDelay := oracleReadOnlyRetryDelay
+	oracleReadOnlyRetryDelay = time.Millisecond
+	t.Cleanup(func() { oracleReadOnlyRetryDelay = origDelay })
+
 	selectAttempts := 0
 	var firstErr error = &network.OracleError{ErrCode: 1466, ErrMsg: "ORA-01466: unable to read data - table definition has changed"}
+	var onFirstSelect func()
 	script := &catalogScript{
 		queryFn: func(query string, _ []sqldriver.NamedValue) (sqldriver.Rows, error) {
 			u := strings.ToUpper(query)
@@ -505,6 +511,9 @@ func TestBrowseTableAtomicFallsBackOnORA01466(t *testing.T) {
 			case strings.Contains(u, `FROM "HESPER_OWNER"."TRUNC_TBL"`):
 				selectAttempts++
 				if selectAttempts == 1 && firstErr != nil {
+					if onFirstSelect != nil {
+						onFirstSelect()
+					}
 					return nil, firstErr
 				}
 				return &catalogTestRows{cols: []string{"ID", "MSG"}}, nil
@@ -519,10 +528,10 @@ func TestBrowseTableAtomicFallsBackOnORA01466(t *testing.T) {
 		Database: "FREEPDB1", Schema: "HESPER_OWNER", Table: "TRUNC_TBL", Page: 1, PageSize: 50,
 	}, false)
 	if err != nil {
-		t.Fatalf("BrowseTableAtomic should recover from ORA-01466 via READ COMMITTED retry: %v", err)
+		t.Fatalf("BrowseTableAtomic should recover from ORA-01466 via SET TRANSACTION READ ONLY retry: %v", err)
 	}
 	if len(resp.Rows) != 0 || resp.TableIdentity == nil || !resp.Editability.CanWrite || !resp.StableOrderUsed {
-		t.Fatalf("unexpected fallback browse response: %+v", resp)
+		t.Fatalf("unexpected retry browse response: %+v", resp)
 	}
 	script.mu.Lock()
 	roSetCount := 0
@@ -533,8 +542,8 @@ func TestBrowseTableAtomicFallsBackOnORA01466(t *testing.T) {
 	}
 	begins, rollbacks := script.txBeginCount, script.txRollbackCnt
 	script.mu.Unlock()
-	if selectAttempts != 2 || roSetCount != 1 || begins != 2 || rollbacks != 2 {
-		t.Fatalf("expected 1 READ ONLY tx + 1 READ COMMITTED retry with 2 clean rollbacks: attempts=%d roSet=%d begins=%d rollbacks=%d",
+	if selectAttempts != 2 || roSetCount != 2 || begins != 2 || rollbacks != 2 {
+		t.Fatalf("expected 2 SET TRANSACTION READ ONLY txs with 2 clean rollbacks: attempts=%d roSet=%d begins=%d rollbacks=%d",
 			selectAttempts, roSetCount, begins, rollbacks)
 	}
 
@@ -547,6 +556,20 @@ func TestBrowseTableAtomicFallsBackOnORA01466(t *testing.T) {
 	var ae *dto.AppError
 	if !errors.As(err, &ae) || ae.Code != dto.ErrNotFound || selectAttempts != 1 {
 		t.Fatalf("ORA-00942 must fail without retry: err=%v attempts=%d", err, selectAttempts)
+	}
+
+	// Context cancellation during the ORA-01466 retry delay must abort promptly without a second attempt.
+	oracleReadOnlyRetryDelay = 5 * time.Second
+	selectAttempts = 0
+	firstErr = &network.OracleError{ErrCode: 1466, ErrMsg: "ORA-01466: unable to read data - table definition has changed"}
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	onFirstSelect = cancel
+	start := time.Now()
+	_, err = c.BrowseTableAtomic(cancelCtx, dto.BrowseTableRequest{
+		Database: "FREEPDB1", Schema: "HESPER_OWNER", Table: "TRUNC_TBL", Page: 1, PageSize: 50,
+	}, false)
+	if err == nil || selectAttempts != 1 || time.Since(start) > time.Second {
+		t.Fatalf("canceled ORA-01466 retry delay must abort promptly without retry: err=%v attempts=%d elapsed=%v", err, selectAttempts, time.Since(start))
 	}
 }
 

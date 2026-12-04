@@ -4321,6 +4321,33 @@ func TestOracleCleanupPreviewExecutionRisksAndUnknownOutcome(t *testing.T) {
 		t.Fatalf("ORA-01013 after writeSent=true must classify as StepOutcomeUnknown and halt batch: %+v", repCancel)
 	}
 
+	// 7c. Unexpected Oracle internal error (ORA-00600) after writeSent=true is NOT in the definitive
+	// rejection whitelist and must conservatively classify as StepOutcomeUnknown and halt the batch.
+	oraOp.stepCount.Store(0)
+	oraOp.stepFn = func(stepIdx int, _ dto.CleanupAction, _ dto.ObjectKind, _, _ string) mockOracleCleanupStepOutcome {
+		if stepIdx == 1 {
+			return mockOracleCleanupStepOutcome{
+				writeSent: true,
+				err:       dto.NewAppError(dto.ErrInternal, "Oracle 读取元数据失败", "ORA-00600"),
+			}
+		}
+		return mockOracleCleanupStepOutcome{writeSent: true, err: nil}
+	}
+	repInternal, err := st.schemaSvc.DropObjects(ctx, dto.DropObjectsRequest{
+		ConnectionID: rwConn.ID, Database: "FREEPDB1", Schema: "SALES",
+		Objects: dropObjs, ContinueOnError: true, TargetSnapshot: dropPrev.TargetSnapshot, ConfirmText: "FREEPDB1",
+	})
+	if err != nil {
+		t.Fatalf("DropObjects ORA-00600 returned transport err: %v", err)
+	}
+	if repInternal.OverallStatus != "outcome_unknown" || !repInternal.RequireInspectDDL || repInternal.UnknownCount != 1 ||
+		repInternal.StepResults[0].Outcome != dto.StepApplied ||
+		repInternal.StepResults[1].Outcome != dto.StepOutcomeUnknown ||
+		repInternal.StepResults[2].Outcome != dto.StepNotRun ||
+		repInternal.StepResults[3].Outcome != dto.StepNotRun {
+		t.Fatalf("ORA-00600 after writeSent=true must classify as StepOutcomeUnknown and halt batch: %+v", repInternal)
+	}
+
 	// 8. TryWithIdleMetaConn skips stale expectedLifecycle AND tracks inUse before Ping so
 	// DisconnectConnection immediately interrupts a stalled Ping socket.
 	curEpoch := st.sessMgr.CurrentLifecycleEpoch(rwConn.ID)
