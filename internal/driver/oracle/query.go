@@ -996,6 +996,7 @@ func inferCaseColumnSpec(branches []oracleColumnSpec) oracleColumnSpec {
 	var chosen *oracleColumnSpec
 	hasDecimal := false
 	hasFloat := false
+	maxTimestampScale := -1
 	for i := range branches {
 		b := branches[i]
 		if b.ValueKind == dto.KindNull {
@@ -1007,7 +1008,18 @@ func inferCaseColumnSpec(branches []oracleColumnSpec) oracleColumnSpec {
 		if b.ValueKind == dto.KindDecimal {
 			hasDecimal = true
 		}
+		if isTimestampProj(b.ProjectionKind) && b.TimestampScale > maxTimestampScale {
+			maxTimestampScale = b.TimestampScale
+		}
 		if chosen == nil {
+			cp := b
+			chosen = &cp
+		} else if chosen.ProjectionKind == projDate && isTimestampProj(b.ProjectionKind) {
+			// Promote DATE to TIMESTAMP when another branch carries fractional seconds.
+			cp := b
+			chosen = &cp
+		} else if chosen.ProjectionKind == projTimestamp && (b.ProjectionKind == projTimestampTZ || b.ProjectionKind == projTimestampLTZ) {
+			// Promote plain TIMESTAMP to TZ/LTZ when another branch carries timezone info.
 			cp := b
 			chosen = &cp
 		}
@@ -1031,6 +1043,9 @@ func inferCaseColumnSpec(branches []oracleColumnSpec) oracleColumnSpec {
 		if hasDecimal {
 			return numericExprColumnSpec(false)
 		}
+	}
+	if isTimestampProj(chosen.ProjectionKind) && maxTimestampScale > chosen.TimestampScale {
+		chosen.TimestampScale = maxTimestampScale
 	}
 	return *chosen
 }
@@ -1368,6 +1383,7 @@ func compileRestrictedSelectWithCatalog(ast *sqlsplit.OracleRestrictedSelect, de
 }
 
 type projectedAliasEntry struct {
+	ColIdx            int
 	RawExprSQL        string
 	ProjExprSQL       string
 	QuotedOutAlias    string
@@ -1375,6 +1391,47 @@ type projectedAliasEntry struct {
 	HasBinds          bool
 	Sortable          bool
 	UnsupportedReason string
+}
+
+// selectCoreNeedsDistinctFormatWrap reports whether a non-CTE SELECT DISTINCT projects any
+// temporal/interval column that requires TO_CHAR display formatting. When true, DISTINCT,
+// ORDER BY, and OFFSET/FETCH run on native Oracle values in an inner derived view (t_fmt)
+// so chronological ordering and deduplication stay exact, and formatting is applied outside.
+func selectCoreNeedsDistinctFormatWrap(core *sqlsplit.OracleSelectCore, outerScope *oracleQueryScope, isCTE bool) bool {
+	if isCTE || !core.Distinct {
+		return false
+	}
+	for _, item := range core.Items {
+		if item.Kind == sqlsplit.OracleSelectStar {
+			if item.Qualifier.Name != "" {
+				if idx, ok := outerScope.ByRefName[item.Qualifier.Name]; ok {
+					for _, spec := range outerScope.Entries[idx].Rel.Columns {
+						if spec.Supported && spec.ProjectionKind != projDirect {
+							return true
+						}
+					}
+				}
+				continue
+			}
+			for _, ent := range outerScope.Entries {
+				for _, spec := range ent.Rel.Columns {
+					if spec.Supported && spec.ProjectionKind != projDirect {
+						return true
+					}
+				}
+			}
+			continue
+		}
+		bareNull := false
+		if _, isLit := item.Expr.(*sqlsplit.OracleLiteralExpr); !isLit {
+			bareNull = true
+		}
+		cv, err := compileOracleValueExpr(item.Expr, outerScope, 0, &oracleBindBuilder{}, bareNull, false)
+		if err == nil && cv.Spec.ProjectionKind != projDirect {
+			return true
+		}
+	}
+	return false
 }
 
 func valueExprHasLiteral(expr sqlsplit.OracleValueExpr) bool {
@@ -1690,14 +1747,23 @@ func (sc *oracleSelectCompiler) compileSelectCore(core *sqlsplit.OracleSelectCor
 	}
 
 	// Phase 3: Compile outer SELECT projection list FIRST so its positional binds precede FROM/JOIN/WHERE.
+	// When !isCTE && core.Distinct projects temporal/interval columns, keep inner projection native
+	// inside derived view t_fmt so DISTINCT, ORDER BY, and OFFSET/FETCH operate on native Oracle values
+	// and apply TO_CHAR formatting in an outer SELECT wrapper.
+	wrapDistinctFormat := selectCoreNeedsDistinctFormatWrap(core, outerScope, isCTE)
+	const distinctFmtAlias = "t_fmt"
+
 	var projParts []string
+	var outerFmtProjParts []string
 	var outSpecs []oracleColumnSpec
 	var outNames []string
 
 	aliasMap := make(map[string]projectedAliasEntry)
 	aliasAmbiguous := make(map[string]bool)
 	projectedRawToProj := make(map[string]string)
+	projectedRawToIdx := make(map[string]int)
 	projectedCanonicalToAlias := make(map[string]string)
+	projectedCanonicalToIdx := make(map[string]int)
 	emittedSQLAliases := make(map[string]bool)
 
 	reservedAliases := make(map[string]bool)
@@ -1767,8 +1833,9 @@ func (sc *oracleSelectCompiler) compileSelectCore(core *sqlsplit.OracleSelectCor
 							rawExpr = outerScope.GroupLift.GroupAlias + `."` + pass.InnerCol + `"`
 						}
 					}
+					colIdx := len(outSpecs)
 					projExpr := rawExpr
-					if !isCTE {
+					if !isCTE && !wrapDistinctFormat {
 						projExpr = spec.projectionExpr(rawExpr)
 					}
 					outName := spec.Detail.Name
@@ -1777,13 +1844,26 @@ func (sc *oracleSelectCompiler) compileSelectCore(core *sqlsplit.OracleSelectCor
 						emitAlias = nextInternalColAlias()
 					}
 					emittedSQLAliases[emitAlias] = true
-					projParts = append(projParts, projExpr+" AS "+emitAlias)
+					if wrapDistinctFormat {
+						innerAlias := fmt.Sprintf(`"d%d"`, colIdx)
+						projParts = append(projParts, rawExpr+" AS "+innerAlias)
+						outerFmtProjParts = append(outerFmtProjParts, spec.projectionExpr(distinctFmtAlias+"."+innerAlias)+" AS "+emitAlias)
+					} else {
+						projParts = append(projParts, projExpr+" AS "+emitAlias)
+					}
 					projectedRawToProj[rawExpr] = projExpr
-					canonKey := fmt.Sprintf("COL(%d.%s)", entIdx, spec.Detail.Name)
+					if _, exists := projectedRawToIdx[rawExpr]; !exists {
+						projectedRawToIdx[rawExpr] = colIdx
+					}
+					canonKey := canonicalResolvedColKey(entIdx, spec.Detail.Name)
 					if _, exists := projectedCanonicalToAlias[canonKey]; !exists {
 						projectedCanonicalToAlias[canonKey] = emitAlias
 					}
+					if _, exists := projectedCanonicalToIdx[canonKey]; !exists {
+						projectedCanonicalToIdx[canonKey] = colIdx
+					}
 					recordAlias(outName, projectedAliasEntry{
+						ColIdx:            colIdx,
 						RawExprSQL:        rawExpr,
 						ProjExprSQL:       projExpr,
 						QuotedOutAlias:    emitAlias,
@@ -1810,10 +1890,11 @@ func (sc *oracleSelectCompiler) compileSelectCore(core *sqlsplit.OracleSelectCor
 		if _, isLit := item.Expr.(*sqlsplit.OracleLiteralExpr); !isLit {
 			bareNull = true
 		}
-		compiledVal, projExpr, err := compileProjectedOracleValueExpr(item.Expr, outerScope, 0, sc.bb, bareNull, isCTE)
+		compiledVal, projExpr, err := compileProjectedOracleValueExpr(item.Expr, outerScope, 0, sc.bb, bareNull, isCTE || wrapDistinctFormat)
 		if err != nil {
 			return "", nil, nil, err
 		}
+		colIdx := len(outSpecs)
 		outName := item.Alias.Name
 		if outName == "" {
 			outName = defaultOracleExprLabel(item.Expr, compiledVal.Spec, itemIdx)
@@ -1844,7 +1925,19 @@ func (sc *oracleSelectCompiler) compileSelectCore(core *sqlsplit.OracleSelectCor
 			emittedSQLAliases[emitAlias] = true
 		}
 		canonKey := canonicalValueExprKey(item.Expr, outerScope)
-		if emitBareCountStar {
+		if wrapDistinctFormat {
+			innerAlias := fmt.Sprintf(`"d%d"`, colIdx)
+			projParts = append(projParts, compiledVal.RawSQL+" AS "+innerAlias)
+			outerExpr := compiledVal.Spec.projectionExpr(distinctFmtAlias + "." + innerAlias)
+			if emitAlias == "" {
+				outerFmtProjParts = append(outerFmtProjParts, outerExpr)
+			} else {
+				outerFmtProjParts = append(outerFmtProjParts, outerExpr+" AS "+emitAlias)
+			}
+			if _, exists := projectedCanonicalToAlias[canonKey]; !exists {
+				projectedCanonicalToAlias[canonKey] = innerAlias
+			}
+		} else if emitBareCountStar {
 			projParts = append(projParts, projExpr)
 			if _, exists := projectedCanonicalToAlias[canonKey]; !exists {
 				projectedCanonicalToAlias[canonKey] = projExpr
@@ -1855,9 +1948,16 @@ func (sc *oracleSelectCompiler) compileSelectCore(core *sqlsplit.OracleSelectCor
 				projectedCanonicalToAlias[canonKey] = emitAlias
 			}
 		}
+		if _, exists := projectedCanonicalToIdx[canonKey]; !exists {
+			projectedCanonicalToIdx[canonKey] = colIdx
+		}
 		projectedRawToProj[compiledVal.RawSQL] = projExpr
+		if _, exists := projectedRawToIdx[compiledVal.RawSQL]; !exists {
+			projectedRawToIdx[compiledVal.RawSQL] = colIdx
+		}
 		if item.Alias.Name != "" || compiledVal.IsPlainColumn {
 			recordAlias(outName, projectedAliasEntry{
+				ColIdx:            colIdx,
 				RawExprSQL:        compiledVal.RawSQL,
 				ProjExprSQL:       projExpr,
 				QuotedOutAlias:    emitAlias,
@@ -1970,10 +2070,12 @@ func (sc *oracleSelectCompiler) compileSelectCore(core *sqlsplit.OracleSelectCor
 		sb.WriteString(havingSQL)
 	}
 
+	var outerFmtOrderParts []string
 	if len(core.OrderBy) > 0 {
 		orderParts := make([]string, 0, len(core.OrderBy))
 		for _, ord := range core.OrderBy {
 			var ordExpr string
+			outerOrdIdx := -1
 			if colRef, ok := ord.Expr.(*sqlsplit.OracleColRefExpr); ok && colRef.Ref.Qualifier.Name == "" {
 				colName := colRef.Ref.Column.Name
 				if aliasAmbiguous[colName] {
@@ -1984,7 +2086,10 @@ func (sc *oracleSelectCompiler) compileSelectCore(core *sqlsplit.OracleSelectCor
 					if !mapped.Sortable {
 						return "", nil, nil, dto.NewAppError(dto.ErrUnsupported, mapped.UnsupportedReason, "")
 					}
-					if mapped.IsPlainColumn {
+					if wrapDistinctFormat {
+						ordExpr = fmt.Sprintf(`"d%d"`, mapped.ColIdx)
+						outerOrdIdx = mapped.ColIdx
+					} else if mapped.IsPlainColumn {
 						if core.Distinct {
 							ordExpr = mapped.ProjExprSQL
 						} else {
@@ -1999,7 +2104,15 @@ func (sc *oracleSelectCompiler) compileSelectCore(core *sqlsplit.OracleSelectCor
 					if err != nil {
 						return "", nil, nil, err
 					}
-					if core.Distinct {
+					if wrapDistinctFormat {
+						colIdx, isProj := projectedRawToIdx[cv.RawSQL]
+						if !isProj {
+							return "", nil, nil, dto.NewAppError(dto.ErrInvalidArgument,
+								fmt.Sprintf("SELECT DISTINCT 的 ORDER BY 列 %q 必须出现在 SELECT 投影列表中", colName), "")
+						}
+						ordExpr = fmt.Sprintf(`"d%d"`, colIdx)
+						outerOrdIdx = colIdx
+					} else if core.Distinct {
 						proj, isProj := projectedRawToProj[cv.RawSQL]
 						if !isProj {
 							return "", nil, nil, dto.NewAppError(dto.ErrInvalidArgument,
@@ -2012,7 +2125,29 @@ func (sc *oracleSelectCompiler) compileSelectCore(core *sqlsplit.OracleSelectCor
 				}
 			} else {
 				// Direct qualified column, aggregate, arithmetic, or CASE expression in ORDER BY.
-				if core.Distinct {
+				if wrapDistinctFormat {
+					if colIdx, matched := projectedCanonicalToIdx[canonicalValueExprKey(ord.Expr, outerScope)]; matched {
+						tmpBB := &oracleBindBuilder{}
+						if _, err := compileOracleValueExpr(ord.Expr, outerScope, 0, tmpBB, true, true); err != nil {
+							return "", nil, nil, err
+						}
+						ordExpr = fmt.Sprintf(`"d%d"`, colIdx)
+						outerOrdIdx = colIdx
+					} else {
+						tmpBB := &oracleBindBuilder{}
+						cv, err := compileOracleValueExpr(ord.Expr, outerScope, 0, tmpBB, true, true)
+						if err != nil {
+							return "", nil, nil, err
+						}
+						colIdx, isProj := projectedRawToIdx[cv.RawSQL]
+						if !isProj {
+							return "", nil, nil, dto.NewAppError(dto.ErrInvalidArgument,
+								"SELECT DISTINCT 的 ORDER BY 表达式必须出现在 SELECT 投影列表中", "")
+						}
+						ordExpr = fmt.Sprintf(`"d%d"`, colIdx)
+						outerOrdIdx = colIdx
+					}
+				} else if core.Distinct {
 					if alias, matched := projectedCanonicalToAlias[canonicalValueExprKey(ord.Expr, outerScope)]; matched {
 						// Still validate columns/sortability without emitting duplicate binds.
 						tmpBB := &oracleBindBuilder{}
@@ -2040,15 +2175,17 @@ func (sc *oracleSelectCompiler) compileSelectCore(core *sqlsplit.OracleSelectCor
 					ordExpr = cv.RawSQL
 				}
 			}
+			dirSuffix := " ASC"
 			if ord.Desc {
-				ordExpr += " DESC"
-			} else {
-				ordExpr += " ASC"
+				dirSuffix = " DESC"
 			}
 			if ord.Nulls != "" {
-				ordExpr += " NULLS " + ord.Nulls
+				dirSuffix += " NULLS " + ord.Nulls
 			}
-			orderParts = append(orderParts, ordExpr)
+			orderParts = append(orderParts, ordExpr+dirSuffix)
+			if wrapDistinctFormat && outerOrdIdx >= 0 {
+				outerFmtOrderParts = append(outerFmtOrderParts, fmt.Sprintf(`%s."d%d"%s`, distinctFmtAlias, outerOrdIdx, dirSuffix))
+			}
 		}
 		sb.WriteString(" ORDER BY ")
 		sb.WriteString(strings.Join(orderParts, ", "))
@@ -2063,6 +2200,21 @@ func (sc *oracleSelectCompiler) compileSelectCore(core *sqlsplit.OracleSelectCor
 		sb.WriteString(" FETCH NEXT ")
 		sb.WriteString(sc.bb.bindArg(core.Limit.Fetch))
 		sb.WriteString(" ROWS ONLY")
+	}
+
+	if wrapDistinctFormat {
+		var wrapped strings.Builder
+		wrapped.WriteString("SELECT ")
+		wrapped.WriteString(strings.Join(outerFmtProjParts, ", "))
+		wrapped.WriteString(" FROM (")
+		wrapped.WriteString(sb.String())
+		wrapped.WriteString(") ")
+		wrapped.WriteString(distinctFmtAlias)
+		if len(outerFmtOrderParts) > 0 {
+			wrapped.WriteString(" ORDER BY ")
+			wrapped.WriteString(strings.Join(outerFmtOrderParts, ", "))
+		}
+		return wrapped.String(), outSpecs, outNames, nil
 	}
 
 	return sb.String(), outSpecs, outNames, nil
@@ -2176,75 +2328,89 @@ func defaultOracleExprLabel(expr sqlsplit.OracleValueExpr, spec oracleColumnSpec
 	}
 }
 
+func canonicalLenStr(s string) string {
+	return fmt.Sprintf("%d:%s", len(s), s)
+}
+
+func canonicalResolvedColKey(entryIdx int, colName string) string {
+	return fmt.Sprintf("COL(%d:%s)", entryIdx, canonicalLenStr(colName))
+}
+
 func canonicalValueExprKey(expr sqlsplit.OracleValueExpr, scope *oracleQueryScope) string {
 	if expr == nil {
-		return ""
+		return "NIL"
 	}
 	switch e := expr.(type) {
 	case *sqlsplit.OracleColRefExpr:
 		if scope != nil {
 			if entryIdx, colName, ok := scope.resolveColumnIdentity(e.Ref); ok {
-				return fmt.Sprintf("COL(%d.%s)", entryIdx, colName)
+				return canonicalResolvedColKey(entryIdx, colName)
 			}
 		}
-		return "COL(" + e.Ref.Qualifier.Name + "." + e.Ref.Column.Name + ")"
+		return fmt.Sprintf("UNRESOLVED_COL(%s,%s)", canonicalLenStr(e.Ref.Qualifier.Name), canonicalLenStr(e.Ref.Column.Name))
 	case *sqlsplit.OracleLiteralExpr:
-		return fmt.Sprintf("LIT(%d:%s)", e.Literal.Kind, e.Literal.Text)
+		return fmt.Sprintf("LIT(%d:%s)", e.Literal.Kind, canonicalLenStr(e.Literal.Text))
 	case *sqlsplit.OracleUnaryExpr:
-		return "UN(" + e.Op + ":" + canonicalValueExprKey(e.Expr, scope) + ")"
+		return fmt.Sprintf("UN(%s:%s)", canonicalLenStr(e.Op), canonicalValueExprKey(e.Expr, scope))
 	case *sqlsplit.OracleBinaryExpr:
-		return "BIN(" + e.Op + ":" + canonicalValueExprKey(e.Left, scope) + "," + canonicalValueExprKey(e.Right, scope) + ")"
+		return fmt.Sprintf("BIN(%s:%s,%s)", canonicalLenStr(e.Op), canonicalValueExprKey(e.Left, scope), canonicalValueExprKey(e.Right, scope))
 	case *sqlsplit.OracleAggExpr:
-		return fmt.Sprintf("AGG(%s:%v:%v:%s)", e.Func, e.Star, e.Distinct, canonicalValueExprKey(e.Arg, scope))
+		return fmt.Sprintf("AGG(%s:%v:%v:%s)", canonicalLenStr(e.Func), e.Star, e.Distinct, canonicalValueExprKey(e.Arg, scope))
 	case *sqlsplit.OracleCaseExpr:
 		var sb strings.Builder
 		sb.WriteString("CASE(")
 		sb.WriteString(canonicalValueExprKey(e.Operand, scope))
-		for _, w := range e.Whens {
-			sb.WriteString(";W:")
+		sb.WriteString(fmt.Sprintf(":%d:[", len(e.Whens)))
+		for i, w := range e.Whens {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			sb.WriteString("W(")
 			sb.WriteString(canonicalPredKey(w.Cond, scope))
-			sb.WriteString("|")
+			sb.WriteByte(',')
 			sb.WriteString(canonicalValueExprKey(w.Match, scope))
-			sb.WriteString("->")
+			sb.WriteByte(',')
 			sb.WriteString(canonicalValueExprKey(w.Then, scope))
+			sb.WriteByte(')')
 		}
-		sb.WriteString(";E:")
+		sb.WriteString("]:")
 		sb.WriteString(canonicalValueExprKey(e.Else, scope))
-		sb.WriteString(")")
+		sb.WriteByte(')')
 		return sb.String()
 	default:
-		return ""
+		return "UNKNOWN_VAL"
 	}
 }
 
 func canonicalPredKey(expr sqlsplit.OracleExpr, scope *oracleQueryScope) string {
 	if expr == nil {
-		return ""
+		return "NIL"
 	}
 	switch e := expr.(type) {
 	case *sqlsplit.OracleLogicalExpr:
-		return "LOG(" + e.Op + ":" + canonicalPredKey(e.Left, scope) + "," + canonicalPredKey(e.Right, scope) + ")"
+		return fmt.Sprintf("LOG(%s:%s,%s)", canonicalLenStr(e.Op), canonicalPredKey(e.Left, scope), canonicalPredKey(e.Right, scope))
 	case *sqlsplit.OracleNotExpr:
 		return "NOT(" + canonicalPredKey(e.Expr, scope) + ")"
 	case *sqlsplit.OracleIsNullExpr:
 		return fmt.Sprintf("ISNULL(%v:%s)", e.Not, canonicalValueExprKey(e.Expr, scope))
 	case *sqlsplit.OracleCompareExpr:
-		return "CMP(" + e.Op + ":" + canonicalValueExprKey(e.Left, scope) + "," + canonicalValueExprKey(e.Right, scope) + ")"
+		return fmt.Sprintf("CMP(%s:%s,%s)", canonicalLenStr(e.Op), canonicalValueExprKey(e.Left, scope), canonicalValueExprKey(e.Right, scope))
 	case *sqlsplit.OracleInExpr:
 		parts := make([]string, len(e.Items))
 		for i, it := range e.Items {
 			parts[i] = canonicalValueExprKey(it, scope)
 		}
-		return fmt.Sprintf("IN(%v:%s:[%s])", e.Not, canonicalValueExprKey(e.Expr, scope), strings.Join(parts, ","))
+		return fmt.Sprintf("IN(%v:%s:%d:[%s])", e.Not, canonicalValueExprKey(e.Expr, scope), len(parts), strings.Join(parts, ","))
 	case *sqlsplit.OracleBetweenExpr:
-		return fmt.Sprintf("BTW(%v:%s:%s:%s)", e.Not, canonicalValueExprKey(e.Expr, scope), canonicalValueExprKey(e.Low, scope), canonicalValueExprKey(e.High, scope))
+		return fmt.Sprintf("BTW(%v:%s,%s,%s)", e.Not, canonicalValueExprKey(e.Expr, scope), canonicalValueExprKey(e.Low, scope), canonicalValueExprKey(e.High, scope))
 	case *sqlsplit.OracleLikeExpr:
+		hasEsc := e.Escape != nil
 		esc := ""
-		if e.Escape != nil {
+		if hasEsc {
 			esc = e.Escape.Text
 		}
-		return fmt.Sprintf("LIKE(%v:%s:%s:%s)", e.Not, canonicalValueExprKey(e.Expr, scope), canonicalValueExprKey(e.Pattern, scope), esc)
+		return fmt.Sprintf("LIKE(%v:%s,%s,%v:%s)", e.Not, canonicalValueExprKey(e.Expr, scope), canonicalValueExprKey(e.Pattern, scope), hasEsc, canonicalLenStr(esc))
 	default:
-		return ""
+		return "UNKNOWN_PRED"
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	sqlDriver "database/sql/driver"
+	"fmt"
 	"io"
 	"strconv"
 	"strings"
@@ -549,6 +550,134 @@ func TestCompileRestrictedSelectCodeRabbitRegressions(t *testing.T) {
 			t.Fatalf("unexpected DUAL CTE SQL:\n%s", compiled.SQL)
 		}
 	})
+
+	t.Run("SELECT DISTINCT on temporal columns runs DISTINCT, ORDER BY, and FETCH natively in t_fmt before formatting", func(t *testing.T) {
+		sql1 := `SELECT DISTINCT t."TSTZ_COL" FROM "SALES"."TEMPORAL" t ORDER BY t."TSTZ_COL" ASC FETCH FIRST 1 ROW ONLY`
+		ast1, err := sqlsplit.ParseOracleRestrictedSelect(sql1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		comp1, err := compileRestrictedSelectWithCatalog(ast1, "SALES", metas)
+		if err != nil {
+			t.Fatalf("compile failed: %v", err)
+		}
+		assertSequentialPositionalBinds(t, comp1.SQL, comp1.Args)
+		if !strings.Contains(comp1.SQL, `FROM (SELECT DISTINCT t_hesper."TSTZ_COL" AS "d0" FROM "SALES"."TEMPORAL" t_hesper ORDER BY "d0" ASC FETCH NEXT :1 ROWS ONLY) t_fmt ORDER BY t_fmt."d0" ASC`) {
+			t.Fatalf("expected native DISTINCT/ORDER BY/FETCH inside t_fmt and native outer ORDER BY:\n%s", comp1.SQL)
+		}
+		if !strings.Contains(comp1.SQL, `TO_CHAR(t_fmt."d0", 'SYYYY-MM-DD HH24:MI:SS.FF6 TZH:TZM TZR'`) {
+			t.Fatalf("expected outer TO_CHAR formatting over t_fmt.\"d0\":\n%s", comp1.SQL)
+		}
+
+		sql2 := `SELECT DISTINCT "DT_COL" + 1 AS "D", "STATE" FROM "SALES"."TEMPORAL" ORDER BY "D" DESC NULLS LAST OFFSET 1 ROWS FETCH NEXT 2 ROWS ONLY`
+		ast2, err := sqlsplit.ParseOracleRestrictedSelect(sql2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		comp2, err := compileRestrictedSelectWithCatalog(ast2, "SALES", metas)
+		if err != nil {
+			t.Fatalf("compile failed: %v", err)
+		}
+		assertSequentialPositionalBinds(t, comp2.SQL, comp2.Args)
+		if len(comp2.Args) != 3 {
+			t.Fatalf("want 3 sequential binds, got %d: %#v\nSQL: %s", len(comp2.Args), comp2.Args, comp2.SQL)
+		}
+		if !strings.Contains(comp2.SQL, `ORDER BY "d0" DESC NULLS LAST OFFSET :2 ROWS FETCH NEXT :3 ROWS ONLY) t_fmt ORDER BY t_fmt."d0" DESC NULLS LAST`) {
+			t.Fatalf("unexpected wrapped DISTINCT OFFSET/FETCH SQL:\n%s", comp2.SQL)
+		}
+
+		sql3 := `SELECT DISTINCT CASE WHEN "STATE" = 'OPEN' THEN "TSTZ_COL" ELSE NULL END AS "TS" FROM "SALES"."TEMPORAL" ORDER BY "TS" ASC`
+		ast3, err := sqlsplit.ParseOracleRestrictedSelect(sql3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		comp3, err := compileRestrictedSelectWithCatalog(ast3, "SALES", metas)
+		if err != nil {
+			t.Fatalf("compile failed: %v", err)
+		}
+		assertSequentialPositionalBinds(t, comp3.SQL, comp3.Args)
+		if len(comp3.Args) != 1 || comp3.Args[0] != "OPEN" {
+			t.Fatalf("expected single bind for wrapped DISTINCT CASE TSTZ, got %#v\nSQL: %s", comp3.Args, comp3.SQL)
+		}
+	})
+
+	t.Run("CASE chooses largest TimestampScale across all branches regardless of branch order", func(t *testing.T) {
+		for _, sqlIn := range []string{
+			`SELECT CASE WHEN "ID" = 1 THEN "TS0_COL" ELSE "TS9_COL" END FROM "SALES"."TEMPORAL"`,
+			`SELECT CASE WHEN "ID" = 1 THEN "TS9_COL" ELSE "TS0_COL" END FROM "SALES"."TEMPORAL"`,
+			`SELECT CASE WHEN "ID" = 1 THEN "DT_COL" ELSE "TS9_COL" END FROM "SALES"."TEMPORAL"`,
+		} {
+			ast, err := sqlsplit.ParseOracleRestrictedSelect(sqlIn)
+			if err != nil {
+				t.Fatalf("parse %s: %v", sqlIn, err)
+			}
+			comp, err := compileRestrictedSelectWithCatalog(ast, "SALES", metas)
+			if err != nil {
+				t.Fatalf("compile %s: %v", sqlIn, err)
+			}
+			assertSequentialPositionalBinds(t, comp.SQL, comp.Args)
+			if !strings.Contains(comp.SQL, `HH24:MI:SS.FF9`) {
+				t.Fatalf("expected FF9 fractional timestamp formatting for %s, got:\n%s", sqlIn, comp.SQL)
+			}
+		}
+	})
+
+	t.Run("unresolved column refs never collide with resolved COL(0:...) keys in lifted GROUP BY", func(t *testing.T) {
+		badSQL := `SELECT "0"."TOTAL" + 1, COUNT(*) FROM "SALES"."ORDERS" o CROSS JOIN "SALES"."ORDER_ITEMS" "0" GROUP BY o."TOTAL" + 1`
+		ast, err := sqlsplit.ParseOracleRestrictedSelect(badSQL)
+		if err != nil {
+			t.Fatalf("parse %s: %v", badSQL, err)
+		}
+		if _, err := compileRestrictedSelectWithCatalog(ast, "SALES", metas); err == nil {
+			t.Fatalf("invalid column ref %s must fail instead of colliding with lifted GROUP BY key", badSQL)
+		} else {
+			requireCode(t, err, dto.ErrInvalidArgument)
+		}
+
+		// Also directly verify canonicalValueExprKey assigns a distinct UNRESOLVED_COL prefix.
+		scope := newSingleTableScope(ordersMeta, false)
+		resolvedKey := canonicalValueExprKey(&sqlsplit.OracleColRefExpr{
+			Ref: sqlsplit.OracleColRef{Column: sqlsplit.OracleIdent{Name: "ORDER_ID"}},
+		}, scope)
+		unresolvedKey := canonicalValueExprKey(&sqlsplit.OracleColRefExpr{
+			Ref: sqlsplit.OracleColRef{
+				Qualifier: sqlsplit.OracleIdent{Name: "0", Quoted: true},
+				Column:    sqlsplit.OracleIdent{Name: "ORDER_ID"},
+			},
+		}, scope)
+		if resolvedKey == unresolvedKey || !strings.HasPrefix(unresolvedKey, "UNRESOLVED_COL(") {
+			t.Fatalf("unresolved ref must not collide with resolved key: resolved=%q unresolved=%q", resolvedKey, unresolvedKey)
+		}
+	})
+
+	t.Run("length-prefixed canonical expression keys are strictly injective for IN lists and literals", func(t *testing.T) {
+		astA, err := sqlsplit.ParseOracleRestrictedSelect(`SELECT CASE WHEN "STATE" IN ('A', 'B') THEN 1 ELSE 0 END FROM "SALES"."ORDERS"`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		astB, err := sqlsplit.ParseOracleRestrictedSelect(`SELECT CASE WHEN "STATE" IN ('A),LIT(2:1:B') THEN 1 ELSE 0 END FROM "SALES"."ORDERS"`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		scope := newSingleTableScope(ordersMeta, false)
+		keyA := canonicalValueExprKey(astA.Items[0].Expr, scope)
+		keyB := canonicalValueExprKey(astB.Items[0].Expr, scope)
+		if keyA == keyB {
+			t.Fatalf("canonicalValueExprKey collision detected: both produced %q", keyA)
+		}
+
+		badDistinct, err := sqlsplit.ParseOracleRestrictedSelect(
+			`SELECT DISTINCT CASE WHEN "STATE" IN ('A', 'B') THEN 1 ELSE 0 END AS "F" FROM "SALES"."ORDERS" ORDER BY CASE WHEN "STATE" IN ('A),LIT(2:1:B') THEN 1 ELSE 0 END`,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := compileRestrictedSelectWithCatalog(badDistinct, "SALES", metas); err == nil {
+			t.Fatal("distinct ORDER BY with crafted IN literal must not match different IN list")
+		} else {
+			requireCode(t, err, dto.ErrInvalidArgument)
+		}
+	})
 }
 
 type scriptedOracleQueryStep struct {
@@ -559,7 +688,6 @@ type scriptedOracleQueryStep struct {
 }
 
 type scriptedOracleConnector struct {
-	t     *testing.T
 	steps []scriptedOracleQueryStep
 	idx   int
 }
@@ -572,15 +700,15 @@ func (c *scriptedOracleConnector) Begin() (sqlDriver.Tx, error)                 
 
 func (c *scriptedOracleConnector) QueryContext(_ context.Context, query string, args []sqlDriver.NamedValue) (sqlDriver.Rows, error) {
 	if c.idx >= len(c.steps) {
-		c.t.Fatalf("unexpected extra query %d: %s", c.idx, query)
+		return nil, fmt.Errorf("unexpected extra query %d: %s", c.idx, query)
 	}
 	step := c.steps[c.idx]
 	c.idx++
 	if step.wantSubstr != "" && !strings.Contains(query, step.wantSubstr) {
-		c.t.Fatalf("step %d query %q missing %q", c.idx-1, query, step.wantSubstr)
+		return nil, fmt.Errorf("step %d query %q missing %q", c.idx-1, query, step.wantSubstr)
 	}
 	if step.wantArgs >= 0 && len(args) != step.wantArgs {
-		c.t.Fatalf("step %d got %d args, want %d", c.idx-1, len(args), step.wantArgs)
+		return nil, fmt.Errorf("step %d got %d args, want %d", c.idx-1, len(args), step.wantArgs)
 	}
 	return &scriptedOracleRows{cols: step.cols, rows: step.rows}, nil
 }
@@ -605,7 +733,6 @@ func (r *scriptedOracleRows) Next(dest []sqlDriver.Value) error {
 func TestReadMViewBodyConcurrentOversizeAndDelete(t *testing.T) {
 	t.Run("concurrent oversized replacement preserves ORA-20001 without transferring LONG", func(t *testing.T) {
 		sc := &scriptedOracleConnector{
-			t: t,
 			steps: []scriptedOracleQueryStep{
 				{wantSubstr: "SELECT query_len FROM SYS.ALL_MVIEWS", wantArgs: 2, cols: []string{"QUERY_LEN"}, rows: [][]sqlDriver.Value{{int64(50)}}},
 				{wantSubstr: "AND query_len >= 1 AND query_len <= :3", wantArgs: 3, cols: []string{"QUERY_LEN", "QUERY"}, rows: nil},
@@ -625,11 +752,13 @@ func TestReadMViewBodyConcurrentOversizeAndDelete(t *testing.T) {
 		if ae.Detail != "ORA-20001" {
 			t.Fatalf("want ORA-20001 detail on concurrent oversize, got %+v", ae)
 		}
+		if sc.idx != len(sc.steps) {
+			t.Fatalf("executed %d scripted steps, want %d", sc.idx, len(sc.steps))
+		}
 	})
 
 	t.Run("concurrently dropped mview returns ErrNotFound", func(t *testing.T) {
 		sc := &scriptedOracleConnector{
-			t: t,
 			steps: []scriptedOracleQueryStep{
 				{wantSubstr: "SELECT query_len FROM SYS.ALL_MVIEWS", wantArgs: 2, cols: []string{"QUERY_LEN"}, rows: [][]sqlDriver.Value{{int64(50)}}},
 				{wantSubstr: "AND query_len >= 1 AND query_len <= :3", wantArgs: 3, cols: []string{"QUERY_LEN", "QUERY"}, rows: nil},
@@ -646,5 +775,8 @@ func TestReadMViewBodyConcurrentOversizeAndDelete(t *testing.T) {
 		c := &Conn{session: sqlConn}
 		_, err = c.readMViewBody(t.Context(), "SALES", "MV_GONE", 1024)
 		requireCode(t, err, dto.ErrNotFound)
+		if sc.idx != len(sc.steps) {
+			t.Fatalf("executed %d scripted steps, want %d", sc.idx, len(sc.steps))
+		}
 	})
 }

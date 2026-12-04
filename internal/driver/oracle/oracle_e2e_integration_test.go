@@ -523,6 +523,18 @@ ORDER BY sum_amt DESC
 		t.Fatalf("CTE named DUAL failed: resp=%+v err=%v", dualCTEResp, err)
 	}
 
+	// SELECT DISTINCT on TIMESTAMP WITH TIME ZONE must sort chronologically (04:30 UTC in +05:30
+	// before 14:00 UTC in America/New_York) rather than lexicographically on formatted text (.000000 < .123456).
+	distinctTZResp, err := querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		TabID: "oracle-ext-tab", ConnectionID: saved.ID, Database: svc, Schema: owner,
+		SQL:     `SELECT DISTINCT t."TSTZ_COL" FROM "` + owner + `"."TYPE_MATRIX" t ORDER BY t."TSTZ_COL" ASC FETCH FIRST 1 ROW ONLY`,
+		RunMode: "all",
+	})
+	if err != nil || distinctTZResp.Error != nil || len(distinctTZResp.Statements) != 1 || distinctTZResp.Statements[0].Error != nil ||
+		len(distinctTZResp.Statements[0].Rows) != 1 || distinctTZResp.Statements[0].Rows[0][0].Text != "2026-07-01 10:00:00.123456 +05:30" {
+		t.Fatalf("SELECT DISTINCT chronological TSTZ ordering failed: resp=%+v err=%v", distinctTZResp, err)
+	}
+
 	// 8. Fail-closed verification on real DB: views, matviews, LOB/virtual columns in JOIN & CTE must be rejected.
 	for _, badSQL := range []string{
 		`SELECT o."ORDER_ID" FROM "` + owner + `"."ORDERS" o INNER JOIN "` + owner + `"."V_ORDERS_SHORT" v ON o."ORDER_ID" = v."ORDER_ID"`,

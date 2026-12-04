@@ -580,6 +580,7 @@ func TestOracleTLSConfigClonedAndServerNamePinned(t *testing.T) {
 
 func TestOracleClientCertObserverDistinguishesOneWayVsMTLS(t *testing.T) {
 	pki := generateOracleTestPKI(t, "Oracle Observer CA")
+	pkiOther := generateOracleTestPKI(t, "Oracle Other Client CA")
 	dbCert := pki.issueServerCert(t, "oracle-db.internal", []string{"oracle-db.internal"}, nil)
 	tlsDTO := dto.TLSConfig{
 		Mode:       "verify-full",
@@ -588,7 +589,7 @@ func TestOracleClientCertObserverDistinguishesOneWayVsMTLS(t *testing.T) {
 		KeyPath:    pki.clientKey,
 	}
 
-	runHandshake := func(t *testing.T, clientAuth tls.ClientAuthType) (bool, tls.ConnectionState) {
+	runHandshake := func(t *testing.T, clientAuth tls.ClientAuthType, clientCAs *x509.CertPool) (bool, tls.ConnectionState) {
 		t.Helper()
 		clientCfg, err := buildOracleTLSConfig(tlsDTO, "oracle-db.internal")
 		if err != nil {
@@ -613,7 +614,7 @@ func TestOracleClientCertObserverDistinguishesOneWayVsMTLS(t *testing.T) {
 				MinVersion:   tls.VersionTLS12,
 				Certificates: []tls.Certificate{dbCert},
 				ClientAuth:   clientAuth,
-				ClientCAs:    pki.caPool,
+				ClientCAs:    clientCAs,
 			})
 			err := srvTLS.Handshake()
 			srvStateCh <- srvTLS.ConnectionState()
@@ -631,7 +632,7 @@ func TestOracleClientCertObserverDistinguishesOneWayVsMTLS(t *testing.T) {
 	}
 
 	t.Run("one-way server NoClientCert reports TCPS (verify-full) even when client keypair configured", func(t *testing.T) {
-		sent, state := runHandshake(t, tls.NoClientCert)
+		sent, state := runHandshake(t, tls.NoClientCert, pki.caPool)
 		if sent || len(state.PeerCertificates) != 0 {
 			t.Fatalf("expected no client cert sent to NoClientCert server: sent=%v peers=%d", sent, len(state.PeerCertificates))
 		}
@@ -643,8 +644,21 @@ func TestOracleClientCertObserverDistinguishesOneWayVsMTLS(t *testing.T) {
 		}
 	})
 
+	t.Run("optional-auth server VerifyClientCertIfGiven with incompatible ClientCAs skips client cert and reports TCPS (verify-full)", func(t *testing.T) {
+		sent, state := runHandshake(t, tls.VerifyClientCertIfGiven, pkiOther.caPool)
+		if sent || len(state.PeerCertificates) != 0 {
+			t.Fatalf("expected incompatible client cert skipped for VerifyClientCertIfGiven server: sent=%v peers=%d", sent, len(state.PeerCertificates))
+		}
+		if got := oracleTransportMode("verify-full", sent, false); got != "TCPS (verify-full)" {
+			t.Fatalf("direct mode = %q, want TCPS (verify-full)", got)
+		}
+		if got := oracleTransportMode("verify-full", sent, true); got != "SSH+TCPS (verify-full)" {
+			t.Fatalf("ssh mode = %q, want SSH+TCPS (verify-full)", got)
+		}
+	})
+
 	t.Run("mTLS server RequireAndVerifyClientCert reports TCPS (mTLS)", func(t *testing.T) {
-		sent, state := runHandshake(t, tls.RequireAndVerifyClientCert)
+		sent, state := runHandshake(t, tls.RequireAndVerifyClientCert, pki.caPool)
 		if !sent || len(state.PeerCertificates) != 1 || state.PeerCertificates[0].Subject.CommonName != "oracle-mtls-client" {
 			t.Fatalf("expected client cert sent to mTLS server: sent=%v peers=%d", sent, len(state.PeerCertificates))
 		}

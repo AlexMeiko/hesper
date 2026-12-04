@@ -165,18 +165,31 @@ func (f dialFunc) DialContext(ctx context.Context, network, address string) (net
 	return f(ctx, network, address)
 }
 
+// attachClientCertObserver replaces static tlsCfg.Certificates with a
+// GetClientCertificate callback that preserves crypto/tls's native
+// cri.SupportsCertificate selection and records whether a client certificate
+// was actually presented in response to a server CertificateRequest.
+// Note: a TLS client cannot observe a server's internal verification policy,
+// only that the server requested a client certificate and accepted our
+// Certificate+CertificateVerify without a TLS alert.
 func attachClientCertObserver(tlsCfg *tls.Config, clientCertSent *atomic.Bool) {
 	if tlsCfg == nil || len(tlsCfg.Certificates) == 0 {
 		return
 	}
-	clientCert := tlsCfg.Certificates[0]
+	certs := append([]tls.Certificate(nil), tlsCfg.Certificates...)
 	tlsCfg.Certificates = nil
-	tlsCfg.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
-		if clientCertSent != nil {
-			clientCertSent.Store(true)
+	tlsCfg.GetClientCertificate = func(cri *tls.CertificateRequestInfo) (*tls.Certificate, error) {
+		for i := range certs {
+			certCopy := certs[i]
+			if cri != nil && cri.SupportsCertificate(&certCopy) != nil {
+				continue
+			}
+			if clientCertSent != nil {
+				clientCertSent.Store(true)
+			}
+			return &certCopy, nil
 		}
-		certCopy := clientCert
-		return &certCopy, nil
+		return new(tls.Certificate), nil
 	}
 }
 
