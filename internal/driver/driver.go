@@ -657,9 +657,10 @@ type InFlightAborter interface {
 // ExportColumnSpec describes one table column for same-dialect streaming SQL export.
 type ExportColumnSpec struct {
 	Name          string
+	DatabaseType  string // Dialect column type (e.g. DATE, TIMESTAMP(6) WITH TIME ZONE, CLOB, NCLOB, BLOB, RAW(16), NUMBER(38))
 	Kind          dto.ValueKind
 	IsGenerated   bool   // VIRTUAL / STORED generated column: MUST be skipped in INSERT
-	IdentityKind  string // "" | "always" | "by_default" (PG attidentity: 'a' | 'd')
+	IdentityKind  string // "" | "always" | "by_default" | "by_default_on_null"
 	AutoIncrement bool
 }
 
@@ -692,6 +693,7 @@ type ExportTableSpec struct {
 	PostDataTriggers     []string             // Table trigger DDL emitted after data load
 	PostDataTriggerModes []string             // Optional per-trigger SQL_MODE parallel to PostDataTriggers (e.g. MySQL/MariaDB)
 	PostDataSequences    []ExportSequenceSpec // Sequences restored via setval after data load
+	PostDataAlters       []string             // Optional post-data ALTER statements (e.g. Oracle identity START WITH LIMIT VALUE)
 	ForeignKeyParents    []string             // Referenced parent table names in the SAME database/schema (used for topological sort & missing-parent detection)
 	ExternalFKParents    []string             // Referenced parent tables in OTHER schemas or OTHER databases (formatted qualified names)
 	Columns              []ExportColumnSpec
@@ -705,11 +707,27 @@ type TableExportInspector interface {
 	InspectTableForExport(ctx context.Context, db, schema, table string) (*ExportTableSpec, error)
 }
 
-// TableExportRowStreamer is an optional interface implemented by drivers (such as SQLite)
-// whose plain SELECT loses storage-class fidelity or needs a wide-table (>1000 col)
-// projection strategy during streaming SQL export.
+// TableExportRowStreamer is an optional interface implemented by drivers (such as SQLite and Oracle)
+// whose plain SELECT loses storage-class/temporal/LOB fidelity or needs bounded/wide-table
+// projection strategies during streaming SQL export.
 type TableExportRowStreamer interface {
 	StreamTableForExport(ctx context.Context, db, schema, table string, columns []string) (RowStream, error)
+}
+
+// ExportSnapshotStarter is an optional interface implemented by drivers (such as Oracle)
+// whose driver-level transaction semantics require opening and holding a dedicated read-only
+// snapshot transaction directly on the connection across InspectTableForExport and
+// StreamTableForExport without exposing Conn.Exec.
+type ExportSnapshotStarter interface {
+	BeginExportSnapshot(ctx context.Context) (cleanup func(), err error)
+}
+
+// SQLImportExecutor is an optional interface implemented by drivers (such as Oracle)
+// that keep Conn.Exec fail-closed for free-form SQL Editor usage while exposing a
+// dedicated, writable statement execution path strictly for OperationLease SQL imports.
+type SQLImportExecutor interface {
+	ExecImportStmt(ctx context.Context, stmt BoundStatement) (ExecFact, error)
+	RollbackImportTx(ctx context.Context) error
 }
 
 // ConnTxState is the driver-observed transaction state on a physical connection.

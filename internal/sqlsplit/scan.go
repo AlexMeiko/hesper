@@ -44,6 +44,10 @@ const (
 //   - Strips a leading UTF-8 BOM (\xEF\xBB\xBF) automatically.
 //   - Skips blank and comment-only segments.
 //   - Enforces opts.MaxStmtBytes (default 64 MiB -> *dto.AppError with ErrStatementTooLarge).
+//   - Supports Oracle PL/SQL blocks (anonymous BEGIN/DECLARE/<<label>>, CREATE [OR REPLACE]
+//     TRIGGER/PROCEDURE/FUNCTION/PACKAGE/TYPE/LIBRARY) terminated by a standalone '/' line while
+//     preserving internal/trailing ';' and rejecting stray '/', SQL*Plus directives, and unquoted
+//     &var/&&var substitution variables.
 //   - Rejects PostgreSQL COPY ... FROM stdin, psql metacommands (\connect, \c, \set, \., \i, ...),
 //     and MySQL non-DELIMITER client metacommands (SOURCE, \., \u, ...) with ErrUnsupported + line.
 //   - Propagates any non-nil error returned by onStmt or r immediately.
@@ -230,10 +234,14 @@ func (s *streamScanner) markNonSpace(endIdx int, endLine int) error {
 	return nil
 }
 
-func (s *streamScanner) flush(end int, atEOF bool) error {
+func (s *streamScanner) flush(end int, atEOF bool, oraclePLSQLSlash bool) error {
+	wasOraclePLSQL := s.dialect == DialectOracle && s.tracker.mode == modeOracleUnsupportedPLSQL
 	var splitErr string
 	if s.delimiter == ";" {
 		splitErr = s.tracker.finalizeError(atEOF)
+	}
+	if wasOraclePLSQL && oraclePLSQLSlash {
+		splitErr = ""
 	}
 	s.tracker.reset()
 	s.inExecComment = false
@@ -272,6 +280,17 @@ func (s *streamScanner) flush(end int, atEOF bool) error {
 	realStartLine := s.stmtStartLine + strings.Count(raw[:leadTrim], "\n")
 	realEndLine := realStartLine + strings.Count(trimmed, "\n")
 
+	// Reject unterminated Oracle PL/SQL blocks at EOF (missing standalone '/' terminator line).
+	if wasOraclePLSQL && !oraclePLSQLSlash && atEOF {
+		s.stmtStart = -1
+		return &dto.AppError{
+			Code:    dto.ErrUnsupported,
+			Line:    realStartLine,
+			Message: fmt.Sprintf("第 %d 行起始的 Oracle PL/SQL 块缺少独立的 '/' 结束行", realStartLine),
+			Detail:  "PL/SQL missing /",
+		}
+	}
+
 	// Reject PostgreSQL COPY ... FROM stdin data blocks before dispatching.
 	if s.dialect == DialectPostgres && isPGCopyFromStdin(tokens) {
 		s.stmtStart = -1
@@ -289,6 +308,11 @@ func (s *streamScanner) flush(end int, atEOF bool) error {
 	}
 	if splitErr == errMariaDBAnonBlockUnsupported || splitErr == errOracleUnsupportedPLSQL {
 		kind = KindOther
+		mutates = true
+		returnsRows = false
+		startsNextTx = false
+	}
+	if wasOraclePLSQL && oraclePLSQLSlash && kind == KindOther {
 		mutates = true
 		returnsRows = false
 		startsNextTx = false
@@ -392,7 +416,7 @@ func (s *streamScanner) run() error {
 		s.wordBuf.Reset()
 	}
 
-	return s.flush(len(s.buf), true)
+	return s.flush(len(s.buf), true, false)
 }
 
 func (s *streamScanner) consumeLineForDirective() (lineText string, err error) {
@@ -479,6 +503,35 @@ func (s *streamScanner) stepNormal() error {
 			s.atLineStart = false
 			return s.markNonSpace(s.pos, s.line)
 		}
+	}
+
+	// Oracle standalone '/' line inside an active statement: terminates PL/SQL blocks only;
+	// rejected as unsupported outside PL/SQL blocks.
+	if s.dialect == DialectOracle && !s.inExecComment && s.atLineStart && s.stmtStart >= 0 {
+		matched, consumeLen, sawNewline, err := s.matchOracleStandaloneSlash()
+		if err != nil {
+			return err
+		}
+		if matched {
+			if s.tracker.mode == modeOracleUnsupportedPLSQL {
+				if err := s.flush(s.pos, false, true); err != nil {
+					return err
+				}
+				s.pos += consumeLen
+				if sawNewline {
+					s.line++
+				}
+				s.atLineStart = true
+				return nil
+			}
+			return &dto.AppError{
+				Code:    dto.ErrUnsupported,
+				Line:    s.line,
+				Message: fmt.Sprintf("第 %d 行包含非 PL/SQL 语境下的独立 '/' 终止符，标准 Oracle SQL 语句请使用 ';' 结束", s.line),
+				Detail:  "/",
+			}
+		}
+		s.atLineStart = false
 	}
 
 	// Line-start directives and unsupported client metacommands (strictly outside open statement/comment).
@@ -568,6 +621,14 @@ func (s *streamScanner) stepNormal() error {
 					}
 				}
 			}
+
+			// 4. Unsupported Oracle SQL*Plus directives and stray standalone '/'
+			if s.dialect == DialectOracle {
+				s.pos = scanIdx
+				if err := s.checkOracleLineStartDirective(); err != nil {
+					return err
+				}
+			}
 		} else {
 			// Only trailing spaces/tabs remained up to EOF.
 			s.pos = scanIdx
@@ -603,7 +664,7 @@ func (s *streamScanner) stepNormal() error {
 				s.atLineStart = false
 				return s.markNonSpace(s.pos, s.line)
 			}
-			if err := s.flush(s.pos, false); err != nil {
+			if err := s.flush(s.pos, false, false); err != nil {
 				return err
 			}
 			for k := 0; k < len(s.delimiter); k++ {
@@ -797,6 +858,28 @@ func (s *streamScanner) stepNormal() error {
 		}
 	}
 
+	// Oracle unquoted SQL*Plus substitution variables (&var / &&var / &1) outside quotes/comments.
+	if s.dialect == DialectOracle && ch == '&' {
+		if err := s.ensure(2 + utf8.UTFMax); err != nil {
+			return err
+		}
+		j := s.pos + 1
+		if j < len(s.buf) && s.buf[j] == '&' {
+			j++
+		}
+		if j < len(s.buf) {
+			r, size := utf8.DecodeRune(s.buf[j:])
+			if isDialectIdentStart(s.dialect, r, size) || (r >= '0' && r <= '9') {
+				return &dto.AppError{
+					Code:    dto.ErrUnsupported,
+					Line:    s.line,
+					Message: fmt.Sprintf("第 %d 行包含不支持的 SQL*Plus 替换变量 (&/&&)，请替换为字面量值后再导入", s.line),
+					Detail:  string(s.buf[s.pos : j+size]),
+				}
+			}
+		}
+	}
+
 	if s.delimiter == ";" {
 		switch ch {
 		case '(':
@@ -853,6 +936,248 @@ func oracleQClosingByte(open byte) byte {
 		return '>'
 	default:
 		return open
+	}
+}
+
+func (s *streamScanner) matchOracleStandaloneSlash() (matched bool, consumeLen int, sawNewline bool, err error) {
+	off := 0
+	for {
+		if err := s.ensure(off + 1); err != nil {
+			return false, 0, false, err
+		}
+		if s.pos+off >= len(s.buf) {
+			return false, 0, false, nil
+		}
+		ch := s.buf[s.pos+off]
+		if ch == ' ' || ch == '\t' {
+			off++
+			if s.stmtStart >= 0 && (s.pos+off)-s.stmtStart > s.maxStmtBytes+s.chunkSize {
+				return false, 0, false, &dto.AppError{
+					Code:    dto.ErrStatementTooLarge,
+					Line:    s.stmtStartLine,
+					Message: fmt.Sprintf("第 %d 行起始的 SQL 语句超过单句字节上限 (%d 字节)", s.stmtStartLine, s.maxStmtBytes),
+					Detail:  fmt.Sprintf("limit=%d", s.maxStmtBytes),
+				}
+			}
+			continue
+		}
+		break
+	}
+	if s.buf[s.pos+off] != '/' {
+		return false, 0, false, nil
+	}
+	off++
+	if err := s.ensure(off + 1); err != nil {
+		return false, 0, false, err
+	}
+	if s.pos+off < len(s.buf) && s.buf[s.pos+off] == '*' {
+		return false, 0, false, nil
+	}
+	for {
+		if err := s.ensure(off + 1); err != nil {
+			return false, 0, false, err
+		}
+		if s.pos+off >= len(s.buf) {
+			return true, off, false, nil
+		}
+		ch := s.buf[s.pos+off]
+		if ch == ' ' || ch == '\t' {
+			off++
+			if off > s.maxStmtBytes {
+				return false, 0, false, &dto.AppError{
+					Code:    dto.ErrStatementTooLarge,
+					Line:    s.line,
+					Message: fmt.Sprintf("第 %d 行指令超过单句字节上限 (%d 字节)", s.line, s.maxStmtBytes),
+					Detail:  fmt.Sprintf("limit=%d", s.maxStmtBytes),
+				}
+			}
+			continue
+		}
+		if ch == '\r' {
+			off++
+			if err := s.ensure(off + 1); err != nil {
+				return false, 0, false, err
+			}
+			if s.pos+off < len(s.buf) && s.buf[s.pos+off] == '\n' {
+				return true, off + 1, true, nil
+			}
+			if s.pos+off >= len(s.buf) {
+				return true, off, false, nil
+			}
+			return false, 0, false, nil
+		}
+		if ch == '\n' {
+			return true, off + 1, true, nil
+		}
+		return false, 0, false, nil
+	}
+}
+
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func isASCIIWordByte(b byte) bool {
+	return isASCIIAlpha(b) || (b >= '0' && b <= '9') || b == '_' || b == '$'
+}
+
+func isOracleDirectiveBoundary(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == ';'
+}
+
+func (s *streamScanner) checkOracleLineStartDirective() error {
+	if s.pos >= len(s.buf) {
+		return nil
+	}
+	first := s.buf[s.pos]
+	// 1. SQL*Plus @script / @@script includes
+	if first == '@' {
+		lineNum := s.line
+		lineRest, err := s.consumeLineForDirective()
+		if err != nil {
+			return err
+		}
+		cmd := extractFirstToken(lineRest)
+		return &dto.AppError{
+			Code:    dto.ErrUnsupported,
+			Line:    lineNum,
+			Message: fmt.Sprintf("第 %d 行包含不支持的 SQL*Plus 脚本引用命令 (%s)，请改用标准 SQL 脚本", lineNum, cmd),
+			Detail:  cmd,
+		}
+	}
+	// 2. Stray standalone '/' outside PL/SQL blocks (do not match '/*' block comments)
+	if first == '/' {
+		matched, _, _, err := s.matchOracleStandaloneSlash()
+		if err != nil {
+			return err
+		}
+		if matched {
+			return &dto.AppError{
+				Code:    dto.ErrUnsupported,
+				Line:    s.line,
+				Message: fmt.Sprintf("第 %d 行包含不支持的独立 SQL*Plus '/' 命令，'/' 仅允许作为 PL/SQL 块的结束符", s.line),
+				Detail:  "/",
+			}
+		}
+		return nil
+	}
+	if !isASCIIAlpha(first) {
+		return nil
+	}
+	// 3. Peek first ASCII word without mutating s.pos
+	const maxDirectiveWord = 48
+	w1End := 0
+	for w1End < maxDirectiveWord {
+		if err := s.ensure(w1End + 1); err != nil {
+			return err
+		}
+		if s.pos+w1End >= len(s.buf) || !isASCIIWordByte(s.buf[s.pos+w1End]) {
+			break
+		}
+		w1End++
+	}
+	if w1End == 0 || w1End >= maxDirectiveWord {
+		return nil
+	}
+	if err := s.ensure(w1End + 1); err != nil {
+		return err
+	}
+	if s.pos+w1End < len(s.buf) && !isOracleDirectiveBoundary(s.buf[s.pos+w1End]) {
+		return nil
+	}
+	w1 := strings.ToUpper(string(s.buf[s.pos : s.pos+w1End]))
+
+	if w1 == "SET" {
+		// Allow standard Oracle SQL: SET TRANSACTION / SET CONSTRAINT[S] / SET ROLE (and multiline SET\n...).
+		// Reject same-line SQL*Plus SET directives (SET DEFINE, SET SERVEROUTPUT, SET FEEDBACK, ...).
+		off := w1End
+		sawSpace := false
+		for {
+			if err := s.ensure(off + 1); err != nil {
+				return err
+			}
+			if s.pos+off >= len(s.buf) {
+				return nil
+			}
+			b := s.buf[s.pos+off]
+			if b == ' ' || b == '\t' {
+				sawSpace = true
+				off++
+				if off > 4096 {
+					return nil
+				}
+				continue
+			}
+			break
+		}
+		if !sawSpace || s.pos+off >= len(s.buf) || !isASCIIAlpha(s.buf[s.pos+off]) {
+			return nil
+		}
+		w2Start := off
+		for off-w2Start < maxDirectiveWord {
+			if err := s.ensure(off + 1); err != nil {
+				return err
+			}
+			if s.pos+off >= len(s.buf) || !isASCIIWordByte(s.buf[s.pos+off]) {
+				break
+			}
+			off++
+		}
+		w2 := strings.ToUpper(string(s.buf[s.pos+w2Start : s.pos+off]))
+		switch w2 {
+		case "TRANSACTION", "CONSTRAINT", "CONSTRAINTS", "ROLE":
+			return nil
+		}
+		return &dto.AppError{
+			Code:    dto.ErrUnsupported,
+			Line:    s.line,
+			Message: fmt.Sprintf("第 %d 行包含不支持的 SQL*Plus 命令 (SET %s)，请改用标准 Oracle SQL", s.line, w2),
+			Detail:  "SET " + w2,
+		}
+	}
+
+	if isOracleSQLPlusCommand(w1) {
+		return &dto.AppError{
+			Code:    dto.ErrUnsupported,
+			Line:    s.line,
+			Message: fmt.Sprintf("第 %d 行包含不支持的 SQL*Plus 命令 (%s)，请改用标准 Oracle SQL 或 PL/SQL", s.line, w1),
+			Detail:  w1,
+		}
+	}
+	return nil
+}
+
+func isOracleSQLPlusCommand(upper string) bool {
+	switch upper {
+	case "SPOOL", "SPO",
+		"PROMPT", "PRO",
+		"WHENEVER",
+		"DEFINE", "DEF",
+		"UNDEFINE", "UNDEF",
+		"ACCEPT", "ACC",
+		"CONNECT", "CONN",
+		"DISCONNECT", "DISC",
+		"HOST",
+		"EXIT", "QUIT",
+		"START", "STA",
+		"SHOW", "SHO",
+		"DESCRIBE", "DESC",
+		"REMARK", "REM",
+		"VARIABLE", "VAR",
+		"EXECUTE", "EXEC",
+		"PRINT",
+		"COLUMN", "COL",
+		"TTITLE", "BTITLE",
+		"CLEAR",
+		"PAUSE",
+		"TIMING", "TIMI",
+		"SHUTDOWN", "STARTUP", "RECOVER",
+		"PASSWORD", "ARCHIVE", "BREAK", "COMPUTE", "COPY",
+		"EDIT", "GET", "HELP", "INPUT", "LIST",
+		"REPFOOTER", "REPHEADER", "RUN", "SAVE", "STORE", "XQUERY":
+		return true
+	default:
+		return false
 	}
 }
 

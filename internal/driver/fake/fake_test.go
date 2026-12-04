@@ -220,4 +220,31 @@ func TestFakeConn_TransferHooks(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatalf("AbortInFlight did not unblock Exec")
 	}
+
+	// 6. SQLImportExecutor hooks (custom callbacks and default Exec fallback).
+	var importedSQL string
+	var rolledBack bool
+	opener3 := NewOpener(FaultBehavior{
+		OnExecImportStmt: func(_ context.Context, stmt driver.BoundStatement) (driver.ExecFact, error) {
+			importedSQL = stmt.SQL
+			return driver.ExecFact{AffectedRows: 7}, nil
+		},
+		OnRollbackImportTx: func(_ context.Context) error {
+			rolledBack = true
+			return nil
+		},
+	})
+	raw3, err := opener3.Open(ctx, driver.ResolvedConfig{Database: "app"})
+	if err != nil {
+		t.Fatalf("Open 3: %v", err)
+	}
+	c3 := raw3.(*Conn)
+	defer c3.Close()
+	fact, err := c3.ExecImportStmt(ctx, driver.BoundStatement{SQL: "INSERT INTO t VALUES (1)"})
+	if err != nil || fact.AffectedRows != 7 || importedSQL != "INSERT INTO t VALUES (1)" {
+		t.Fatalf("ExecImportStmt hook: fact=%+v sql=%q err=%v", fact, importedSQL, err)
+	}
+	if err := c3.RollbackImportTx(ctx); err != nil || !rolledBack {
+		t.Fatalf("RollbackImportTx hook: rolledBack=%v err=%v", rolledBack, err)
+	}
 }

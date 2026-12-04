@@ -100,11 +100,13 @@ type FaultBehavior struct {
 	GuardCommitSent            bool
 	GuardCommitRolledBack      bool
 	GuardRollbackErr           error
-	// Streaming SQL transfer (PR #15) inspection & fault hooks:
+	// Streaming SQL transfer (PR #15 / PR #16) inspection & fault hooks:
 	ExportSpecs        map[string]*driver.ExportTableSpec
 	ExportInspectErr   error
 	OnInspectExport    func(ctx context.Context, db, schema, table string) (*driver.ExportTableSpec, error)
 	ExportStreamAnswer func(ctx context.Context, db, schema, table string, columns []string) (driver.RowStream, error)
+	OnExecImportStmt   func(ctx context.Context, stmt driver.BoundStatement) (driver.ExecFact, error)
+	OnRollbackImportTx func(ctx context.Context) error
 	TxState            driver.ConnTxState
 	TxStateErr         error
 	OnInspectTxState   func(ctx context.Context) (driver.ConnTxState, error)
@@ -599,9 +601,33 @@ func (c *Conn) StreamTableForExport(ctx context.Context, db, schema, table strin
 	return &fakeStream{cols: cols, rows: [][]dto.CellValue{row}}, nil
 }
 
+// ExecImportStmt implements driver.SQLImportExecutor for Oracle import unit tests.
+func (c *Conn) ExecImportStmt(ctx context.Context, stmt driver.BoundStatement) (driver.ExecFact, error) {
+	c.opener.mu.Lock()
+	b := c.opener.Behavior
+	c.opener.mu.Unlock()
+	if b.OnExecImportStmt != nil {
+		return b.OnExecImportStmt(ctx, stmt)
+	}
+	return c.Exec(ctx, stmt)
+}
+
+// RollbackImportTx implements driver.SQLImportExecutor for Oracle import unit tests.
+func (c *Conn) RollbackImportTx(ctx context.Context) error {
+	c.opener.mu.Lock()
+	b := c.opener.Behavior
+	c.opener.mu.Unlock()
+	if b.OnRollbackImportTx != nil {
+		return b.OnRollbackImportTx(ctx)
+	}
+	_, err := c.Exec(ctx, driver.BoundStatement{SQL: "ROLLBACK"})
+	return err
+}
+
 var (
 	_ driver.TableExportInspector   = (*Conn)(nil)
 	_ driver.TableExportRowStreamer = (*Conn)(nil)
+	_ driver.SQLImportExecutor      = (*Conn)(nil)
 	_ driver.TxStateInspector       = (*Conn)(nil)
 	_ driver.InFlightAborter        = (*Conn)(nil)
 )
