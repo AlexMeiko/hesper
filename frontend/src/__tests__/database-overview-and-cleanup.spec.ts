@@ -8730,4 +8730,208 @@ describe('PR #10: DatabaseOverviewView, Explorer navigation & Cleanup workflows'
       modal.unmount()
     }
   })
+
+  it('CodeRabbit r6 #1: late uncertain cleanup error after target database eviction never overwrites recreated DB caches or browse tabs', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const uiStore = useUiStore()
+    const wsStore = useWorkspaceStore()
+    const connId = 'pg-r6-dbevict'
+    connStore.connections = [
+      makeConn({ id: connId, name: 'pg-r6-dbevict', driver: EngineType.EnginePostgres, envColor: 'green' }),
+    ]
+    connStore.activeMap[connId] = makeConnectResult({ connectionId: connId, currentDb: 'app_db' })
+    seedPgCatalogScope(schemaStore, connId, 'app_db', 'public', {
+      tables: [{ name: 't1', oid: 1001 }],
+      schemas: ['public', 'dependent'],
+    })
+    seedPgCatalogScope(schemaStore, connId, 'app_db', 'dependent', {
+      views: [{ name: 'v_dep', oid: 2001 }],
+      schemas: ['public', 'dependent'],
+    })
+
+    vi.spyOn(api, 'previewCleanup').mockResolvedValueOnce({
+      action: CleanupAction.CleanupActionTruncate,
+      engine: EngineType.EnginePostgres,
+      targetSnapshot: makeSnapshot({ connectionId: connId }),
+      planAtomicity: DDLAtomicity.AtomicitySingleStmt,
+      steps: [{ index: 0, targets: ['t1'], title: '清空 t1', sql: 'TRUNCATE TABLE "public"."t1"' }],
+      mayAffectOtherTables: true,
+      confirmTarget: 'app_db',
+    })
+    let rejectTruncate!: (err: unknown) => void
+    vi.spyOn(api, 'truncateTables').mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectTruncate = reject
+        }),
+    )
+
+    const modal = mount(CleanupConfirmModal, { global: { stubs: { teleport: true } } })
+    try {
+      uiStore.openCleanupModal({
+        action: CleanupAction.CleanupActionTruncate,
+        connectionId: connId,
+        database: 'app_db',
+        schema: 'public',
+        tables: ['t1'],
+      })
+      await flushPromises()
+
+      const oldDbEvictSeq = schemaStore.getDatabaseEvictSeq(connId, 'app_db')
+      await modal.find('[data-testid="cleanup-confirm-btn"]').trigger('click')
+      await nextTick()
+
+      // Another tab drops app_db (evictDatabaseCache bumps dbEvictSeq WITHOUT advancing connEpoch),
+      // and app_db is later recreated with fresh catalog and a new browse tab.
+      schemaStore.evictDatabaseCache(connId, 'app_db')
+      expect(schemaStore.getDatabaseEvictSeq(connId, 'app_db')).toBeGreaterThan(oldDbEvictSeq)
+
+      seedPgCatalogScope(schemaStore, connId, 'app_db', 'public', {
+        tables: [{ name: 't1', oid: 7777 }],
+        schemas: ['public', 'dependent'],
+      })
+      seedPgCatalogScope(schemaStore, connId, 'app_db', 'dependent', {
+        views: [{ name: 'v_dep', oid: 7778 }],
+        schemas: ['public', 'dependent'],
+      })
+      const pubKey = schemaStore.objKey(connId, 'app_db', 'public')
+      const depKey = schemaStore.objKey(connId, 'app_db', 'dependent')
+      schemaStore.catalogMap[pubKey] = { database: 'app_db', schema: 'public', tables: { t1: ['id'] } }
+      const recreatedTab = {
+        id: 'b-recreated-db',
+        kind: 'browse' as const,
+        title: 'public.t1',
+        connectionId: connId,
+        database: 'app_db',
+        schema: 'public',
+        table: 't1',
+        page: 1,
+        pageSize: 50,
+        sortColumn: '',
+        sortDir: '' as const,
+        filterInput: '',
+        appliedFilterWhere: '',
+        loading: false,
+        showExecutedSql: false,
+        response: null,
+        tableDetail: null,
+        tableDetailError: '',
+        loadedConnEpoch: connStore.getConnectionEpoch(connId),
+        staleConnectionNotice: '',
+        error: null,
+      }
+      wsStore.tabs = [recreatedTab]
+
+      rejectTruncate({ code: ErrorCode.ErrInternal, message: 'old db transport closed', retrySafe: false })
+      await flushPromises()
+      await nextTick()
+
+      expect(schemaStore.getScopeCleanupUncertain(connId, 'app_db', 'public')).toBeNull()
+      expect(schemaStore.objectsMap[pubKey]?.loaded).toBe(true)
+      expect(schemaStore.objectsMap[pubKey]?.tables[0]?.oid).toBe(7777)
+      expect(schemaStore.catalogMap[pubKey]).toBeDefined()
+      expect(schemaStore.objectsMap[depKey]?.loaded).toBe(true)
+      expect(recreatedTab.staleConnectionNotice).toBe('')
+
+      // Direct store guard also rejects stale expectedDbEvictSeq.
+      const wrote = schemaStore.markScopeCleanupUncertain(
+        connId,
+        'app_db',
+        'public',
+        { reason: 'stale db', targets: ['t1'] },
+        connStore.getConnectionEpoch(connId),
+        oldDbEvictSeq,
+      )
+      expect(wrote).toBe(false)
+      expect(schemaStore.getScopeCleanupUncertain(connId, 'app_db', 'public')).toBeNull()
+    } finally {
+      uiStore.closeCleanupModal()
+      modal.unmount()
+    }
+  })
+
+  it('CodeRabbit r6 #2: uncertain cleanup with empty request database scopes browse-tab staleness strictly to effectiveDb', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const uiStore = useUiStore()
+    const wsStore = useWorkspaceStore()
+    const connId = 'pg-r6-effdb'
+    connStore.connections = [
+      makeConn({ id: connId, name: 'pg-r6-effdb', driver: EngineType.EnginePostgres, envColor: 'green' }),
+    ]
+    connStore.activeMap[connId] = makeConnectResult({ connectionId: connId, currentDb: 'app_db' })
+    seedPgCatalogScope(schemaStore, connId, 'app_db', 'public', {
+      tables: [{ name: 't1', oid: 501 }],
+      schemas: ['public'],
+    })
+
+    const appTab = {
+      id: 'b-app-t1',
+      kind: 'browse' as const,
+      title: 'public.t1',
+      connectionId: connId,
+      database: 'app_db',
+      schema: 'public',
+      table: 't1',
+      page: 1,
+      pageSize: 50,
+      sortColumn: '',
+      sortDir: '' as const,
+      filterInput: '',
+      appliedFilterWhere: '',
+      loading: false,
+      showExecutedSql: false,
+      response: null,
+      tableDetail: null,
+      tableDetailError: '',
+      loadedConnEpoch: 0,
+      staleConnectionNotice: '',
+      droppedNotice: '',
+      error: null,
+    }
+    const otherDbTab = {
+      ...appTab,
+      id: 'b-other-t1',
+      database: 'other_db',
+    }
+    wsStore.tabs = [appTab, otherDbTab]
+
+    vi.spyOn(api, 'previewCleanup').mockResolvedValueOnce({
+      action: CleanupAction.CleanupActionTruncate,
+      engine: EngineType.EnginePostgres,
+      targetSnapshot: makeSnapshot({ connectionId: connId, database: 'app_db' }),
+      planAtomicity: DDLAtomicity.AtomicitySingleStmt,
+      steps: [{ index: 0, targets: ['t1'], title: '清空 t1', sql: 'TRUNCATE TABLE "public"."t1"' }],
+      mayAffectOtherTables: true,
+      confirmTarget: 'app_db',
+    })
+    vi.spyOn(api, 'truncateTables').mockRejectedValueOnce({
+      code: ErrorCode.ErrInternal,
+      message: 'IPC lost with empty req db',
+      retrySafe: false,
+    })
+
+    const modal = mount(CleanupConfirmModal, { global: { stubs: { teleport: true } } })
+    try {
+      // Open modal with empty database string (relying on activeMap default DB 'app_db').
+      uiStore.openCleanupModal({
+        action: CleanupAction.CleanupActionTruncate,
+        connectionId: connId,
+        database: '',
+        schema: 'public',
+        tables: ['t1'],
+      })
+      await flushPromises()
+      await modal.find('[data-testid="cleanup-confirm-btn"]').trigger('click')
+      await flushPromises()
+      await nextTick()
+
+      expect(appTab.staleConnectionNotice).toContain('t1')
+      expect(otherDbTab.staleConnectionNotice).toBe('')
+    } finally {
+      uiStore.closeCleanupModal()
+      modal.unmount()
+    }
+  })
 })

@@ -956,8 +956,9 @@ export const useSchemaStore = defineStore('schema', () => {
    * Records an unverified cleanup outcome for (connId, db, schema) and immediately evicts stale
    * object & completion caches for that scope so closing/reopening the cleanup modal cannot reuse
    * stale pre-cleanup catalog state or blindly re-dispatch the same targets.
-   * When expectedConnEpoch is provided, writes are skipped if the connection epoch has already
-   * advanced (e.g. after disconnect/reconnect or connection edit), matching the success-path guard.
+   * When expectedConnEpoch or expectedDbEvictSeq is provided, writes are skipped if the connection
+   * epoch or target database eviction sequence has already advanced (e.g. after disconnect/reconnect,
+   * connection edit, or DROP DATABASE + recreate), matching the success-path guard.
    */
   function markScopeCleanupUncertain(
     connId: string,
@@ -965,6 +966,7 @@ export const useSchemaStore = defineStore('schema', () => {
     schema: string,
     notice: UncertainCleanupNotice,
     expectedConnEpoch?: number,
+    expectedDbEvictSeq?: number,
   ): boolean {
     if (!connId) return false
     if (
@@ -974,6 +976,9 @@ export const useSchemaStore = defineStore('schema', () => {
       return false
     }
     const effectiveDb = resolveEffectiveDatabase(connId, db)
+    if (expectedDbEvictSeq !== undefined && getDatabaseEvictSeq(connId, effectiveDb) !== expectedDbEvictSeq) {
+      return false
+    }
     const key = objKey(connId, effectiveDb, schema)
     uncertainCleanupMap[key] = {
       reason: notice.reason,

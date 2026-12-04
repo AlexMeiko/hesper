@@ -339,6 +339,11 @@ async function handleExecute() {
   if (!currentReq || !currentPreview || !canExecute.value) return
 
   const capturedConnEpoch = connStore.getConnectionEpoch(currentReq.connectionId)
+  const capturedEffectiveDb = schemaStore.resolveEffectiveDatabase(currentReq.connectionId, currentReq.database)
+  const capturedDbEvictSeq = schemaStore.getDatabaseEvictSeq(currentReq.connectionId, capturedEffectiveDb)
+  const isTargetScopeStillCurrent = () =>
+    connStore.getConnectionEpoch(currentReq.connectionId) === capturedConnEpoch &&
+    schemaStore.getDatabaseEvictSeq(currentReq.connectionId, capturedEffectiveDb) === capturedDbEvictSeq
   const snapshot = currentPreview.targetSnapshot
   const userConfirmText = typedConfirm.value
   const targetsForBlock = [...explicitTargetNames.value]
@@ -500,10 +505,10 @@ async function handleExecute() {
         const reason =
           '清理请求可能已派发但未收到明确执行报告，当前预览已作废。请刷新对象列表并核对目标实际状态，确认后再解除警告，切勿直接重复执行。'
         execUncertainReason.value = reason
-        if (connStore.getConnectionEpoch(currentReq.connectionId) === capturedConnEpoch) {
+        if (isTargetScopeStillCurrent()) {
           schemaStore.markScopeCleanupUncertain(
             currentReq.connectionId,
-            currentReq.database,
+            capturedEffectiveDb,
             currentReq.schema,
             {
               reason,
@@ -511,14 +516,14 @@ async function handleExecute() {
               errorMessage: parsedErr.message,
             },
             capturedConnEpoch,
+            capturedDbEvictSeq,
           )
           if (mayAffectOther) {
-            const effectiveDb = schemaStore.resolveEffectiveDatabase(currentReq.connectionId, currentReq.database)
-            schemaStore.invalidateDatabaseOtherSchemas(currentReq.connectionId, effectiveDb, currentReq.schema)
+            schemaStore.invalidateDatabaseOtherSchemas(currentReq.connectionId, capturedEffectiveDb, currentReq.schema)
           }
           wsStore.markBrowseTabsUncertainForCleanup(
             currentReq.connectionId,
-            currentReq.database,
+            capturedEffectiveDb,
             currentReq.schema,
             targetsForBlock,
             mayAffectOther,
@@ -540,10 +545,9 @@ async function handleExecute() {
     // Update the affected tabs and publish this report synchronously, while the cleanup lock is still held:
     // another cleanup can only start after the release below, so its report can never be replaced by this
     // one. The catalog reload continues in the background and only updates caches.
-    const catalogRefresh =
-      connStore.getConnectionEpoch(currentReq.connectionId) === capturedConnEpoch
-        ? wsStore.applyCleanupReport(currentReq.connectionId, currentReq.database, currentReq.schema, report)
-        : null
+    const catalogRefresh = isTargetScopeStillCurrent()
+      ? wsStore.applyCleanupReport(currentReq.connectionId, capturedEffectiveDb, currentReq.schema, report)
+      : null
 
     if (report.saveWarning) {
       uiStore.notify('warning', 'SSH 凭据保存提示', report.saveWarning, 6000)
