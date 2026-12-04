@@ -13,7 +13,8 @@
 ### 多引擎统一工作台
 
 - **MySQL / MariaDB / PostgreSQL / SQLite**：统一操作习惯，并按引擎原生能力自动展现层级结构 (PostgreSQL 展示 Database → Schema → Table / View / Sequence；MariaDB 支持原生 Sequence；SQLite 直接打开本地数据库文件)。
-- **四方言 SQL 编辑器**：基于 CodeMirror 6，支持语法高亮、表与列自动补全，切换标签保留编辑历史、光标与分屏比例。
+- **Oracle (只读查询版)**：纯 Go 驱动直连 TCP 访问单个固定 `service` 的业务 PDB，支持多 `owner` 目录浏览、普通表只读分页浏览与结构查看、视图声明查看/复制，以及独占会话内的受限单条 `SELECT` 查询 (含 `Execute-Once` 快照翻页、38 位 `NUMBER` 无损展示与显式中断断线；网格写入、对象清理、TCPS 与 SSH 隧道将在后续阶段开放)。
+- **多方言 SQL 编辑器**：基于 CodeMirror 6，支持语法高亮 (含 Oracle PL/SQL 方言)、表与列自动补全，切换标签保留编辑历史、光标与分屏比例。
 - **高效浏览与导航**：虚拟滚动对象树与数据网格，双击表开启实时浏览 (支持 `WHERE` 过滤、排序与 DDL 查看)，内置浅色 / 深色 / 跟随系统主题及多档字号。
 
 ### 事务网格行内编辑
