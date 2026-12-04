@@ -1766,6 +1766,9 @@ func (ts *TabSession) connectFresh(ctx context.Context, db, schema string) error
 		}
 		return err
 	}
+	if cfg.Engine == dto.EngineOracle {
+		return dto.NewAppError(dto.ErrUnsupported, "此 Oracle 连接目前只提供视图声明浏览", "")
+	}
 	c, err := ts.mgr.OpenTransient(dialCtx, cfg)
 	if err != nil {
 		if abortErr := checkLifecycleAbort(nil); abortErr != nil {

@@ -123,6 +123,15 @@ func (s *ConnectionService) ResolveConfig(ctx context.Context, connID string, ov
 	if err := json.Unmarshal([]byte(ent.ConfigJSON), &params); err != nil {
 		return driver.ResolvedConfig{}, dto.NewAppError(dto.ErrInternal, "连接参数解析失败", err.Error())
 	}
+	if dto.EngineType(ent.Driver) == dto.EngineOracle {
+		if err := driver.NormalizeOracleParams(&params); err != nil {
+			return driver.ResolvedConfig{}, err
+		}
+		if overrideDB != "" && overrideDB != params.DefaultDatabase {
+			return driver.ResolvedConfig{}, dto.NewAppError(dto.ErrInvalidArgument, "此连接仅可访问已配置的 Oracle service", "")
+		}
+		ent.ReadOnly = true
+	}
 
 	var dialCtx func(ctx context.Context, network, addr string) (net.Conn, error)
 	var tunnelGen uint64
@@ -269,6 +278,12 @@ func (s *ConnectionService) SaveConnection(ctx context.Context, req dto.SaveConn
 	}
 	if req.EnvColor == "" {
 		req.EnvColor = "default"
+	}
+	if req.Driver == dto.EngineOracle {
+		if err := driver.NormalizeOracleParams(&req.Params); err != nil {
+			return dto.ConnectionDTO{}, err
+		}
+		req.ReadOnly = true
 	}
 	if req.Driver == dto.EngineSQLite {
 		req.Params.FilePath = strings.TrimSpace(req.Params.FilePath)
@@ -507,6 +522,12 @@ func (s *ConnectionService) DeleteConnection(ctx context.Context, id string) err
 
 // TestConnection validates connectivity using explicit inline form fields first, falling back to saved credentials.
 func (s *ConnectionService) TestConnection(ctx context.Context, req dto.SaveConnectionRequest) dto.TestConnectionResult {
+	if req.Driver == dto.EngineOracle {
+		if err := driver.NormalizeOracleParams(&req.Params); err != nil {
+			return dto.TestConnectionResult{Success: false, Error: err}
+		}
+		req.ReadOnly = true
+	}
 	errorCharset, charsetErr := normalizeAndValidateErrorCharset(req.Driver, req.Params.ErrorCharset)
 	if charsetErr != nil {
 		return dto.TestConnectionResult{Success: false, Error: charsetErr}

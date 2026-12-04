@@ -48,6 +48,10 @@ func (b *SchemaBinding) GetTableDDL(ctx context.Context, connID, db, schema, tab
 	return b.svc.GetTableDDL(ctx, connID, db, schema, table)
 }
 
+func (b *SchemaBinding) GetViewDefinition(ctx context.Context, connID, db, schema, view string) (dto.ViewDefinition, error) {
+	return b.svc.GetViewDefinition(ctx, connID, db, schema, view)
+}
+
 func (b *SchemaBinding) FetchCompletionCatalog(ctx context.Context, connID, db, schema string) (*dto.CompletionCatalog, error) {
 	return b.svc.FetchCompletionCatalog(ctx, connID, db, schema)
 }

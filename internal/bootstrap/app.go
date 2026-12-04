@@ -17,6 +17,7 @@ import (
 	"hesper/internal/config"
 	"hesper/internal/driver"
 	"hesper/internal/driver/mysql"
+	"hesper/internal/driver/oracle"
 	"hesper/internal/driver/postgres"
 	"hesper/internal/driver/sqlite"
 	"hesper/internal/dto"
@@ -49,12 +50,13 @@ func Run(paths config.Paths, assets fs.FS) error {
 		secretStore = secret.NewStore(paths.ConfigDir)
 	}
 
-	// 3. Static driver registry — all 4 Gate 1 engines explicitly registered.
+	// 3. Static driver registry — built-in engines explicitly registered.
 	reg := driver.NewRegistry()
 	reg.Register(mysql.NewOpener(dto.EngineMySQL))
 	reg.Register(mysql.NewOpener(dto.EngineMariaDB))
 	reg.Register(postgres.NewOpener())
 	reg.Register(sqlite.NewOpener())
+	reg.Register(oracle.NewOpener())
 
 	// 4. Execute-Once result snapshot buffer (memory -> disk spill with hard cap + TTL).
 	resMgr := resultbuf.NewManager(resultbuf.Options{

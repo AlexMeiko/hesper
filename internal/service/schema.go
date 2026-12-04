@@ -226,3 +226,19 @@ func (s *SchemaService) FetchCompletionCatalog(ctx context.Context, connID, db, 
 	})
 	return out, wrapErr(err, dto.ErrInternal, "加载补全字典失败")
 }
+
+func (s *SchemaService) GetViewDefinition(ctx context.Context, connID, db, schema, view string) (dto.ViewDefinition, error) {
+	var out dto.ViewDefinition
+	err := s.sessMgr.WithMetaConn(ctx, connID, db, func(conn driver.Conn) error {
+		reader, ok := conn.(interface {
+			GetViewDefinition(context.Context, string, string, string) (dto.ViewDefinition, error)
+		})
+		if !ok {
+			return dto.NewAppError(dto.ErrUnsupported, "当前驱动不支持读取视图声明", "")
+		}
+		var err error
+		out, err = reader.GetViewDefinition(ctx, db, schema, view)
+		return err
+	})
+	return out, wrapErr(err, dto.ErrInternal, "读取视图声明失败")
+}
