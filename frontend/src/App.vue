@@ -31,7 +31,9 @@ const connStore = useConnectionsStore()
 const wsStore = useWorkspaceStore()
 const settings = useSettingsStore()
 const uiStore = useUiStore()
-const firstQueryConnection = computed(() => connStore.connections.find((conn) => conn.driver !== 'oracle'))
+const firstQueryConnection = computed(() =>
+  connStore.connections.find((conn) => !connStore.getActive(conn.id)?.capabilities.viewDefinitionsOnly),
+)
 
 const { dragging: draggingSidebar, startDrag } = useDragResize()
 useShortcuts()

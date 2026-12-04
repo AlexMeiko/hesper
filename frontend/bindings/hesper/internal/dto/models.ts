@@ -115,6 +115,9 @@ export interface CancelExecutionResponse {
  */
 export interface Capabilities {
     "viewDefinitionsOnly"?: boolean;
+    "fixedDatabase"?: boolean;
+    "viewsDefinitionOnly"?: boolean;
+    "restrictedReadOnlyQuery"?: boolean;
     "hasDatabases": boolean;
     "hasSchemas": boolean;
     "switchDbReconnects": boolean;
@@ -433,6 +436,10 @@ export interface ConnectResult {
     "detectedType": EngineType;
     "serverVersion": string;
     "currentDb": string;
+    "currentSchema"?: string;
+    "serverService"?: string;
+    "serverPdb"?: string;
+    "transportMode"?: string;
     "capabilities": Capabilities;
     "credentialSaved"?: boolean;
     "saveWarning"?: string;
@@ -1275,6 +1282,9 @@ export interface TabSessionInfo {
     "sessionState": SessionState;
     "sessionEpoch"?: number;
     "serverConnId"?: string;
+    "serverService"?: string;
+    "serverPdb"?: string;
+    "transportMode"?: string;
     "readOnly": boolean;
     "credentialSaved"?: boolean;
     "saveWarning"?: string;
@@ -1337,6 +1347,10 @@ export interface TestConnectionResult {
     "success": boolean;
     "detectedType": EngineType;
     "serverVersion": string;
+    "currentSchema"?: string;
+    "serverService"?: string;
+    "serverPdb"?: string;
+    "transportMode"?: string;
     "latencyMs": number;
     "capabilities": Capabilities;
     "error"?: AppError | null;

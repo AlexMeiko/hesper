@@ -17,13 +17,14 @@ const loading = ref(false)
 const detail = ref<TableDetail | null>(null)
 const ddl = ref('')
 const errorMsg = ref('')
+const ddlErrorMsg = ref('')
 const isView = computed(() => uiStore.ddlTarget?.kind === 'view')
 const definitionKind = ref<'ddl' | 'query_text'>('ddl')
 
 watch(
   () => {
     const t = uiStore.ddlTarget
-    return t?.kind === 'view' ? ([t.connectionId, connStore.getConnectionEpoch(t.connectionId)] as const) : null
+    return t ? ([t.connectionId, connStore.getConnectionEpoch(t.connectionId)] as const) : null
   },
   (next, previous) => {
     if (next && previous && next[0] === previous[0] && next[1] !== previous[1]) uiStore.closeTableDdl()
@@ -54,6 +55,7 @@ watch(
     detail.value = null
     ddl.value = ''
     errorMsg.value = ''
+    ddlErrorMsg.value = ''
     definitionKind.value = 'ddl'
     activeSection.value = target?.kind === 'view' ? 'ddl' : 'columns'
     if (!target) return
@@ -68,13 +70,24 @@ watch(
         ddl.value = result.text
         return
       }
-      const [det, ddlText] = await Promise.all([
+      const [detRes, ddlRes] = await Promise.allSettled([
         api.getTableDetail(target.connectionId, target.database, target.schema, target.table),
         api.getTableDDL(target.connectionId, target.database, target.schema, target.table),
       ])
       if (!current) return
-      detail.value = det
-      ddl.value = ddlText
+      if (detRes.status === 'fulfilled') {
+        detail.value = detRes.value
+      } else {
+        const e = parseAppError(detRes.reason)
+        errorMsg.value = e.detail ? `${e.message} (${e.detail})` : e.message
+        return
+      }
+      if (ddlRes.status === 'fulfilled') {
+        ddl.value = ddlRes.value
+      } else {
+        const e = parseAppError(ddlRes.reason)
+        ddlErrorMsg.value = e.detail ? `${e.message} (${e.detail})` : e.message
+      }
     } catch (err) {
       if (!current) return
       const e = parseAppError(err)
@@ -221,6 +234,13 @@ async function copyDdl() {
       </table>
 
       <!-- DDL Code -->
+      <div
+        v-else-if="activeSection === 'ddl' && ddlErrorMsg"
+        data-testid="table-ddl-error"
+        class="rounded-lg border border-warning bg-warning-soft text-warning p-3 text-xs"
+      >
+        {{ ddlErrorMsg }}
+      </div>
       <pre
         v-else-if="activeSection === 'ddl'"
         class="m-0 p-3 rounded-lg border border-border bg-canvas text-ink font-mono-tabular whitespace-pre-wrap break-all select-text leading-relaxed"

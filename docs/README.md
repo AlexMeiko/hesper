@@ -25,16 +25,15 @@
 - **会改变下一步决定的事实放在操作旁**：表不可编辑时说明原因，清理不能整体回滚时在确认前明示，提交或清理结果未知时醒目提示先核对现状。
 - **统一语义、按能力呈现**：四库保持相同的按钮含义，当前数据库不支持的对象 (如 SQLite 的 Schema / 序列) 不出现在对象树。
 
-### Oracle 视图声明
+### Oracle 只读查询版
 
-Oracle 连接目前提供 PDB 的视图目录和声明查看。使用普通密码账号通过直接 TCP 连接指定 service，展开 owner 并双击视图即可查看和复制。SQL 工作台、对象总览、对象清理、表数据浏览和网格写入尚未开放。
+Oracle 连接目前已开放首个只读查询版本: 使用普通密码账号通过直连 TCP 访问单个固定 `service` 的业务 PDB，支持按 `owner` 浏览可见普通表与视图、查看表结构/索引与视图声明、带受限 `WHERE` 与稳定键排序的只读表分页浏览、以及独立查询标签中的受限单条 `SELECT` 查询 (含 `Execute-Once` 快照翻页、owner 切换、自动补全、无损 38 位 `NUMBER`/日期时间/RAW 展示与显式"中断并断开该标签")。网格写入、对象清理、TCPS 加密、SSH 隧道、优雅取消、PL/SQL 与 19c 兼容认证留待后续增量开放。
 
-| 实测数据库 | 账号与对象 | 验证结果 |
+| 实测数据库 | 账号与场景 | 验证结果 |
 | --- | --- | --- |
-| Oracle AI Database 26ai Free 23.26.4.0.0，Linux amd64 | 视图所有者 | 43,451 字节的完整 DDL 与数据库返回值逐字节一致，包含中文和 emoji |
-| 同一 Free PDB | 另一 owner 授予对象级 READ | 数据字典中可核实完整的 44 字节查询正文可查看并复制 |
+| Oracle AI Database 26ai Free (`23.26.4.0.0`, Linux amd64, 固定镜像 digest) | 受限只读读者 (`HESPER_QA`, 仅对象级 `READ`) 与业务所有者 (`HESPER_OWNER`) | CI 实库 `-race` 覆盖身份核验、多 owner 目录与 `MV_ORDERS`/`IOT_OVERFLOW` 排除、表浏览与类型矩阵 (含非默认欧洲 NLS/时区)、受限 `SELECT` 与负例拦截、视图 `query_text`/`GET_DDL`、以及前端 → Wails → Oracle Free 全链路 E2E |
 
-两种账号均通过 Vue、Wails 绑定、Go 服务和真实 Oracle 的端到端用例。剪贴板由 happy-dom 提供。权限和长度处理见[数据库引擎设计](./02-database-engine-design.md#oracle-视图声明)。
+权限、受限语法、类型规则与边界详见[数据库引擎设计](./02-database-engine-design.md#oracle-只读查询版)。
 
 ---
 

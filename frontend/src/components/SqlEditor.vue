@@ -6,7 +6,7 @@ import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirro
 import { autocompletion, completionKeymap } from '@codemirror/autocomplete'
 import { bracketMatching, defaultHighlightStyle, HighlightStyle, syntaxHighlighting } from '@codemirror/language'
 import { searchKeymap, highlightSelectionMatches } from '@codemirror/search'
-import { MariaSQL, MySQL, PostgreSQL, SQLite, sql, type SQLNamespace } from '@codemirror/lang-sql'
+import { MariaSQL, MySQL, PLSQL, PostgreSQL, SQLite, sql, type SQLNamespace } from '@codemirror/lang-sql'
 import { tags } from '@lezer/highlight'
 import { EngineType, type CompletionCatalog } from '@/api/types'
 import type { ThemeMode } from '@/stores/settings'
@@ -18,10 +18,12 @@ const props = withDefaults(
     catalog?: CompletionCatalog | null
     theme: ThemeMode
     active?: boolean
+    placeholderText?: string
   }>(),
   {
     catalog: null,
     active: true,
+    placeholderText: '-- 输入 SQL，按 Ctrl+Enter 运行光标所在语句或选中片段，Ctrl+Shift+Enter 运行全部...',
   },
 )
 
@@ -39,6 +41,7 @@ let savedScrollLeft = 0
 const utf8Encoder = new TextEncoder()
 const languageCompartment = new Compartment()
 const themeCompartment = new Compartment()
+const placeholderCompartment = new Compartment()
 
 /**
  * Converts a JS/CodeMirror UTF-16 code-unit offset into a UTF-8 byte offset
@@ -67,6 +70,8 @@ function resolveDialect(dialect: EngineType) {
       return MariaSQL
     case EngineType.EngineSQLite:
       return SQLite
+    case EngineType.EngineOracle:
+      return PLSQL
     default:
       return MySQL
   }
@@ -141,7 +146,7 @@ onMounted(() => {
       bracketMatching(),
       highlightSelectionMatches(),
       autocompletion(),
-      placeholder('-- 输入 SQL，按 Ctrl+Enter 运行光标所在语句或选中片段，Ctrl+Shift+Enter 运行全部...'),
+      placeholderCompartment.of(placeholder(props.placeholderText)),
       languageCompartment.of(buildSqlExtension()),
       themeCompartment.of(buildThemeExtension()),
       keymap.of([
@@ -228,6 +233,16 @@ watch(
     if (!view) return
     view.dispatch({
       effects: themeCompartment.reconfigure(buildThemeExtension()),
+    })
+  },
+)
+
+watch(
+  () => props.placeholderText,
+  (next) => {
+    if (!view) return
+    view.dispatch({
+      effects: placeholderCompartment.reconfigure(placeholder(next)),
     })
   },
 )

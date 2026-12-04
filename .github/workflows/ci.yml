@@ -118,6 +118,18 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 12
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
@@ -208,6 +220,59 @@ jobs:
           HESPER_ORACLE_EXPECT_KIND: "ddl"
         run: |
           go test -tags "server purego" -v -race -count=1 ./internal/driver/oracle -run TestOracleRealViewDefinition
+
+      - name: Run Oracle real Frontend -> Wails -> Oracle Free E2E
+        env:
+          HESPER_E2E_ORACLE: "1"
+          HESPER_ORACLE_TEST_OWNER: "HESPER_OWNER"
+          HESPER_ORACLE_TEST_VIEW: "V_ORDERS_SHORT"
+          HESPER_ORACLE_EXPECT_KIND: "query_text"
+        run: |
+          set -euo pipefail
+          pnpm --dir frontend install --frozen-lockfile
+          pnpm --dir frontend build
+
+          TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/hesper-oracle-e2e.XXXXXX")"
+          SERVER_PID=""
+          cleanup() {
+            if [ -n "${SERVER_PID}" ] && kill -0 "${SERVER_PID}" 2>/dev/null; then
+              kill "${SERVER_PID}" 2>/dev/null || true
+              wait "${SERVER_PID}" 2>/dev/null || true
+            fi
+            rm -rf "${TMP_DIR}"
+          }
+          trap cleanup EXIT
+
+          CGO_ENABLED=0 go build -tags "server purego" -o "${TMP_DIR}/hesper-oracle-server" .
+          PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+
+          HESPER_DATA_DIR="${TMP_DIR}/data" \
+          HESPER_SECRET_BACKEND="file" \
+          HESPER_PORT="${PORT}" \
+            "${TMP_DIR}/hesper-oracle-server" >"${TMP_DIR}/server.log" 2>&1 &
+          SERVER_PID=$!
+
+          READY=0
+          for _ in $(seq 1 80); do
+            if ! kill -0 "${SERVER_PID}" 2>/dev/null; then
+              echo "hesper-oracle-server exited prematurely:" >&2
+              cat "${TMP_DIR}/server.log" >&2 || true
+              exit 1
+            fi
+            if PAGE_HTML="$(curl -fsS --connect-timeout 1 --max-time 2 "http://127.0.0.1:${PORT}/" 2>/dev/null)" && [[ "${PAGE_HTML}" == *"<title>Hesper</title>"* ]]; then
+              READY=1
+              break
+            fi
+            sleep 0.25
+          done
+          if [ "${READY}" -ne 1 ]; then
+            echo "Timed out waiting for hesper-oracle-server on 127.0.0.1:${PORT}" >&2
+            cat "${TMP_DIR}/server.log" >&2 || true
+            exit 1
+          fi
+
+          HESPER_E2E_URL="http://127.0.0.1:${PORT}" \
+            pnpm --dir frontend exec vitest run src/__tests__/grid-wails-real-db-e2e.spec.ts
 
       - name: Dump Oracle container logs on failure
         if: failure()

@@ -98,6 +98,9 @@ export interface QueryTab {
   /** True once a backend Track B TabSession has been created for this tab.id. */
   sessionEstablished: boolean
   serverConnId: string
+  serverService?: string
+  serverPdb?: string
+  transportMode?: string
   readOnly: boolean
   running: boolean
   activeExecId: string
@@ -140,6 +143,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   const activeTabId = ref<string>('')
   let querySeq = 1
   const browseLoadSeq: Record<string, number> = {}
+  const queryExecSeq: Record<string, number> = {}
 
   const activeTab = computed<WorkspaceTab | null>(() => {
     return tabs.value.find((t) => t.id === activeTabId.value) ?? null
@@ -1011,6 +1015,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
           tab.contextVersion = info.contextVersion
         }
         tab.serverConnId = info.serverConnId || ''
+        tab.serverService = info.serverService || active.serverService || ''
+        tab.serverPdb = info.serverPdb || active.serverPdb || ''
+        tab.transportMode = info.transportMode || active.transportMode || ''
         tab.readOnly = info.readOnly
 
         if (hasSchemas && tab.database) {
@@ -1101,7 +1108,49 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     tab.historyOpen = false
   }
 
-  function applyExecutionResponse(tab: QueryTab, resp: ExecuteSQLResponse, executedBufferSql?: string) {
+  function applySchemaChangesForConnection(
+    connectionId: string,
+    connEpoch: number,
+    schemaChanges: ExecuteSQLResponse['schemaChanges'],
+    applyDroppedNotices: boolean,
+  ) {
+    if (!schemaChanges) return
+    const connStore = useConnectionsStore()
+    if (!connStore.getActive(connectionId) || connStore.getConnectionEpoch(connectionId) !== connEpoch) {
+      return
+    }
+    const schemaStore = useSchemaStore()
+    void schemaStore.applySchemaChanges(connectionId, schemaChanges)
+    if (!applyDroppedNotices) {
+      return
+    }
+    const droppedDbs = schemaChanges.droppedDatabases ?? []
+    if (droppedDbs.length > 0) {
+      const droppedSet = new Set(droppedDbs)
+      const gridEdit = useGridEditStore()
+      const uiStore = useUiStore()
+      for (const t of tabs.value) {
+        if (t.kind === 'browse' && t.connectionId === connectionId && droppedSet.has(t.database)) {
+          t.droppedNotice = `所属数据库「${t.database}」已被删除，当前保留的是历史缓存数据。`
+          if (gridEdit.isCommitUnknown(t.id)) {
+            gridEdit.invalidateCommitUnknownTarget(
+              t.id,
+              `原目标数据库「${t.database}」已被删除，无法自动确认当前连接指向的仍是原目标`,
+            )
+          }
+          // Invalidate any in-flight browse load started before DROP DATABASE so its response cannot clear droppedNotice
+          browseLoadSeq[t.id] = (browseLoadSeq[t.id] ?? 0) + 1
+          t.loading = false
+          gridEdit.closeCellEditor(t.id)
+          if (uiStore.changePlanTabId === t.id && !gridEdit.isSubmitting(t.id)) {
+            uiStore.closeChangePlanModal()
+          }
+        }
+      }
+    }
+  }
+
+  function applyExecutionResponse(tab: QueryTab, resp: ExecuteSQLResponse, executedBufferSql?: string, connEpoch?: number) {
     const connStore = useConnectionsStore()
     const schemaStore = useSchemaStore()
 
@@ -1148,31 +1197,12 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
     // Apply backend-reported structural DDL changes to Explorer caches & open browse tabs.
     if (resp.schemaChanges) {
-      void schemaStore.applySchemaChanges(tab.connectionId, resp.schemaChanges)
-      const droppedDbs = resp.schemaChanges.droppedDatabases ?? []
-      if (droppedDbs.length > 0) {
-        const droppedSet = new Set(droppedDbs)
-        const gridEdit = useGridEditStore()
-        const uiStore = useUiStore()
-        for (const t of tabs.value) {
-          if (t.kind === 'browse' && t.connectionId === tab.connectionId && droppedSet.has(t.database)) {
-            t.droppedNotice = `所属数据库「${t.database}」已被删除，当前保留的是历史缓存数据。`
-            if (gridEdit.isCommitUnknown(t.id)) {
-              gridEdit.invalidateCommitUnknownTarget(
-                t.id,
-                `原目标数据库「${t.database}」已被删除，无法自动确认当前连接指向的仍是原目标`,
-              )
-            }
-            // Invalidate any in-flight browse load started before DROP DATABASE so its response cannot clear droppedNotice
-            browseLoadSeq[t.id] = (browseLoadSeq[t.id] ?? 0) + 1
-            t.loading = false
-            gridEdit.closeCellEditor(t.id)
-            if (uiStore.changePlanTabId === t.id && !gridEdit.isSubmitting(t.id)) {
-              uiStore.closeChangePlanModal()
-            }
-          }
-        }
-      }
+      applySchemaChangesForConnection(
+        tab.connectionId,
+        connEpoch ?? connStore.getConnectionEpoch(tab.connectionId),
+        resp.schemaChanges,
+        true,
+      )
     }
 
     // Refresh autocomplete catalog & schema list when SQL execution switched DB/Schema (e.g. USE other_db).
@@ -1212,8 +1242,11 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       reqSchema: string,
       reqCtxVer: number,
       confirmToken?: string,
-    ): Promise<ExecuteSQLResponse | null> => {
+    ): Promise<{ resp: ExecuteSQLResponse; seq: number; connEpoch: number } | null> => {
       const execId = makeId('exec')
+      const startConnEpoch = connStore.getConnectionEpoch(tab.connectionId)
+      const seq = (queryExecSeq[tab.id] ?? 0) + 1
+      queryExecSeq[tab.id] = seq
       tab.running = true
       tab.activeExecId = execId
       tab.cancelPending = false
@@ -1223,8 +1256,13 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       }
       tab.noticeMessage = ''
 
+      const ownsExecution = () =>
+        findQueryTab(tabId) === tab &&
+        queryExecSeq[tab.id] === seq &&
+        tab.activeExecId === execId
+
       try {
-        return await api.executeSQL({
+        const resp = await api.executeSQL({
           tabId: tab.id,
           execId,
           connectionId: tab.connectionId,
@@ -1237,8 +1275,34 @@ export const useWorkspaceStore = defineStore('workspace', () => {
           pageSize: settings.defaultPageSize,
           ...(confirmToken ? { confirmToken } : {}),
         })
+        if (!ownsExecution()) {
+          // Superseded by abort/reconnect or a newer execution: never mutate the newer execution's
+          // results/flags/banner or stamp historical deletion notices onto possibly recreated browse tabs;
+          // invalidate caches and reconcile live metadata while preserving epoch-gated terminal state.
+          if (resp?.schemaChanges) {
+            applySchemaChangesForConnection(tab.connectionId, startConnEpoch, resp.schemaChanges, false)
+          }
+          if (resp?.sessionState && isTerminalSessionState(resp.sessionState)) {
+            applySessionState(tab, resp.sessionState, resp.sessionEpoch, {
+              sessionBannerError: resp.error && isSessionLevelError(resp.error) ? resp.error : undefined,
+            })
+          }
+          return null
+        }
+        if (!resp) {
+          return null
+        }
+        return { resp, seq, connEpoch: startConnEpoch }
       } catch (err) {
         const appErr = parseAppError(err)
+        if (!ownsExecution()) {
+          if (appErr.sessionState && isTerminalSessionState(appErr.sessionState)) {
+            applySessionState(tab, appErr.sessionState, appErr.sessionEpoch, {
+              sessionBannerError: isSessionLevelError(appErr) ? appErr : undefined,
+            })
+          }
+          return null
+        }
         const accepted = appErr.sessionState
           ? applySessionState(tab, appErr.sessionState, appErr.sessionEpoch, {
               sessionBannerError: isSessionLevelError(appErr) ? appErr : undefined,
@@ -1251,14 +1315,18 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         }
         return null
       } finally {
-        tab.running = false
-        tab.activeExecId = ''
-        tab.cancelPending = false
+        if (ownsExecution()) {
+          tab.running = false
+          tab.activeExecId = ''
+          tab.cancelPending = false
+        }
       }
     }
 
-    const resp = await runRequest(capturedDb, capturedSchema, capturedCtxVer)
-    if (!resp) return
+    const initialOutcome = await runRequest(capturedDb, capturedSchema, capturedCtxVer)
+    if (!initialOutcome) return
+    const { resp, seq: initialSeq, connEpoch: initialConnEpoch } = initialOutcome
+    if (findQueryTab(tabId) !== tab || queryExecSeq[tab.id] !== initialSeq) return
 
     // Backend single-source-of-truth high-risk production SQL confirmation gate (docs/03 §4.2)
     if (!resp.error && resp.requiresConfirm && resp.highRiskStatements && resp.highRiskStatements.length > 0 && resp.confirmToken) {
@@ -1372,6 +1440,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       // Abort if the tab switched DB/Schema, reconnected, or started another op while the confirm dialog was open.
       if (
         !isQueryTabReady(liveTab) ||
+        queryExecSeq[liveTab.id] !== initialSeq ||
         liveTab.database !== confirmDb ||
         liveTab.schemaKnown !== confirmSchemaKnown ||
         (liveTab.schemaKnown ? liveTab.schema : '') !== confirmSchema ||
@@ -1381,14 +1450,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         uiStore.notify('warning', '目标上下文已变化', '确认期间当前标签页已切换数据库或 Schema，已取消本次高危 SQL 执行')
         return
       }
-      const confirmedResp = await runRequest(confirmDb, confirmSchema, confirmCtxVer, resp.confirmToken)
-      if (confirmedResp) {
-        applyExecutionResponse(liveTab, confirmedResp, executedBufferSql)
+      const confirmedOutcome = await runRequest(confirmDb, confirmSchema, confirmCtxVer, resp.confirmToken)
+      if (confirmedOutcome && findQueryTab(tabId) === liveTab && queryExecSeq[liveTab.id] === confirmedOutcome.seq) {
+        applyExecutionResponse(liveTab, confirmedOutcome.resp, executedBufferSql, confirmedOutcome.connEpoch)
       }
       return
     }
 
-    applyExecutionResponse(tab, resp, executedBufferSql)
+    applyExecutionResponse(tab, resp, executedBufferSql, initialConnEpoch)
   }
 
   /**
@@ -1436,21 +1505,76 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   async function cancelQuery(tabId: string) {
     const tab = findQueryTab(tabId)
     if (!tab || !tab.running || !tab.activeExecId) return
+    const connStore = useConnectionsStore()
     const uiStore = useUiStore()
+    const supportsGracefulCancel = connStore.getActive(tab.connectionId)?.capabilities.supportsCancel !== false
+    const targetExecId = tab.activeExecId
+    const targetSeq = queryExecSeq[tab.id] ?? 0
     tab.cancelPending = true
     try {
-      const res = await api.cancelExecution(tab.id, tab.activeExecId)
+      const res = await api.cancelExecution(tab.id, targetExecId)
+      if (findQueryTab(tabId) !== tab) return
+      if (res.status === 'session_lost') {
+        if (tab.activeExecId && tab.activeExecId !== targetExecId) {
+          return
+        }
+        const isUnknown = res.sessionState === SessionState.SessionCommitUnknown
+        const banner: AppError = {
+          code: isUnknown ? ErrorCode.ErrCommitOutcomeUnknown : ErrorCode.ErrSessionLost,
+          message:
+            res.message ||
+            (supportsGracefulCancel
+              ? '取消未获确认，原会话已标记结束，请重新连接'
+              : '已中断当前语句并断开该标签物理会话，请显式重新连接'),
+          retrySafe: false,
+          sessionState: res.sessionState || SessionState.SessionLost,
+          sessionEpoch: res.sessionEpoch,
+        }
+        const accepted = applySessionState(tab, res.sessionState || SessionState.SessionLost, res.sessionEpoch, {
+          sessionBannerError: banner,
+        })
+        if (!accepted) {
+          return
+        }
+        // Only non-graceful drivers (e.g. Oracle) close the physical connection inside CancelExecution
+        // before replying session_lost. Graceful-cancel engines that failed to send cancel still hold
+        // execMu until the statement ends or the operator triggers Force Disconnect, so keep running/
+        // cancelPending intact on those engines.
+        if (!supportsGracefulCancel) {
+          if (tab.activeExecId === targetExecId && (queryExecSeq[tab.id] ?? 0) === targetSeq) {
+            queryExecSeq[tab.id] = targetSeq + 1
+            tab.running = false
+            tab.activeExecId = ''
+            tab.cancelPending = false
+            tab.noticeMessage = ''
+          } else if (!tab.activeExecId) {
+            tab.cancelPending = false
+          }
+        }
+        uiStore.notify(
+          'warning',
+          supportsGracefulCancel ? '取消未获确认，原会话已标记结束' : '已中断查询并断开该标签会话',
+          res.message,
+        )
+        return
+      }
       if (res.sessionState) {
         applySessionState(tab, res.sessionState, res.sessionEpoch)
       }
+      if (tab.activeExecId !== targetExecId || (queryExecSeq[tab.id] ?? 0) !== targetSeq) {
+        return
+      }
       tab.noticeMessage = res.message
-      if (res.status === 'session_lost') {
-        uiStore.notify('warning', '取消未获确认，原会话已标记结束', res.message)
+      if (res.status === 'noop') {
+        tab.cancelPending = false
       }
     } catch (err) {
+      if (findQueryTab(tabId) !== tab || tab.activeExecId !== targetExecId || (queryExecSeq[tab.id] ?? 0) !== targetSeq) {
+        return
+      }
       const appErr = parseAppError(err)
       tab.cancelPending = false
-      uiStore.notify('error', '发送取消指令失败', appErr.message)
+      uiStore.notify('error', supportsGracefulCancel ? '发送取消指令失败' : '中断查询失败', appErr.message)
     }
   }
 
@@ -1458,8 +1582,17 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const tab = findQueryTab(tabId)
     if (!tab) return
     const uiStore = useUiStore()
+    const startEpoch = tab.sessionEpoch
+    const startExecId = tab.activeExecId
+    const startSeq = queryExecSeq[tab.id] ?? 0
+    const isStillTarget = () =>
+      findQueryTab(tabId) === tab &&
+      tab.sessionEpoch === startEpoch &&
+      tab.activeExecId === startExecId &&
+      (queryExecSeq[tab.id] ?? 0) === startSeq
     try {
       const info = await api.forceAbortSession(tab.id)
+      if (findQueryTab(tabId) !== tab) return
       const isUnknown = info.sessionState === SessionState.SessionCommitUnknown
       const banner: AppError = isUnknown
         ? {
@@ -1476,10 +1609,18 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             sessionState: SessionState.SessionLost,
             sessionEpoch: info.sessionEpoch,
           }
-      applySessionState(tab, info.sessionState, info.sessionEpoch, { sessionBannerError: banner })
+      const accepted = applySessionState(tab, info.sessionState, info.sessionEpoch, { sessionBannerError: banner })
+      if (!accepted) {
+        return
+      }
+      if (tab.running || tab.activeExecId) {
+        queryExecSeq[tab.id] = (queryExecSeq[tab.id] ?? 0) + 1
+      }
       tab.running = false
       tab.activeExecId = ''
+      tab.cancelPending = false
     } catch (err) {
+      if (!isStillTarget()) return
       const appErr = parseAppError(err)
       const accepted = appErr.sessionState
         ? applySessionState(tab, appErr.sessionState, appErr.sessionEpoch, { sessionBannerError: appErr })
@@ -1491,7 +1632,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       }
       uiStore.notify('error', '强制中断会话失败', appErr.message)
     } finally {
-      tab.cancelPending = false
+      if (findQueryTab(tabId) === tab && (!tab.running || isStillTarget())) {
+        tab.cancelPending = false
+      }
     }
   }
 
@@ -1591,6 +1734,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         }
         tab.readOnly = info.readOnly
         tab.serverConnId = info.serverConnId || ''
+        tab.serverService = info.serverService || active?.serverService || ''
+        tab.serverPdb = info.serverPdb || active?.serverPdb || ''
+        tab.transportMode = info.transportMode || active?.transportMode || ''
         tab.noticeMessage = '已建立全新物理会话'
         if (hasSchemas && tab.database) {
           void loadSchemaOptionsForTab(tab, hasSchemas, connEpoch)
@@ -1634,6 +1780,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const tab = findQueryTab(tabId)
     if (!tab || !targetDb || !isQueryTabReady(tab)) return
     const connStore = useConnectionsStore()
+    if (connStore.getActive(tab.connectionId)?.capabilities.fixedDatabase) return
     const schemaStore = useSchemaStore()
     const uiStore = useUiStore()
     const connEpoch = connStore.getConnectionEpoch(tab.connectionId)
@@ -1829,6 +1976,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
     // Release dedicated physical connection + ResultBuffer snapshots or local grid drafts
     if (tab.kind === 'query') {
+      delete queryExecSeq[tab.id]
       try {
         await api.closeTab(tab.id)
       } catch {
@@ -2685,7 +2833,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       void openQueryTab(firstActive.connectionId)
       return
     }
-    const firstSaved = connStore.connections.find((conn) => conn.driver !== 'oracle')
+    const firstSaved = connStore.connections.find(
+      (conn) => !connStore.getActive(conn.id)?.capabilities.viewDefinitionsOnly,
+    )
     if (firstSaved) {
       void openQueryTab(firstSaved.id)
       return

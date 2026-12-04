@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	_ "modernc.org/sqlite"
 
@@ -89,15 +90,20 @@ func (c *fakeOracleConn) ServerFact(context.Context) (driver.ServerFact, error) 
 		CurrentDB:     c.route,
 		CurrentSchema: c.currentSchema,
 		ServerConnID:  "1/42",
+		ServerService: "freepdb1",
+		ServerPDB:     "FREEPDB1",
+		TransportMode: "TCP",
 	}, nil
 }
 
 func (c *fakeOracleConn) Capabilities(string) dto.Capabilities {
 	return dto.Capabilities{
-		HasDatabases:        true,
-		HasSchemas:          true,
-		SupportsViews:       true,
-		ViewDefinitionsOnly: true,
+		FixedDatabase:           true,
+		ViewsDefinitionOnly:     true,
+		RestrictedReadOnlyQuery: true,
+		HasDatabases:            true,
+		HasSchemas:              true,
+		SupportsViews:           true,
 	}
 }
 
@@ -373,9 +379,10 @@ func TestOracleServiceReadOnlyQueryBrowseAndGuards(t *testing.T) {
 		t.Fatalf("BrowseTable unsafe filter should fail with ErrUnsupported, got %v", err)
 	}
 
-	// Open Oracle tab session and verify SwitchTabSchema + cross-service SwitchTabDatabase block.
+	// Open Oracle tab session and verify SwitchTabSchema + cross-service SwitchTabDatabase block + identity facts.
 	tabInfo, err := querySvc.OpenTabSession(ctx, "tab-1", saved.ID, "FREEPDB1", "SALES")
-	if err != nil || !tabInfo.ReadOnly || tabInfo.CurrentDB != "FREEPDB1" || tabInfo.CurrentSchema != "SALES" {
+	if err != nil || !tabInfo.ReadOnly || tabInfo.CurrentDB != "FREEPDB1" || tabInfo.CurrentSchema != "SALES" ||
+		tabInfo.ServerService != "freepdb1" || tabInfo.ServerPDB != "FREEPDB1" || tabInfo.TransportMode != "TCP" {
 		t.Fatalf("OpenTabSession: info=%+v err=%v", tabInfo, err)
 	}
 	if _, err := querySvc.SwitchTabDatabase(ctx, "tab-1", "OTHER_SVC"); !errors.As(err, &ae) || ae.Code != dto.ErrInvalidArgument {
@@ -546,40 +553,138 @@ func TestOracleServiceReadOnlyQueryBrowseAndGuards(t *testing.T) {
 	if _, err := querySvc.OpenTabSession(ctx, "tab-2", saved.ID, "FREEPDB1", "SALES"); err != nil {
 		t.Fatalf("open sibling tab-2: %v", err)
 	}
+	opener.mu.Lock()
+	sibConn := opener.conns[len(opener.conns)-1]
+	opener.mu.Unlock()
 	tabConn.mu.Lock()
 	tabConn.blockNextCh = make(chan struct{}, 1)
 	tabConn.unblockCh = make(chan struct{})
 	tabConn.mu.Unlock()
 
-	doneExec := make(chan *dto.ExecuteSQLResponse, 1)
+	type execResult struct {
+		resp *dto.ExecuteSQLResponse
+		err  error
+	}
+	doneExec := make(chan execResult, 1)
 	go func() {
-		r, _ := querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		r, execErr := querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
 			TabID: "tab-1", ConnectionID: saved.ID, Database: "FREEPDB1", Schema: "APP_USER",
 			SQL: "SELECT 1 FROM DUAL", RunMode: "all",
 		})
-		doneExec <- r
+		doneExec <- execResult{resp: r, err: execErr}
 	}()
-	<-tabConn.blockNextCh
+	select {
+	case <-tabConn.blockNextCh:
+	case early := <-doneExec:
+		t.Fatalf("tab-1 ExecuteSQL finished before reaching driver: resp=%+v err=%v", early.resp, early.err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for tab-1 ExecuteSQL to dispatch")
+	}
 	abortedInfo := querySvc.ForceAbortSession("tab-1")
 	if abortedInfo.SessionState != dto.SessionLost || abortedInfo.SessionEpoch <= switched.SessionEpoch {
 		t.Fatalf("ForceAbortSession did not transition tab-1 to SessionLost: %+v", abortedInfo)
 	}
-	<-doneExec
+	select {
+	case <-doneExec:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for tab-1 ExecuteSQL to return after ForceAbortSession")
+	}
 
-	// Sibling tab-2 still executes cleanly.
+	// CancelExecution on Oracle (no ExecutionCanceler) atomically interrupts the exact execID,
+	// closes the wire immediately, transitions tab-3 to SessionLost, and ignores stale execIDs on sibling tab-2.
+	t3Info, err := querySvc.OpenTabSession(ctx, "tab-3", saved.ID, "FREEPDB1", "SALES")
+	if err != nil {
+		t.Fatalf("open tab-3: %v", err)
+	}
+	opener.mu.Lock()
+	t3Conn := opener.conns[len(opener.conns)-1]
+	opener.mu.Unlock()
+	t3Conn.mu.Lock()
+	t3Conn.blockNextCh = make(chan struct{}, 1)
+	t3Conn.unblockCh = make(chan struct{})
+	t3Conn.mu.Unlock()
+
+	t3Done := make(chan execResult, 1)
+	go func() {
+		r, execErr := querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+			TabID: "tab-3", ExecID: "ora-exec-1", ConnectionID: saved.ID, Database: "FREEPDB1", Schema: "SALES",
+			SQL: "SELECT 1 FROM DUAL", RunMode: "all",
+		})
+		t3Done <- execResult{resp: r, err: execErr}
+	}()
+	select {
+	case <-t3Conn.blockNextCh:
+	case early := <-t3Done:
+		t.Fatalf("tab-3 ExecuteSQL finished before reaching driver: resp=%+v err=%v", early.resp, early.err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for tab-3 ExecuteSQL to dispatch")
+	}
+
+	// Stale execID must be ignored as noop without cutting tab-3!
+	staleCancel := querySvc.CancelExecution(ctx, "tab-3", "stale-exec-id")
+	if staleCancel.Status != "noop" || t3Conn.closed.Load() {
+		t.Fatalf("stale execID cancel must be noop without closing conn: %+v", staleCancel)
+	}
+	// Matching execID immediately closes physical connection and transitions tab-3 to SessionLost.
+	liveCancel := querySvc.CancelExecution(ctx, "tab-3", "ora-exec-1")
+	if liveCancel.Status != "session_lost" || liveCancel.SessionState != dto.SessionLost ||
+		liveCancel.SessionEpoch <= t3Info.SessionEpoch || !t3Conn.closed.Load() {
+		t.Fatalf("matching execID cancel must immediately interrupt and mark SessionLost: %+v", liveCancel)
+	}
+	select {
+	case <-t3Done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for tab-3 ExecuteSQL to return after CancelExecution")
+	}
+
+	// Reconnect tab-3 onto a fresh physical connection; ExecuteStatementForConnGen bound to the
+	// retired physical connection generation must refuse to dispatch onto the replacement connection.
+	t3TSBefore, ok := mgr.GetTabSession("tab-3")
+	if !ok {
+		t.Fatal("expected tab-3 session to exist before reconnect")
+	}
+	retiredConnGen := t3TSBefore.ConnGen()
+	t3Reconn, err := querySvc.ReconnectTabSession(ctx, "tab-3", "FREEPDB1", "SALES")
+	if err != nil || t3Reconn.SessionState != dto.SessionAliveIdle || t3Reconn.SessionEpoch <= liveCancel.SessionEpoch {
+		t.Fatalf("ReconnectTabSession on tab-3 failed: info=%+v err=%v", t3Reconn, err)
+	}
+	opener.mu.Lock()
+	t3ReplacementConn := opener.conns[len(opener.conns)-1]
+	opener.mu.Unlock()
+	if t3TS, ok := mgr.GetTabSession("tab-3"); !ok {
+		t.Fatal("expected tab-3 session to exist after reconnect")
+	} else {
+		staleOut := t3TS.ExecuteStatementForConnGen(ctx, "ora-exec-1", retiredConnGen, sqlsplit.Statement{
+			Text: "SELECT 1 FROM DUAL", Kind: sqlsplit.KindQuery, ReturnsRows: true, StartLine: 1,
+		}, nil)
+		if staleOut.Error == nil || staleOut.Error.Code != dto.ErrSessionLost || t3ReplacementConn.queryCalls.Load() != 0 {
+			t.Fatalf("retired batch connGen must not dispatch onto replacement conn: out=%+v calls=%d", staleOut, t3ReplacementConn.queryCalls.Load())
+		}
+	}
+
+	// Sibling tab-2 still executes cleanly; a late CancelExecution returning noop after completion
+	// must NOT leave cancelSent behind or retire the reusable connection.
 	sibResp, err := querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
-		TabID: "tab-2", ConnectionID: saved.ID, Database: "FREEPDB1", Schema: "SALES",
+		TabID: "tab-2", ExecID: "sib-done-1", ConnectionID: saved.ID, Database: "FREEPDB1", Schema: "SALES",
 		SQL: "SELECT 1 FROM DUAL", RunMode: "all",
 	})
 	if err != nil || sibResp.Error != nil || len(sibResp.Statements) != 1 || !sibResp.Statements[0].IsResultSet {
 		t.Fatalf("sibling tab-2 affected by tab-1 ForceAbort: resp=%+v err=%v", sibResp, err)
 	}
+	lateNoop := querySvc.CancelExecution(ctx, "tab-2", "sib-done-1")
+	if lateNoop.Status != "noop" || lateNoop.SessionState != dto.SessionAliveIdle || sibConn.closed.Load() {
+		t.Fatalf("late CancelExecution on finished Oracle exec must be noop keeping session alive: %+v", lateNoop)
+	}
+	sibResp2, err := querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		TabID: "tab-2", ExecID: "sib-done-2", ConnectionID: saved.ID, Database: "FREEPDB1", Schema: "SALES",
+		SQL: "SELECT 1 FROM DUAL", RunMode: "all",
+	})
+	if err != nil || sibResp2.Error != nil || len(sibResp2.Statements) != 1 || !sibResp2.Statements[0].IsResultSet || sibConn.closed.Load() {
+		t.Fatalf("sibling tab-2 connection must remain reusable after noop cancel: resp=%+v err=%v", sibResp2, err)
+	}
 
 	// If stream.Close() fails after rows finalize (e.g. Oracle read-only rollback drops session),
 	// ExecuteSQL must surface ErrSessionLost with no ResultID AND immediately release the snapshot.
-	opener.mu.Lock()
-	sibConn := opener.conns[len(opener.conns)-1]
-	opener.mu.Unlock()
 	sibConn.mu.Lock()
 	sibConn.nextCloseErr = dto.NewAppError(dto.ErrSessionLost, "rollback lost session", "")
 	sibConn.mu.Unlock()

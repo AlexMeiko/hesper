@@ -62,6 +62,9 @@ const activeConn = computed(() => connStore.getActive(props.tab.connectionId))
 const caps = computed(() => activeConn.value?.capabilities)
 const dialect = computed(() => activeConn.value?.detectedType || conn.value?.driver)
 const isReadOnly = computed(() => Boolean(conn.value?.readOnly))
+const isRestrictedReadOnly = computed(() => Boolean(caps.value?.restrictedReadOnlyQuery))
+const cleanupDisabled = computed(() => isReadOnly.value || isRestrictedReadOnly.value)
+const viewsDefinitionOnly = computed(() => Boolean(caps.value?.viewDefinitionsOnly || caps.value?.viewsDefinitionOnly))
 const isMultiDb = computed(() => caps.value?.hasDatabases !== false)
 const hasSchemas = computed(() => Boolean(caps.value?.hasSchemas))
 const supportsViews = computed(() => caps.value?.supportsViews !== false)
@@ -280,6 +283,26 @@ function openDdl(name: string) {
   })
 }
 
+function openViewDef(name: string) {
+  if (!isSchemaConfirmed.value) return
+  uiStore.openTableDdl({
+    kind: 'view',
+    connectionId: props.tab.connectionId,
+    database: props.tab.database,
+    schema: props.tab.schema,
+    table: name,
+  })
+}
+
+function onRowDblClick(row: OverviewRow) {
+  if (row.section === 'sequences') return
+  if (row.section === 'views' && viewsDefinitionOnly.value) {
+    openViewDef(row.name)
+    return
+  }
+  openBrowse(row.name)
+}
+
 function openQuickQuery(name?: string) {
   void wsStore.openOverviewQuery(props.tab.id, name)
 }
@@ -302,32 +325,45 @@ async function copyDdls(names: string[]) {
   const targetSchema = props.tab.schema
   const startEpoch = connStore.getConnectionEpoch(targetConnId)
   const targetNames = [...names]
+  const useViewDefApi = props.tab.activeSection === 'views' && viewsDefinitionOnly.value
+  const label = useViewDefApi ? '视图声明' : 'DDL'
   try {
     const parts: string[] = []
     for (const name of targetNames) {
       if (connStore.getConnectionEpoch(targetConnId) !== startEpoch) {
-        uiStore.notify('warning', '连接状态已变化，已中止批量复制 DDL')
+        uiStore.notify('warning', `连接状态已变化，已中止批量复制${label}`)
         return
       }
-      const ddl = await api.getTableDDL(targetConnId, targetDb, targetSchema, name)
+      const ddl = useViewDefApi
+        ? (await api.getViewDefinition(targetConnId, targetDb, targetSchema, name)).text
+        : await api.getTableDDL(targetConnId, targetDb, targetSchema, name)
       if (connStore.getConnectionEpoch(targetConnId) !== startEpoch) {
-        uiStore.notify('warning', '连接状态已变化，已中止批量复制 DDL')
+        uiStore.notify('warning', `连接状态已变化，已中止批量复制${label}`)
         return
       }
       parts.push(ddl.trim())
     }
     const combined = parts.filter(Boolean).join('\n\n')
     if (combined && (await copyToClipboard(combined))) {
-      uiStore.notify('success', targetNames.length > 1 ? `已复制 ${targetNames.length} 个对象的 DDL` : `已复制 ${targetNames[0]} 的 DDL`)
+      uiStore.notify(
+        'success',
+        useViewDefApi
+          ? targetNames.length > 1
+            ? `已复制 ${targetNames.length} 个视图的声明`
+            : `已复制 ${targetNames[0]} 的视图声明`
+          : targetNames.length > 1
+            ? `已复制 ${targetNames.length} 个对象的 DDL`
+            : `已复制 ${targetNames[0]} 的 DDL`,
+      )
     } else {
-      uiStore.notify('warning', '未获取到可复制的 DDL')
+      uiStore.notify('warning', `未获取到可复制的${label}`)
     }
   } catch (err) {
     if (connStore.getConnectionEpoch(targetConnId) !== startEpoch) {
       return
     }
     const appErr = parseAppError(err)
-    uiStore.notify('error', '获取 DDL 失败', appErr.message)
+    uiStore.notify('error', `获取${label}失败`, appErr.message)
   } finally {
     copyingDdl.value = false
   }
@@ -335,7 +371,7 @@ async function copyDdls(names: string[]) {
 
 function requestTruncate(tables: string[]) {
   if (!isSchemaConfirmed.value || tables.length === 0) return
-  if (isReadOnly.value) {
+  if (cleanupDisabled.value) {
     uiStore.notify('warning', '只读连接已禁用清空表操作')
     return
   }
@@ -350,7 +386,7 @@ function requestTruncate(tables: string[]) {
 
 function requestDrop(objects: ObjectRef[]) {
   if (!isSchemaConfirmed.value || objects.length === 0) return
-  if (isReadOnly.value) {
+  if (cleanupDisabled.value) {
     uiStore.notify('warning', '只读连接已禁用删除对象操作')
     return
   }
@@ -441,13 +477,29 @@ onBeforeUnmount(() => {
           {{ conn.params.filePath }}
         </span>
 
+        <!-- Oracle Server Identity Badge -->
+        <span
+          v-if="activeConn?.serverPdb || activeConn?.transportMode"
+          data-testid="overview-oracle-identity-badge"
+          class="px-2 py-0.5 rounded-full text-[11px] font-mono-tabular bg-subtle text-ink-secondary shrink-0"
+          :title="[
+            activeConn.serverPdb ? `PDB: ${activeConn.serverPdb}` : '',
+            activeConn.serverService ? `Service: ${activeConn.serverService}` : '',
+            activeConn.serverVersion ? `版本: ${activeConn.serverVersion}` : '',
+            activeConn.transportMode ? `传输: ${activeConn.transportMode}` : '',
+          ].filter(Boolean).join(' · ')"
+        >
+          {{ [activeConn.serverPdb ? `PDB ${activeConn.serverPdb}` : '', activeConn.transportMode || ''].filter(Boolean).join(' · ') }}
+        </span>
+
         <!-- Read-only Badge -->
         <span
-          v-if="isReadOnly"
+          v-if="cleanupDisabled"
           class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-warning-soft text-warning shrink-0"
+          :title="isRestrictedReadOnly ? '受限查询，数据库权限由账号决定' : '只读连接'"
         >
           <Shield class="w-3 h-3" />
-          只读连接
+          {{ isRestrictedReadOnly ? '受限只读' : '只读连接' }}
         </span>
       </div>
 
@@ -661,7 +713,7 @@ onBeforeUnmount(() => {
             height: `${vItem.size}px`,
             transform: `translateY(${vItem.start}px)`,
           }"
-          @dblclick="row.section !== 'sequences' && openBrowse(row.name)"
+          @dblclick="onRowDblClick(row)"
         >
           <div class="w-6 flex items-center justify-center shrink-0" @click.stop>
             <input
@@ -719,7 +771,17 @@ onBeforeUnmount(() => {
 
           <div class="w-44 shrink-0 flex items-center justify-end gap-1" @click.stop>
             <button
-              v-if="row.section !== 'sequences'"
+              v-if="row.section === 'views' && viewsDefinitionOnly"
+              type="button"
+              :data-testid="`overview-row-view-def-${row.name}`"
+              class="btn btn-ghost btn-xs"
+              title="查看视图声明"
+              @click="openViewDef(row.name)"
+            >
+              查看声明
+            </button>
+            <button
+              v-if="row.section !== 'sequences' && !(row.section === 'views' && viewsDefinitionOnly)"
               type="button"
               class="btn btn-ghost btn-xs"
               title="实时浏览数据"
@@ -728,7 +790,7 @@ onBeforeUnmount(() => {
               浏览
             </button>
             <button
-              v-if="row.section !== 'sequences'"
+              v-if="row.section !== 'sequences' && !(row.section === 'views' && viewsDefinitionOnly)"
               type="button"
               class="btn btn-ghost btn-xs"
               title="查看结构与 DDL"
@@ -737,7 +799,7 @@ onBeforeUnmount(() => {
               DDL
             </button>
             <button
-              v-if="row.section !== 'sequences'"
+              v-if="row.section !== 'sequences' && !(row.section === 'views' && viewsDefinitionOnly)"
               type="button"
               :data-testid="`overview-row-query-${row.name}`"
               class="btn btn-ghost btn-xs"
@@ -759,8 +821,8 @@ onBeforeUnmount(() => {
               v-if="row.section === 'sequences'"
               type="button"
               class="btn btn-ghost btn-xs text-danger"
-              :disabled="isReadOnly"
-              :title="isReadOnly ? '当前连接处于只读模式，已禁用破坏性操作' : '删除序列'"
+              :disabled="cleanupDisabled"
+              :title="cleanupDisabled ? '当前连接处于只读模式，已禁用破坏性操作' : '删除序列'"
               @click="requestDrop([{ kind: row.kind, name: row.name }])"
             >
               删除
@@ -811,7 +873,7 @@ onBeforeUnmount(() => {
         >
           <Loader2 v-if="copyingDdl" class="w-3.5 h-3.5 animate-spin" />
           <FileCode2 v-else class="w-3.5 h-3.5" />
-          复制 DDL
+          {{ tab.activeSection === 'views' && viewsDefinitionOnly ? '复制视图声明' : '复制 DDL' }}
         </button>
 
         <button
@@ -819,8 +881,8 @@ onBeforeUnmount(() => {
           type="button"
           data-testid="overview-batch-truncate"
           class="btn btn-danger btn-sm"
-          :disabled="isReadOnly"
-          :title="isReadOnly ? '当前连接处于只读模式，已禁用破坏性操作' : '清空所选表的数据'"
+          :disabled="cleanupDisabled"
+          :title="cleanupDisabled ? '当前连接处于只读模式，已禁用破坏性操作' : '清空所选表的数据'"
           @click="requestTruncate(selectedRows.map((r) => r.name))"
         >
           <Eraser class="w-3.5 h-3.5" />
@@ -831,8 +893,8 @@ onBeforeUnmount(() => {
           type="button"
           data-testid="overview-batch-drop"
           class="btn btn-danger btn-sm"
-          :disabled="isReadOnly"
-          :title="isReadOnly ? '当前连接处于只读模式，已禁用破坏性操作' : '删除所选对象'"
+          :disabled="cleanupDisabled"
+          :title="cleanupDisabled ? '当前连接处于只读模式，已禁用破坏性操作' : '删除所选对象'"
           @click="requestDrop(selectedRows.map((r) => ({ kind: r.kind, name: r.name })))"
         >
           <Trash2 class="w-3.5 h-3.5" />
@@ -870,7 +932,7 @@ onBeforeUnmount(() => {
         class="w-full text-left px-3 py-1.5 text-xs text-ink hover:bg-subtle border-0 bg-transparent cursor-pointer"
         @click="copyDdls([rowMenu.name]); closeRowMenu()"
       >
-        复制 DDL
+        {{ !rowMenu.isTable && viewsDefinitionOnly ? '复制视图声明' : '复制 DDL' }}
       </button>
       <div class="my-1 border-t border-border" />
       <button
@@ -878,10 +940,10 @@ onBeforeUnmount(() => {
         type="button"
         data-testid="overview-row-menu-truncate"
         class="w-full text-left px-3 py-1.5 text-xs border-0 bg-transparent"
-        :class="isReadOnly ? 'text-ink-faint cursor-not-allowed' : 'text-danger hover:bg-danger-soft cursor-pointer'"
-        :disabled="isReadOnly"
-        :title="isReadOnly ? '当前连接处于只读模式，已禁用破坏性操作' : ''"
-        @click="!isReadOnly && (requestTruncate([rowMenu.name]), closeRowMenu())"
+        :class="cleanupDisabled ? 'text-ink-faint cursor-not-allowed' : 'text-danger hover:bg-danger-soft cursor-pointer'"
+        :disabled="cleanupDisabled"
+        :title="cleanupDisabled ? '当前连接处于只读模式，已禁用破坏性操作' : ''"
+        @click="!cleanupDisabled && (requestTruncate([rowMenu.name]), closeRowMenu())"
       >
         清空表
       </button>
@@ -889,10 +951,10 @@ onBeforeUnmount(() => {
         type="button"
         data-testid="overview-row-menu-drop"
         class="w-full text-left px-3 py-1.5 text-xs border-0 bg-transparent"
-        :class="isReadOnly ? 'text-ink-faint cursor-not-allowed' : 'text-danger hover:bg-danger-soft cursor-pointer'"
-        :disabled="isReadOnly"
-        :title="isReadOnly ? '当前连接处于只读模式，已禁用破坏性操作' : ''"
-        @click="!isReadOnly && (requestDrop([{ kind: rowMenu.kind, name: rowMenu.name }]), closeRowMenu())"
+        :class="cleanupDisabled ? 'text-ink-faint cursor-not-allowed' : 'text-danger hover:bg-danger-soft cursor-pointer'"
+        :disabled="cleanupDisabled"
+        :title="cleanupDisabled ? '当前连接处于只读模式，已禁用破坏性操作' : ''"
+        @click="!cleanupDisabled && (requestDrop([{ kind: rowMenu.kind, name: rowMenu.name }]), closeRowMenu())"
       >
         删除{{ rowMenu.isTable ? '表' : rowMenu.kind === ObjectKind.ObjectMatView ? '物化视图' : '视图' }}
       </button>

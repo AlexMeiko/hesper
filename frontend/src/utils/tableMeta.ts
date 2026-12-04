@@ -2,10 +2,14 @@ import { EngineType, RowIdentityKind, type TableEditability } from '@/api/types'
 
 /**
  * Quotes a single SQL identifier according to the active engine dialect.
- * PostgreSQL and SQLite use double quotes; MySQL and MariaDB use backticks.
+ * PostgreSQL, SQLite, and Oracle use double quotes; MySQL and MariaDB use backticks.
  */
 export function quoteIdent(ident: string, dialect?: EngineType): string {
-  if (dialect === EngineType.EnginePostgres || dialect === EngineType.EngineSQLite) {
+  if (
+    dialect === EngineType.EnginePostgres ||
+    dialect === EngineType.EngineSQLite ||
+    dialect === EngineType.EngineOracle
+  ) {
     return `"${ident.replace(/"/g, '""')}"`
   }
   return `\`${ident.replace(/`/g, '``')}\``
@@ -84,6 +88,9 @@ export function buildQuickSelectSQL(
   limit = 100,
 ): string {
   const target = quoteTableTarget({ schema, table }, dialect)
+  if (dialect === EngineType.EngineOracle) {
+    return `SELECT *\nFROM ${target}\nFETCH FIRST ${limit} ROWS ONLY;\n`
+  }
   return `SELECT *\nFROM ${target}\nLIMIT ${limit};\n`
 }
 

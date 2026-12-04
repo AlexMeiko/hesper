@@ -76,10 +76,45 @@ const sshAuthOptions: { value: 'password' | 'key' | 'agent'; label: string }[] =
   { value: 'agent', label: 'SSH Agent' },
 ]
 
+let testSeq = 0
+const testTargetKey = computed(() =>
+  JSON.stringify([
+    form.driver,
+    form.host.trim(),
+    Number(form.port) || 0,
+    form.username.trim(),
+    form.defaultDatabase.trim(),
+    form.filePath.trim(),
+    form.tlsMode,
+    form.tlsCaCertPath.trim(),
+    form.tlsCertPath.trim(),
+    form.tlsKeyPath.trim(),
+    form.sshEnabled,
+    form.sshHost.trim(),
+    Number(form.sshPort) || 0,
+    form.sshUsername.trim(),
+    form.sshAuthMethod,
+    form.sshPrivateKeyPath.trim(),
+    form.readOnly,
+  ]),
+)
+
+watch(testTargetKey, () => {
+  testSeq += 1
+  testing.value = false
+  testResult.value = null
+})
+
 watch(
   () => [uiStore.connectionModalOpen, uiStore.editingConnection] as const,
   ([open, editing]) => {
-    if (!open) return
+    if (!open) {
+      testSeq += 1
+      testing.value = false
+      return
+    }
+    testSeq += 1
+    testing.value = false
     testResult.value = null
     formError.value = ''
     if (editing) {
@@ -311,15 +346,19 @@ function buildRequest(runtimeOverride?: { sshSecret?: string }): SaveConnectionR
 }
 
 async function runTest() {
+  const seq = ++testSeq
+  const startTargetKey = testTargetKey.value
   testing.value = true
   testResult.value = null
   formError.value = ''
   let runtimeSecret: string | undefined
+  const isStale = () => !uiStore.connectionModalOpen || seq !== testSeq || testTargetKey.value !== startTargetKey
   try {
     for (let round = 0; round <= 4; round++) {
       const res = await api.testConnection(
         buildRequest(runtimeSecret !== undefined ? { sshSecret: runtimeSecret } : undefined),
       )
+      if (isStale()) return
       testResult.value = res
       if (res.success || !res.error) {
         return
@@ -327,13 +366,14 @@ async function runTest() {
       if (round < 4 && res.error.code === ErrorCode.ErrTunnelFailed && res.error.hostKeyChallenge) {
         const ch = res.error.hostKeyChallenge
         const confirmed = await uiStore.requestConfirm(buildHostKeyConfirmOptions(ch))
-        if (!confirmed) return
+        if (!confirmed || isStale()) return
         await api.trustSSHHostKey(ch.hostPort, ch.algorithm, ch.fingerprint)
+        if (isStale()) return
         continue
       }
       if (round < 4 && res.error.code === ErrorCode.ErrAuthFailed && res.error.sshAuthPrompt) {
         const sub = await uiStore.requestSSHSecret(res.error.sshAuthPrompt, { saveMode: 'form' })
-        if (!sub) return
+        if (!sub || isStale()) return
         runtimeSecret = sub.secret
         if (sub.saveSecret) {
           form.sshSaveCredential = true
@@ -350,9 +390,12 @@ async function runTest() {
       return
     }
   } catch (err) {
+    if (isStale()) return
     formError.value = parseAppError(err).message
   } finally {
-    testing.value = false
+    if (seq === testSeq) {
+      testing.value = false
+    }
   }
 }
 
@@ -812,7 +855,7 @@ const envColors = ['default', 'green', 'amber', 'red'] as const
         <div class="space-y-0.5 text-xs">
           <div class="font-medium text-ink flex items-center gap-1.5">
             <Shield class="w-3.5 h-3.5 text-warning" />
-            <template v-if="isOracle">只读视图目录</template>
+            <template v-if="isOracle">Oracle 受限只读查询模式</template>
             <template v-else-if="isSQLite">
               以只读模式打开文件 (引擎级 mode=ro + query_only=ON)
             </template>
@@ -821,7 +864,7 @@ const envColors = ['default', 'green', 'amber', 'red'] as const
             </template>
           </div>
           <div class="text-[11px] leading-relaxed text-ink-muted">
-            <template v-if="isOracle">通过 TCP 连接指定 service，浏览和复制账号有权查看的视图声明。</template>
+            <template v-if="isOracle">通过直连 TCP 访问指定 service，支持对象目录、表数据浏览、视图声明查看与受限只读 SELECT 查询；数据权限始终由数据库账号权限决定。</template>
             <template v-else-if="isSQLite">
               SQLite 引擎将以只读权限打开文件并启用 query_only，从底层拦截所有写入与 DDL 操作。
             </template>
@@ -845,10 +888,28 @@ const envColors = ['default', 'green', 'amber', 'red'] as const
         <CheckCircle2 v-if="testResult.success" class="w-4 h-4 shrink-0 mt-0.5" />
         <XCircle v-else class="w-4 h-4 shrink-0 mt-0.5" />
         <div class="min-w-0">
-          <div v-if="testResult.success" class="font-medium">
-            连接成功 · {{ engineLabel(testResult.detectedType) }} {{ testResult.serverVersion }} ({{ testResult.latencyMs }} ms)
-          </div>
-          <template v-else>
+          <template v-if="testResult.success">
+            <div class="font-medium">
+              连接成功 · {{ engineLabel(testResult.detectedType) }} {{ testResult.serverVersion }} ({{ testResult.latencyMs }} ms)
+            </div>
+            <div
+              v-if="testResult.serverPdb || testResult.serverService || testResult.currentSchema || testResult.transportMode"
+              data-testid="test-connection-identity"
+              class="font-mono-tabular text-[11px] opacity-90 mt-0.5 break-all"
+            >
+              {{
+                [
+                  testResult.serverPdb ? `PDB: ${testResult.serverPdb}` : '',
+                  testResult.serverService ? `Service: ${testResult.serverService}` : '',
+                  testResult.currentSchema ? `Owner: ${testResult.currentSchema}` : '',
+                  testResult.transportMode ? `传输: ${testResult.transportMode}` : '',
+                ]
+                  .filter(Boolean)
+                  .join(' · ')
+              }}
+            </div>
+          </template>
+          <template v-if="!testResult.success">
             <div class="font-medium">{{ testResult.error?.message || '连接测试失败' }}</div>
             <div v-if="testResult.error?.detail" class="font-mono-tabular text-[11px] opacity-85 break-all mt-0.5">
               {{ testResult.error.detail }}

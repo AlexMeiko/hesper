@@ -318,15 +318,17 @@ type MigrationReport struct {
 - **SSL/TLS**：统一 `disable` / `prefer` / `require` / `verify-ca` / `verify-full` 与自定义 CA/Client 证书。
 - **多方言 SQL 拆分器 (`internal/sqlsplit`)**：状态机跳过引号、注释、PG `` `$$tag$$` `` 美元引号与 MySQL `DELIMITER`；输出每条语句的起止偏移、行号及粗分类 (识别 `COMMIT`、写语句、DDL 供会话保护与只读护栏使用)。
 
-## Oracle 视图声明
+## Oracle 只读查询版
 
-Oracle 适配器使用纯 Go 驱动 `go-ora/v3 v3.0.1`。每条物理连接独立协商登录并读取服务端身份。一个配置固定一个 service，目录按 owner 列举可见普通视图。用户选择视图时，元数据连接以精确的 owner 和对象名绑定参数，从系统字典读取定义。查看或复制声明均无需执行视图中的查询和函数。
+Oracle 适配器使用纯 Go 驱动 `go-ora/v3 v3.0.1` (`CGO_ENABLED=0` 兼容)。每条物理连接独立协商登录 (`FAST LOGIN=FALSE`) 并通过普通账号可查的 `SYS_CONTEXT('USERENV', ...)` 与 `SYS.PRODUCT_COMPONENT_VERSION` 核验业务 PDB 身份，拒绝 `CDB$ROOT`、`PDB$SEED`、`SYS` 与特权连接。一个配置固定一个直连 TCP `service` (`FixedDatabase: true`)，拒绝监听重定向、未实现的 TLS/TCPS 模式与 SSH 隧道。
 
-`GetViewDefinition` 返回正文及其类别。界面保留服务器给出的格式，复制使用同一段文本。
+- **能力声明与只读边界**: `HasDatabases=true`、`FixedDatabase=true`、`HasSchemas=true`、`SupportsViews=true`、`ViewsDefinitionOnly=true`、`RestrictedReadOnlyQuery=true`、`SupportsCancel=false`、`SwitchDBReconnects=false`。`Exec`、网格写预览/提交与对象清理在后端与 UI 双侧拒绝；表数据浏览与受限查询均运行在 `SET TRANSACTION READ ONLY` 事务内并在结束后统一回滚。
+- **目录与视图声明**: 全部目录查询仅访问 `SYS.ALL_*`，排除物化视图底层容器表、外部表、回收站表与 IOT 溢出/映射辅助表 (`IOT_OVERFLOW`/`IOT_MAPPING`)。普通表支持结构/索引查看 (含函数索引 `<expression>`)、`OFFSET :n ROWS FETCH NEXT :m ROWS ONLY` 实时分页浏览与受限 `FilterWhere` 绑定过滤；视图通过 `GetViewDefinition` 读取声明而不执行视图查询体:
 
 | 类别 | 数据来源与完整性 |
 | --- | --- |
 | `ddl` | `SYS.DBMS_METADATA.GET_DDL('VIEW', ...)`。同一条查询在服务器检查 CLOB 长度，上限为 1,048,576 个 Oracle CLOB 长度单位。客户端核对收到的长度，再提供完整声明。 |
-| `query_text` | 完整声明不可见时，从 `SYS.ALL_VIEWS.TEXT_VC` 读取查询正文，结合字典记录的长度、字符集和实际接收长度核实完整性。界面显示“查询正文”。 |
+| `query_text` | 完整声明不可见时，从 `SYS.ALL_VIEWS.TEXT_VC` 读取查询正文，结合字典记录的长度、字符集和实际接收长度核实完整性。界面显示"查询正文"。 |
 
-对象不可见、超过显示上限或无法确认正文完整时，接口返回明确错误。仅接受完整 DDL 的调用方使用 `GetTableDDL`，保留其原有返回契约。
+- **受限 SELECT 与类型保真**: `internal/sqlsplit/oracle.go` 提供完整词法扫描 (含 `q'...'`、双引号标识符、注释) 与递归下降解析器，在派发前拒绝多语句 (按光标 `current` 模式除外)、DML/DDL、PL/SQL、`WITH FUNCTION`、`FOR UPDATE`、子查询/JOIN/自定义函数/序列/DB Link。数值 `NUMBER`/`FLOAT` 按无损十进制文本与精确二进制编码往返；`DATE`/`TIMESTAMP`/`TZ`/`LTZ` 通过固定 `NLS_CALENDAR=GREGORIAN` 投影返回；LOB/LONG/XML/JSON/VECTOR/UDT/虚拟列在投影前明确拒绝。前端结果网格保留原文/TSV/CSV/大数保真 JSON 复制并禁用方言 `INSERT SQL` 生成。
+- **中断与会话隔离**: 当前版本不宣称优雅取消 (`SupportsCancel=false`)；查询运行中执行"中断并断开该标签" (`CancelExecution` / `ForceAbortSession`) 会按 `execID` 与 `sessionEpoch` 原子切断物理 socket 并转入 `SessionLost`，需显式重连，且不影响元数据池与同连接的兄弟查询标签。

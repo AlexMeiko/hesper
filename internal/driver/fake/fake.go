@@ -261,9 +261,12 @@ func (c *Conn) Dialect() dto.EngineType { return dto.EngineFake }
 
 func (c *Conn) Capabilities(_ string) dto.Capabilities {
 	return dto.Capabilities{
-		HasDatabases:   true,
-		SupportsCancel: true,
-		SupportsViews:  true,
+		FixedDatabase:           false,
+		ViewsDefinitionOnly:     false,
+		RestrictedReadOnlyQuery: false,
+		HasDatabases:            true,
+		SupportsCancel:          true,
+		SupportsViews:           true,
 	}
 }
 

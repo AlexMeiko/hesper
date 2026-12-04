@@ -534,6 +534,10 @@ func (s *QueryService) ExecuteSQL(ctx context.Context, req dto.ExecuteSQLRequest
 	// Release previous snapshots for this tab when starting a new execution.
 	s.resMgr.ReleaseByTab(req.TabID)
 
+	// Bind the entire Run All batch to its starting physical connection generation so a reconnect
+	// between statements can never receive remaining statements from a retired execution.
+	batchConnGen := ts.ConnGen()
+
 	totalStart := time.Now()
 	resp := &dto.ExecuteSQLResponse{
 		TabID:      req.TabID,
@@ -560,7 +564,7 @@ func (s *QueryService) ExecuteSQL(ctx context.Context, req dto.ExecuteSQLRequest
 		var snapMeta resultbuf.SnapshotMeta
 		var hasColumns bool
 
-		outcome := ts.ExecuteStatement(ctx, execID, stmt, func(stream driver.RowStream) error {
+		outcome := ts.ExecuteStatementForConnGen(ctx, execID, batchConnGen, stmt, func(stream driver.RowStream) error {
 			cols := stream.Columns()
 			if len(cols) == 0 {
 				return nil

@@ -5,8 +5,10 @@ import { nextTick } from 'vue'
 import { api } from '@/api/client'
 import {
   CellInputMode,
+  CleanupAction,
   EngineType,
   ErrorCode,
+  SessionState,
   ValueKind,
   type CellValue,
   type ColumnMeta,
@@ -16,6 +18,7 @@ import {
 } from '@/api/types'
 import ChangePlanModal from '@/components/ChangePlanModal.vue'
 import ExplorerSidebar from '@/components/ExplorerSidebar.vue'
+import QueryTabView from '@/components/QueryTabView.vue'
 import TableBrowseView from '@/components/TableBrowseView.vue'
 import TableDdlModal from '@/components/TableDdlModal.vue'
 import ValueInspector from '@/components/ValueInspector.vue'
@@ -225,7 +228,7 @@ function setupE2EEnv(): () => void {
   }
 }
 
-describe.runIf(nodeEnv.HESPER_E2E_ORACLE === '1')('Real Frontend -> Wails -> Oracle view definitions', () => {
+describe.runIf(nodeEnv.HESPER_E2E_ORACLE === '1')('Real Frontend -> Wails -> Oracle Read-Only Query Edition E2E', () => {
   let teardown: () => void
   beforeEach(() => {
     if (!E2E_URL) throw new Error('HESPER_E2E_URL is required for the Oracle E2E')
@@ -233,7 +236,7 @@ describe.runIf(nodeEnv.HESPER_E2E_ORACLE === '1')('Real Frontend -> Wails -> Ora
   })
   afterEach(() => teardown?.())
 
-  it('tests and saves a profile, expands service and owner, and copies the view source', async () => {
+  it('completes full Oracle UI save/connect -> Explorer/ViewDef -> TableBrowse/DDL -> QueryTab/Execute-Once/SwitchSchema -> write guards -> ForceAbort/Reconnect', async () => {
     const required = (key: string) => {
       if (!nodeEnv[key]) throw new Error(`Oracle fixture requires ${key}`)
       return nodeEnv[key]
@@ -242,23 +245,45 @@ describe.runIf(nodeEnv.HESPER_E2E_ORACLE === '1')('Real Frontend -> Wails -> Ora
     const owner = required('HESPER_ORACLE_TEST_OWNER')
     const view = required('HESPER_ORACLE_TEST_VIEW')
     const kind = required('HESPER_ORACLE_EXPECT_KIND')
+    const fixtureOwner = nodeEnv.HESPER_ORACLE_FIXTURE_OWNER || ''
+    const fixtureOwner2 = nodeEnv.HESPER_ORACLE_FIXTURE_OWNER2 || ''
+    const password = required('ORACLE_PASSWORD')
     const name = `oracle-e2e-${uniqueSuffix()}`
     const req: SaveConnectionRequest = {
-      name, driver: EngineType.EngineOracle, envColor: 'green', readOnly: false,
+      name,
+      driver: EngineType.EngineOracle,
+      envColor: 'red',
+      readOnly: false, // Must be forced true by Oracle policy
       params: {
-        host: required('ORACLE_HOST'), port: Number(required('ORACLE_PORT')),
-        username: required('ORACLE_USER'), defaultDatabase: db, tls: { mode: 'disable' },
+        host: required('ORACLE_HOST'),
+        port: Number(required('ORACLE_PORT')),
+        username: required('ORACLE_USER'),
+        defaultDatabase: db,
+        tls: { mode: 'disable' },
       },
-      password: required('ORACLE_PASSWORD'), updatePassword: true,
+      password,
+      updatePassword: true,
     }
     const tested = await api.testConnection(req)
     expect(tested.error?.code).toBeUndefined()
     expect(tested.success).toBe(true)
-    expect(tested.capabilities.viewDefinitionsOnly).toBe(true)
+    expect(tested.capabilities.viewDefinitionsOnly).toBeFalsy()
+    expect(tested.capabilities.fixedDatabase).toBe(true)
+    expect(tested.capabilities.viewsDefinitionOnly).toBe(true)
+    expect(tested.capabilities.restrictedReadOnlyQuery).toBe(true)
+    expect(tested.capabilities.supportsCancel).toBe(false)
+    expect(tested.serverPdb).toBeTruthy()
+    expect(tested.serverService).toBeTruthy()
+    expect(tested.transportMode).toBe('TCP')
+
     const conns = useConnectionsStore()
     const schema = useSchemaStore()
+    const ws = useWorkspaceStore()
+    const ui = useUiStore()
     const saved = await conns.saveConnection(req)
     let wrapper: ReturnType<typeof mount> | undefined
+    let browseWrapper: ReturnType<typeof mount> | undefined
+    let queryWrapper: ReturnType<typeof mount> | undefined
     try {
       expect(saved.readOnly && saved.hasPassword).toBe(true)
       wrapper = mount({
@@ -280,7 +305,9 @@ describe.runIf(nodeEnv.HESPER_E2E_ORACLE === '1')('Real Frontend -> Wails -> Ora
         expect(ownerNode).toBeDefined()
         await ownerNode!.trigger('click')
       }
-      await waitUntil(() => Boolean(schema.objectsMap[key]?.loaded), 'visible Oracle views', 400)
+      await waitUntil(() => Boolean(schema.objectsMap[key]?.loaded), 'visible Oracle tables and views', 400)
+
+      // 1. View definition modal opens verbatim DDL or query_text and copies to clipboard.
       const row = tree.findAll('[title]').find((el) => el.attributes('title') === `${view} - 双击查看视图声明`)
       expect(row).toBeDefined()
       await row!.trigger('dblclick')
@@ -300,17 +327,129 @@ describe.runIf(nodeEnv.HESPER_E2E_ORACLE === '1')('Real Frontend -> Wails -> Ora
         await flushPromises()
         expect(await navigator.clipboard.readText()).toBe(def.text)
       }
-      expect(useWorkspaceStore().tabs).toHaveLength(0)
-      await expect(api.openTabSession(`tab-${name}`, saved.id, db, owner)).rejects.toMatchObject({ code: ErrorCode.ErrUnsupported })
+      ui.closeTableDdl()
+
+      if (fixtureOwner) {
+        const ownerTables = schema.objectsMap[schema.objKey(saved.id, db, fixtureOwner)]?.tables.map((t) => t.name) ?? []
+        expect(ownerTables).toContain('ORDERS')
+        expect(ownerTables).toContain('Sales.Orders')
+        expect(ownerTables).toContain('IOT_DOCS')
+        expect(ownerTables).not.toContain('SECRET_UNGRANTED_TBL')
+        expect(ownerTables).not.toContain('MV_ORDERS')
+
+        // 2. TableDdlModal on ORDERS as reader renders Columns/Indexes even when GET_DDL returns ORA-31603.
+        ui.openTableDdl({ connectionId: saved.id, database: db, schema: fixtureOwner, table: 'ORDERS' })
+        await waitUntil(() => modal.text().includes('ORDER_ID') && modal.text().includes('NUMBER'), 'ORDERS columns', 400)
+        await modal.findAll('button').find((b) => b.text().includes('索引'))!.trigger('click')
+        expect(modal.text()).toContain('IDX_ORDERS_STATE_LOWER')
+        expect(modal.text()).toContain('<expression>')
+        ui.closeTableDdl()
+
+        // 3. TableBrowseView live browse on ORDERS with FilterWhere, disabled writes & disabled INSERT copy, and keyless unstable-order badge.
+        const ordersTab = (await ws.openTableBrowse(saved.id, db, fixtureOwner, 'ORDERS'))!
+        await waitUntil(() => Boolean(ordersTab.response && !ordersTab.loading), 'ORDERS browse page', 400)
+        browseWrapper = mount(TableBrowseView, { props: { tab: ordersTab, active: true } })
+        await flushPromises()
+        expect((browseWrapper.get('[data-testid="browse-add-row-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+        expect((browseWrapper.get('[data-testid="browse-delete-row-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+        await browseWrapper.get('[data-testid="grid-copy-menu-btn"]').trigger('click')
+        expect((browseWrapper.get('[data-testid="grid-copy-insert-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+
+        ws.setBrowseFilterInput(ordersTab.id, `"STATE" = 'OPEN' AND "TOTAL" >= 100`)
+        await ws.applyBrowseFilter(ordersTab.id)
+        await waitUntil(() => !ordersTab.loading && (ordersTab.response?.rows?.length ?? 0) === 3, 'filtered ORDERS rows', 400)
+        expect(ordersTab.response?.stableOrderUsed).toBe(true)
+        browseWrapper.unmount()
+        browseWrapper = undefined
+
+        const keylessTab = (await ws.openTableBrowse(saved.id, db, fixtureOwner, 'KEYLESS_LOGS'))!
+        await waitUntil(() => Boolean(keylessTab.response && !keylessTab.loading), 'KEYLESS_LOGS browse', 400)
+        browseWrapper = mount(TableBrowseView, { props: { tab: keylessTab, active: true } })
+        await flushPromises()
+        expect(browseWrapper.get('[data-testid="browse-unstable-order-badge"]').text()).toContain('无稳定键排序')
+        browseWrapper.unmount()
+        browseWrapper = undefined
+
+        // 4. QueryTabView: fixed service badge, SwitchTabSchema, Execute-Once pagination, lossless 38-digit NUMBER,
+        //    sanitized error rejection, backend write/cleanup rejection, and ForceAbort -> Reconnect.
+        const qTab = (await ws.openQueryTab(saved.id, db, fixtureOwner))!
+        await waitUntil(() => qTab.sessionEstablished && !qTab.pendingOp, 'Oracle query tab open', 400)
+        queryWrapper = mount(QueryTabView, { props: { tab: qTab, active: true } })
+        await flushPromises()
+        expect(queryWrapper.find('[data-testid="query-db-select"]').exists()).toBe(false)
+        expect(queryWrapper.get('[data-testid="query-fixed-db-badge"]').text()).toContain(db)
+        expect(queryWrapper.get('[data-testid="query-restricted-ro-badge"]').text()).toContain('受限只读查询')
+        expect(queryWrapper.get('[data-testid="query-restricted-notice"]').text()).toContain('受限查询，数据库权限由账号决定')
+
+        ws.setQuerySql(qTab.id, `SELECT "ID", "BIG_NUM", "DEC_NUM" FROM "TYPE_MATRIX" ORDER BY "ID" ASC`)
+        await ws.executeQuery(qTab.id, { runMode: 'all', cursorOffset: 0 })
+        await waitUntil(() => !qTab.running && qTab.statements.length === 1, 'Oracle TYPE_MATRIX query', 400)
+        expect(qTab.statements[0].error).toBeFalsy()
+        expect(qTab.statements[0].rows?.[0]?.[1]?.text).toBe('12345678901234567890123456789012345678')
+
+        // Disallowed write statement rejected cleanly without leaking password or DSN.
+        ws.setQuerySql(qTab.id, `DELETE FROM "ORDERS" WHERE "ORDER_ID" = 1`)
+        await ws.executeQuery(qTab.id, { runMode: 'all', cursorOffset: 0 })
+        await waitUntil(() => !qTab.running, 'Oracle blocked DELETE', 400)
+        expect(qTab.bannerError?.code).toBe(ErrorCode.ErrUnsupported)
+        expect(JSON.stringify(qTab.bannerError)).not.toContain(password)
+
+        // Direct Wails write/cleanup bindings fail closed on Oracle.
+        await expect(
+          api.previewGridChanges({
+            connectionId: saved.id,
+            database: db,
+            schema: fixtureOwner,
+            table: 'ORDERS',
+            inserts: [],
+            updates: [],
+            deletes: [],
+          }),
+        ).rejects.toMatchObject({ code: ErrorCode.ErrUnsupported })
+        await expect(
+          api.previewCleanup({
+            action: CleanupAction.CleanupActionTruncate,
+            connectionId: saved.id,
+            database: db,
+            schema: fixtureOwner,
+            tables: ['ORDERS'],
+          }),
+        ).rejects.toMatchObject({ code: ErrorCode.ErrReadOnlyDenied })
+
+        // Cross-owner SwitchTabSchema + query on second business owner.
+        if (fixtureOwner2) {
+          await ws.switchQuerySchema(qTab.id, fixtureOwner2)
+          await waitUntil(() => !qTab.pendingOp && qTab.schema === fixtureOwner2, 'Oracle SwitchTabSchema', 400)
+          ws.setQuerySql(qTab.id, `SELECT "ITEM_ID", "NAME" FROM "CROSS_ITEMS" ORDER BY "ITEM_ID"`)
+          await ws.executeQuery(qTab.id, { runMode: 'all', cursorOffset: 0 })
+          await waitUntil(() => !qTab.running && qTab.statements.length === 1, 'Oracle cross-owner query', 400)
+          expect(qTab.statements[0].rows?.[0]?.[1]?.text).toBe('cross-item-1')
+        }
+
+        // ForceAbortSession -> SessionLost -> explicit reconnect -> fresh live session works.
+        const prevEpoch = qTab.sessionEpoch
+        await ws.forceAbortQuery(qTab.id)
+        expect(qTab.sessionState).toBe(SessionState.SessionLost)
+        expect(qTab.sessionEpoch).toBeGreaterThan(prevEpoch)
+        await ws.reconnectQueryTab(qTab.id)
+        await waitUntil(() => !qTab.pendingOp && qTab.sessionState === SessionState.SessionAliveIdle, 'Oracle reconnect', 400)
+        ws.setQuerySql(qTab.id, `SELECT 1 FROM DUAL`)
+        await ws.executeQuery(qTab.id, { runMode: 'all', cursorOffset: 0 })
+        await waitUntil(() => !qTab.running && qTab.statements.length === 1, 'Oracle post-reconnect query', 400)
+        expect(qTab.statements[0].rows?.[0]?.[0]?.text).toBe('1')
+      }
     } finally {
+      queryWrapper?.unmount()
+      browseWrapper?.unmount()
       wrapper?.unmount()
+      await ws.closeTabsByConnection(saved.id).catch(() => {})
       try {
         await api.disconnect(saved.id)
       } finally {
         await api.deleteConnection(saved.id)
       }
     }
-  }, 30_000)
+  }, 60_000)
 })
 
 /**

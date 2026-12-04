@@ -224,6 +224,9 @@ func (c *Conn) Dialect() dto.EngineType { return dto.EnginePostgres }
 
 func (c *Conn) Capabilities(_ string) dto.Capabilities {
 	return dto.Capabilities{
+		FixedDatabase:              false,
+		ViewsDefinitionOnly:        false,
+		RestrictedReadOnlyQuery:    false,
 		HasDatabases:               true,
 		HasSchemas:                 true,
 		SwitchDBReconnects:         true,

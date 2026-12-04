@@ -52,7 +52,7 @@ const entries = computed<PaletteEntry[]>(() => {
   ]
 
   for (const c of connStore.connections) {
-    if (c.driver === 'oracle') continue
+    if (connStore.getActive(c.id)?.capabilities.viewDefinitionsOnly) continue
     list.push({
       id: `conn-query-${c.id}`,
       kind: 'connection',

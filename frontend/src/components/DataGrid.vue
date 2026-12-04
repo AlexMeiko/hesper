@@ -84,6 +84,7 @@ const props = withDefaults(
     sortDir?: '' | 'asc' | 'desc'
     tableTarget?: TableTarget | null
     dialect?: EngineType
+    allowInsertCopy?: boolean
     loading?: boolean
     active?: boolean
     editAdapter?: GridEditAdapter | null
@@ -95,11 +96,14 @@ const props = withDefaults(
     sortDir: '',
     tableTarget: null,
     dialect: undefined,
+    allowInsertCopy: true,
     loading: false,
     active: true,
     editAdapter: null,
   },
 )
+
+const canCopyInsert = computed(() => props.allowInsertCopy && props.dialect !== EngineType.EngineOracle)
 
 const emit = defineEmits<{
   (e: 'sort', colName: string): void
@@ -1283,6 +1287,7 @@ function copyAsJSON() {
 }
 
 function copyAsInsert() {
+  if (!canCopyInsert.value) return
   const { cols, rows, insertOmitMask, insertForceStringMask, fidelityRows } = getTargetRowsAndCols()
   void writeClipboardWithFidelity(
     rowsToInsertSQL(props.tableTarget, cols, rows, props.dialect, {
@@ -1879,7 +1884,11 @@ defineExpose({
             </button>
             <button
               type="button"
-              class="w-full text-left px-3 py-1.5 text-xs text-ink hover:bg-subtle cursor-pointer border-0 bg-transparent"
+              data-testid="grid-copy-insert-btn"
+              class="w-full text-left px-3 py-1.5 text-xs border-0 bg-transparent"
+              :class="canCopyInsert ? 'text-ink hover:bg-subtle cursor-pointer' : 'text-ink-faint cursor-not-allowed'"
+              :disabled="!canCopyInsert"
+              :title="canCopyInsert ? '' : 'Oracle 首版暂不提供方言 INSERT SQL 生成，请使用复制值 / TSV / CSV / JSON'"
               @click="copyAsInsert"
             >
               复制为 INSERT SQL (按方言引用)

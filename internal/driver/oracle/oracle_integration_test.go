@@ -60,6 +60,7 @@ func TestOracleRealIdentity(t *testing.T) {
 	}
 	id := a.Identity()
 	if f.CurrentDB != cfg.Database || f.DetectedType != engine || f.CurrentSchema != id.Schema ||
+		f.ServerService != id.Service || f.ServerPDB != id.PDB || f.TransportMode != "TCP" ||
 		id.Version != f.ServerVersion || !strings.EqualFold(cfg.Username, id.SessionUser) ||
 		id.DatabaseUniqueName == "" || id.PDB == "" || id.Service == "" || id.Instance == "" || id.SID == "" {
 		t.Fatal("incomplete or incorrect authenticated Oracle identity")

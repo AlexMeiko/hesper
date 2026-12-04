@@ -55,6 +55,7 @@ const isDrawerOpen = computed(() => gridEdit.isDrawerOpen(props.tab.id))
 
 const conn = computed(() => connStore.getConnection(props.tab.connectionId))
 const activeConn = computed(() => connStore.getActive(props.tab.connectionId))
+const isRestrictedReadOnly = computed(() => Boolean(activeConn.value?.capabilities.restrictedReadOnlyQuery))
 const dialect = computed<EngineType>(
   () => activeConn.value?.detectedType ?? conn.value?.driver ?? EngineType.EngineMySQL,
 )
@@ -349,7 +350,11 @@ function onGridCopied(notice: GridCopyNotice) {
             data-testid="browse-filter-input"
             type="text"
             class="input-field input-field-sm w-full pl-8 font-mono-tabular"
-            placeholder="WHERE 过滤条件，例如 id > 10 (按 Enter 应用)"
+            :placeholder="
+              isRestrictedReadOnly
+                ? '受限 WHERE 过滤，例如 &quot;STATE&quot; = \'OPEN\' AND &quot;TOTAL&quot; >= 100 (按 Enter 应用)'
+                : 'WHERE 过滤条件，例如 id > 10 (按 Enter 应用)'
+            "
             :disabled="isSubmitting || Boolean(unknownCtx)"
             @input="wsStore.setBrowseFilterInput(tab.id, ($event.target as HTMLInputElement).value)"
             @keydown.enter="wsStore.applyBrowseFilter(tab.id)"
@@ -663,18 +668,28 @@ function onGridCopied(notice: GridCopyNotice) {
         </template>
       </PaginationBar>
 
-      <div
-        v-if="editabilitySummary"
-        data-testid="browse-editability-summary"
-        class="flex items-center gap-1.5 text-xs text-ink-muted"
-        :title="writeCaps.lockedReason || writeCaps.mutateLockedReason || (tab.response?.editability.reasons ?? []).join('；')"
-      >
-        <ShieldCheck
-          v-if="writeCaps.canMutateExisting"
-          class="w-3.5 h-3.5 text-success"
-        />
-        <Info v-else class="w-3.5 h-3.5 text-warning" />
-        <span>{{ editabilitySummary }}</span>
+      <div class="flex items-center gap-2 text-xs text-ink-muted">
+        <span
+          v-if="tab.response && !tab.response.stableOrderUsed"
+          data-testid="browse-unstable-order-badge"
+          class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] bg-warning-soft text-warning"
+          title="当前表无主键或非空唯一键，实时翻页可能受并发改动影响"
+        >
+          无稳定键排序
+        </span>
+        <div
+          v-if="editabilitySummary"
+          data-testid="browse-editability-summary"
+          class="flex items-center gap-1.5 text-xs text-ink-muted"
+          :title="writeCaps.lockedReason || writeCaps.mutateLockedReason || (tab.response?.editability.reasons ?? []).join('；')"
+        >
+          <ShieldCheck
+            v-if="writeCaps.canMutateExisting"
+            class="w-3.5 h-3.5 text-success"
+          />
+          <Info v-else class="w-3.5 h-3.5 text-warning" />
+          <span>{{ editabilitySummary }}</span>
+        </div>
       </div>
     </div>
 
@@ -689,6 +704,7 @@ function onGridCopied(notice: GridCopyNotice) {
       :sort-dir="tab.sortDir"
       :table-target="{ schema: tab.schema, table: tab.table }"
       :dialect="dialect"
+      :allow-insert-copy="!isRestrictedReadOnly"
       :loading="tab.loading"
       :active="active"
       :edit-adapter="editAdapter"

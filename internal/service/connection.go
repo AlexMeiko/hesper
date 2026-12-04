@@ -663,6 +663,10 @@ func (s *ConnectionService) TestConnection(ctx context.Context, req dto.SaveConn
 		Success:       true,
 		DetectedType:  fact.DetectedType,
 		ServerVersion: fact.ServerVersion,
+		CurrentSchema: fact.CurrentSchema,
+		ServerService: fact.ServerService,
+		ServerPDB:     fact.ServerPDB,
+		TransportMode: fact.TransportMode,
 		LatencyMs:     time.Since(start).Milliseconds(),
 		Capabilities:  conn.Capabilities(fact.ServerVersion),
 	}
@@ -704,6 +708,10 @@ func (s *ConnectionService) connectInternal(ctx context.Context, connID string, 
 			DetectedType:  fact.DetectedType,
 			ServerVersion: fact.ServerVersion,
 			CurrentDB:     fact.CurrentDB,
+			CurrentSchema: fact.CurrentSchema,
+			ServerService: fact.ServerService,
+			ServerPDB:     fact.ServerPDB,
+			TransportMode: fact.TransportMode,
 			Capabilities:  conn.Capabilities(fact.ServerVersion),
 		}
 		return nil

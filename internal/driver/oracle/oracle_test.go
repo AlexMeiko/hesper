@@ -504,10 +504,13 @@ func TestDecodeOracleCell(t *testing.T) {
 func TestOfflineWriteAndQueryGuards(t *testing.T) {
 	c := &Conn{route: "FREEPDB1", active: make(chan struct{}, 1)}
 
-	// Capabilities remain strictly honest.
+	// Capabilities remain strictly honest for Oracle Read-Only Query Edition.
 	caps := c.Capabilities("23.26.4.0.0")
-	if !caps.HasDatabases || !caps.HasSchemas || !caps.SupportsViews || !caps.ViewDefinitionsOnly ||
-		caps.SwitchDBReconnects || caps.SupportsCancel || caps.DDLTransactional || caps.SupportsSingleStmtAlterAll {
+	if !caps.HasDatabases || !caps.FixedDatabase || !caps.HasSchemas || !caps.SupportsViews ||
+		!caps.ViewsDefinitionOnly || !caps.RestrictedReadOnlyQuery || caps.ViewDefinitionsOnly ||
+		caps.SwitchDBReconnects || caps.SupportsCancel || caps.SupportsMatViews || caps.SupportsRoutines ||
+		caps.SupportsTriggers || caps.SupportsSequences || caps.SupportsSavepoint || caps.SupportsExplain ||
+		caps.DDLTransactional || caps.SupportsSingleStmtAlterAll {
 		t.Fatalf("unexpected Oracle capabilities: %+v", caps)
 	}
 

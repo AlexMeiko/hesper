@@ -765,6 +765,7 @@ type TabSession struct {
 	// stateMu guards live state inspected concurrently by CancelExecution / Info / ForceAbort / MarkConnectionLost.
 	stateMu              sync.Mutex
 	conn                 driver.Conn
+	connGen              int64
 	tunnelGen            uint64
 	state                dto.SessionState
 	sessionEpoch         int64
@@ -779,6 +780,9 @@ type TabSession struct {
 	txBeforeFirstQuery   bool
 	sqliteOuterSavepoint bool
 	serverConnID         string
+	serverService        string
+	serverPDB            string
+	transportMode        string
 	caps                 dto.Capabilities
 	dialect              dto.EngineType
 	pendingTxFrames      []txDDLFrame
@@ -809,6 +813,9 @@ func (ts *TabSession) infoLocked() dto.TabSessionInfo {
 		SessionState:       ts.state,
 		SessionEpoch:       ts.sessionEpoch,
 		ServerConnID:       ts.serverConnID,
+		ServerService:      ts.serverService,
+		ServerPDB:          ts.serverPDB,
+		TransportMode:      ts.transportMode,
 		ReadOnly:           ts.readOnly,
 	}
 }
@@ -1841,6 +1848,7 @@ func (ts *TabSession) connectFresh(ctx context.Context, db, schema string) error
 
 	old := ts.conn
 	ts.conn = c
+	ts.connGen++
 	ts.connLifecycle = startLifecycle
 	ts.tunnelGen = cfg.TunnelGen
 	ts.state = dto.SessionAliveIdle
@@ -1866,6 +1874,9 @@ func (ts *TabSession) connectFresh(ctx context.Context, db, schema string) error
 	ts.txBeforeFirstQuery = false
 	ts.sqliteOuterSavepoint = false
 	ts.serverConnID = fact.ServerConnID
+	ts.serverService = fact.ServerService
+	ts.serverPDB = fact.ServerPDB
+	ts.transportMode = fact.TransportMode
 	ts.caps = caps
 	ts.dialect = fact.DetectedType
 	ts.pendingTxFrames = nil
@@ -2366,12 +2377,33 @@ type StatementOutcome struct {
 	Error              *dto.AppError
 }
 
+// ConnGen returns the monotonic physical connection generation of this tab session.
+// Unlike sessionEpoch (which also advances on in-connection state transitions such as FailedTx),
+// connGen advances strictly whenever connectFresh installs a new physical driver.Conn.
+func (ts *TabSession) ConnGen() int64 {
+	ts.stateMu.Lock()
+	defer ts.stateMu.Unlock()
+	return ts.connGen
+}
+
 // ExecuteStatement runs one classified SQL statement on this tab's dedicated physical connection.
 // For row-returning statements, onStream is called while execMu is held and MUST drain/close the stream
 // before returning — guaranteeing stream closure and cancel-fence completion BEFORE any queued query B runs.
 func (ts *TabSession) ExecuteStatement(
 	ctx context.Context,
 	execID string,
+	stmt sqlsplit.Statement,
+	onStream func(stream driver.RowStream) error,
+) StatementOutcome {
+	return ts.ExecuteStatementForConnGen(ctx, execID, 0, stmt, onStream)
+}
+
+// ExecuteStatementForConnGen runs one classified SQL statement while enforcing that the session's
+// physical connection generation has not changed away from expectedConnGen (when > 0) before acquiring execMu.
+func (ts *TabSession) ExecuteStatementForConnGen(
+	ctx context.Context,
+	execID string,
+	expectedConnGen int64,
 	stmt sqlsplit.Statement,
 	onStream func(stream driver.RowStream) error,
 ) (outcome StatementOutcome) {
@@ -2398,6 +2430,24 @@ func (ts *TabSession) ExecuteStatement(
 			SessionState: staleInfo.SessionState,
 			SessionEpoch: staleInfo.SessionEpoch,
 			Error:        staleErr,
+		}
+	}
+	if expectedConnGen > 0 && ts.connGen != expectedConnGen {
+		info := ts.infoLocked()
+		ts.stateMu.Unlock()
+		return StatementOutcome{
+			SessionState:       info.SessionState,
+			SessionEpoch:       info.SessionEpoch,
+			ContextVersion:     info.ContextVersion,
+			CurrentDB:          info.CurrentDB,
+			CurrentDBKnown:     info.CurrentDBKnown,
+			CurrentSchema:      info.CurrentSchema,
+			CurrentSchemaKnown: info.CurrentSchemaKnown,
+			Error: &dto.AppError{
+				Code:      dto.ErrSessionLost,
+				Message:   "原物理会话已结束或已重新连接，已停止执行旧批次的剩余语句",
+				RetrySafe: false,
+			},
 		}
 	}
 	if ts.closed || ts.conn == nil || ts.state == dto.SessionLost {
@@ -3439,6 +3489,35 @@ func (ts *TabSession) CancelExecution(ctx context.Context, execID string) dto.Ca
 	}
 
 	targetConn := ts.conn
+	canceler, ok := targetConn.(driver.ExecutionCanceler)
+	if !ok {
+		// Driver has no graceful server-side cancel (e.g. Oracle Read-Only Query Edition):
+		// atomically verify this exact execID under the single stateMu lock, transition to
+		// SessionLost, and close the physical connection so any blocked read/fetch/rollback
+		// wakes immediately without leaving cancelSent/inFlightCancels behind on noop.
+		ts.cancelSent = true
+		ts.cancelFailed = true
+		old, st, ep := ts.transitionToLostLocked(ts.inFlightMayCommit)
+		ts.stateMu.Unlock()
+		if old != nil {
+			_ = old.Close()
+		}
+		ts.mgr.emitStateChanged(dto.SessionStateEvent{
+			TabID:        ts.tabID,
+			ConnectionID: ts.connID,
+			SessionState: st,
+			SessionEpoch: ep,
+		})
+		return dto.CancelExecutionResponse{
+			TabID:        ts.tabID,
+			ExecID:       execID,
+			Status:       "session_lost",
+			SessionState: st,
+			SessionEpoch: ep,
+			Message:      "已中断当前语句并断开该标签物理会话，请显式重新连接",
+		}
+	}
+
 	db := ts.currentDB
 	ts.inFlightCancels++
 	ts.cancelSent = true
@@ -3474,11 +3553,6 @@ func (ts *TabSession) CancelExecution(ctx context.Context, execID string) dto.Ca
 			SessionEpoch: ep,
 			Message:      msg,
 		}
-	}
-
-	canceler, ok := targetConn.(driver.ExecutionCanceler)
-	if !ok {
-		return markCancelFailed("当前驱动不支持服务端优雅取消，已停止复用原会话")
 	}
 
 	cancelCtx, cancelTimeout := context.WithTimeout(ctx, 4*time.Second)
