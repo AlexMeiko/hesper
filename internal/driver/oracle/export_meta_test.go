@@ -3,9 +3,12 @@ package oracle
 import (
 	"context"
 	"database/sql"
+	sqldriver "database/sql/driver"
 	"errors"
 	"strings"
 	"testing"
+
+	"github.com/sijms/go-ora/v3/network"
 
 	"hesper/internal/driver"
 	"hesper/internal/dto"
@@ -439,4 +442,126 @@ func TestOracleImportExecutorClassificationAndGuards(t *testing.T) {
 	// SQL Editor Conn.Exec MUST remain 100% fail-closed!
 	_, err = rwConn.Exec(context.Background(), driver.BoundStatement{SQL: "INSERT INTO t VALUES (1)"})
 	requireCode(t, err, dto.ErrReadOnlyDenied)
+}
+
+func TestInspectTableForExportORA01466MultiRetryRecoveryAndExhaustion(t *testing.T) {
+	// Direct classify check for ORA-01466.
+	clsErr := classify(network.NewOracleError(1466), false)
+	if clsErr.Code != dto.ErrConcurrencyConflict || clsErr.Detail != "ORA-01466" || !strings.Contains(clsErr.Message, "ORA-01466") {
+		t.Fatalf("classify(ORA-01466) = %+v, want ErrConcurrencyConflict with ORA-01466", clsErr)
+	}
+	var oraCause *network.OracleError
+	if !errors.As(clsErr, &oraCause) || oraCause.ErrCode != 1466 {
+		t.Fatalf("classify(ORA-01466) lost OracleError(1466) cause: %v", clsErr)
+	}
+
+	newExportScript := func(failLimit int, probeAttempts *int) *catalogScript {
+		return &catalogScript{
+			queryFn: func(query string, _ []sqldriver.NamedValue) (sqldriver.Rows, error) {
+				u := strings.ToUpper(query)
+				switch {
+				case strings.Contains(u, "FROM SYS.ALL_TABLES") && strings.Contains(u, "ALL_OBJECT_TABLES"):
+					return &catalogTestRows{
+						cols: []string{"TEMPORARY", "IOT_TYPE", "PARTITIONED", "NESTED", "SECONDARY", "DROPPED", "IS_MV", "IS_EXT", "IS_OBJ"},
+						rows: [][]sqldriver.Value{{"N", nil, "NO", "NO", "N", "NO", "N", "N", "N"}},
+					}, nil
+				case strings.Contains(u, `SELECT 1 FROM "HESPER_OWNER"."EXP_RETRY_TBL" WHERE 1 = 0`):
+					*probeAttempts++
+					if *probeAttempts <= failLimit {
+						return nil, network.NewOracleError(1466)
+					}
+					return &catalogTestRows{cols: []string{"1"}}, nil
+				case strings.Contains(u, "SELECT COUNT(*) FROM SYS.ALL_TAB_COLS"):
+					return &catalogTestRows{
+						cols: []string{"CNT"},
+						rows: [][]sqldriver.Value{{int64(0)}},
+					}, nil
+				case strings.Contains(u, "FROM SYS.ALL_TAB_COLS") && strings.Contains(u, "ALL_TAB_IDENTITY_COLS"):
+					return &catalogTestRows{
+						cols: []string{"COLUMN_NAME", "DATA_TYPE", "DATA_TYPE_OWNER", "DATA_LENGTH", "DATA_PRECISION", "DATA_SCALE", "CHAR_LENGTH", "CHAR_USED", "NULLABLE", "DEFAULT_LENGTH", "VIRTUAL_COLUMN", "IDENTITY_COLUMN", "DEFAULT_ON_NULL", "GENERATION_TYPE", "IDENTITY_OPTIONS"},
+						rows: [][]sqldriver.Value{
+							{"ID", "NUMBER", nil, int64(22), int64(18), int64(0), nil, nil, "N", nil, "NO", "NO", "NO", nil, nil},
+						},
+					}, nil
+				case strings.Contains(u, "FROM SYS.ALL_CONSTRAINTS"):
+					return &catalogTestRows{
+						cols: []string{"CONSTRAINT_NAME", "CONSTRAINT_TYPE", "SEARCH_CONDITION_VC", "R_OWNER", "R_CONSTRAINT_NAME", "DELETE_RULE", "STATUS", "DEFERRABLE", "DEFERRED", "GENERATED", "INDEX_OWNER", "INDEX_NAME", "REF_TABLE_NAME"},
+					}, nil
+				case strings.Contains(u, "FROM SYS.ALL_INDEXES"):
+					return &catalogTestRows{
+						cols: []string{"OWNER", "INDEX_NAME", "INDEX_TYPE", "UNIQUENESS", "STATUS"},
+					}, nil
+				case strings.Contains(u, "FROM SYS.ALL_TRIGGERS"):
+					return &catalogTestRows{
+						cols: []string{"OWNER", "TRIGGER_NAME", "DESCRIPTION", "WHEN_CLAUSE", "TRIGGER_BODY", "STATUS", "ACTION_TYPE"},
+					}, nil
+				default:
+					return &catalogTestRows{}, nil
+				}
+			},
+		}
+	}
+
+	origDelay := oracleReadOnlyRetryDelay
+	t.Cleanup(func() { oracleReadOnlyRetryDelay = origDelay })
+	oracleReadOnlyRetryDelay = 0
+
+	t.Run("preview_short_tx_recovers_on_attempt_3", func(t *testing.T) {
+		probes := 0
+		script := newExportScript(2, &probes)
+		c, _ := newScriptedCatalogOracleConn(t, "HESPER_OWNER", false, script)
+		spec, err := c.InspectTableForExport(context.Background(), "FREEPDB1", "HESPER_OWNER", "EXP_RETRY_TBL")
+		if err != nil {
+			t.Fatalf("InspectTableForExport preview expected recovery on attempt 3, got %v", err)
+		}
+		if probes != 3 || spec.Table != "EXP_RETRY_TBL" || len(spec.Columns) != 1 {
+			t.Fatalf("unexpected export spec recovery: probes=%d spec=%+v", probes, spec)
+		}
+		script.mu.Lock()
+		begins, rollbacks := script.txBeginCount, script.txRollbackCnt
+		script.mu.Unlock()
+		if begins != 3 || rollbacks != 3 {
+			t.Fatalf("expected 3 preview read-only txs began and rolled back, got begins=%d rollbacks=%d", begins, rollbacks)
+		}
+	})
+
+	t.Run("active_snapshot_reopens_and_recovers_on_attempt_3", func(t *testing.T) {
+		probes := 0
+		script := newExportScript(2, &probes)
+		c, _ := newScriptedCatalogOracleConn(t, "HESPER_OWNER", false, script)
+		cleanup, err := c.BeginExportSnapshot(context.Background())
+		if err != nil {
+			t.Fatalf("BeginExportSnapshot: %v", err)
+		}
+		spec, err := c.InspectTableForExport(context.Background(), "FREEPDB1", "HESPER_OWNER", "EXP_RETRY_TBL")
+		if err != nil {
+			cleanup()
+			t.Fatalf("InspectTableForExport snapshot expected recovery on attempt 3, got %v", err)
+		}
+		cleanup()
+		if probes != 3 || spec.Table != "EXP_RETRY_TBL" || len(spec.Columns) != 1 {
+			t.Fatalf("unexpected snapshot export recovery: probes=%d spec=%+v", probes, spec)
+		}
+		script.mu.Lock()
+		begins, rollbacks := script.txBeginCount, script.txRollbackCnt
+		script.mu.Unlock()
+		if begins != 3 || rollbacks != 3 {
+			t.Fatalf("expected 3 snapshot txs began and rolled back, got begins=%d rollbacks=%d", begins, rollbacks)
+		}
+	})
+
+	t.Run("exhausts_after_max_retries_with_concurrency_conflict", func(t *testing.T) {
+		probes := 0
+		script := newExportScript(100, &probes)
+		c, _ := newScriptedCatalogOracleConn(t, "HESPER_OWNER", false, script)
+		_, err := c.InspectTableForExport(context.Background(), "FREEPDB1", "HESPER_OWNER", "EXP_RETRY_TBL")
+		ae := requireCode(t, err, dto.ErrConcurrencyConflict)
+		if ae.Detail != "ORA-01466" {
+			t.Fatalf("expected ORA-01466 detail, got %+v", ae)
+		}
+		wantAttempts := oracleReadOnlyMaxRetries + 1
+		if probes != wantAttempts {
+			t.Fatalf("probes = %d, want %d", probes, wantAttempts)
+		}
+	})
 }

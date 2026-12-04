@@ -110,11 +110,18 @@ func (c *Conn) InspectTableForExport(ctx context.Context, db, schema, table stri
 	var spec *driver.ExportTableSpec
 	err := c.use(ctx, func(physCtx context.Context) error {
 		if c.exportTx != nil {
-			sp, iErr := c.inspectTableForExportWith(physCtx, c.exportTx, owner, table)
-			if iErr != nil && isOracleTableDefChangedErr(iErr) && !c.closed.Load() {
-				// Reopen snapshot once past Oracle's 1-second OBJ$.MTIME tick (e.g. immediate export after CREATE/TRUNCATE).
-				if err := waitOracleReadOnlyRetry(ctx); err != nil {
-					return err
+			var (
+				sp   *driver.ExportTableSpec
+				iErr error
+			)
+			for attempt := 0; ; attempt++ {
+				sp, iErr = c.inspectTableForExportWith(physCtx, c.exportTx, owner, table)
+				if iErr == nil || !isOracleTableDefChangedErr(iErr) || c.closed.Load() || attempt >= oracleReadOnlyMaxRetries {
+					break
+				}
+				// Reopen snapshot across Oracle's post-DDL OBJ$.MTIME / SMON_SCN_TIME ORA-01466 window.
+				if waitErr := waitOracleReadOnlyRetry(ctx); waitErr != nil {
+					return waitErr
 				}
 				if c.closed.Load() {
 					return net.ErrClosed
@@ -129,7 +136,6 @@ func (c *Conn) InspectTableForExport(ctx context.Context, db, schema, table stri
 					return bErr
 				}
 				c.exportTx = newTx
-				sp, iErr = c.inspectTableForExportWith(physCtx, c.exportTx, owner, table)
 			}
 			if iErr != nil {
 				return iErr
@@ -150,15 +156,21 @@ func (c *Conn) InspectTableForExport(ctx context.Context, db, schema, table stri
 			}
 			return sp, iErr
 		}
-		sp, iErr := runShort()
-		if iErr != nil && isOracleTableDefChangedErr(iErr) && !c.closed.Load() {
-			if err := waitOracleReadOnlyRetry(ctx); err != nil {
-				return err
+		var (
+			sp   *driver.ExportTableSpec
+			iErr error
+		)
+		for attempt := 0; ; attempt++ {
+			sp, iErr = runShort()
+			if iErr == nil || !isOracleTableDefChangedErr(iErr) || c.closed.Load() || attempt >= oracleReadOnlyMaxRetries {
+				break
+			}
+			if waitErr := waitOracleReadOnlyRetry(ctx); waitErr != nil {
+				return waitErr
 			}
 			if c.closed.Load() {
 				return net.ErrClosed
 			}
-			sp, iErr = runShort()
 		}
 		if iErr != nil {
 			return iErr

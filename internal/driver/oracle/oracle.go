@@ -584,6 +584,8 @@ func classify(err error, opening bool) *dto.AppError {
 			code, msg = dto.ErrStatementCanceled, "Oracle 已确认中断当前操作"
 		case 54:
 			code, msg = dto.ErrConcurrencyConflict, "目标表或行当前被其他会话锁定，请稍后重试"
+		case 1466:
+			code, msg = dto.ErrConcurrencyConflict, "目标表定义刚发生变更 (ORA-01466)，只读快照暂不可读取，请稍后重试"
 		case 60:
 			code, msg = dto.ErrTxAborted, "Oracle 检测到死锁，当前事务已中止"
 		case 2091, 2092:
