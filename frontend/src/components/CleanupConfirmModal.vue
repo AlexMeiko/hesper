@@ -341,9 +341,27 @@ async function handleExecute() {
   const capturedConnEpoch = connStore.getConnectionEpoch(currentReq.connectionId)
   const capturedEffectiveDb = schemaStore.resolveEffectiveDatabase(currentReq.connectionId, currentReq.database)
   const capturedDbEvictSeq = schemaStore.getDatabaseEvictSeq(currentReq.connectionId, capturedEffectiveDb)
-  const isTargetScopeStillCurrent = () =>
-    connStore.getConnectionEpoch(currentReq.connectionId) === capturedConnEpoch &&
-    schemaStore.getDatabaseEvictSeq(currentReq.connectionId, capturedEffectiveDb) === capturedDbEvictSeq
+  const capturedSchemaInvalidationVer = initialSchemaInvalidationVer.value
+  const capturedSchemaOid = currentReq.schema
+    ? schemaStore.schemaOidsMap.get(schemaStore.dbKey(currentReq.connectionId, capturedEffectiveDb))?.get(currentReq.schema)
+    : undefined
+  const isTargetScopeStillCurrent = () => {
+    if (connStore.getConnectionEpoch(currentReq.connectionId) !== capturedConnEpoch) return false
+    if (schemaStore.getDatabaseEvictSeq(currentReq.connectionId, capturedEffectiveDb) !== capturedDbEvictSeq) return false
+    if (
+      schemaStore.getSchemaInvalidationVer(currentReq.connectionId, capturedEffectiveDb, currentReq.schema) !==
+      capturedSchemaInvalidationVer
+    ) {
+      return false
+    }
+    if (capturedSchemaOid !== undefined) {
+      const liveOid = schemaStore.schemaOidsMap
+        .get(schemaStore.dbKey(currentReq.connectionId, capturedEffectiveDb))
+        ?.get(currentReq.schema)
+      if (liveOid !== capturedSchemaOid) return false
+    }
+    return true
+  }
   const snapshot = currentPreview.targetSnapshot
   const userConfirmText = typedConfirm.value
   const targetsForBlock = [...explicitTargetNames.value]
@@ -359,6 +377,13 @@ async function handleExecute() {
         ok: false,
         kind: 'conn_changed',
         reason: '连接状态或配置已变化，已中止执行，请核对最新预览后再确认。',
+      }
+    }
+    if (!isTargetScopeStillCurrent()) {
+      return {
+        ok: false,
+        kind: 'catalog_invalidated',
+        reason: '目标数据库或 Schema 已失效或被重建，当前清理确认已作废，请关闭后从最新对象列表重新选择。',
       }
     }
     if (catalogInvalidatedReason.value) {
@@ -497,15 +522,16 @@ async function handleExecute() {
       execError.value = parsedErr
       if (outcome.failedStage !== 'trust_host_key' && !PRE_DISPATCH_ERROR_CODES.has(parsedErr.code)) {
         // Generic / transport / unknown RPC rejection may occur after backend already began dispatching.
-        // Persist the uncertain-outcome gate across modal close/reopen, evict stale cached objects,
-        // mark affected browse tabs stale (matching applyCleanupReport's StepOutcomeUnknown containment),
-        // and require explicit refresh + user acknowledgment rather than allowing blind replay.
-        // Guard store writes with capturedConnEpoch (matching the success path) so a late rejection after
-        // connection reset/reconnect never overwrites the reset or evicts/stales new-lifetime state.
-        const reason =
-          '清理请求可能已派发但未收到明确执行报告，当前预览已作废。请刷新对象列表并核对目标实际状态，确认后再解除警告，切勿直接重复执行。'
-        execUncertainReason.value = reason
+        // When the target connection/database/schema scope is still current, persist the uncertain-outcome
+        // gate across modal close/reopen, evict stale cached objects, mark affected browse tabs stale,
+        // and require explicit refresh + user acknowledgment rather than blind replay.
+        // When the scope is already obsolete (reset/reconnect, DB eviction, or PG schema replacement),
+        // never overwrite new-lifetime state and never offer acknowledgment in this obsolete dialog:
+        // invalidate the modal so the user must close and make a fresh selection.
         if (isTargetScopeStillCurrent()) {
+          const reason =
+            '清理请求可能已派发但未收到明确执行报告，当前预览已作废。请刷新对象列表并核对目标实际状态，确认后再解除警告，切勿直接重复执行。'
+          execUncertainReason.value = reason
           schemaStore.markScopeCleanupUncertain(
             currentReq.connectionId,
             capturedEffectiveDb,
@@ -517,6 +543,8 @@ async function handleExecute() {
             },
             capturedConnEpoch,
             capturedDbEvictSeq,
+            capturedSchemaInvalidationVer,
+            capturedSchemaOid,
           )
           if (mayAffectOther) {
             schemaStore.invalidateDatabaseOtherSchemas(currentReq.connectionId, capturedEffectiveDb, currentReq.schema)
@@ -528,6 +556,9 @@ async function handleExecute() {
             targetsForBlock,
             mayAffectOther,
           )
+        } else {
+          catalogInvalidatedReason.value =
+            '旧清理请求未收到明确执行报告，且期间连接状态、目标数据库或 Schema 已变化；当前确认已作废，请关闭弹窗并核对最新对象后重新选择。'
         }
         preview.value = null
         previewLoading.value = false
