@@ -1,5 +1,6 @@
 // Package oracle opens a single password-authenticated Oracle PDB session for
-// catalog access. It exposes no user SQL executor.
+// read-only catalog inspection, parameterized table browsing, schema switching,
+// and restricted read-only SELECT execution.
 package oracle
 
 import (
@@ -99,6 +100,7 @@ type Conn struct {
 	closeErr  error
 	db        *sql.DB
 	session   *sql.Conn
+	idMu      sync.RWMutex
 	identity  Identity
 	route     string
 }
@@ -217,7 +219,23 @@ func (c *Conn) withInterrupt(ctx context.Context, run func() error) error {
 	return err
 }
 
-func (c *Conn) Identity() Identity { return c.identity }
+func (c *Conn) Identity() Identity {
+	c.idMu.RLock()
+	defer c.idMu.RUnlock()
+	return c.identity
+}
+
+func (c *Conn) currentSchema() string {
+	c.idMu.RLock()
+	defer c.idMu.RUnlock()
+	return c.identity.Schema
+}
+
+func (c *Conn) setCurrentSchema(schema string) {
+	c.idMu.Lock()
+	c.identity.Schema = schema
+	c.idMu.Unlock()
+}
 
 func (c *Conn) ServerFact(ctx context.Context) (driver.ServerFact, error) {
 	if err := ctx.Err(); err != nil {
@@ -226,11 +244,41 @@ func (c *Conn) ServerFact(ctx context.Context) (driver.ServerFact, error) {
 	if c.closed.Load() {
 		return driver.ServerFact{}, classify(net.ErrClosed, false)
 	}
-	id := c.identity
+	id := c.Identity()
 	return driver.ServerFact{
 		DetectedType: engine, ServerVersion: id.Version, CurrentDB: c.route,
 		CurrentSchema: id.Schema, ServerConnID: id.Instance + "/" + id.SID,
 	}, nil
+}
+
+// beginReadOnlyTx starts a default go-ora transaction and immediately executes
+// SET TRANSACTION READ ONLY as its first statement. Caller must already own c.active.
+func (c *Conn) beginReadOnlyTx(ctx context.Context) (*sql.Tx, error) {
+	tx, err := c.session.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, "SET TRANSACTION READ ONLY"); err != nil {
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+			c.AbortInFlight()
+		}
+		return nil, err
+	}
+	return tx, nil
+}
+
+// rollbackReadOnlyTx ends a read-only transaction and aborts the physical socket if
+// rollback fails while the session is still open so no dirty transaction leaks.
+func (c *Conn) rollbackReadOnlyTx(tx *sql.Tx) error {
+	if tx == nil {
+		return nil
+	}
+	err := tx.Rollback()
+	if err != nil && !errors.Is(err, sql.ErrTxDone) {
+		c.AbortInFlight()
+		return err
+	}
+	return nil
 }
 
 func (c *Conn) use(ctx context.Context, run func(context.Context) error) error {
@@ -348,10 +396,16 @@ func classify(err error, opening bool) *dto.AppError {
 			code, msg = dto.ErrConnectionFailed, "Oracle 监听器无法提供请求的 service"
 		case 1013:
 			code, msg = dto.ErrStatementCanceled, "Oracle 已确认中断当前操作"
+		case 1456:
+			code, msg = dto.ErrReadOnlyDenied, "Oracle 只读事务已拒绝写入操作"
+		case 1435:
+			code, msg = dto.ErrNotFound, "指定的 Oracle Schema (owner) 不存在或当前账号不可见"
+		case 1722, 1830, 1839, 1840, 1841, 1843, 1847, 1850, 1851, 1852, 1858, 1861:
+			code, msg = dto.ErrInvalidArgument, "Oracle 字面量格式与目标列类型不兼容"
 		case 31603, 942:
 			code, msg = dto.ErrNotFound, "当前 Oracle 账号无法查看该对象或其声明"
 		case 20001:
-			code, msg = dto.ErrUnsupported, "视图声明超过显示上限"
+			code, msg = dto.ErrUnsupported, "对象声明超过显示上限"
 		case 1031:
 			code, msg = dto.ErrUnsupported, "当前 Oracle 账号缺少执行此操作的权限"
 		}
