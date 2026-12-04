@@ -92,6 +92,8 @@ export function buildQuickSelectSQL(
  */
 export function defaultPortForEngine(driver?: EngineType | string): number {
   switch (driver) {
+    case EngineType.EngineOracle:
+      return 1521
     case EngineType.EnginePostgres:
       return 5432
     case EngineType.EngineMySQL:

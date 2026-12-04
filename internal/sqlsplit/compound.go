@@ -11,6 +11,7 @@ const (
 	errMySQLUnclosedCompound       = "MySQL/MariaDB 复合语句块缺少闭合的 END，已阻止拆分执行"
 	errMySQLNeedsDelimiter         = "检测到未使用 DELIMITER 的 MySQL/MariaDB 复合语句或边界不明确的可执行注释，请使用 DELIMITER 声明语句结束符后再执行"
 	errMariaDBAnonBlockUnsupported = "暂不支持 MariaDB 匿名复合块 (BEGIN NOT ATOMIC / IF / CASE / LOOP / WHILE / REPEAT / FOR)，请改用存储过程配合 DELIMITER 或拆分为独立语句执行"
+	errOracleUnsupportedPLSQL      = "Oracle 受限只读模式不支持 PL/SQL 块、过程定义或 WITH 本地函数，已阻止拆分执行"
 )
 
 type compoundMode uint8
@@ -62,6 +63,13 @@ const (
 	modeMySQLCompoundEnded
 	modeMySQLUnsupportedCompound
 	modeMySQLUnsupportedAnonymous
+
+	// Oracle: fail closed on PL/SQL blocks, routine/package/trigger/type DDL, labeled blocks, and WITH FUNCTION/PROCEDURE.
+	modeOracleCreate
+	modeOracleCreateOr
+	modeOracleWith
+	modeOracleLabelAngle
+	modeOracleUnsupportedPLSQL
 )
 
 type mysqlBeginLookahead uint8
@@ -318,6 +326,23 @@ func (t *compoundTracker) onSymbol(ch byte) {
 	}
 	t.mysqlAfterDot = (ch == '.')
 	switch t.mode {
+	case modeInit:
+		if t.dialect == DialectOracle && ch == '<' {
+			t.mode = modeOracleLabelAngle
+			return
+		}
+	case modeOracleLabelAngle:
+		if ch == '<' {
+			t.mode = modeOracleUnsupportedPLSQL
+		} else {
+			t.mode = modeNormal
+		}
+		return
+	case modeOracleCreate, modeOracleCreateOr, modeOracleWith:
+		t.mode = modeNormal
+		return
+	case modeOracleUnsupportedPLSQL:
+		return
 	case modeSQLiteTriggerBody:
 		t.sqliteLastWasSemi = false
 	case modePGAtomicBody:
@@ -391,7 +416,7 @@ func (t *compoundTracker) onLiteralOrQuotedIdent() {
 	case modeSQLiteCreate, modeSQLiteExplain, modeSQLiteExplainQuery, modeSQLiteAfterExplainPlan,
 		modePGCreate, modePGCreateOr, modeMySQLCreate, modeMySQLCreateOr, modeMySQLCreateAggregate, modeMySQLAlter,
 		modeMySQLLabelCandidate, modeMySQLLabelAfterColon, modeMySQLBeginCheck, modeMySQLBeginNot,
-		modeMySQLBodyLabelOrSimple:
+		modeMySQLBodyLabelOrSimple, modeOracleCreate, modeOracleCreateOr, modeOracleWith, modeOracleLabelAngle:
 		t.mode = modeNormal
 	case modeSQLiteTriggerBody:
 		t.sqliteLastWasSemi = false
@@ -489,6 +514,8 @@ func (t *compoundTracker) onWord(upper string) {
 		t.onPGWord(upper)
 	case DialectMySQL:
 		t.onMySQLWord(upper)
+	case DialectOracle:
+		t.onOracleWord(upper)
 	}
 	t.mysqlAfterDot = false
 }
@@ -1079,7 +1106,7 @@ func (t *compoundTracker) shouldSplitOnSemicolon() bool {
 			t.pgAtStmtStart = true
 		}
 		return false
-	case modeMySQLUnsupportedCompound, modeMySQLUnsupportedAnonymous:
+	case modeMySQLUnsupportedCompound, modeMySQLUnsupportedAnonymous, modeOracleUnsupportedPLSQL:
 		return false
 	case modeMySQLCompoundBody:
 		t.resolveMySQLPending(eventSemi, "")
@@ -1121,6 +1148,8 @@ func (t *compoundTracker) finalizeError(atEOF bool) string {
 		return errMySQLNeedsDelimiter
 	case modeMySQLUnsupportedAnonymous:
 		return errMariaDBAnonBlockUnsupported
+	case modeOracleUnsupportedPLSQL:
+		return errOracleUnsupportedPLSQL
 	default:
 		return ""
 	}

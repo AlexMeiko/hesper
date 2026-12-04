@@ -85,5 +85,6 @@ export type {
     TableIdentity,
     TableSummary,
     TestConnectionResult,
-    TruncateTablesRequest
+    TruncateTablesRequest,
+    ViewDefinition
 } from "./models.js";

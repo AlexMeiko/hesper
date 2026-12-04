@@ -737,6 +737,14 @@ func scanDDLTokensWithLimit(s string, dialect Dialect, maxTokens int) ([]ddlToke
 			return out, true
 		}
 
+		// Single-quoted string literal (including Oracle q'...' / N'...' forms).
+		if dialect == DialectOracle {
+			if next, _, ok := scanOracleQuotedString(s, i, false); ok {
+				out = append(out, ddlToken{kind: ddlTokString, raw: s[i:next], quote: '\'', closed: true, depth: depth})
+				i = next
+				continue
+			}
+		}
 		// Single-quoted string literal (preserve token presence and decoded payload so SQLite savepoints
 		// accepting single-quoted names can be decoded while DDL syntax checks still see a non-ident token).
 		if ch == '\'' {
@@ -795,7 +803,7 @@ func scanDDLTokensWithLimit(s string, dialect Dialect, maxTokens int) ([]ddlToke
 		}
 
 		// Backtick-quoted identifier (`foo``bar`)
-		if ch == '`' {
+		if ch == '`' && dialect != DialectPostgres && dialect != DialectOracle {
 			i++
 			closed := false
 			var sb strings.Builder

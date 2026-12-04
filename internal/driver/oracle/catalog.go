@@ -1,0 +1,864 @@
+package oracle
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"math"
+	"slices"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/sijms/go-ora/v3/network"
+
+	"hesper/internal/dto"
+)
+
+type sqlQuerier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func (c *Conn) checkRoute(db string) error {
+	if db != "" && db != c.route {
+		return dto.NewAppError(dto.ErrInvalidArgument, "此连接仅可访问已配置的 Oracle service", "")
+	}
+	return nil
+}
+
+func (c *Conn) ListDatabases(ctx context.Context) ([]dto.DatabaseInfo, error) {
+	fact, err := c.ServerFact(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return []dto.DatabaseInfo{{Name: fact.CurrentDB}}, nil
+}
+
+func (c *Conn) ListSchemas(ctx context.Context, db string) ([]string, error) {
+	if err := c.checkRoute(db); err != nil {
+		return nil, err
+	}
+	const query = `SELECT owner FROM (
+		SELECT DISTINCT t.owner FROM SYS.ALL_TABLES t
+		JOIN SYS.ALL_USERS u ON u.username = t.owner
+		WHERE u.oracle_maintained = 'N'
+		  AND t.nested = 'NO'
+		  AND t.secondary = 'N'
+		  AND (t.iot_type IS NULL OR t.iot_type = 'IOT')
+		  AND NVL(t.dropped, 'NO') = 'NO'
+		  AND t.table_name NOT LIKE 'BIN$%'
+		UNION
+		SELECT DISTINCT v.owner FROM SYS.ALL_VIEWS v
+		JOIN SYS.ALL_USERS u ON u.username = v.owner
+		WHERE u.oracle_maintained = 'N'
+		UNION
+		SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM SYS.DUAL
+	)
+	ORDER BY CASE WHEN owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') THEN 0 ELSE 1 END, owner`
+	var owners []string
+	err := c.use(ctx, func(ctx context.Context) error {
+		rows, err := c.session.QueryContext(ctx, query)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var owner string
+			if err := rows.Scan(&owner); err != nil {
+				return err
+			}
+			owners = append(owners, owner)
+		}
+		return rows.Err()
+	})
+	return owners, err
+}
+
+func (c *Conn) ListTables(ctx context.Context, db, owner string) ([]dto.TableSummary, error) {
+	if err := c.checkRoute(db); err != nil {
+		return nil, err
+	}
+	if owner == "" {
+		owner = c.currentSchema()
+	}
+	const query = `SELECT t.table_name, o.object_id, t.temporary, t.iot_type, t.partitioned, t.num_rows, tc.comments
+		FROM SYS.ALL_TABLES t
+		JOIN SYS.ALL_OBJECTS o
+		  ON o.owner = t.owner
+		 AND o.object_name = t.table_name
+		 AND o.object_type = 'TABLE'
+		 AND o.subobject_name IS NULL
+		LEFT JOIN SYS.ALL_TAB_COMMENTS tc
+		  ON tc.owner = t.owner
+		 AND tc.table_name = t.table_name
+		 AND tc.table_type = 'TABLE'
+		WHERE t.owner = :1
+		  AND t.nested = 'NO'
+		  AND t.secondary = 'N'
+		  AND (t.iot_type IS NULL OR t.iot_type = 'IOT')
+		  AND NVL(t.dropped, 'NO') = 'NO'
+		  AND t.table_name NOT LIKE 'BIN$%'
+		  AND NOT EXISTS (
+			SELECT 1 FROM SYS.ALL_MVIEWS mv
+			WHERE mv.owner = t.owner AND mv.container_name = t.table_name
+		  )
+		  AND NOT EXISTS (
+			SELECT 1 FROM SYS.ALL_EXTERNAL_TABLES et
+			WHERE et.owner = t.owner AND et.table_name = t.table_name
+		  )
+		ORDER BY t.table_name`
+	var tables []dto.TableSummary
+	err := c.use(ctx, func(ctx context.Context) error {
+		rows, err := c.session.QueryContext(ctx, query, owner)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var (
+				name        string
+				objID       sql.NullInt64
+				temporary   sql.NullString
+				iotType     sql.NullString
+				partitioned sql.NullString
+				numRows     sql.NullInt64
+				comment     sql.NullString
+			)
+			if err := rows.Scan(&name, &objID, &temporary, &iotType, &partitioned, &numRows, &comment); err != nil {
+				return err
+			}
+			var oid uint32
+			if objID.Valid && objID.Int64 > 0 && objID.Int64 <= math.MaxUint32 {
+				oid = uint32(objID.Int64)
+			}
+			estRows := int64(-1)
+			if numRows.Valid {
+				estRows = numRows.Int64
+			}
+			tables = append(tables, dto.TableSummary{
+				Database:      c.route,
+				Schema:        owner,
+				Name:          name,
+				OID:           oid,
+				Engine:        oracleTableEngineLabel(temporary.String, iotType.String, partitioned.String),
+				EstimatedRows: estRows,
+				Comment:       comment.String,
+			})
+		}
+		return rows.Err()
+	})
+	return tables, err
+}
+
+func oracleTableEngineLabel(temporary, iotType, partitioned string) string {
+	if strings.EqualFold(temporary, "Y") {
+		return "Temporary"
+	}
+	if strings.TrimSpace(iotType) != "" {
+		return "IOT"
+	}
+	if strings.EqualFold(partitioned, "YES") {
+		return "Partitioned"
+	}
+	return "Heap"
+}
+
+func (c *Conn) ListViews(ctx context.Context, db, owner string) ([]dto.ObjectSummary, error) {
+	if err := c.checkRoute(db); err != nil {
+		return nil, err
+	}
+	if owner == "" {
+		owner = c.currentSchema()
+	}
+	var views []dto.ObjectSummary
+	err := c.use(ctx, func(ctx context.Context) error {
+		rows, err := c.session.QueryContext(ctx,
+			"SELECT view_name FROM SYS.ALL_VIEWS WHERE owner = :1 ORDER BY view_name", owner)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			view := dto.ObjectSummary{Database: c.route, Schema: owner, Kind: "view"}
+			if err := rows.Scan(&view.Name); err != nil {
+				return err
+			}
+			views = append(views, view)
+		}
+		return rows.Err()
+	})
+	return views, err
+}
+
+type oracleTableMeta struct {
+	Owner           string
+	Name            string
+	ObjectID        uint32
+	IsOrdinaryTable bool
+	IsView          bool
+	Engine          string
+	Comment         string
+	Columns         []oracleColumnSpec
+	ColumnByName    map[string]int
+	Indexes         []dto.IndexDetail
+	Editability     dto.TableEditability
+}
+
+func (c *Conn) loadTableMeta(ctx context.Context, q sqlQuerier, owner, table string, clientReadOnly bool, allowView bool) (*oracleTableMeta, error) {
+	const ordinaryTableSQL = `SELECT o.object_id, t.temporary, t.iot_type, t.partitioned, tc.comments
+		FROM SYS.ALL_TABLES t
+		JOIN SYS.ALL_OBJECTS o
+		  ON o.owner = t.owner
+		 AND o.object_name = t.table_name
+		 AND o.object_type = 'TABLE'
+		 AND o.subobject_name IS NULL
+		LEFT JOIN SYS.ALL_TAB_COMMENTS tc
+		  ON tc.owner = t.owner
+		 AND tc.table_name = t.table_name
+		 AND tc.table_type = 'TABLE'
+		WHERE t.owner = :1
+		  AND t.table_name = :2
+		  AND t.nested = 'NO'
+		  AND t.secondary = 'N'
+		  AND (t.iot_type IS NULL OR t.iot_type = 'IOT')
+		  AND NVL(t.dropped, 'NO') = 'NO'
+		  AND t.table_name NOT LIKE 'BIN$%'
+		  AND NOT EXISTS (
+			SELECT 1 FROM SYS.ALL_MVIEWS mv
+			WHERE mv.owner = t.owner AND mv.container_name = t.table_name
+		  )
+		  AND NOT EXISTS (
+			SELECT 1 FROM SYS.ALL_EXTERNAL_TABLES et
+			WHERE et.owner = t.owner AND et.table_name = t.table_name
+		  )`
+
+	meta := &oracleTableMeta{
+		Owner:        owner,
+		Name:         table,
+		ColumnByName: make(map[string]int),
+	}
+
+	var (
+		objID       sql.NullInt64
+		temporary   sql.NullString
+		iotType     sql.NullString
+		partitioned sql.NullString
+		comment     sql.NullString
+	)
+	err := q.QueryRowContext(ctx, ordinaryTableSQL, owner, table).Scan(&objID, &temporary, &iotType, &partitioned, &comment)
+	if err == nil {
+		meta.IsOrdinaryTable = true
+		if objID.Valid && objID.Int64 > 0 && objID.Int64 <= math.MaxUint32 {
+			meta.ObjectID = uint32(objID.Int64)
+		}
+		meta.Engine = oracleTableEngineLabel(temporary.String, iotType.String, partitioned.String)
+		meta.Comment = comment.String
+	} else if errors.Is(err, sql.ErrNoRows) {
+		// Distinguish visible views, synonyms, external tables, and MV containers from absent objects.
+		var objType string
+		var altObjID sql.NullInt64
+		objErr := q.QueryRowContext(ctx,
+			`SELECT object_type, object_id FROM SYS.ALL_OBJECTS
+			 WHERE owner = :1 AND object_name = :2 AND subobject_name IS NULL
+			   AND object_type IN ('VIEW', 'MATERIALIZED VIEW', 'SYNONYM', 'TABLE')
+			 FETCH FIRST 1 ROW ONLY`, owner, table).Scan(&objType, &altObjID)
+		if errors.Is(objErr, sql.ErrNoRows) {
+			return nil, dto.NewAppError(dto.ErrNotFound, "对象不存在或当前账号无权查看", "")
+		}
+		if objErr != nil {
+			return nil, objErr
+		}
+		if objType == "VIEW" && allowView {
+			meta.IsView = true
+			meta.Engine = "View"
+			if altObjID.Valid && altObjID.Int64 > 0 && altObjID.Int64 <= math.MaxUint32 {
+				meta.ObjectID = uint32(altObjID.Int64)
+			}
+			var vComment sql.NullString
+			_ = q.QueryRowContext(ctx,
+				`SELECT comments FROM SYS.ALL_TAB_COMMENTS WHERE owner = :1 AND table_name = :2 AND table_type = 'VIEW'`,
+				owner, table).Scan(&vComment)
+			meta.Comment = vComment.String
+		} else {
+			return nil, dto.NewAppError(dto.ErrUnsupported,
+				"Oracle 首版仅支持对本地普通表执行数据浏览或受限查询，暂不支持视图、同义词、外表、物化视图或内部表",
+				objType)
+		}
+	} else {
+		return nil, err
+	}
+
+	// Columns (never reads LONG DATA_DEFAULT; uses DEFAULT_LENGTH for HasDefault).
+	const colsSQL = `SELECT c.column_name, c.data_type, c.data_type_owner, c.data_length,
+			c.data_precision, c.data_scale, c.char_length, c.char_used,
+			c.nullable, c.column_id, c.default_length, c.virtual_column,
+			c.identity_column, c.collation, cc.comments, ic.generation_type
+		FROM SYS.ALL_TAB_COLS c
+		LEFT JOIN SYS.ALL_COL_COMMENTS cc
+		  ON cc.owner = c.owner
+		 AND cc.table_name = c.table_name
+		 AND cc.column_name = c.column_name
+		LEFT JOIN SYS.ALL_TAB_IDENTITY_COLS ic
+		  ON ic.owner = c.owner
+		 AND ic.table_name = c.table_name
+		 AND ic.column_name = c.column_name
+		WHERE c.owner = :1
+		  AND c.table_name = :2
+		  AND c.hidden_column = 'NO'
+		ORDER BY c.column_id`
+
+	colRows, err := q.QueryContext(ctx, colsSQL, owner, table)
+	if err != nil {
+		return nil, err
+	}
+	for colRows.Next() {
+		var (
+			colName       string
+			dataType      string
+			dataTypeOwner sql.NullString
+			dataLength    sql.NullInt64
+			precision     sql.NullInt64
+			scale         sql.NullInt64
+			charLength    sql.NullInt64
+			charUsed      sql.NullString
+			nullable      sql.NullString
+			colID         sql.NullInt64
+			defaultLen    sql.NullInt64
+			virtualCol    sql.NullString
+			identityCol   sql.NullString
+			collation     sql.NullString
+			colComment    sql.NullString
+			genType       sql.NullString
+		)
+		if scanErr := colRows.Scan(
+			&colName, &dataType, &dataTypeOwner, &dataLength,
+			&precision, &scale, &charLength, &charUsed,
+			&nullable, &colID, &defaultLen, &virtualCol,
+			&identityCol, &collation, &colComment, &genType,
+		); scanErr != nil {
+			_ = colRows.Close()
+			return nil, scanErr
+		}
+		isVirtual := strings.EqualFold(virtualCol.String, "YES")
+		generatedKind := ""
+		if isVirtual {
+			generatedKind = "virtual"
+		}
+		identityKind := ""
+		autoInc := false
+		if strings.EqualFold(identityCol.String, "YES") {
+			autoInc = true
+			if strings.EqualFold(genType.String, "ALWAYS") {
+				identityKind = "always"
+			} else {
+				identityKind = "by_default"
+			}
+		}
+		spec := oracleColumnSpec{
+			Detail: dto.ColumnDetail{
+				Name:           colName,
+				DataType:       dataType,
+				ColumnType:     formatOracleColumnType(dataType, dataLength, precision, scale, charLength, charUsed),
+				Collation:      collation.String,
+				Nullable:       !strings.EqualFold(nullable.String, "N"),
+				HasDefault:     defaultLen.Valid && defaultLen.Int64 > 0,
+				AutoIncrement:  autoInc,
+				GeneratedKind:  generatedKind,
+				IdentityKind:   identityKind,
+				Insertable:     false,
+				Updatable:      false,
+				ReadOnlyReason: oracleReadOnlyReason,
+				Comment:        colComment.String,
+				OrdinalPos:     int(colID.Int64),
+			},
+			BaseType:      dataType,
+			DataTypeOwner: dataTypeOwner.String,
+			DataLength:    dataLength.Int64,
+			Precision:     precision,
+			Scale:         scale,
+			Virtual:       isVirtual,
+		}
+		classifyOracleColumn(&spec)
+		meta.ColumnByName[colName] = len(meta.Columns)
+		meta.Columns = append(meta.Columns, spec)
+	}
+	if err := colRows.Err(); err != nil {
+		_ = colRows.Close()
+		return nil, err
+	}
+	if err := colRows.Close(); err != nil {
+		return nil, err
+	}
+
+	// Primary key and unique constraints + indexes (only applicable to ordinary tables).
+	var pkCols []string
+	var pkIndexName string
+	type uniqueCandidate struct {
+		name string
+		cols []string
+	}
+	var uniqueCandidates []uniqueCandidate
+
+	if meta.IsOrdinaryTable {
+		const consSQL = `SELECT con.constraint_name, con.constraint_type, con.index_name, col.column_name
+			FROM SYS.ALL_CONSTRAINTS con
+			JOIN SYS.ALL_CONS_COLUMNS col
+			  ON col.owner = con.owner
+			 AND col.constraint_name = con.constraint_name
+			 AND col.table_name = con.table_name
+			WHERE con.owner = :1
+			  AND con.table_name = :2
+			  AND con.constraint_type IN ('P', 'U')
+			  AND con.status = 'ENABLED'
+			  AND con.validated = 'VALIDATED'
+			  AND NVL(con.rely, 'N') != 'RELY'
+			ORDER BY con.constraint_type, con.constraint_name, col.position`
+
+		consRows, err := q.QueryContext(ctx, consSQL, owner, table)
+		if err != nil {
+			return nil, err
+		}
+		uniqMap := make(map[string][]string)
+		var uniqOrder []string
+		for consRows.Next() {
+			var (
+				conName string
+				conType string
+				idxName sql.NullString
+				colName string
+			)
+			if scanErr := consRows.Scan(&conName, &conType, &idxName, &colName); scanErr != nil {
+				_ = consRows.Close()
+				return nil, scanErr
+			}
+			if conType == "P" {
+				pkCols = append(pkCols, colName)
+				if idxName.Valid && pkIndexName == "" {
+					pkIndexName = idxName.String
+				}
+			} else {
+				if _, seen := uniqMap[conName]; !seen {
+					uniqOrder = append(uniqOrder, conName)
+				}
+				uniqMap[conName] = append(uniqMap[conName], colName)
+			}
+		}
+		if err := consRows.Err(); err != nil {
+			_ = consRows.Close()
+			return nil, err
+		}
+		if err := consRows.Close(); err != nil {
+			return nil, err
+		}
+		for _, name := range uniqOrder {
+			uniqueCandidates = append(uniqueCandidates, uniqueCandidate{name: name, cols: uniqMap[name]})
+		}
+
+		// Mark PK columns on ColumnDetail
+		for _, pkCol := range pkCols {
+			if idx, ok := meta.ColumnByName[pkCol]; ok {
+				meta.Columns[idx].Detail.IsPrimaryKey = true
+			}
+		}
+
+		// Indexes (uses ie.column_position without touching LONG column_expression).
+		const idxSQL = `SELECT i.index_name, i.uniqueness, i.index_type,
+				ic.column_name,
+				CASE WHEN ie.column_position IS NOT NULL THEN 1 ELSE 0 END AS is_expr
+			FROM SYS.ALL_INDEXES i
+			JOIN SYS.ALL_IND_COLUMNS ic
+			  ON ic.index_owner = i.owner
+			 AND ic.index_name = i.index_name
+			 AND ic.table_owner = i.table_owner
+			 AND ic.table_name = i.table_name
+			LEFT JOIN SYS.ALL_IND_EXPRESSIONS ie
+			  ON ie.index_owner = i.owner
+			 AND ie.index_name = i.index_name
+			 AND ie.table_owner = i.table_owner
+			 AND ie.table_name = i.table_name
+			 AND ie.column_position = ic.column_position
+			WHERE i.table_owner = :1
+			  AND i.table_name = :2
+			ORDER BY i.index_name, ic.column_position`
+
+		idxRows, err := q.QueryContext(ctx, idxSQL, owner, table)
+		if err != nil {
+			return nil, err
+		}
+		type idxAcc struct {
+			detail  dto.IndexDetail
+			hasExpr bool
+		}
+		idxMap := make(map[string]*idxAcc)
+		var idxOrder []string
+		for idxRows.Next() {
+			var (
+				idxName    string
+				uniqueness sql.NullString
+				idxType    sql.NullString
+				colName    string
+				isExpr     int
+			)
+			if scanErr := idxRows.Scan(&idxName, &uniqueness, &idxType, &colName, &isExpr); scanErr != nil {
+				_ = idxRows.Close()
+				return nil, scanErr
+			}
+			acc, ok := idxMap[idxName]
+			if !ok {
+				acc = &idxAcc{
+					detail: dto.IndexDetail{
+						Name:      idxName,
+						Unique:    strings.EqualFold(uniqueness.String, "UNIQUE"),
+						Primary:   pkIndexName != "" && idxName == pkIndexName,
+						IndexType: idxType.String,
+					},
+				}
+				idxMap[idxName] = acc
+				idxOrder = append(idxOrder, idxName)
+			}
+			if isExpr == 1 {
+				acc.hasExpr = true
+				acc.detail.Columns = append(acc.detail.Columns, "<expression>")
+			} else {
+				acc.detail.Columns = append(acc.detail.Columns, colName)
+			}
+		}
+		if err := idxRows.Err(); err != nil {
+			_ = idxRows.Close()
+			return nil, err
+		}
+		if err := idxRows.Close(); err != nil {
+			return nil, err
+		}
+		for _, name := range idxOrder {
+			acc := idxMap[name]
+			if !acc.detail.Primary && len(pkCols) > 0 && slices.Equal(acc.detail.Columns, pkCols) && acc.detail.Unique {
+				acc.detail.Primary = true
+			}
+			meta.Indexes = append(meta.Indexes, acc.detail)
+			if acc.detail.Unique && !acc.hasExpr && len(acc.detail.Columns) > 0 {
+				uniqueCandidates = append(uniqueCandidates, uniqueCandidate{name: name, cols: acc.detail.Columns})
+			}
+		}
+	}
+
+	// Compute RowIdentity and stable KeyColumns (while always forcing CanWrite = false).
+	allValidKeyCols := func(cols []string) bool {
+		if len(cols) == 0 {
+			return false
+		}
+		for _, col := range cols {
+			idx, ok := meta.ColumnByName[col]
+			if !ok {
+				return false
+			}
+			spec := meta.Columns[idx]
+			if spec.Detail.Nullable || !spec.Supported || !spec.Sortable || spec.Virtual {
+				return false
+			}
+		}
+		return true
+	}
+
+	edit := dto.TableEditability{
+		CanWrite:           false,
+		RowIdentity:        dto.RowIdentityNone,
+		BatchTransactional: false,
+		StorageEngine:      meta.Engine,
+		Reasons:            []string{oracleReadOnlyReason},
+	}
+	if clientReadOnly {
+		edit.Reasons = append(edit.Reasons, oracleClientReadOnlyNote)
+	}
+
+	if allValidKeyCols(pkCols) {
+		edit.RowIdentity = dto.RowIdentityPrimaryKey
+		edit.KeyColumns = append([]string(nil), pkCols...)
+	} else {
+		var best uniqueCandidate
+		found := false
+		for _, cand := range uniqueCandidates {
+			if !allValidKeyCols(cand.cols) {
+				continue
+			}
+			if !found || len(cand.cols) < len(best.cols) || (len(cand.cols) == len(best.cols) && cand.name < best.name) {
+				best = cand
+				found = true
+			}
+		}
+		if found {
+			edit.RowIdentity = dto.RowIdentityUniqueNotNull
+			edit.KeyColumns = append([]string(nil), best.cols...)
+		} else {
+			edit.Reasons = append(edit.Reasons, oracleNoKeyNote)
+		}
+	}
+	meta.Editability = edit
+	return meta, nil
+}
+
+func (c *Conn) GetTableDetail(ctx context.Context, db, owner, table string) (*dto.TableDetail, error) {
+	if err := c.checkRoute(db); err != nil {
+		return nil, err
+	}
+	if table == "" {
+		return nil, dto.NewAppError(dto.ErrInvalidArgument, "必须指定表名", "")
+	}
+	if owner == "" {
+		owner = c.currentSchema()
+	}
+	var detail *dto.TableDetail
+	err := c.use(ctx, func(ctx context.Context) error {
+		meta, err := c.loadTableMeta(ctx, c.session, owner, table, true, true)
+		if err != nil {
+			return err
+		}
+		cols := make([]dto.ColumnDetail, len(meta.Columns))
+		for i, spec := range meta.Columns {
+			cols[i] = spec.Detail
+		}
+		detail = &dto.TableDetail{
+			Database:    c.route,
+			Schema:      owner,
+			Name:        table,
+			Engine:      meta.Engine,
+			Comment:     meta.Comment,
+			Columns:     cols,
+			Indexes:     meta.Indexes,
+			Editability: meta.Editability,
+		}
+		return nil
+	})
+	return detail, err
+}
+
+func (c *Conn) InspectTableEditability(ctx context.Context, db, owner, table string, clientReadOnly bool) (dto.TableEditability, error) {
+	if err := c.checkRoute(db); err != nil {
+		return dto.TableEditability{}, err
+	}
+	if table == "" {
+		return dto.TableEditability{}, dto.NewAppError(dto.ErrInvalidArgument, "必须指定表名", "")
+	}
+	if owner == "" {
+		owner = c.currentSchema()
+	}
+	var edit dto.TableEditability
+	err := c.use(ctx, func(ctx context.Context) error {
+		meta, err := c.loadTableMeta(ctx, c.session, owner, table, clientReadOnly, true)
+		if err != nil {
+			return err
+		}
+		edit = meta.Editability
+		return nil
+	})
+	return edit, err
+}
+
+func (c *Conn) FetchCompletionCatalog(ctx context.Context, db, owner string) (*dto.CompletionCatalog, error) {
+	if err := c.checkRoute(db); err != nil {
+		return nil, err
+	}
+	if owner == "" {
+		owner = c.currentSchema()
+	}
+	const query = `SELECT c.table_name, c.column_name
+		FROM SYS.ALL_TAB_COLS c
+		WHERE c.owner = :1
+		  AND c.hidden_column = 'NO'
+		  AND (
+			EXISTS (
+				SELECT 1 FROM SYS.ALL_TABLES t
+				WHERE t.owner = c.owner
+				  AND t.table_name = c.table_name
+				  AND t.nested = 'NO'
+				  AND t.secondary = 'N'
+				  AND (t.iot_type IS NULL OR t.iot_type = 'IOT')
+				  AND NVL(t.dropped, 'NO') = 'NO'
+				  AND t.table_name NOT LIKE 'BIN$%'
+				  AND NOT EXISTS (
+					SELECT 1 FROM SYS.ALL_MVIEWS mv
+					WHERE mv.owner = t.owner AND mv.container_name = t.table_name
+				  )
+				  AND NOT EXISTS (
+					SELECT 1 FROM SYS.ALL_EXTERNAL_TABLES et
+					WHERE et.owner = t.owner AND et.table_name = t.table_name
+				  )
+			)
+			OR EXISTS (
+				SELECT 1 FROM SYS.ALL_VIEWS v
+				WHERE v.owner = c.owner AND v.view_name = c.table_name
+			)
+		  )
+		ORDER BY c.table_name, c.column_id`
+
+	tables := make(map[string][]string)
+	err := c.use(ctx, func(ctx context.Context) error {
+		rows, err := c.session.QueryContext(ctx, query, owner)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var tbl, col string
+			if err := rows.Scan(&tbl, &col); err != nil {
+				return err
+			}
+			tables[tbl] = append(tables[tbl], col)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &dto.CompletionCatalog{
+		Database: c.route,
+		Schema:   owner,
+		Tables:   tables,
+	}, nil
+}
+
+const maxViewDDL = 1 << 20 // Oracle CLOB character units. Checked before transfer.
+
+// This fixed dictionary query never executes user view or table bodies. The
+// length prefix refers to the same CLOB as the text, even during concurrent DDL.
+const objectDDLQuery = `WITH FUNCTION bounded_object_ddl(t VARCHAR2, v VARCHAR2, o VARCHAR2, lim NUMBER) RETURN CLOB IS
+	doc CLOB;
+	n INTEGER;
+BEGIN
+	doc := SYS.DBMS_METADATA.GET_DDL(t, v, o);
+	n := SYS.DBMS_LOB.GETLENGTH(doc);
+	IF n IS NULL OR n > lim THEN
+		RAISE_APPLICATION_ERROR(-20001, 'object declaration exceeds display limit');
+	END IF;
+	RETURN TO_CLOB(TO_CHAR(n, 'FM9999999990') || CHR(10)) || doc;
+END;
+SELECT bounded_object_ddl(:1, :2, :3, :4) FROM SYS.DUAL`
+
+func (c *Conn) readObjectDDL(ctx context.Context, objectType, owner, name string, limit int) (string, error) {
+	var value string
+	if err := c.session.QueryRowContext(ctx, objectDDLQuery, objectType, name, owner, limit).Scan(&value); err != nil {
+		return "", err
+	}
+	header, ddl, ok := strings.Cut(value, "\n")
+	want, err := strconv.Atoi(header)
+	if !ok || err != nil || want < 1 || want > limit || !utf8.ValidString(ddl) {
+		return "", dto.NewAppError(dto.ErrUnsupported, "未能完整读取 Oracle 对象声明", "")
+	}
+	// Variable-width Oracle CLOB offsets count supplementary characters
+	// as a pair of UCS-2 units. Single-byte database charsets use one unit.
+	units := 0
+	for _, r := range ddl {
+		units++
+		if r > 0xffff {
+			units++
+		}
+	}
+	if units != want {
+		return "", dto.NewAppError(dto.ErrUnsupported, "Oracle 对象声明长度核对失败", "")
+	}
+	return ddl, nil
+}
+
+func (c *Conn) readViewDDL(ctx context.Context, owner, view string, limit int) (string, error) {
+	return c.readObjectDDL(ctx, "VIEW", owner, view, limit)
+}
+
+func (c *Conn) readViewBody(ctx context.Context, owner, view string) (string, error) {
+	const query = `SELECT text_length, text_vc, LENGTH(text_vc), LENGTHB(text_vc),
+		SYS_CONTEXT('USERENV', 'LANGUAGE')
+		FROM SYS.ALL_VIEWS WHERE owner = :1 AND view_name = :2`
+	var n int
+	var value sql.NullString
+	var chars, bytes sql.NullInt64
+	var language string
+	err := c.session.QueryRowContext(ctx, query, owner, view).Scan(&n, &value, &chars, &bytes, &language)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", dto.NewAppError(dto.ErrNotFound, "视图不存在或当前账号无权查看", "")
+	}
+	if err != nil {
+		return "", err
+	}
+	// TEXT_VC has a 4000-byte ceiling. Equal character count proves that
+	// no suffix is missing for single-byte text. On AL32UTF8, a source of
+	// at most 1000 units fits even if TEXT_LENGTH were expressed in chars.
+	complete := n > 0 && value.Valid && chars.Valid && bytes.Valid &&
+		utf8.ValidString(value.String) && int64(utf8.RuneCountInString(value.String)) == chars.Int64 &&
+		((int64(n) == chars.Int64 && chars.Int64 == bytes.Int64) ||
+			(strings.HasSuffix(language, ".AL32UTF8") && n <= 1000 &&
+				int64(len(value.String)) == bytes.Int64 && (int64(n) == bytes.Int64 || int64(n) == chars.Int64)))
+	if !complete {
+		return "", dto.NewAppError(dto.ErrUnsupported, "当前账号无法读取完整视图声明，也无法核实查询正文完整性", "")
+	}
+	return value.String, nil
+}
+
+func (c *Conn) viewDefinition(ctx context.Context, db, owner, view string, allowBody bool) (dto.ViewDefinition, error) {
+	if err := c.checkRoute(db); err != nil {
+		return dto.ViewDefinition{}, err
+	}
+	if owner == "" || view == "" {
+		return dto.ViewDefinition{}, dto.NewAppError(dto.ErrInvalidArgument, "必须指定视图的 owner 和名称", "")
+	}
+	var result dto.ViewDefinition
+	err := c.use(ctx, func(ctx context.Context) error {
+		text, err := c.readViewDDL(ctx, owner, view, maxViewDDL)
+		if err == nil {
+			result = dto.ViewDefinition{Kind: "ddl", Text: text}
+			return nil
+		}
+		var oraErr *network.OracleError
+		if !allowBody || !errors.As(err, &oraErr) || (oraErr.ErrCode != 31603 && oraErr.ErrCode != 1031) {
+			return err
+		}
+		text, err = c.readViewBody(ctx, owner, view)
+		if err == nil {
+			result = dto.ViewDefinition{Kind: "query_text", Text: text}
+		}
+		return err
+	})
+	if err != nil {
+		return dto.ViewDefinition{}, err
+	}
+	return result, nil
+}
+
+func (c *Conn) GetViewDefinition(ctx context.Context, db, owner, view string) (dto.ViewDefinition, error) {
+	return c.viewDefinition(ctx, db, owner, view, true)
+}
+
+func (c *Conn) GetTableDDL(ctx context.Context, db, owner, name string) (string, error) {
+	if err := c.checkRoute(db); err != nil {
+		return "", err
+	}
+	if name == "" {
+		return "", dto.NewAppError(dto.ErrInvalidArgument, "必须指定对象名称", "")
+	}
+	if owner == "" {
+		owner = c.currentSchema()
+	}
+	var ddl string
+	err := c.use(ctx, func(ctx context.Context) error {
+		// Determine whether the visible object is an ordinary table or a view so
+		// DBMS_METADATA.GET_DDL requests the exact object type while preserving ORA-31603.
+		objType := "VIEW"
+		var detected string
+		detErr := c.session.QueryRowContext(ctx,
+			`SELECT object_type FROM SYS.ALL_OBJECTS
+			 WHERE owner = :1 AND object_name = :2 AND subobject_name IS NULL
+			   AND object_type IN ('TABLE', 'VIEW')
+			 FETCH FIRST 1 ROW ONLY`, owner, name).Scan(&detected)
+		if detErr == nil && detected == "TABLE" {
+			objType = "TABLE"
+		} else if detErr != nil && !errors.Is(detErr, sql.ErrNoRows) {
+			return detErr
+		}
+		text, err := c.readObjectDDL(ctx, objType, owner, name, maxViewDDL)
+		if err != nil {
+			return err
+		}
+		ddl = text
+		return nil
+	})
+	return ddl, err
+}

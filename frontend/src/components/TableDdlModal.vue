@@ -17,6 +17,18 @@ const loading = ref(false)
 const detail = ref<TableDetail | null>(null)
 const ddl = ref('')
 const errorMsg = ref('')
+const isView = computed(() => uiStore.ddlTarget?.kind === 'view')
+const definitionKind = ref<'ddl' | 'query_text'>('ddl')
+
+watch(
+  () => {
+    const t = uiStore.ddlTarget
+    return t?.kind === 'view' ? ([t.connectionId, connStore.getConnectionEpoch(t.connectionId)] as const) : null
+  },
+  (next, previous) => {
+    if (next && previous && next[0] === previous[0] && next[1] !== previous[1]) uiStore.closeTableDdl()
+  },
+)
 
 const displayTargetPath = computed(() => {
   const t = uiStore.ddlTarget
@@ -34,26 +46,41 @@ const editabilitySummary = computed(() => {
 
 watch(
   () => uiStore.ddlTarget,
-  async (target) => {
+  async (target, _previous, onCleanup) => {
+    let current = true
+    onCleanup(() => {
+      current = false
+    })
     detail.value = null
     ddl.value = ''
     errorMsg.value = ''
-    activeSection.value = 'columns'
+    definitionKind.value = 'ddl'
+    activeSection.value = target?.kind === 'view' ? 'ddl' : 'columns'
     if (!target) return
 
     loading.value = true
     try {
+      if (target.kind === 'view') {
+        const result = await api.getViewDefinition(target.connectionId, target.database, target.schema, target.table)
+        if (!current) return
+        if (result.kind !== 'ddl' && result.kind !== 'query_text') throw new Error('未识别的视图声明类型')
+        definitionKind.value = result.kind
+        ddl.value = result.text
+        return
+      }
       const [det, ddlText] = await Promise.all([
         api.getTableDetail(target.connectionId, target.database, target.schema, target.table),
         api.getTableDDL(target.connectionId, target.database, target.schema, target.table),
       ])
+      if (!current) return
       detail.value = det
       ddl.value = ddlText
     } catch (err) {
+      if (!current) return
       const e = parseAppError(err)
       errorMsg.value = e.detail ? `${e.message} (${e.detail})` : e.message
     } finally {
-      loading.value = false
+      if (current) loading.value = false
     }
   },
   { immediate: true },
@@ -62,7 +89,10 @@ watch(
 async function copyDdl() {
   if (!ddl.value) return
   if (await copyToClipboard(ddl.value)) {
-    uiStore.notify('success', '已复制对象 DDL')
+    uiStore.notify(
+      'success',
+      isView.value ? (definitionKind.value === 'ddl' ? '已复制视图声明' : '已复制查询正文') : '已复制对象 DDL',
+    )
   }
 }
 </script>
@@ -70,7 +100,7 @@ async function copyDdl() {
 <template>
   <BaseModal
     :open="Boolean(uiStore.ddlTarget)"
-    :title="`表结构与 DDL · ${displayTargetPath}`"
+    :title="`${isView ? '视图声明' : '表结构与 DDL'} · ${displayTargetPath}`"
     :subtitle="editabilitySummary"
     max-width-class="max-w-3xl"
     max-height-class="max-h-[85vh]"
@@ -79,7 +109,10 @@ async function copyDdl() {
   >
     <template #toolbar>
       <div class="px-5 py-2 border-b border-border bg-surface flex items-center justify-between gap-2 shrink-0">
-        <div class="flex items-center gap-1.5">
+        <div v-if="isView" class="text-xs text-ink-secondary">
+          {{ !ddl ? '' : definitionKind === 'ddl' ? '完整 DDL' : '查询正文 (当前账号无法读取完整 DDL)' }}
+        </div>
+        <div v-else class="flex items-center gap-1.5">
           <button
             type="button"
             class="btn btn-sm"
@@ -108,7 +141,7 @@ async function copyDdl() {
 
         <button v-if="activeSection === 'ddl' && ddl" type="button" class="btn btn-sm" @click="copyDdl">
           <Copy class="w-3.5 h-3.5" />
-          复制 DDL
+          {{ isView && definitionKind === 'query_text' ? '复制查询正文' : '复制 DDL' }}
         </button>
       </div>
     </template>
@@ -117,7 +150,7 @@ async function copyDdl() {
     <div class="flex-1 min-h-0 overflow-auto p-4">
       <div v-if="loading" class="py-16 flex items-center justify-center gap-2 text-xs text-ink-muted">
         <Loader2 class="w-4 h-4 animate-spin" />
-        正在读取表元数据...
+        {{ isView ? '正在读取视图声明...' : '正在读取表元数据...' }}
       </div>
 
       <div v-else-if="errorMsg" class="rounded-lg border border-danger bg-danger-soft text-danger p-3 text-xs">

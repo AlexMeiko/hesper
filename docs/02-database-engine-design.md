@@ -317,3 +317,16 @@ type MigrationReport struct {
 - **SSH 隧道池 (`internal/tunnel`)**：支持密码、私钥 (含 Passphrase) 与系统 SSH Agent；通过 `sshClient.DialContext` 直接注入 `pgx` / `mysql` Dialer (不占本地监听端口)；每 30 秒心跳保活；Known Hosts 首次指纹确认持久化；隧道断线时同步将依赖它的活跃 `TabSession` 切入 `SessionLost`。
 - **SSL/TLS**：统一 `disable` / `prefer` / `require` / `verify-ca` / `verify-full` 与自定义 CA/Client 证书。
 - **多方言 SQL 拆分器 (`internal/sqlsplit`)**：状态机跳过引号、注释、PG `` `$$tag$$` `` 美元引号与 MySQL `DELIMITER`；输出每条语句的起止偏移、行号及粗分类 (识别 `COMMIT`、写语句、DDL 供会话保护与只读护栏使用)。
+
+## Oracle 视图声明
+
+Oracle 适配器使用纯 Go 驱动 `go-ora/v3 v3.0.1`。每条物理连接独立协商登录并读取服务端身份。一个配置固定一个 service，目录按 owner 列举可见普通视图。用户选择视图时，元数据连接以精确的 owner 和对象名绑定参数，从系统字典读取定义。查看或复制声明均无需执行视图中的查询和函数。
+
+`GetViewDefinition` 返回正文及其类别。界面保留服务器给出的格式，复制使用同一段文本。
+
+| 类别 | 数据来源与完整性 |
+| --- | --- |
+| `ddl` | `SYS.DBMS_METADATA.GET_DDL('VIEW', ...)`。同一条查询在服务器检查 CLOB 长度，上限为 1,048,576 个 Oracle CLOB 长度单位。客户端核对收到的长度，再提供完整声明。 |
+| `query_text` | 完整声明不可见时，从 `SYS.ALL_VIEWS.TEXT_VC` 读取查询正文，结合字典记录的长度、字符集和实际接收长度核实完整性。界面显示“查询正文”。 |
+
+对象不可见、超过显示上限或无法确认正文完整时，接口返回明确错误。仅接受完整 DDL 的调用方使用 `GetTableDDL`，保留其原有返回契约。

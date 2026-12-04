@@ -34,6 +34,10 @@ export function GetTableDetail(connID: string, db: string, schema: string, table
     return $Call.ByID(3287590909, connID, db, schema, table);
 }
 
+export function GetViewDefinition(connID: string, db: string, schema: string, view: string): $CancellablePromise<dto$0.ViewDefinition> {
+    return $Call.ByID(953584044, connID, db, schema, view);
+}
+
 export function ListDatabases(connID: string): $CancellablePromise<dto$0.DatabaseInfo[] | null> {
     return $Call.ByID(4163787710, connID);
 }

@@ -58,6 +58,7 @@ const testResult = ref<TestConnectionResult | null>(null)
 const formError = ref('')
 
 const isSQLite = computed(() => form.driver === EngineType.EngineSQLite)
+const isOracle = computed(() => form.driver === EngineType.EngineOracle)
 const showTLSCa = computed(() => form.tlsMode === 'verify-ca' || form.tlsMode === 'verify-full')
 const showTLSMtls = computed(() => form.tlsMode !== 'disable')
 
@@ -66,6 +67,7 @@ const driverOptions: { value: EngineType; label: string }[] = [
   { value: EngineType.EnginePostgres, label: 'PostgreSQL' },
   { value: EngineType.EngineMariaDB, label: 'MariaDB' },
   { value: EngineType.EngineSQLite, label: 'SQLite' },
+  { value: EngineType.EngineOracle, label: 'Oracle' },
 ]
 
 const sshAuthOptions: { value: 'password' | 'key' | 'agent'; label: string }[] = [
@@ -85,7 +87,7 @@ watch(
       form.name = editing.name
       form.driver = editing.driver
       form.envColor = editing.envColor || 'default'
-      form.readOnly = editing.readOnly
+      form.readOnly = editing.driver === EngineType.EngineOracle || editing.readOnly
       form.host = editing.params.host || '127.0.0.1'
       form.port = editing.params.port || defaultPortForEngine(editing.driver) || 3306
       form.username = editing.params.username || ''
@@ -161,6 +163,12 @@ function onDriverChange(drv: EngineType) {
   formError.value = ''
   if (drv === EngineType.EngineSQLite) {
     form.sshEnabled = false
+  }
+  if (drv === EngineType.EngineOracle) {
+    form.readOnly = true
+    form.sshEnabled = false
+    form.tlsMode = 'disable'
+    if (!form.id && (form.username === 'root' || form.username === 'postgres')) form.username = ''
   }
   if (!form.id) {
     const nextDefaultPort = defaultPortForEngine(drv)
@@ -396,8 +404,7 @@ const envColors = ['default', 'green', 'amber', 'red'] as const
     @close="uiStore.closeConnectionModal()"
   >
     <form class="p-5 space-y-4 overflow-y-auto" @submit.prevent="onSubmit">
-      <!-- 4-Engine Driver Selector -->
-      <div class="grid grid-cols-4 gap-2">
+      <div class="grid grid-cols-3 gap-2 sm:grid-cols-5">
         <button
           v-for="opt in driverOptions"
           :key="opt.value"
@@ -476,7 +483,7 @@ const envColors = ['default', 'green', 'amber', 'red'] as const
         </div>
       </template>
 
-      <!-- Network Engine Mode (MySQL / PostgreSQL / MariaDB) -->
+      <!-- Network connections -->
       <template v-else>
         <div class="grid grid-cols-12 gap-3">
           <label class="col-span-8 flex flex-col gap-1 text-xs">
@@ -510,17 +517,18 @@ const envColors = ['default', 'green', 'amber', 'red'] as const
 
         <div class="grid grid-cols-2 gap-3">
           <label class="flex flex-col gap-1 text-xs">
-            <span class="text-ink-secondary">默认数据库 (可选)</span>
+            <span class="text-ink-secondary">{{ isOracle ? 'Service name' : '默认数据库 (可选)' }}</span>
             <input
               v-model="form.defaultDatabase"
               type="text"
               class="input-field font-mono-tabular"
-              :placeholder="form.driver === EngineType.EnginePostgres ? 'postgres' : '例如 app_db'"
+              :required="isOracle"
+              :placeholder="isOracle ? '例如 FREEPDB1' : form.driver === EngineType.EnginePostgres ? 'postgres' : '例如 app_db'"
             />
           </label>
           <label class="flex flex-col gap-1 text-xs">
             <span class="text-ink-secondary">TLS 加密模式</span>
-            <select v-model="form.tlsMode" data-testid="tls-mode-select" class="input-field">
+            <select v-model="form.tlsMode" :disabled="isOracle" data-testid="tls-mode-select" class="input-field">
               <option value="disable">关闭 (disable)</option>
               <option value="prefer">优先 (prefer)</option>
               <option value="require">强制加密 (require)</option>
@@ -610,7 +618,7 @@ const envColors = ['default', 'green', 'amber', 'red'] as const
         </div>
 
         <!-- SSH Bastion Tunnel Section -->
-        <div data-testid="ssh-tunnel-section" class="rounded-lg border border-border bg-surface overflow-hidden text-xs">
+        <div v-if="!isOracle" data-testid="ssh-tunnel-section" class="rounded-lg border border-border bg-surface overflow-hidden text-xs">
           <label class="px-3 py-2.5 flex items-center justify-between gap-2 cursor-pointer select-none">
             <span class="flex items-center gap-1.5 font-medium text-ink">
               <KeyRound class="w-3.5 h-3.5 text-accent" />
@@ -800,11 +808,12 @@ const envColors = ['default', 'green', 'amber', 'red'] as const
 
       <!-- Read-Only Protection Toggle -->
       <label class="flex items-start gap-2.5 rounded-lg border border-border bg-surface p-3 cursor-pointer">
-        <input v-model="form.readOnly" type="checkbox" class="mt-0.5 accent-accent" />
+        <input v-model="form.readOnly" :disabled="isOracle" type="checkbox" class="mt-0.5 accent-accent" />
         <div class="space-y-0.5 text-xs">
           <div class="font-medium text-ink flex items-center gap-1.5">
             <Shield class="w-3.5 h-3.5 text-warning" />
-            <template v-if="isSQLite">
+            <template v-if="isOracle">只读视图目录</template>
+            <template v-else-if="isSQLite">
               以只读模式打开文件 (引擎级 mode=ro + query_only=ON)
             </template>
             <template v-else>
@@ -812,7 +821,8 @@ const envColors = ['default', 'green', 'amber', 'red'] as const
             </template>
           </div>
           <div class="text-[11px] leading-relaxed text-ink-muted">
-            <template v-if="isSQLite">
+            <template v-if="isOracle">通过 TCP 连接指定 service，浏览和复制账号有权查看的视图声明。</template>
+            <template v-else-if="isSQLite">
               SQLite 引擎将以只读权限打开文件并启用 query_only，从底层拦截所有写入与 DDL 操作。
             </template>
             <template v-else>

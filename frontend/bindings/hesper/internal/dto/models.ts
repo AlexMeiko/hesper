@@ -114,6 +114,7 @@ export interface CancelExecutionResponse {
  * Frontend renders tree nodes and controls strictly from this struct.
  */
 export interface Capabilities {
+    "viewDefinitionsOnly"?: boolean;
     "hasDatabases": boolean;
     "hasSchemas": boolean;
     "switchDbReconnects": boolean;
@@ -610,6 +611,7 @@ export enum EngineType {
     EnginePostgres = "postgres",
     EngineMariaDB = "mariadb",
     EngineSQLite = "sqlite",
+    EngineOracle = "oracle",
     EngineFake = "fake",
 };
 
@@ -1393,3 +1395,15 @@ export enum ValueKind {
     KindArray = "array",
     KindEnum = "enum",
 };
+
+/**
+ * ViewDefinition distinguishes a complete server-generated declaration from
+ * just the SELECT body available to a reader with limited catalog privileges.
+ */
+export interface ViewDefinition {
+    /**
+     * ddl | query_text
+     */
+    "kind": string;
+    "text": string;
+}

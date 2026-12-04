@@ -860,6 +860,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       active = connected
     }
 
+    if (active.capabilities.viewDefinitionsOnly) {
+      useUiStore().notify('info', '请在对象树中选择视图以查看声明')
+      return null
+    }
     const connEpoch = connStore.getConnectionEpoch(connectionId)
     if (!connStore.isConnectionCurrent(connectionId, connEpoch)) {
       return null
@@ -2079,6 +2083,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       active = connected
     }
 
+    if (active.capabilities.viewDefinitionsOnly) {
+      useUiStore().notify('info', '请在对象树中选择视图以查看声明')
+      return null
+    }
     const connEpoch = connStore.getConnectionEpoch(connectionId)
     const targetDb = schemaStore.resolveEffectiveDatabase(connectionId, database)
     const capturedEvictSeq = schemaStore.getDatabaseEvictSeq(connectionId, targetDb)
@@ -2672,14 +2680,18 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       void openQueryTab(tab.connectionId, tab.database, '')
       return
     }
-    const firstActive = Object.keys(connStore.activeMap)[0]
+    const firstActive = Object.values(connStore.activeMap).find((conn) => !conn.capabilities.viewDefinitionsOnly)
     if (firstActive) {
-      void openQueryTab(firstActive)
+      void openQueryTab(firstActive.connectionId)
       return
     }
-    const firstSaved = connStore.connections[0]
+    const firstSaved = connStore.connections.find((conn) => conn.driver !== 'oracle')
     if (firstSaved) {
       void openQueryTab(firstSaved.id)
+      return
+    }
+    if (connStore.connections.length) {
+      uiStore.notify('info', '请在对象树中选择视图以查看声明')
       return
     }
     uiStore.openNewConnectionModal()

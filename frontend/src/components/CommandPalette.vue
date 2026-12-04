@@ -32,7 +32,7 @@ const entries = computed<PaletteEntry[]>(() => {
       id: 'act-new-conn',
       kind: 'action',
       label: '新建数据库连接',
-      sub: '配置 MySQL、PostgreSQL、MariaDB 或 SQLite 连接',
+      sub: '配置 MySQL、PostgreSQL、MariaDB、SQLite 或 Oracle 连接',
       run: () => uiStore.openNewConnectionModal(),
     },
     {
@@ -52,6 +52,7 @@ const entries = computed<PaletteEntry[]>(() => {
   ]
 
   for (const c of connStore.connections) {
+    if (c.driver === 'oracle') continue
     list.push({
       id: `conn-query-${c.id}`,
       kind: 'connection',
