@@ -12,6 +12,8 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/sijms/go-ora/v3/network"
+
 	"hesper/internal/driver"
 	"hesper/internal/dto"
 )
@@ -34,10 +36,12 @@ func (r *catalogTestRows) Next(dest []sqldriver.Value) error {
 }
 
 type catalogScript struct {
-	mu       sync.Mutex
-	queryFn  func(query string, args []sqldriver.NamedValue) (sqldriver.Rows, error)
-	execFn   func(query string, args []sqldriver.NamedValue) (sqldriver.Result, error)
-	executed []string
+	mu            sync.Mutex
+	queryFn       func(query string, args []sqldriver.NamedValue) (sqldriver.Rows, error)
+	execFn        func(query string, args []sqldriver.NamedValue) (sqldriver.Result, error)
+	executed      []string
+	txBeginCount  int
+	txRollbackCnt int
 }
 
 type catalogScriptConnector struct {
@@ -55,9 +59,17 @@ type catalogScriptConn struct {
 
 func (c *catalogScriptConn) Prepare(string) (sqldriver.Stmt, error) { return nil, errors.New("unused") }
 func (c *catalogScriptConn) Close() error                           { return nil }
-func (c *catalogScriptConn) Begin() (sqldriver.Tx, error)           { return &catalogScriptTx{}, nil }
+func (c *catalogScriptConn) Begin() (sqldriver.Tx, error) {
+	c.script.mu.Lock()
+	c.script.txBeginCount++
+	c.script.mu.Unlock()
+	return &catalogScriptTx{script: c.script}, nil
+}
 func (c *catalogScriptConn) BeginTx(context.Context, sqldriver.TxOptions) (sqldriver.Tx, error) {
-	return &catalogScriptTx{}, nil
+	c.script.mu.Lock()
+	c.script.txBeginCount++
+	c.script.mu.Unlock()
+	return &catalogScriptTx{script: c.script}, nil
 }
 func (c *catalogScriptConn) CheckNamedValue(*sqldriver.NamedValue) error { return nil }
 func (c *catalogScriptConn) ExecContext(_ context.Context, query string, args []sqldriver.NamedValue) (sqldriver.Result, error) {
@@ -80,10 +92,19 @@ func (c *catalogScriptConn) QueryContext(_ context.Context, query string, args [
 	return &catalogTestRows{}, nil
 }
 
-type catalogScriptTx struct{}
+type catalogScriptTx struct {
+	script *catalogScript
+}
 
-func (*catalogScriptTx) Commit() error   { return nil }
-func (*catalogScriptTx) Rollback() error { return nil }
+func (*catalogScriptTx) Commit() error { return nil }
+func (t *catalogScriptTx) Rollback() error {
+	if t.script != nil {
+		t.script.mu.Lock()
+		t.script.txRollbackCnt++
+		t.script.mu.Unlock()
+	}
+	return nil
+}
 
 func newScriptedCatalogOracleConn(t *testing.T, sessionUser string, readOnly bool, script *catalogScript) (*Conn, *driver.TrackedConn) {
 	t.Helper()
@@ -421,5 +442,287 @@ func TestOracleInspectCleanupRisksFKFiltering(t *testing.T) {
 	}
 	if mayAffectSelf || len(selfWarnings) != 0 {
 		t.Fatalf("self-referencing FK must not emit blocking TRUNCATE risk: mayAffect=%v warnings=%v", mayAffectSelf, selfWarnings)
+	}
+}
+
+func TestBrowseTableAtomicFallsBackOnORA01466(t *testing.T) {
+	selectAttempts := 0
+	var firstErr error = &network.OracleError{ErrCode: 1466, ErrMsg: "ORA-01466: unable to read data - table definition has changed"}
+	script := &catalogScript{
+		queryFn: func(query string, _ []sqldriver.NamedValue) (sqldriver.Rows, error) {
+			u := strings.ToUpper(query)
+			switch {
+			case strings.Contains(u, "FROM SYS.ALL_TABLES") && strings.Contains(u, "ALL_TAB_COMMENTS"):
+				return &catalogTestRows{
+					cols: []string{"OBJECT_ID", "TEMPORARY", "IOT_TYPE", "PARTITIONED", "COMMENTS"},
+					rows: [][]sqldriver.Value{{int64(7101), "N", nil, "NO", "Truncated table"}},
+				}, nil
+			case strings.Contains(u, "DEFAULT_ON_NULL") && strings.Contains(u, "FROM SYS.ALL_TAB_COLS"):
+				return &catalogTestRows{cols: []string{"COLUMN_NAME", "DEFAULT_ON_NULL"}}, nil
+			case strings.Contains(u, "FROM SYS.ALL_TAB_COLS"):
+				return &catalogTestRows{
+					cols: []string{"COLUMN_NAME", "DATA_TYPE", "DATA_TYPE_OWNER", "DATA_LENGTH", "DATA_PRECISION", "DATA_SCALE", "CHAR_LENGTH", "CHAR_USED", "NULLABLE", "COLUMN_ID", "DEFAULT_LENGTH", "VIRTUAL_COLUMN", "IDENTITY_COLUMN", "COLLATION", "COMMENTS", "GENERATION_TYPE"},
+					rows: [][]sqldriver.Value{
+						{"ID", "NUMBER", nil, int64(22), int64(10), int64(0), nil, nil, "N", int64(1), nil, "NO", "NO", nil, nil, nil},
+						{"MSG", "VARCHAR2", nil, int64(40), nil, nil, int64(40), "C", "Y", int64(2), nil, "NO", "NO", "USING_NLS_COMP", nil, nil},
+					},
+				}, nil
+			case strings.Contains(u, "FROM SYS.ALL_CONSTRAINTS"):
+				return &catalogTestRows{
+					cols: []string{"CONSTRAINT_NAME", "CONSTRAINT_TYPE", "INDEX_NAME", "COLUMN_NAME"},
+					rows: [][]sqldriver.Value{{"PK_TRUNC_TBL", "P", "PK_TRUNC_TBL", "ID"}},
+				}, nil
+			case strings.Contains(u, "FROM SYS.ALL_INDEXES"):
+				return &catalogTestRows{
+					cols: []string{"INDEX_NAME", "UNIQUENESS", "INDEX_TYPE", "STATUS", "COLUMN_NAME", "IS_EXPR"},
+					rows: [][]sqldriver.Value{{"PK_TRUNC_TBL", "UNIQUE", "NORMAL", "VALID", "ID", int64(0)}},
+				}, nil
+			case strings.Contains(u, "FROM SYS.ALL_TABLES") && strings.Contains(u, "ALL_OBJECTS") && strings.Contains(u, "DATA_OBJECT_ID"):
+				return &catalogTestRows{
+					cols: []string{"OBJECT_ID", "DATA_OBJECT_ID", "READ_ONLY", "TEMPORARY"},
+					rows: [][]sqldriver.Value{{int64(7101), int64(7102), "NO", "N"}},
+				}, nil
+			case strings.Contains(u, "FROM SYS.ALL_TABLES") && strings.Contains(u, "READ_ONLY"):
+				return &catalogTestRows{
+					cols: []string{"READ_ONLY", "TEMPORARY"},
+					rows: [][]sqldriver.Value{{"NO", "N"}},
+				}, nil
+			case strings.Contains(u, "FROM SYS.DUAL") && strings.Contains(u, "DB_UNIQUE_NAME"):
+				return &catalogTestRows{
+					cols: []string{"DB_UNIQUE_NAME", "CON_NAME", "CON_ID", "SERVICE_NAME", "SESSION_USER"},
+					rows: [][]sqldriver.Value{{"FREE", "FREEPDB1", "3", "freepdb1", "HESPER_OWNER"}},
+				}, nil
+			case strings.Contains(u, "FROM SYS.GLOBAL_NAME"):
+				return &catalogTestRows{
+					cols: []string{"GLOBAL_NAME"},
+					rows: [][]sqldriver.Value{{"FREEPDB1"}},
+				}, nil
+			case strings.Contains(u, "FROM SYS.ALL_USERS"):
+				return &catalogTestRows{
+					cols: []string{"USER_ID"},
+					rows: [][]sqldriver.Value{{int64(101)}},
+				}, nil
+			case strings.Contains(u, `FROM "HESPER_OWNER"."TRUNC_TBL"`):
+				selectAttempts++
+				if selectAttempts == 1 && firstErr != nil {
+					return nil, firstErr
+				}
+				return &catalogTestRows{cols: []string{"ID", "MSG"}}, nil
+			default:
+				return &catalogTestRows{}, nil
+			}
+		},
+	}
+
+	c, _ := newScriptedCatalogOracleConn(t, "HESPER_OWNER", false, script)
+	resp, err := c.BrowseTableAtomic(context.Background(), dto.BrowseTableRequest{
+		Database: "FREEPDB1", Schema: "HESPER_OWNER", Table: "TRUNC_TBL", Page: 1, PageSize: 50,
+	}, false)
+	if err != nil {
+		t.Fatalf("BrowseTableAtomic should recover from ORA-01466 via READ COMMITTED retry: %v", err)
+	}
+	if len(resp.Rows) != 0 || resp.TableIdentity == nil || !resp.Editability.CanWrite || !resp.StableOrderUsed {
+		t.Fatalf("unexpected fallback browse response: %+v", resp)
+	}
+	script.mu.Lock()
+	roSetCount := 0
+	for _, s := range script.executed {
+		if strings.EqualFold(strings.TrimSpace(s), "SET TRANSACTION READ ONLY") {
+			roSetCount++
+		}
+	}
+	begins, rollbacks := script.txBeginCount, script.txRollbackCnt
+	script.mu.Unlock()
+	if selectAttempts != 2 || roSetCount != 1 || begins != 2 || rollbacks != 2 {
+		t.Fatalf("expected 1 READ ONLY tx + 1 READ COMMITTED retry with 2 clean rollbacks: attempts=%d roSet=%d begins=%d rollbacks=%d",
+			selectAttempts, roSetCount, begins, rollbacks)
+	}
+
+	// Non-ORA-01466 error (e.g. ORA-00942) must NOT retry.
+	selectAttempts = 0
+	firstErr = &network.OracleError{ErrCode: 942, ErrMsg: "ORA-00942: table or view does not exist"}
+	_, err = c.BrowseTableAtomic(context.Background(), dto.BrowseTableRequest{
+		Database: "FREEPDB1", Schema: "HESPER_OWNER", Table: "TRUNC_TBL", Page: 1, PageSize: 50,
+	}, false)
+	var ae *dto.AppError
+	if !errors.As(err, &ae) || ae.Code != dto.ErrNotFound || selectAttempts != 1 {
+		t.Fatalf("ORA-00942 must fail without retry: err=%v attempts=%d", err, selectAttempts)
+	}
+}
+
+func TestOracleCheckTableRowsReadCommittedAndObjectIDVerification(t *testing.T) {
+	hasRow := false
+	afterObjID := int64(9001)
+	ordChecks := 0
+	script := &catalogScript{
+		queryFn: func(query string, _ []sqldriver.NamedValue) (sqldriver.Rows, error) {
+			u := strings.ToUpper(query)
+			switch {
+			case strings.Contains(u, "FROM SYS.ALL_TABLES"):
+				ordChecks++
+				id := int64(9001)
+				if ordChecks%2 == 0 {
+					id = afterObjID
+				}
+				return &catalogTestRows{
+					cols: []string{"OBJECT_ID"},
+					rows: [][]sqldriver.Value{{id}},
+				}, nil
+			case strings.Contains(u, "SELECT 1 FROM"):
+				if hasRow {
+					return &catalogTestRows{
+						cols: []string{"1"},
+						rows: [][]sqldriver.Value{{int64(1)}},
+					}, nil
+				}
+				return &catalogTestRows{cols: []string{"1"}}, nil
+			default:
+				return &catalogTestRows{}, nil
+			}
+		},
+	}
+
+	c, _ := newScriptedCatalogOracleConn(t, "HESPER_OWNER", false, script)
+
+	// 1. Empty table returns TableNoRows without invoking SET TRANSACTION READ ONLY (avoiding ORA-01466).
+	chkEmpty, err := c.CheckTableRows(context.Background(), "FREEPDB1", "HESPER_OWNER", "W_TR_1")
+	if err != nil || chkEmpty.Finding != driver.TableNoRows {
+		t.Fatalf("CheckTableRows(empty) = (%+v, %v), want TableNoRows", chkEmpty, err)
+	}
+
+	// 2. Non-empty table returns TableHasRows.
+	hasRow = true
+	chkFull, err := c.CheckTableRows(context.Background(), "FREEPDB1", "HESPER_OWNER", "W_TR_1")
+	if err != nil || chkFull.Finding != driver.TableHasRows {
+		t.Fatalf("CheckTableRows(full) = (%+v, %v), want TableHasRows", chkFull, err)
+	}
+
+	// 3. OBJECT_ID change across read fails closed with ErrPlanInvalidated.
+	afterObjID = 9002
+	_, err = c.CheckTableRows(context.Background(), "FREEPDB1", "HESPER_OWNER", "W_TR_1")
+	var ae *dto.AppError
+	if !errors.As(err, &ae) || ae.Code != dto.ErrPlanInvalidated {
+		t.Fatalf("CheckTableRows with changed OBJECT_ID must return ErrPlanInvalidated, got %v", err)
+	}
+
+	script.mu.Lock()
+	for _, s := range script.executed {
+		if strings.Contains(strings.ToUpper(s), "SET TRANSACTION READ ONLY") {
+			t.Fatalf("CheckTableRows must use READ COMMITTED (not SET TRANSACTION READ ONLY), executed=%v", script.executed)
+		}
+	}
+	begins, rollbacks := script.txBeginCount, script.txRollbackCnt
+	script.mu.Unlock()
+	if begins != 3 || rollbacks != 3 {
+		t.Fatalf("CheckTableRows must explicitly roll back every READ COMMITTED tx: begins=%d rollbacks=%d", begins, rollbacks)
+	}
+}
+
+func TestOraclePartitionedUniqueIndexUsabilityInLoadTableMeta(t *testing.T) {
+	var seenIdxSQL string
+	effectiveStatus := "VALID"
+	script := &catalogScript{
+		queryFn: func(query string, _ []sqldriver.NamedValue) (sqldriver.Rows, error) {
+			u := strings.ToUpper(query)
+			switch {
+			case strings.Contains(u, "FROM SYS.ALL_TABLES") && strings.Contains(u, "ALL_TAB_COMMENTS"):
+				return &catalogTestRows{
+					cols: []string{"OBJECT_ID", "TEMPORARY", "IOT_TYPE", "PARTITIONED", "COMMENTS"},
+					rows: [][]sqldriver.Value{{int64(7201), "N", nil, "YES", "Partitioned table"}},
+				}, nil
+			case strings.Contains(u, "FROM SYS.ALL_TAB_COLS"):
+				return &catalogTestRows{
+					cols: []string{"COLUMN_NAME", "DATA_TYPE", "DATA_TYPE_OWNER", "DATA_LENGTH", "DATA_PRECISION", "DATA_SCALE", "CHAR_LENGTH", "CHAR_USED", "NULLABLE", "COLUMN_ID", "DEFAULT_LENGTH", "VIRTUAL_COLUMN", "IDENTITY_COLUMN", "COLLATION", "COMMENTS", "GENERATION_TYPE"},
+					rows: [][]sqldriver.Value{
+						{"PART_KEY", "NUMBER", nil, int64(22), int64(18), int64(0), nil, nil, "N", int64(1), nil, "NO", "NO", nil, nil, nil},
+						{"CODE", "VARCHAR2", nil, int64(40), nil, nil, int64(40), "C", "N", int64(2), nil, "NO", "NO", "USING_NLS_COMP", nil, nil},
+					},
+				}, nil
+			case strings.Contains(u, "FROM SYS.ALL_CONSTRAINTS"):
+				return &catalogTestRows{
+					cols: []string{"CONSTRAINT_NAME", "CONSTRAINT_TYPE", "INDEX_NAME", "COLUMN_NAME"},
+				}, nil
+			case strings.Contains(u, "FROM SYS.ALL_INDEXES"):
+				seenIdxSQL = u
+				return &catalogTestRows{
+					cols: []string{"INDEX_NAME", "UNIQUENESS", "INDEX_TYPE", "EFFECTIVE_STATUS", "COLUMN_NAME", "IS_EXPR"},
+					rows: [][]sqldriver.Value{
+						{"UK_PART_IDX", "UNIQUE", "NORMAL", effectiveStatus, "PART_KEY", int64(0)},
+						{"UK_PART_IDX", "UNIQUE", "NORMAL", effectiveStatus, "CODE", int64(0)},
+					},
+				}, nil
+			default:
+				return &catalogTestRows{}, nil
+			}
+		},
+	}
+
+	c, _ := newScriptedCatalogOracleConn(t, "HESPER_OWNER", false, script)
+
+	// 1. Usable partitioned unique index (normalized by idxSQL to 'VALID' when i.status='N/A' and
+	//    ALL_IND_PARTITIONS / ALL_IND_SUBPARTITIONS have no unusable partitions) is accepted as a key.
+	metaUsable, err := c.loadTableMeta(context.Background(), c.session, "HESPER_OWNER", "PART_TBL", false, false)
+	if err != nil {
+		t.Fatalf("loadTableMeta(usable partitioned index): %v", err)
+	}
+	if !strings.Contains(seenIdxSQL, "I.STATUS = 'N/A' AND I.PARTITIONED = 'YES'") ||
+		!strings.Contains(seenIdxSQL, "SYS.ALL_IND_PARTITIONS") ||
+		!strings.Contains(seenIdxSQL, "SYS.ALL_IND_SUBPARTITIONS") {
+		t.Fatalf("idxSQL must evaluate partitioned index usability via ALL_IND_PARTITIONS and ALL_IND_SUBPARTITIONS, got: %s", seenIdxSQL)
+	}
+	if metaUsable.Editability.RowIdentity != dto.RowIdentityUniqueNotNull ||
+		!slices.Equal(metaUsable.Editability.KeyColumns, []string{"PART_KEY", "CODE"}) ||
+		len(metaUsable.ValidUniqueKeys) != 1 || !slices.Equal(metaUsable.ValidUniqueKeys[0], []string{"PART_KEY", "CODE"}) {
+		t.Fatalf("usable partitioned unique index must qualify as stable key: edit=%+v keys=%v", metaUsable.Editability, metaUsable.ValidUniqueKeys)
+	}
+
+	// 2. Partitioned unique index with an unusable partition/subpartition stays 'N/A' and is excluded.
+	effectiveStatus = "N/A"
+	metaUnusable, err := c.loadTableMeta(context.Background(), c.session, "HESPER_OWNER", "PART_TBL", false, false)
+	if err != nil {
+		t.Fatalf("loadTableMeta(unusable partitioned index): %v", err)
+	}
+	if metaUnusable.Editability.RowIdentity != dto.RowIdentityNone || len(metaUnusable.Editability.KeyColumns) != 0 || len(metaUnusable.ValidUniqueKeys) != 0 {
+		t.Fatalf("unusable partitioned unique index ('N/A') must be excluded from key candidates: edit=%+v keys=%v", metaUnusable.Editability, metaUnusable.ValidUniqueKeys)
+	}
+}
+
+func TestOracleCaseSensitiveOwnerCheckInVerification(t *testing.T) {
+	// Session user is uppercase "APP", while target owner is quoted lowercase "app".
+	// Oracle quoted usernames are case-sensitive ("app" != "APP"), so absence in ALL_OBJECTS
+	// MUST stay unconfirmed/indeterminate rather than taking the own-schema missing/not_found branch.
+	script := &catalogScript{
+		queryFn: func(query string, args []sqldriver.NamedValue) (sqldriver.Rows, error) {
+			u := strings.ToUpper(query)
+			switch {
+			case strings.Contains(u, "FROM SYS.ALL_USERS"):
+				owner, _ := args[0].Value.(string)
+				if owner == "app" {
+					return &catalogTestRows{
+						cols: []string{"USERNAME"},
+						rows: [][]sqldriver.Value{{"app"}},
+					}, nil
+				}
+				return &catalogTestRows{cols: []string{"USERNAME"}}, nil
+			default:
+				return &catalogTestRows{}, nil
+			}
+		},
+	}
+
+	c, _ := newScriptedCatalogOracleConn(t, "APP", false, script)
+
+	rowChk, err := c.CheckTableRows(context.Background(), "FREEPDB1", "app", "T_HIDDEN")
+	if err != nil || rowChk.Finding != driver.TableKindUnconfirmed {
+		t.Fatalf("CheckTableRows for quoted lowercase owner \"app\" under session user \"APP\" must return TableKindUnconfirmed, got (%+v, %v)", rowChk, err)
+	}
+
+	catRes := c.CheckCatalogObjects(context.Background(), "FREEPDB1", "app", []string{"T_HIDDEN"})
+	var ae *dto.AppError
+	if catRes.FailedIndex != -1 || !errors.As(catRes.Err, &ae) || ae.Code != dto.ErrReadOnlyDenied {
+		t.Fatalf("CheckCatalogObjects for quoted lowercase owner \"app\" under session user \"APP\" must return ErrReadOnlyDenied, got %+v", catRes)
+	}
+	if _, exists := catRes.Checked["T_HIDDEN"]; exists {
+		t.Fatalf("lowercase owner \"app\" under session user \"APP\" must NOT be marked CatalogObjectNotFound: %+v", catRes.Checked)
 	}
 }

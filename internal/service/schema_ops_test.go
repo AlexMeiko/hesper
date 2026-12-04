@@ -4294,6 +4294,33 @@ func TestOracleCleanupPreviewExecutionRisksAndUnknownOutcome(t *testing.T) {
 		t.Fatalf("unexpected outcome_unknown report: %+v", repUnk)
 	}
 
+	// 7b. ORA-01013 (ErrStatementCanceled) after writeSent=true on a dispatched Oracle cleanup DDL
+	// must also be treated conservatively as StepOutcomeUnknown and halt the batch even with ContinueOnError=true.
+	oraOp.stepCount.Store(0)
+	oraOp.stepFn = func(stepIdx int, _ dto.CleanupAction, _ dto.ObjectKind, _, _ string) mockOracleCleanupStepOutcome {
+		if stepIdx == 1 {
+			return mockOracleCleanupStepOutcome{
+				writeSent: true,
+				err:       dto.NewAppError(dto.ErrStatementCanceled, "Oracle 已确认中断当前操作", "ORA-01013"),
+			}
+		}
+		return mockOracleCleanupStepOutcome{writeSent: true, err: nil}
+	}
+	repCancel, err := st.schemaSvc.DropObjects(ctx, dto.DropObjectsRequest{
+		ConnectionID: rwConn.ID, Database: "FREEPDB1", Schema: "SALES",
+		Objects: dropObjs, ContinueOnError: true, TargetSnapshot: dropPrev.TargetSnapshot, ConfirmText: "FREEPDB1",
+	})
+	if err != nil {
+		t.Fatalf("DropObjects ORA-01013 returned transport err: %v", err)
+	}
+	if repCancel.OverallStatus != "outcome_unknown" || !repCancel.RequireInspectDDL || repCancel.UnknownCount != 1 ||
+		repCancel.StepResults[0].Outcome != dto.StepApplied ||
+		repCancel.StepResults[1].Outcome != dto.StepOutcomeUnknown ||
+		repCancel.StepResults[2].Outcome != dto.StepNotRun ||
+		repCancel.StepResults[3].Outcome != dto.StepNotRun {
+		t.Fatalf("ORA-01013 after writeSent=true must classify as StepOutcomeUnknown and halt batch: %+v", repCancel)
+	}
+
 	// 8. TryWithIdleMetaConn skips stale expectedLifecycle AND tracks inUse before Ping so
 	// DisconnectConnection immediately interrupts a stalled Ping socket.
 	curEpoch := st.sessMgr.CurrentLifecycleEpoch(rwConn.ID)

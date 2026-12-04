@@ -2263,6 +2263,9 @@ func isCleanupOutcomeUnknown(dialect dto.EngineType, rawErr error, appErr *dto.A
 	case dto.ErrSessionLost, dto.ErrConnectionFailed, dto.ErrTunnelFailed, dto.ErrCommitOutcomeUnknown:
 		return true
 	}
+	if dialect == dto.EngineOracle && appErr.Code == dto.ErrStatementCanceled {
+		return true
+	}
 	if errors.Is(rawErr, io.EOF) || errors.Is(rawErr, io.ErrUnexpectedEOF) ||
 		errors.Is(rawErr, context.DeadlineExceeded) || errors.Is(rawErr, context.Canceled) {
 		return true
@@ -2297,7 +2300,7 @@ func hasDefinitiveServerRejection(dialect dto.EngineType, appErr *dto.AppError) 
 	}
 	if dialect == dto.EngineOracle && strings.HasPrefix(appErr.Detail, "ORA-") {
 		switch appErr.Code {
-		case dto.ErrSessionLost, dto.ErrConnectionFailed, dto.ErrTunnelFailed, dto.ErrCommitOutcomeUnknown:
+		case dto.ErrSessionLost, dto.ErrConnectionFailed, dto.ErrTunnelFailed, dto.ErrCommitOutcomeUnknown, dto.ErrStatementCanceled:
 			return false
 		default:
 			return true

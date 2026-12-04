@@ -620,7 +620,32 @@ func (c *Conn) loadTableMeta(ctx context.Context, q sqlQuerier, owner, table str
 		}
 
 		// Indexes (uses ie.column_position without touching LONG column_expression).
-		const idxSQL = `SELECT i.index_name, i.uniqueness, i.index_type, i.status,
+		// Partitioned Oracle indexes report ALL_INDEXES.STATUS = 'N/A', with partition usability
+		// tracked in ALL_IND_PARTITIONS / ALL_IND_SUBPARTITIONS; normalize usable partitioned
+		// indexes to 'VALID' while keeping the 6-column scan shape.
+		const idxSQL = `SELECT i.index_name, i.uniqueness, i.index_type,
+				CASE
+					WHEN i.status = 'VALID' THEN 'VALID'
+					WHEN i.status = 'N/A' AND i.partitioned = 'YES'
+					 AND EXISTS (
+						SELECT 1 FROM SYS.ALL_IND_PARTITIONS ip
+						WHERE ip.index_owner = i.owner
+						  AND ip.index_name = i.index_name
+					 )
+					 AND NOT EXISTS (
+						SELECT 1 FROM SYS.ALL_IND_PARTITIONS ip
+						WHERE ip.index_owner = i.owner
+						  AND ip.index_name = i.index_name
+						  AND ip.status NOT IN ('USABLE', 'N/A')
+					 )
+					 AND NOT EXISTS (
+						SELECT 1 FROM SYS.ALL_IND_SUBPARTITIONS isp
+						WHERE isp.index_owner = i.owner
+						  AND isp.index_name = i.index_name
+						  AND isp.status != 'USABLE'
+					 ) THEN 'VALID'
+					ELSE i.status
+				END AS effective_status,
 				ic.column_name,
 				CASE WHEN ie.column_position IS NOT NULL THEN 1 ELSE 0 END AS is_expr
 			FROM SYS.ALL_INDEXES i
@@ -1609,9 +1634,11 @@ func (c *Conn) ExecOracleCleanupStep(
 }
 
 // CheckTableRows implements driver.TableRowChecker for post-unknown Oracle TRUNCATE verification.
-// Inside a dedicated SET TRANSACTION READ ONLY transaction, it confirms the target is a local
-// ordinary table (never reading through a view, materialized view, synonym, or external table)
-// and reads at most one constant row (SELECT 1 ... FETCH FIRST 1 ROW ONLY).
+// Inside a dedicated READ COMMITTED transaction (always rolled back), it confirms the target is a
+// local ordinary table (never reading through a view, materialized view, synonym, or external table),
+// reads at most one constant row (SELECT 1 ... FETCH FIRST 1 ROW ONLY), and re-verifies live OBJECT_ID
+// after rollback. Using READ COMMITTED avoids ORA-01466 ("table definition has changed") when checking
+// a table within the same 1-second timestamp tick after TRUNCATE TABLE updates OBJ$.MTIME.
 func (c *Conn) CheckTableRows(ctx context.Context, db, owner, table string) (driver.TableRowCheck, error) {
 	if err := ctx.Err(); err != nil {
 		return driver.TableRowCheck{}, err
@@ -1652,7 +1679,7 @@ func (c *Conn) CheckTableRows(ctx context.Context, db, owner, table string) (dri
 	var rbErr error
 	runErr := c.withInterrupt(ctx, func() error {
 		physCtx := context.WithoutCancel(ctx)
-		tx, beginErr := c.beginReadOnlyTx(physCtx)
+		tx, beginErr := c.session.BeginTx(physCtx, nil)
 		if beginErr != nil {
 			checkErr = beginErr
 			return nil
@@ -1686,9 +1713,10 @@ func (c *Conn) CheckTableRows(ctx context.Context, db, owner, table string) (dri
 				return nil
 			}
 			// ALL_OBJECTS lists only objects visible to the current account. For the schema's own
-			// user, absence proves the object does not exist; for a cross-owner account, absence
-			// cannot distinguish missing from unprivileged.
-			if strings.EqualFold(owner, c.Identity().SessionUser) {
+			// user (exact case-sensitive match because Oracle quoted usernames are case-sensitive),
+			// absence proves the object does not exist; for a cross-owner account, absence cannot
+			// distinguish missing from unprivileged.
+			if owner == c.Identity().SessionUser {
 				check = driver.TableRowCheck{Finding: driver.TableMissing}
 			} else {
 				check = driver.TableRowCheck{Finding: driver.TableKindUnconfirmed}
@@ -1706,7 +1734,7 @@ func (c *Conn) CheckTableRows(ctx context.Context, db, owner, table string) (dri
 					check = driver.TableRowCheck{Finding: driver.TableNoPrivilege, Err: qErr}
 					return nil
 				case 942:
-					if strings.EqualFold(owner, c.Identity().SessionUser) {
+					if owner == c.Identity().SessionUser {
 						check = driver.TableRowCheck{Finding: driver.TableMissing, Err: qErr}
 					} else {
 						check = driver.TableRowCheck{Finding: driver.TableKindUnconfirmed}
@@ -1729,7 +1757,7 @@ func (c *Conn) CheckTableRows(ctx context.Context, db, owner, table string) (dri
 			return nil
 		}
 
-		// Close the read-only snapshot transaction explicitly before verifying live OBJECT_ID,
+		// Close the READ COMMITTED verification transaction explicitly before verifying live OBJECT_ID,
 		// so a concurrent DROP + CREATE VIEW/TABLE during the read cannot silently pass off rows
 		// from a replacement object. (TRUNCATE changes DATA_OBJECT_ID, not OBJECT_ID.)
 		if endErr := tx.Rollback(); endErr != nil && !errors.Is(endErr, sql.ErrTxDone) {
@@ -1758,7 +1786,7 @@ func (c *Conn) CheckTableRows(ctx context.Context, db, owner, table string) (dri
 				}
 				return nil
 			}
-			if strings.EqualFold(owner, c.Identity().SessionUser) {
+			if owner == c.Identity().SessionUser {
 				check = driver.TableRowCheck{Finding: driver.TableMissing}
 			} else {
 				check = driver.TableRowCheck{Finding: driver.TableKindUnconfirmed}
@@ -1860,7 +1888,7 @@ func (c *Conn) CheckCatalogObjects(ctx context.Context, db, owner string, names 
 		// For own-schema targets, absence in ALL_OBJECTS proves CatalogObjectNotFound; for
 		// cross-owner targets, visible objects are still reported as CatalogObjectVisible, while
 		// invisible ones are omitted from Checked and surfaced as an indeterminate privilege error.
-		isOwnSchema := strings.EqualFold(owner, c.Identity().SessionUser)
+		isOwnSchema := owner == c.Identity().SessionUser
 		if !isOwnSchema {
 			var foundOwner string
 			ownerErr := tx.QueryRowContext(physCtx,
