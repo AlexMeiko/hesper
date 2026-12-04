@@ -25,7 +25,6 @@ import {
 import { parseAppError } from '@/api/client'
 import {
   CleanupAction,
-  EngineType,
   ObjectKind,
   type ConnectionDTO,
   type ConnectResult,
@@ -725,15 +724,8 @@ const ctxMenuReadOnly = computed(() => {
   return Boolean(conn?.readOnly || active?.capabilities.viewDefinitionsOnly)
 })
 
-const ctxMenuIsOracle = computed(() => {
-  if (!ctxMenu.value) return false
-  const conn = connStore.getConnection(ctxMenu.value.connId)
-  const active = connStore.getActive(ctxMenu.value.connId)
-  return (active?.detectedType ?? conn?.driver) === EngineType.EngineOracle
-})
-
 function openExportSqlFromMenu() {
-  if (!ctxMenu.value || ctxMenuIsOracle.value) return
+  if (!ctxMenu.value) return
   const { connId, db, schema, table } = ctxMenu.value
   uiStore.openSqlExportModal({
     connectionId: connId,
@@ -1262,10 +1254,8 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
       <button
         type="button"
         data-testid="explorer-ctx-export-sql"
-        class="w-full text-left px-3 py-1.5 text-xs border-0 bg-transparent"
-        :class="ctxMenuIsOracle ? 'text-ink-faint cursor-not-allowed' : 'text-ink hover:bg-subtle cursor-pointer'"
-        :disabled="ctxMenuIsOracle"
-        :title="ctxMenuIsOracle ? 'Oracle 暂不支持 SQL 文件流式导出，将在后续版本单独开放' : '导出该表为 .sql 文件'"
+        class="w-full text-left px-3 py-1.5 text-xs text-ink hover:bg-subtle border-0 bg-transparent cursor-pointer"
+        title="导出该表为 .sql 文件"
         @click="openExportSqlFromMenu"
       >
         导出 SQL 文件

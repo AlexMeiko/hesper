@@ -11,6 +11,7 @@ import {
   ObjectKind,
   RowIdentityKind,
   SessionState,
+  TransferStatus,
   ValueKind,
   type CellValue,
   type ColumnMeta,
@@ -586,6 +587,9 @@ describe.runIf(nodeEnv.HESPER_E2E_ORACLE === '1')('Real Frontend -> Wails -> Ora
 
     let roSavedId = ''
     let rwSavedId = ''
+    const tmpBase = nodeEnv.TMPDIR || nodeEnv.TEMP || nodeEnv.TMP || '/tmp'
+    const tmpSep = tmpBase.includes('\\') ? '\\' : '/'
+    const tmpSqlPath = `${tmpBase.replace(/[\\/]+$/, '')}${tmpSep}hesper-oracle-e2e-${suffix}.sql`
     let browseHost: ReturnType<typeof mount> | undefined
     let queryWrapper: ReturnType<typeof mount> | undefined
     let overviewHost: ReturnType<typeof mount> | undefined
@@ -630,6 +634,17 @@ describe.runIf(nodeEnv.HESPER_E2E_ORACLE === '1')('Real Frontend -> Wails -> Ora
           tables: ['E2E_WRITE_SCRATCH'],
         }),
       ).rejects.toMatchObject({ code: ErrorCode.ErrReadOnlyDenied })
+
+      // ReadOnly=true Oracle connection CAN preview export, while ImportSQLFile MUST reject with ErrReadOnlyDenied.
+      const roExpPreview = await api.previewExportSQL({
+        connectionId: roSaved.id,
+        database: db,
+        schema: fixtureOwner,
+        tables: ['E2E_WRITE_SCRATCH'],
+        includeDdl: true,
+        includeData: true,
+      })
+      expect(roExpPreview.canExport).toBe(true)
 
       // 2. Writable opt-in profile (readOnly: false) with HESPER_OWNER: full Grid INSERT/UPDATE/DELETE + ChangePlan.
       const rwSaved = await conns.saveConnection({
@@ -737,7 +752,54 @@ describe.runIf(nodeEnv.HESPER_E2E_ORACLE === '1')('Real Frontend -> Wails -> Ora
       queryWrapper.unmount()
       queryWrapper = undefined
 
-      // 4. DatabaseOverviewView + CleanupConfirmModal: real TRUNCATE TABLE on E2E_WRITE_SCRATCH + DROP TABLE on E2E_DROP_SCRATCH.
+      // 3b. Real Frontend -> Wails -> Oracle Free 23ai PreviewExportSQL -> ExportTablesSQL (2 live rows) + RO import rejection.
+      const rwExpPreview = await api.previewExportSQL({
+        connectionId: rwSaved.id,
+        database: db,
+        schema: fixtureOwner,
+        tables: ['E2E_WRITE_SCRATCH'],
+        includeDdl: true,
+        includeData: true,
+      })
+      expect(rwExpPreview.canExport).toBe(true)
+      const expRes = await api.exportTablesSQL({
+        taskId: `e2e-ora-exp-${suffix}`,
+        connectionId: rwSaved.id,
+        database: db,
+        schema: fixtureOwner,
+        tables: ['E2E_WRITE_SCRATCH'],
+        filePath: tmpSqlPath,
+        includeDdl: true,
+        includeData: true,
+        includeDropTable: true,
+        targetSnapshot: rwExpPreview.targetSnapshot,
+      })
+      expect(expRes.status).toBe(TransferStatus.TransferStatusSucceeded)
+      expect(expRes.tablesExported).toBe(1)
+      expect(expRes.rowsExported).toBe(2)
+      expect(expRes.bytesWritten ?? 0).toBeGreaterThan(0)
+
+      await expect(
+        api.previewImportSQL({
+          connectionId: roSaved.id,
+          database: db,
+          schema: fixtureOwner,
+          filePath: tmpSqlPath,
+        }),
+      ).rejects.toMatchObject({ code: ErrorCode.ErrReadOnlyDenied })
+      await expect(
+        api.importSQLFile({
+          taskId: `e2e-ora-ro-imp-${suffix}`,
+          connectionId: roSaved.id,
+          database: db,
+          schema: fixtureOwner,
+          filePath: tmpSqlPath,
+          continueOnError: false,
+          targetSnapshot: roExpPreview.targetSnapshot,
+        }),
+      ).rejects.toMatchObject({ code: ErrorCode.ErrReadOnlyDenied })
+
+      // 4. DatabaseOverviewView + CleanupConfirmModal: real TRUNCATE TABLE on E2E_WRITE_SCRATCH + round-trip ImportSQLFile restore + DROP TABLE on E2E_DROP_SCRATCH.
       const overviewTab = (await ws.openDatabaseOverview(rwSaved.id, db, fixtureOwner))!
       await waitUntil(() => {
         const objs = useSchemaStore().objectsMap[useSchemaStore().objKey(rwSaved.id, db, fixtureOwner)]
@@ -779,6 +841,52 @@ describe.runIf(nodeEnv.HESPER_E2E_ORACLE === '1')('Real Frontend -> Wails -> Ora
       })
       expect(afterTrunc?.rows ?? []).toHaveLength(0)
 
+      // 4b. Real PreviewImportSQL -> ImportSQLFile restores E2E_WRITE_SCRATCH and both edited rows verbatim!
+      const rwImpPreview = await api.previewImportSQL({
+        connectionId: rwSaved.id,
+        database: db,
+        schema: fixtureOwner,
+        filePath: tmpSqlPath,
+      })
+      expect(rwImpPreview.fileSizeBytes).toBeGreaterThan(0)
+      expect(rwImpPreview.previewText).toContain('E2E_WRITE_SCRATCH')
+      const impRes = await api.importSQLFile({
+        taskId: `e2e-ora-imp-${suffix}`,
+        connectionId: rwSaved.id,
+        database: db,
+        schema: fixtureOwner,
+        filePath: tmpSqlPath,
+        continueOnError: false,
+        targetSnapshot: rwImpPreview.targetSnapshot,
+        expectedFileSizeBytes: rwImpPreview.fileSizeBytes,
+        expectedFileModTimeNs: rwImpPreview.fileModTimeNs,
+        expectedFileHeadSha256: rwImpPreview.fileHeadSha256,
+      })
+      expect(impRes.status).toBe(TransferStatus.TransferStatusSucceeded)
+      expect(impRes.failedStmts ?? 0).toBe(0)
+      expect(impRes.executedSucceededStmts ?? 0).toBeGreaterThanOrEqual(4)
+
+      const afterImport = await api.browseTable({
+        connectionId: rwSaved.id,
+        database: db,
+        schema: fixtureOwner,
+        table: 'E2E_WRITE_SCRATCH',
+        page: 1,
+        pageSize: 50,
+      })
+      const impCols = afterImport?.columns ?? []
+      const impColIdx = (cName: string) => impCols.findIndex((c) => c.name === cName)
+      const impRows = afterImport?.rows ?? []
+      expect(impRows).toHaveLength(2)
+      const impUpdated = impRows.find((r) => r?.[impColIdx('ID')]?.text === updatedRowId)
+      const impInserted = impRows.find((r) => r?.[impColIdx('ID')]?.text === '3')
+      expect(impUpdated?.[impColIdx('TITLE')]?.text).toBe('updated-via-e2e')
+      expect(impUpdated?.[impColIdx('AMOUNT')]?.text).toBe('123.45')
+      expect(impUpdated?.[impColIdx('NOTE')]?.kind).toBe(ValueKind.KindNull)
+      expect(impInserted?.[impColIdx('TITLE')]?.text).toBe('inserted-via-e2e')
+      expect(impInserted?.[impColIdx('AMOUNT')]?.text).toBe('99.95')
+      expect(impInserted?.[impColIdx('NOTE')]?.text).toBe('e2e-note')
+
       if (overviewHost.find('[data-testid="overview-batch-clear"]').exists()) {
         await overviewHost.get('[data-testid="overview-batch-clear"]').trigger('click')
         await nextTick()
@@ -796,6 +904,13 @@ describe.runIf(nodeEnv.HESPER_E2E_ORACLE === '1')('Real Frontend -> Wails -> Ora
       overviewHost?.unmount()
       queryWrapper?.unmount()
       browseHost?.unmount()
+      await (
+        new Function('m', 'return import(m)') as (
+          m: string,
+        ) => Promise<{ rmSync?: (p: string, opts?: { force?: boolean }) => void }>
+      )('node:fs')
+        .then((fsMod) => fsMod.rmSync?.(tmpSqlPath, { force: true }))
+        .catch(() => {})
       for (const id of [rwSavedId, roSavedId]) {
         if (!id) continue
         await ws.closeTabsByConnection(id).catch(() => {})
@@ -803,7 +918,7 @@ describe.runIf(nodeEnv.HESPER_E2E_ORACLE === '1')('Real Frontend -> Wails -> Ora
         await api.deleteConnection(id).catch(() => {})
       }
     }
-  }, 60_000)
+  }, 90_000)
 })
 
 /**

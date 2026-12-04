@@ -14,6 +14,7 @@ import {
 } from 'lucide-vue-next'
 import { api, parseAppError } from '@/api/client'
 import {
+  EngineType,
   ErrorCode,
   TransferKind,
   TransferStatus,
@@ -37,6 +38,7 @@ const transferStore = useTransferStore()
 const req = computed(() => uiStore.sqlExportModal)
 const conn = computed(() => (req.value ? connStore.getConnection(req.value.connectionId) : undefined))
 const activeConn = computed(() => (req.value ? connStore.getActive(req.value.connectionId) : undefined))
+const isOracle = computed(() => (activeConn.value?.detectedType || conn.value?.driver) === EngineType.EngineOracle)
 
 const selectedTables = ref<string[]>([])
 const includeDdl = ref(true)
@@ -398,6 +400,18 @@ function handleClose() {
         <span class="text-[11px] text-ink-muted">同方言往返保真流式导出 (不做 Schema 重映射)</span>
       </div>
 
+      <!-- Oracle Export Semantics Notice -->
+      <div
+        v-if="isOracle"
+        data-testid="export-oracle-notice"
+        class="rounded-lg border border-border bg-subtle px-3 py-2 flex items-start gap-2 text-ink-secondary leading-relaxed"
+      >
+        <Info class="w-4 h-4 shrink-0 mt-0.5 text-accent" />
+        <span>
+          Oracle 流式导出说明：单连接 <code class="font-mono-tabular">SET TRANSACTION READ ONLY</code> 一致性读快照；分离建表、独立索引、装载后触发器 (独立 <code class="font-mono-tabular">/</code> 终结) 与自增身份列 (<code class="font-mono-tabular">START WITH LIMIT VALUE</code>，绝不消耗源序列 <code class="font-mono-tabular">NEXTVAL</code>)；支持有界完整 <code class="font-mono-tabular">CLOB</code>/<code class="font-mono-tabular">NCLOB</code>/<code class="font-mono-tabular">BLOB</code>/<code class="font-mono-tabular">RAW</code> (区分 <code class="font-mono-tabular">NULL</code> 与 <code class="font-mono-tabular">EMPTY_CLOB()</code>/<code class="font-mono-tabular">EMPTY_BLOB()</code>)。
+        </span>
+      </div>
+
       <!-- Plan Invalidated Banner -->
       <div
         v-if="invalidatedNotice"
@@ -499,7 +513,7 @@ function handleClose() {
             <span>建表前输出 DROP TABLE IF EXISTS</span>
           </label>
 
-          <label v-if="includeData" class="inline-flex items-center gap-1.5 text-ink-secondary">
+          <label v-if="includeData && !isOracle" class="inline-flex items-center gap-1.5 text-ink-secondary">
             <span>每批行数 (1-500):</span>
             <input
               v-model.number="batchRows"
@@ -511,6 +525,9 @@ function handleClose() {
               :disabled="isRunning"
             />
           </label>
+          <span v-else-if="includeData && isOracle" class="text-[11px] text-ink-muted">
+            Oracle 按单行安全字面量流式写出 (单句上限 64 MiB)
+          </span>
         </div>
 
         <div v-if="!includeDdl && !includeData" class="text-danger text-[11px]">

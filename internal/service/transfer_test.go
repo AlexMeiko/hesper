@@ -145,6 +145,149 @@ func (c *blockingTransferConn) Exec(ctx context.Context, stmt driver.BoundStatem
 	return driver.ExecFact{AffectedRows: 1}, nil
 }
 
+type mockOracleServiceOpener struct {
+	openCount     atomic.Int32
+	abortCalls    atomic.Int32
+	blockOnSubstr string
+	blockedCh     chan struct{}
+	executedMu    sync.Mutex
+	executed      []string
+}
+
+func (o *mockOracleServiceOpener) Type() dto.EngineType { return dto.EngineOracle }
+
+func (o *mockOracleServiceOpener) Open(_ context.Context, cfg driver.ResolvedConfig) (driver.Conn, error) {
+	o.openCount.Add(1)
+	return &mockOracleServiceConn{
+		parent:  o,
+		route:   cfg.Database,
+		abortCh: make(chan struct{}),
+	}, nil
+}
+
+type mockOracleServiceConn struct {
+	parent    *mockOracleServiceOpener
+	route     string
+	mu        sync.Mutex
+	writeSent bool
+	txState   driver.ConnTxState
+	abortOnce sync.Once
+	abortCh   chan struct{}
+}
+
+func (c *mockOracleServiceConn) Ping(context.Context) error { return nil }
+func (c *mockOracleServiceConn) Close() error {
+	c.abortOnce.Do(func() { close(c.abortCh) })
+	return nil
+}
+func (c *mockOracleServiceConn) Dialect() dto.EngineType { return dto.EngineOracle }
+func (c *mockOracleServiceConn) ServerFact(context.Context) (driver.ServerFact, error) {
+	return driver.ServerFact{DetectedType: dto.EngineOracle, CurrentDB: c.route}, nil
+}
+func (c *mockOracleServiceConn) Capabilities(string) dto.Capabilities { return dto.Capabilities{} }
+func (c *mockOracleServiceConn) ResetWireTracker() {
+	c.mu.Lock()
+	c.writeSent = false
+	c.mu.Unlock()
+}
+func (c *mockOracleServiceConn) WriteSent() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.writeSent
+}
+func (c *mockOracleServiceConn) WriteSentWithoutResponse() bool { return c.WriteSent() }
+func (c *mockOracleServiceConn) ClassifyError(err error, _ bool) *dto.AppError {
+	if err == nil {
+		return nil
+	}
+	var ae *dto.AppError
+	if errors.As(err, &ae) {
+		return ae
+	}
+	if errors.Is(err, net.ErrClosed) {
+		return &dto.AppError{Code: dto.ErrSessionLost, Message: "connection closed"}
+	}
+	return dto.NewAppError(dto.ErrInternal, err.Error(), "")
+}
+func (c *mockOracleServiceConn) AbortInFlight() {
+	c.parent.abortCalls.Add(1)
+	c.abortOnce.Do(func() { close(c.abortCh) })
+}
+func (c *mockOracleServiceConn) SwitchSchema(context.Context, string) error { return nil }
+func (c *mockOracleServiceConn) BeginExportSnapshot(context.Context) (func(), error) {
+	return func() {}, nil
+}
+func (c *mockOracleServiceConn) InspectTableForExport(_ context.Context, db, schema, table string) (*driver.ExportTableSpec, error) {
+	return &driver.ExportTableSpec{
+		Database:        db,
+		Schema:          schema,
+		Table:           table,
+		IsTransactional: true,
+		CreateTableSQL:  `CREATE TABLE "` + schema + `"."` + table + `" ("ID" NUMBER PRIMARY KEY)`,
+		Columns:         []driver.ExportColumnSpec{{Name: "ID", DatabaseType: "NUMBER", Kind: dto.KindInt}},
+	}, nil
+}
+func (c *mockOracleServiceConn) StreamTableForExport(context.Context, string, string, string, []string) (driver.RowStream, error) {
+	return &emptyOracleRowStream{}, nil
+}
+func (c *mockOracleServiceConn) InspectTxState(context.Context) (driver.ConnTxState, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.txState == "" {
+		return driver.ConnTxIdle, nil
+	}
+	return c.txState, nil
+}
+func (c *mockOracleServiceConn) ExecImportStmt(ctx context.Context, stmt driver.BoundStatement) (driver.ExecFact, error) {
+	c.parent.executedMu.Lock()
+	c.parent.executed = append(c.parent.executed, stmt.SQL)
+	c.parent.executedMu.Unlock()
+
+	c.mu.Lock()
+	c.writeSent = true
+	c.mu.Unlock()
+
+	if c.parent.blockOnSubstr != "" && strings.Contains(stmt.SQL, c.parent.blockOnSubstr) {
+		if c.parent.blockedCh != nil {
+			select {
+			case c.parent.blockedCh <- struct{}{}:
+			default:
+			}
+		}
+		select {
+		case <-c.abortCh:
+			return driver.ExecFact{}, net.ErrClosed
+		case <-ctx.Done():
+			return driver.ExecFact{}, ctx.Err()
+		}
+	}
+	upper := strings.ToUpper(strings.TrimSpace(stmt.SQL))
+	c.mu.Lock()
+	if strings.HasPrefix(upper, "INSERT") || strings.HasPrefix(upper, "UPDATE") || strings.HasPrefix(upper, "DELETE") {
+		c.txState = driver.ConnTxInTx
+	} else if upper == "COMMIT" || strings.HasPrefix(upper, "ROLLBACK") {
+		c.txState = driver.ConnTxIdle
+	}
+	c.mu.Unlock()
+	return driver.ExecFact{AffectedRows: 1}, nil
+}
+func (c *mockOracleServiceConn) RollbackImportTx(context.Context) error {
+	c.mu.Lock()
+	c.txState = driver.ConnTxIdle
+	c.mu.Unlock()
+	return nil
+}
+
+type emptyOracleRowStream struct{}
+
+func (s *emptyOracleRowStream) Columns() []dto.ColumnMeta {
+	return []dto.ColumnMeta{{Name: "ID", DatabaseType: "NUMBER"}}
+}
+func (s *emptyOracleRowStream) Next(driver.BlobRegistrar) ([]dto.CellValue, bool, error) {
+	return nil, false, nil
+}
+func (s *emptyOracleRowStream) Close() error { return nil }
+
 func newTransferTestEnv(t *testing.T, extraOpeners ...driver.Opener) (*service.ConnectionService, *service.TransferService, *session.Manager, string) {
 	t.Helper()
 	tmp := t.TempDir()
@@ -174,9 +317,10 @@ func newTransferTestEnv(t *testing.T, extraOpeners ...driver.Opener) (*service.C
 	return connSvc, transferSvc, sessMgr, tmp
 }
 
-func TestTransferServiceTargetSnapshotMismatchReadOnlyAndOracleRejection(t *testing.T) {
+func TestTransferServiceTargetSnapshotMismatchReadOnlyAndOracleUnlock(t *testing.T) {
 	ctx := context.Background()
-	connSvc, transferSvc, _, tmp := newTransferTestEnv(t)
+	oraOpener := &mockOracleServiceOpener{}
+	connSvc, transferSvc, _, tmp := newTransferTestEnv(t, oraOpener)
 
 	dbA := filepath.Join(tmp, "a.db")
 	dbB := filepath.Join(tmp, "b.db")
@@ -244,24 +388,76 @@ func TestTransferServiceTargetSnapshotMismatchReadOnlyAndOracleRejection(t *test
 		t.Fatalf("PreviewImportSQL on RO conn must return ErrReadOnlyDenied, got %v", err)
 	}
 
-	// 3. Oracle cleanly returns ErrUnsupported on all preview/export/import endpoints.
-	oraSaved, err := connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
-		Name: "ora-conn", Driver: dto.EngineOracle, ReadOnly: false,
-		Params:   dto.ConnectionParams{Host: "127.0.0.1", Port: 1521, Username: "APP", DefaultDatabase: "FREEPDB1"},
+	// 3. Oracle unlocked: RO allows export but blocks import (ErrReadOnlyDenied); owner required; RW unlocks import.
+	oraRO, err := connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+		Name: "ora-ro", Driver: dto.EngineOracle, ReadOnly: true,
+		Params:   dto.ConnectionParams{Host: "127.0.0.1", Port: 1521, Username: "APP_RO", DefaultDatabase: "FREEPDB1"},
 		Password: "pw", UpdatePassword: true,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := transferSvc.PreviewExportSQL(ctx, dto.ExportSQLPreviewRequest{
-		ConnectionID: oraSaved.ID, Database: "FREEPDB1", Schema: "APP", Tables: []string{"ORDERS"}, IncludeDDL: true,
-	}); !errors.As(err, &ae) || ae.Code != dto.ErrUnsupported {
-		t.Fatalf("Oracle PreviewExportSQL must return ErrUnsupported, got %v", err)
+		ConnectionID: oraRO.ID, Database: "FREEPDB1", Schema: "", Tables: []string{"ORDERS"}, IncludeDDL: true,
+	}); !errors.As(err, &ae) || ae.Code != dto.ErrInvalidArgument {
+		t.Fatalf("Oracle PreviewExportSQL with empty owner must return ErrInvalidArgument, got %v", err)
+	}
+	oraExpPrev, err := transferSvc.PreviewExportSQL(ctx, dto.ExportSQLPreviewRequest{
+		ConnectionID: oraRO.ID, Database: "FREEPDB1", Schema: "APP", Tables: []string{"ORDERS"}, IncludeDDL: true, IncludeData: true,
+	})
+	if err != nil || !oraExpPrev.CanExport {
+		t.Fatalf("Oracle RO PreviewExportSQL must succeed, got prev=%+v err=%v", oraExpPrev, err)
+	}
+	oraOutPath := filepath.Join(tmp, "ora_ro_out.sql")
+	oraExpRes, err := transferSvc.ExportTablesSQL(ctx, dto.ExportSQLRequest{
+		TaskID: "ora-ro-exp", ConnectionID: oraRO.ID, Database: "FREEPDB1", Schema: "APP",
+		Tables: []string{"ORDERS"}, FilePath: oraOutPath, IncludeDDL: true, IncludeData: true,
+		TargetSnapshot: oraExpPrev.TargetSnapshot,
+	})
+	if err != nil || oraExpRes.Status != dto.TransferStatusSucceeded {
+		t.Fatalf("Oracle RO ExportTablesSQL must succeed, got res=%+v err=%v", oraExpRes, err)
 	}
 	if _, err := transferSvc.PreviewImportSQL(ctx, dto.ImportSQLPreviewRequest{
-		ConnectionID: oraSaved.ID, Database: "FREEPDB1", Schema: "APP", FilePath: sqlPath,
-	}); !errors.As(err, &ae) || ae.Code != dto.ErrUnsupported {
-		t.Fatalf("Oracle PreviewImportSQL must return ErrUnsupported, got %v", err)
+		ConnectionID: oraRO.ID, Database: "FREEPDB1", Schema: "APP", FilePath: sqlPath,
+	}); !errors.As(err, &ae) || ae.Code != dto.ErrReadOnlyDenied {
+		t.Fatalf("Oracle RO PreviewImportSQL must return ErrReadOnlyDenied, got %v", err)
+	}
+	if _, err := transferSvc.ImportSQLFile(ctx, dto.ImportSQLRequest{
+		TaskID: "ora-ro-imp", ConnectionID: oraRO.ID, Database: "FREEPDB1", Schema: "APP",
+		FilePath: sqlPath, TargetSnapshot: oraExpPrev.TargetSnapshot,
+	}); !errors.As(err, &ae) || ae.Code != dto.ErrReadOnlyDenied {
+		t.Fatalf("Oracle RO ImportSQLFile must return ErrReadOnlyDenied, got %v", err)
+	}
+
+	oraRW, err := connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+		Name: "ora-rw", Driver: dto.EngineOracle, ReadOnly: false,
+		Params:   dto.ConnectionParams{Host: "127.0.0.1", Port: 1521, Username: "APP", DefaultDatabase: "FREEPDB1"},
+		Password: "pw", UpdatePassword: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oraSQLPath := filepath.Join(tmp, "ora_import.sql")
+	if err := os.WriteFile(oraSQLPath, []byte("CREATE TABLE t (id NUMBER);\nINSERT INTO t VALUES (1);\nCOMMIT;\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := transferSvc.PreviewImportSQL(ctx, dto.ImportSQLPreviewRequest{
+		ConnectionID: oraRW.ID, Database: "FREEPDB1", Schema: "", FilePath: oraSQLPath,
+	}); !errors.As(err, &ae) || ae.Code != dto.ErrInvalidArgument {
+		t.Fatalf("Oracle PreviewImportSQL with empty owner must return ErrInvalidArgument, got %v", err)
+	}
+	oraImpPrev, err := transferSvc.PreviewImportSQL(ctx, dto.ImportSQLPreviewRequest{
+		ConnectionID: oraRW.ID, Database: "FREEPDB1", Schema: "APP", FilePath: oraSQLPath,
+	})
+	if err != nil || len(oraImpPrev.Warnings) == 0 {
+		t.Fatalf("Oracle RW PreviewImportSQL must succeed with warnings, got prev=%+v err=%v", oraImpPrev, err)
+	}
+	oraImpRes, err := transferSvc.ImportSQLFile(ctx, dto.ImportSQLRequest{
+		TaskID: "ora-rw-imp", ConnectionID: oraRW.ID, Database: "FREEPDB1", Schema: "APP",
+		FilePath: oraSQLPath, TargetSnapshot: oraImpPrev.TargetSnapshot,
+	})
+	if err != nil || oraImpRes.Status != dto.TransferStatusSucceeded || oraImpRes.ExecutedSucceededStmts != 3 {
+		t.Fatalf("Oracle RW ImportSQLFile must succeed, got res=%+v err=%v", oraImpRes, err)
 	}
 }
 
@@ -444,7 +640,7 @@ func TestTransferServiceCancelDualOutcomeAndRaceClean(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if prev.FileModTimeNs == 0 || len(prev.FileHeadSHA256) != 64 {
+		if prev.FileModTimeNs == "" || len(prev.FileHeadSHA256) != 64 {
 			t.Fatalf("expected FileModTimeNs and FileHeadSHA256 populated on ImportSQLPreview, got %+v", prev)
 		}
 
@@ -471,5 +667,78 @@ func TestTransferServiceCancelDualOutcomeAndRaceClean(t *testing.T) {
 		if op.openCount.Load() != 0 {
 			t.Fatalf("early-canceled task must not open any DB connection, opens=%d", op.openCount.Load())
 		}
+	})
+
+	// Scenario D: Oracle connection (no bypass CancelInFlight, only InFlightAborter) canceled mid-DML ->
+	// AbortInFlight() wakes blocked ExecImportStmt -> Status == "outcome_unknown", RequireInspectDDL == true,
+	// next statement NOT dispatched, single-owner lease cleanup (-race clean).
+	t.Run("scenario_d_oracle_cancel_abort_in_flight_returns_outcome_unknown", func(t *testing.T) {
+		oraOp := &mockOracleServiceOpener{
+			blockOnSubstr: "WAIT_ORA_LOCK",
+			blockedCh:     make(chan struct{}, 1),
+		}
+		connSvc, transferSvc, _, tmp := newTransferTestEnv(t, oraOp)
+		saved, err := connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+			Name: "ora-cancel-d", Driver: dto.EngineOracle, ReadOnly: false,
+			Params:   dto.ConnectionParams{Host: "127.0.0.1", Port: 1521, Username: "APP", DefaultDatabase: "FREEPDB1"},
+			Password: "pw", UpdatePassword: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sqlPath := filepath.Join(tmp, "ora_lock.sql")
+		if err := os.WriteFile(sqlPath, []byte("UPDATE t SET v = 1 WHERE tag = 'WAIT_ORA_LOCK';\nINSERT INTO marker VALUES ('must_not_run');\nCOMMIT;\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		prev, err := transferSvc.PreviewImportSQL(ctx, dto.ImportSQLPreviewRequest{
+			ConnectionID: saved.ID, Database: "FREEPDB1", Schema: "APP", FilePath: sqlPath,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		resCh := make(chan dto.TransferResult, 1)
+		errCh := make(chan error, 1)
+		go func() {
+			r, e := transferSvc.ImportSQLFile(ctx, dto.ImportSQLRequest{
+				TaskID: "cancel-ora-d", ConnectionID: saved.ID, Database: "FREEPDB1", Schema: "APP",
+				FilePath: sqlPath, TargetSnapshot: prev.TargetSnapshot,
+			})
+			resCh <- r
+			errCh <- e
+		}()
+
+		select {
+		case <-oraOp.blockedCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for Oracle UPDATE WAIT_ORA_LOCK to block")
+		}
+		if !transferSvc.CancelTransfer(ctx, "cancel-ora-d") {
+			t.Fatal("CancelTransfer must return true for active Oracle task")
+		}
+
+		var res dto.TransferResult
+		select {
+		case res = <-resCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Scenario D timed out waiting for Oracle ImportSQLFile to exit after CancelTransfer")
+		}
+		if runErr := <-errCh; runErr != nil {
+			t.Fatalf("Oracle ImportSQLFile unexpected transport error: %v", runErr)
+		}
+		if res.Status != dto.TransferStatusOutcomeUnknown || !res.RequireInspectDDL ||
+			res.UnknownStmtIndex != 1 || res.UnknownStmtLine != 1 {
+			t.Fatalf("Scenario D must return outcome_unknown pointing to idx=1 line=1, got %+v", res)
+		}
+		if oraOp.abortCalls.Load() != 1 {
+			t.Fatalf("expected 1 AbortInFlight call on Oracle cancel, got %d", oraOp.abortCalls.Load())
+		}
+		oraOp.executedMu.Lock()
+		for _, s := range oraOp.executed {
+			if strings.Contains(s, "must_not_run") {
+				t.Fatalf("next statement must NOT be dispatched after Oracle abort: %v", oraOp.executed)
+			}
+		}
+		oraOp.executedMu.Unlock()
 	})
 }

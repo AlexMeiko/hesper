@@ -15,9 +15,13 @@ import (
 	"hesper/internal/sqlsplit"
 )
 
-// oracleReadOnlyRetryDelay waits past Oracle's 1-second OBJ$.MTIME granularity after TRUNCATE
-// before retrying a SET TRANSACTION READ ONLY snapshot that failed with ORA-01466.
+// oracleReadOnlyRetryDelay waits past Oracle's 1-second OBJ$.MTIME / SMON_SCN_TIME
+// granularity after CREATE/TRUNCATE DDL before retrying a SET TRANSACTION READ ONLY snapshot
+// that failed with ORA-01466. oracleReadOnlyMaxRetries bounds consecutive retries (up to
+// 4 retries = 5 total attempts) to clear Oracle's 2-3s post-DDL ORA-01466 window.
 var oracleReadOnlyRetryDelay = 1100 * time.Millisecond
+
+const oracleReadOnlyMaxRetries = 4
 
 func isOracleTableDefChangedErr(err error) bool {
 	var oraErr *network.OracleError
@@ -74,26 +78,26 @@ func (c *Conn) BrowseTableAtomic(ctx context.Context, req dto.BrowseTableRequest
 
 	var resp *dto.BrowseTableResponse
 	err := c.use(ctx, func(physCtx context.Context) error {
-		r, err := c.browseTableInTx(physCtx, owner, req, clientReadOnly, page, pageSize, offset, fetchCount, filterAST)
-		if err != nil && isOracleTableDefChangedErr(err) && !c.closed.Load() {
-			// TRUNCATE TABLE updates OBJ$.MTIME with 1-second granularity, so a
-			// SET TRANSACTION READ ONLY snapshot opened in the same second fails with
-			// ORA-01466. Wait past the 1-second timestamp tick (respecting outer ctx.Done())
-			// and retry once inside a fresh SET TRANSACTION READ ONLY transaction so
-			// single-snapshot consistency between metadata, TableIdentity, and rows is preserved.
-			if oracleReadOnlyRetryDelay > 0 {
-				timer := time.NewTimer(oracleReadOnlyRetryDelay)
-				select {
-				case <-timer.C:
-				case <-ctx.Done():
-					timer.Stop()
-					return ctx.Err()
-				}
+		var (
+			r   *dto.BrowseTableResponse
+			err error
+		)
+		for attempt := 0; ; attempt++ {
+			r, err = c.browseTableInTx(physCtx, owner, req, clientReadOnly, page, pageSize, offset, fetchCount, filterAST)
+			if err == nil || !isOracleTableDefChangedErr(err) || c.closed.Load() || attempt >= oracleReadOnlyMaxRetries {
+				break
+			}
+			// CREATE/TRUNCATE TABLE updates OBJ$.MTIME and SMON_SCN_TIME with 1-second+
+			// granularity, so a SET TRANSACTION READ ONLY snapshot opened immediately after
+			// DDL can fail with ORA-01466 for 2-3 seconds. Wait past each tick (respecting
+			// outer ctx.Done()) and retry inside a fresh SET TRANSACTION READ ONLY transaction
+			// so single-snapshot consistency between metadata, TableIdentity, and rows holds.
+			if waitErr := waitOracleReadOnlyRetry(ctx); waitErr != nil {
+				return waitErr
 			}
 			if c.closed.Load() {
 				return net.ErrClosed
 			}
-			r, err = c.browseTableInTx(physCtx, owner, req, clientReadOnly, page, pageSize, offset, fetchCount, filterAST)
 		}
 		if err != nil {
 			return err

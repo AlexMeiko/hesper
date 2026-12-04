@@ -81,7 +81,7 @@ type ImportSQLPreview struct {
 	TargetSnapshot   OperationTargetSnapshot `json:"targetSnapshot"`
 	FilePath         string                  `json:"filePath"`
 	FileSizeBytes    int64                   `json:"fileSizeBytes"`
-	FileModTimeNs    int64                   `json:"fileModTimeNs,omitempty"`
+	FileModTimeNs    string                  `json:"fileModTimeNs,omitempty"`
 	FileHeadSHA256   string                  `json:"fileHeadSha256,omitempty"`
 	StartingDB       string                  `json:"startingDb"`
 	StartingSchema   string                  `json:"startingSchema,omitempty"`
@@ -99,7 +99,7 @@ type ImportSQLRequest struct {
 	Schema                 string                  `json:"schema,omitempty"`
 	FilePath               string                  `json:"filePath"`
 	ExpectedFileSizeBytes  int64                   `json:"expectedFileSizeBytes,omitempty"`
-	ExpectedFileModTimeNs  int64                   `json:"expectedFileModTimeNs,omitempty"`
+	ExpectedFileModTimeNs  string                  `json:"expectedFileModTimeNs,omitempty"`
 	ExpectedFileHeadSHA256 string                  `json:"expectedFileHeadSha256,omitempty"`
 	ContinueOnError        bool                    `json:"continueOnError,omitempty"` // Effective only outside explicit tx when healthy & definitive server error
 	TargetSnapshot         OperationTargetSnapshot `json:"targetSnapshot"`            // Required, verified via AcquireOperation

@@ -146,18 +146,22 @@ const identitySQL = `SELECT p.product, p.version_full,
 // canceler only touches the underlying net.Conn, which is safe to close while
 // the sole driver caller is performing the handshake, fetch, or logoff.
 type Conn struct {
-	active        chan struct{}
-	wire          atomic.Pointer[driver.TrackedConn]
-	closed        atomic.Bool
-	closeOnce     sync.Once
-	closeErr      error
-	db            *sql.DB
-	session       *sql.Conn
-	idMu          sync.RWMutex
-	identity      Identity
-	route         string
-	transportMode string
-	readOnly      bool
+	active           chan struct{}
+	wire             atomic.Pointer[driver.TrackedConn]
+	closed           atomic.Bool
+	closeOnce        sync.Once
+	closeErr         error
+	db               *sql.DB
+	session          *sql.Conn
+	exportTx         *sql.Tx
+	importTx         *sql.Tx
+	importTxExplicit bool
+	importTxDirty    bool
+	idMu             sync.RWMutex
+	identity         Identity
+	route            string
+	transportMode    string
+	readOnly         bool
 }
 
 type dialFunc func(context.Context, string, string) (net.Conn, error)
@@ -457,6 +461,16 @@ func (c *Conn) Close() error {
 		timeout := time.AfterFunc(2*time.Second, c.cutWire)
 		defer timeout.Stop()
 		var err error
+		if c.exportTx != nil {
+			_ = c.exportTx.Rollback()
+			c.exportTx = nil
+		}
+		if c.importTx != nil {
+			_ = c.importTx.Rollback()
+			c.importTx = nil
+			c.importTxExplicit = false
+			c.importTxDirty = false
+		}
 		if c.session != nil {
 			err = c.session.Close()
 		}
@@ -570,6 +584,8 @@ func classify(err error, opening bool) *dto.AppError {
 			code, msg = dto.ErrStatementCanceled, "Oracle 已确认中断当前操作"
 		case 54:
 			code, msg = dto.ErrConcurrencyConflict, "目标表或行当前被其他会话锁定，请稍后重试"
+		case 1466:
+			code, msg = dto.ErrConcurrencyConflict, "目标表定义刚发生变更 (ORA-01466)，只读快照暂不可读取，请稍后重试"
 		case 60:
 			code, msg = dto.ErrTxAborted, "Oracle 检测到死锁，当前事务已中止"
 		case 2091, 2092:
@@ -602,6 +618,14 @@ func classify(err error, opening bool) *dto.AppError {
 			code, msg = dto.ErrNotFound, "目标对象不存在或当前 Oracle 账号无权查看"
 		case 20001:
 			code, msg = dto.ErrUnsupported, "对象声明超过显示上限"
+		case 900, 907, 911, 917, 920, 922, 923, 928, 933, 936, 947, 1756, 6550:
+			code, msg = dto.ErrSQLSyntax, "Oracle SQL 或 PL/SQL 语法无效"
+		case 955, 2264:
+			code, msg = dto.ErrInvalidArgument, "目标对象或约束名称已存在，操作已被 Oracle 拒绝"
+		case 2260, 2261:
+			code, msg = dto.ErrInvalidArgument, "目标表已存在相同主键或唯一键定义，操作已被 Oracle 拒绝"
+		case 1408, 2275:
+			code, msg = dto.ErrInvalidArgument, "目标列组合上的索引或引用约束定义已存在，操作已被 Oracle 拒绝"
 		case 1031:
 			code, msg = dto.ErrUnsupported, "当前 Oracle 账号缺少执行此操作的权限"
 		}

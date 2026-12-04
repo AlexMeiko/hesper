@@ -271,6 +271,259 @@ func TestScanRejectsUnsupportedDirectivesAndCopyFromStdin(t *testing.T) {
 	}
 }
 
+func TestScanOraclePLSQLAndSlashTerminator(t *testing.T) {
+	script := strings.Join([]string{
+		"-- Oracle streaming SQL + PL/SQL script",
+		`CREATE TABLE "APP"."ORDERS" ("ID" NUMBER PRIMARY KEY, "NOTE" VARCHAR2(200));`,
+		`INSERT INTO "APP"."ORDERS" ("ID", "NOTE") VALUES (1, 'Tom & Jerry; ''quoted'' / line');`,
+		`INSERT INTO "APP"."ORDERS" ("ID", "NOTE") VALUES (2, q'[&not_a_var; / still text]');`,
+		`CREATE OR REPLACE TRIGGER "APP"."TR_ORDERS"`,
+		`AFTER INSERT ON "APP"."ORDERS"`,
+		`FOR EACH ROW`,
+		`BEGIN`,
+		`  -- / inside comment`,
+		`  INSERT INTO "APP"."AUDIT_LOG" ("MSG") VALUES ('line1`,
+		`/`,
+		`line2; &in_string');`,
+		`  INSERT INTO "APP"."AUDIT_LOG" ("MSG") VALUES (q'[`,
+		`/`,
+		`&in_qquote]');`,
+		`END;`,
+		`/`,
+		`DECLARE`,
+		`  l_b BLOB;`,
+		`BEGIN`,
+		`  DBMS_LOB.CREATETEMPORARY(l_b, TRUE);`,
+		`  DBMS_LOB.WRITEAPPEND(l_b, 4, HEXTORAW('DEADBEEF'));`,
+		`  INSERT INTO "APP"."BLOBS" VALUES (1, l_b);`,
+		`  DBMS_LOB.FREETEMPORARY(l_b);`,
+		`END;`,
+		`  /  `,
+		`<<outer_lbl>>`,
+		`BEGIN`,
+		`  NULL;`,
+		`END outer_lbl;`,
+		`/`,
+		`SET TRANSACTION READ WRITE;`,
+		`SELECT 10`,
+		`/ 2`,
+		`FROM DUAL;`,
+		`COMMIT;`,
+	}, "\n")
+
+	for _, cs := range []int{1, 2, 3, 5, 7, 13, 64, 4096, 65536} {
+		stmts, err := collectScan(t, script, DialectOracle, ScanOptions{ChunkSize: cs})
+		if err != nil {
+			t.Fatalf("Oracle script scan (chunk=%d) failed: %v", cs, err)
+		}
+		if len(stmts) != 9 {
+			t.Fatalf("Oracle script scan (chunk=%d): got %d stmts, want 9: %#v", cs, len(stmts), stmts)
+		}
+		if stmts[0].Kind != KindDDL || !strings.HasPrefix(stmts[0].Text, `CREATE TABLE "APP"."ORDERS"`) {
+			t.Fatalf("chunk=%d stmt[0] unexpected: %+v", cs, stmts[0])
+		}
+		if stmts[3].Kind != KindDDL || stmts[3].SplitError != "" || !strings.HasSuffix(stmts[3].Text, "END;") || strings.Contains(stmts[3].Text, "\n/\n") == false {
+			// Trigger keeps internal '/' inside string literals and preserves trailing 'END;', strips terminator '/'
+			t.Fatalf("chunk=%d stmt[3] trigger unexpected: %+v", cs, stmts[3])
+		}
+		if stmts[4].Kind != KindOther || !stmts[4].MutatesData || stmts[4].SplitError != "" || !strings.HasPrefix(stmts[4].Text, "DECLARE") || !strings.HasSuffix(stmts[4].Text, "END;") {
+			t.Fatalf("chunk=%d stmt[4] anonymous DECLARE block unexpected: %+v", cs, stmts[4])
+		}
+		if stmts[5].Kind != KindOther || !stmts[5].MutatesData || stmts[5].SplitError != "" || !strings.HasPrefix(stmts[5].Text, "<<outer_lbl>>") || !strings.HasSuffix(stmts[5].Text, "END outer_lbl;") {
+			t.Fatalf("chunk=%d stmt[5] labeled PL/SQL block unexpected: %+v", cs, stmts[5])
+		}
+		if stmts[6].Kind != KindSet || stmts[6].Text != "SET TRANSACTION READ WRITE" {
+			t.Fatalf("chunk=%d stmt[6] SET TRANSACTION unexpected: %+v", cs, stmts[6])
+		}
+		if stmts[7].Kind != KindQuery || !strings.Contains(stmts[7].Text, "/ 2") {
+			t.Fatalf("chunk=%d stmt[7] multiline division unexpected: %+v", cs, stmts[7])
+		}
+		if stmts[8].Kind != KindCommit || stmts[8].Text != "COMMIT" {
+			t.Fatalf("chunk=%d stmt[8] COMMIT unexpected: %+v", cs, stmts[8])
+		}
+	}
+
+	// Verify PL/SQL block spanning a 64KB chunk boundary and terminating with '/' at EOF (no trailing newline).
+	pad := strings.Repeat("x", 65530)
+	largePLSQL := "CREATE OR REPLACE TRIGGER \"APP\".\"TR_BIG\" AFTER INSERT ON \"APP\".\"T\" FOR EACH ROW\nBEGIN\n  INSERT INTO \"APP\".\"LOG\" VALUES ('" + pad + "');\nEND;\n/"
+	stmts, err := collectScan(t, largePLSQL, DialectOracle, ScanOptions{ChunkSize: 65536})
+	if err != nil || len(stmts) != 1 || stmts[0].SplitError != "" || !strings.HasSuffix(stmts[0].Text, "END;") {
+		t.Fatalf("Oracle 64KB PL/SQL boundary failed: stmts=%d err=%v", len(stmts), err)
+	}
+
+	// Verify Split (SQL Editor) STILL fails closed on Oracle PL/SQL blocks without regression.
+	editorStmts := Split("BEGIN NULL; END;", DialectOracle)
+	if len(editorStmts) != 1 || editorStmts[0].SplitError == "" {
+		t.Fatalf("Split(DialectOracle) must keep failing closed on PL/SQL in SQL Editor: %+v", editorStmts)
+	}
+}
+
+func TestScanOracleRejectsSQLPlusAndStraySlashAndSubstVars(t *testing.T) {
+	cases := []struct {
+		name     string
+		sql      string
+		wantLine int
+		wantSeen int
+	}{
+		{
+			name:     "SET DEFINE OFF",
+			sql:      "SET DEFINE OFF\nSELECT 1 FROM DUAL;\n",
+			wantLine: 1,
+			wantSeen: 0,
+		},
+		{
+			name:     "SET SERVEROUTPUT ON",
+			sql:      "SELECT 1 FROM DUAL;\n  SET SERVEROUTPUT ON\n",
+			wantLine: 2,
+			wantSeen: 1,
+		},
+		{
+			name:     "SPOOL directive",
+			sql:      "SELECT 1 FROM DUAL;\nSPOOL /tmp/out.log\n",
+			wantLine: 2,
+			wantSeen: 1,
+		},
+		{
+			name:     "PROMPT directive",
+			sql:      "-- header\nPROMPT loading rows\nINSERT INTO t VALUES (1);\n",
+			wantLine: 2,
+			wantSeen: 0,
+		},
+		{
+			name:     "WHENEVER SQLERROR",
+			sql:      "WHENEVER SQLERROR EXIT FAILURE\nSELECT 1 FROM DUAL;\n",
+			wantLine: 1,
+			wantSeen: 0,
+		},
+		{
+			name:     "@script include",
+			sql:      "SELECT 1 FROM DUAL;\n@other.sql\n",
+			wantLine: 2,
+			wantSeen: 1,
+		},
+		{
+			name:     "@@script include",
+			sql:      "  @@nested.sql\n",
+			wantLine: 1,
+			wantSeen: 0,
+		},
+		{
+			name:     "EXEC shortcut",
+			sql:      "EXEC my_proc(1);\n",
+			wantLine: 1,
+			wantSeen: 0,
+		},
+		{
+			name:     "stray standalone slash between statements",
+			sql:      "SELECT 1 FROM DUAL;\n/\nSELECT 2 FROM DUAL;\n",
+			wantLine: 2,
+			wantSeen: 1,
+		},
+		{
+			name:     "standalone slash terminating non-PL/SQL statement",
+			sql:      "INSERT INTO t VALUES (1)\n/\n",
+			wantLine: 2,
+			wantSeen: 0,
+		},
+		{
+			name:     "unterminated PL/SQL block missing slash",
+			sql:      "SELECT 1 FROM DUAL;\nBEGIN\n  NULL;\nEND;\n",
+			wantLine: 2,
+			wantSeen: 1,
+		},
+		{
+			name:     "unquoted &var substitution",
+			sql:      "SELECT 1 FROM DUAL;\nINSERT INTO t VALUES (&my_id);\n",
+			wantLine: 2,
+			wantSeen: 1,
+		},
+		{
+			name:     "unquoted &&var substitution",
+			sql:      "INSERT INTO t VALUES (&&global_id);\n",
+			wantLine: 1,
+			wantSeen: 0,
+		},
+		{
+			name:     "unquoted &1 positional substitution inside PL/SQL",
+			sql:      "BEGIN\n  INSERT INTO t VALUES (&1);\nEND;\n/\n",
+			wantLine: 2,
+			wantSeen: 0,
+		},
+	}
+
+	for _, tc := range cases {
+		for _, cs := range []int{1, 3, 7, 64} {
+			var seen int
+			err := Scan(strings.NewReader(tc.sql), DialectOracle, ScanOptions{ChunkSize: cs}, func(Statement) error {
+				seen++
+				return nil
+			})
+			var ae *dto.AppError
+			if !errors.As(err, &ae) || ae.Code != dto.ErrUnsupported || ae.Line != tc.wantLine {
+				t.Fatalf("%s (chunk=%d): expected ErrUnsupported at line %d, got err=%v", tc.name, cs, tc.wantLine, err)
+			}
+			if seen != tc.wantSeen {
+				t.Fatalf("%s (chunk=%d): seen=%d, want %d", tc.name, cs, seen, tc.wantSeen)
+			}
+		}
+	}
+
+	// Verify allowed Oracle SQL SET statements & quoted/commented '&' are NOT rejected.
+	allowed := "SET CONSTRAINTS ALL DEFERRED;\nSET ROLE ALL;\nINSERT INTO \"COL&1\" VALUES ('a & b', q'[&var]'); -- &ignored\n"
+	for _, cs := range []int{1, 5, 64} {
+		stmts, err := collectScan(t, allowed, DialectOracle, ScanOptions{ChunkSize: cs})
+		if err != nil || len(stmts) != 3 {
+			t.Fatalf("allowed Oracle SQL (chunk=%d) failed: stmts=%+v err=%v", cs, stmts, err)
+		}
+	}
+}
+
+func TestScanOracleQQuoteMultibyteAndPairedDelimiters(t *testing.T) {
+	// Test both multibyte UTF-8 rune delimiters (q'§...§', nq'§...§') and paired ASCII
+	// delimiters (q'[...]', nq'<...>') containing an interior apostrophe "'" BEFORE
+	// semicolons, standalone '/' lines, embedded delimiter chars, and '&var' so ordinary
+	// single-quote lexing can never accidentally pass.
+	script := strings.Join([]string{
+		"INSERT INTO t VALUES (q'§it's; §still-inside\n/\n&not_a_var§', nq'§wide's; §ok§');",
+		"INSERT INTO t VALUES (q'[paired's; ]still-inside\n/\n&also_not_a_var]', nq'<angle's; >ok>');",
+		"BEGIN",
+		"  INSERT INTO t VALUES (q'§plsql's;\n/\n&safe§');",
+		"  INSERT INTO t VALUES (q'[plsql2's;\n/\n&safe2]');",
+		"END;",
+		"/",
+	}, "\n")
+
+	for _, cs := range []int{1, 2, 3, 5, 7, 16, 64, 65536} {
+		stmts, err := collectScan(t, script, DialectOracle, ScanOptions{ChunkSize: cs})
+		if err != nil {
+			t.Fatalf("Oracle q-quote multibyte/paired (chunk=%d) failed: %v", cs, err)
+		}
+		if len(stmts) != 3 {
+			t.Fatalf("Oracle q-quote multibyte/paired (chunk=%d): got %d stmts, want 3: %#v", cs, len(stmts), stmts)
+		}
+		if !strings.Contains(stmts[0].Text, "q'§it's; §still-inside\n/\n&not_a_var§'") || !strings.Contains(stmts[0].Text, "nq'§wide's; §ok§'") {
+			t.Fatalf("chunk=%d stmt[0] mismatch: %q", cs, stmts[0].Text)
+		}
+		if !strings.Contains(stmts[1].Text, "q'[paired's; ]still-inside\n/\n&also_not_a_var]'") || !strings.Contains(stmts[1].Text, "nq'<angle's; >ok>'") {
+			t.Fatalf("chunk=%d stmt[1] mismatch: %q", cs, stmts[1].Text)
+		}
+		if stmts[2].SplitError != "" || !strings.HasPrefix(stmts[2].Text, "BEGIN") || !strings.HasSuffix(stmts[2].Text, "END;") {
+			t.Fatalf("chunk=%d stmt[2] PL/SQL block mismatch: %+v", cs, stmts[2])
+		}
+	}
+
+	// Verify Split (SQL Editor) parity on the normal SQL statements with multibyte '§' and '[...]' delimiters.
+	normalSQL := "INSERT INTO t VALUES (q'§it's; §ok§', q'[a's; ]b]');\nSELECT 1 FROM DUAL;"
+	want := Split(normalSQL, DialectOracle)
+	for _, cs := range []int{1, 2, 3, 7, 64} {
+		got, err := collectScan(t, normalSQL, DialectOracle, ScanOptions{ChunkSize: cs})
+		if err != nil {
+			t.Fatalf("parity chunk=%d: %v", cs, err)
+		}
+		assertStmtParity(t, "Oracle multibyte/paired q-quote", got, want)
+	}
+}
+
 func TestScanPropagatesCallbackAndReaderErrors(t *testing.T) {
 	stopErr := errors.New("stop after first")
 	calls := 0

@@ -40,6 +40,7 @@ type catalogScript struct {
 	mu            sync.Mutex
 	queryFn       func(query string, args []sqldriver.NamedValue) (sqldriver.Rows, error)
 	execFn        func(query string, args []sqldriver.NamedValue) (sqldriver.Result, error)
+	onRollback    func(rollbackCount int)
 	executed      []string
 	txBeginCount  int
 	txRollbackCnt int
@@ -102,7 +103,12 @@ func (t *catalogScriptTx) Rollback() error {
 	if t.script != nil {
 		t.script.mu.Lock()
 		t.script.txRollbackCnt++
+		cnt := t.script.txRollbackCnt
+		cb := t.script.onRollback
 		t.script.mu.Unlock()
+		if cb != nil {
+			cb(cnt)
+		}
 	}
 	return nil
 }
@@ -748,4 +754,184 @@ func TestOracleCaseSensitiveOwnerCheckInVerification(t *testing.T) {
 	if _, exists := catRes.Checked["T_HIDDEN"]; exists {
 		t.Fatalf("lowercase owner \"app\" under session user \"APP\" must NOT be marked CatalogObjectNotFound: %+v", catRes.Checked)
 	}
+}
+
+func TestBrowseTableAtomicORA01466MultiRetryRecoveryAndExhaustion(t *testing.T) {
+	newBrowseScript := func(failLimit int, failErr error, dataAttempts *int) *catalogScript {
+		return &catalogScript{
+			queryFn: func(query string, _ []sqldriver.NamedValue) (sqldriver.Rows, error) {
+				u := strings.ToUpper(query)
+				switch {
+				case strings.Contains(u, "FROM SYS.ALL_TABLES") && strings.Contains(u, "ALL_TAB_COMMENTS"):
+					return &catalogTestRows{
+						cols: []string{"OBJECT_ID", "TEMPORARY", "IOT_TYPE", "PARTITIONED", "COMMENTS"},
+						rows: [][]sqldriver.Value{{int64(7301), "N", nil, "NO", "retry test"}},
+					}, nil
+				case strings.Contains(u, "DEFAULT_ON_NULL") && strings.Contains(u, "FROM SYS.ALL_TAB_COLS"):
+					return &catalogTestRows{cols: []string{"COLUMN_NAME", "DEFAULT_ON_NULL"}}, nil
+				case strings.Contains(u, "FROM SYS.ALL_TAB_COLS"):
+					return &catalogTestRows{
+						cols: []string{"COLUMN_NAME", "DATA_TYPE", "DATA_TYPE_OWNER", "DATA_LENGTH", "DATA_PRECISION", "DATA_SCALE", "CHAR_LENGTH", "CHAR_USED", "NULLABLE", "COLUMN_ID", "DEFAULT_LENGTH", "VIRTUAL_COLUMN", "IDENTITY_COLUMN", "COLLATION", "COMMENTS", "GENERATION_TYPE"},
+						rows: [][]sqldriver.Value{
+							{"ID", "NUMBER", nil, int64(22), int64(18), int64(0), nil, nil, "N", int64(1), nil, "NO", "NO", nil, nil, nil},
+						},
+					}, nil
+				case strings.Contains(u, "FROM SYS.ALL_CONSTRAINTS"):
+					return &catalogTestRows{
+						cols: []string{"CONSTRAINT_NAME", "CONSTRAINT_TYPE", "INDEX_NAME", "COLUMN_NAME"},
+						rows: [][]sqldriver.Value{{"PK_RETRY_TBL", "P", "PK_RETRY_TBL", "ID"}},
+					}, nil
+				case strings.Contains(u, "FROM SYS.ALL_INDEXES"):
+					return &catalogTestRows{
+						cols: []string{"INDEX_NAME", "UNIQUENESS", "INDEX_TYPE", "STATUS", "COLUMN_NAME", "IS_EXPR"},
+						rows: [][]sqldriver.Value{{"PK_RETRY_TBL", "UNIQUE", "NORMAL", "VALID", "ID", int64(0)}},
+					}, nil
+				case strings.Contains(u, "FROM SYS.ALL_TABLES") && strings.Contains(u, "ALL_OBJECTS") && strings.Contains(u, "DATA_OBJECT_ID"):
+					return &catalogTestRows{
+						cols: []string{"OBJECT_ID", "DATA_OBJECT_ID", "READ_ONLY", "TEMPORARY"},
+						rows: [][]sqldriver.Value{{int64(7301), int64(7301), "NO", "N"}},
+					}, nil
+				case strings.Contains(u, "FROM SYS.ALL_TABLES") && strings.Contains(u, "READ_ONLY"):
+					return &catalogTestRows{
+						cols: []string{"READ_ONLY", "TEMPORARY"},
+						rows: [][]sqldriver.Value{{"NO", "N"}},
+					}, nil
+				case strings.Contains(u, "FROM SYS.DUAL") && strings.Contains(u, "DB_UNIQUE_NAME"):
+					return &catalogTestRows{
+						cols: []string{"DB_UNIQUE_NAME", "CON_NAME", "CON_ID", "SERVICE_NAME", "SESSION_USER"},
+						rows: [][]sqldriver.Value{{"FREE", "FREEPDB1", "3", "freepdb1", "HESPER_OWNER"}},
+					}, nil
+				case strings.Contains(u, "FROM SYS.GLOBAL_NAME"):
+					return &catalogTestRows{
+						cols: []string{"GLOBAL_NAME"},
+						rows: [][]sqldriver.Value{{"FREEPDB1"}},
+					}, nil
+				case strings.Contains(u, "FROM SYS.ALL_USERS"):
+					return &catalogTestRows{
+						cols: []string{"USER_ID"},
+						rows: [][]sqldriver.Value{{int64(101)}},
+					}, nil
+				case strings.Contains(u, `FROM "HESPER_OWNER"."RETRY_TBL"`):
+					*dataAttempts++
+					if *dataAttempts <= failLimit {
+						return nil, failErr
+					}
+					return &catalogTestRows{
+						cols: []string{"ID"},
+						rows: [][]sqldriver.Value{{"42"}},
+					}, nil
+				default:
+					return &catalogTestRows{}, nil
+				}
+			},
+		}
+	}
+
+	origDelay := oracleReadOnlyRetryDelay
+	t.Cleanup(func() { oracleReadOnlyRetryDelay = origDelay })
+	oracleReadOnlyRetryDelay = 0
+
+	t.Run("recovers_on_attempt_3", func(t *testing.T) {
+		attempts := 0
+		script := newBrowseScript(2, network.NewOracleError(1466), &attempts)
+		c, _ := newScriptedCatalogOracleConn(t, "HESPER_OWNER", false, script)
+		resp, err := c.BrowseTableAtomic(context.Background(), dto.BrowseTableRequest{
+			Database: "FREEPDB1",
+			Schema:   "HESPER_OWNER",
+			Table:    "RETRY_TBL",
+			Page:     1,
+			PageSize: 20,
+		}, false)
+		if err != nil {
+			t.Fatalf("BrowseTableAtomic expected recovery on attempt 3, got %v", err)
+		}
+		if attempts != 3 || len(resp.Rows) != 1 || resp.Rows[0][0].Text != "42" {
+			t.Fatalf("unexpected recovery result: attempts=%d rows=%+v", attempts, resp.Rows)
+		}
+		script.mu.Lock()
+		begins, rollbacks := script.txBeginCount, script.txRollbackCnt
+		script.mu.Unlock()
+		if begins != 3 || rollbacks != 3 {
+			t.Fatalf("expected 3 fresh read-only txs began and rolled back, got begins=%d rollbacks=%d", begins, rollbacks)
+		}
+	})
+
+	t.Run("exhausts_after_max_retries_with_concurrency_conflict", func(t *testing.T) {
+		attempts := 0
+		script := newBrowseScript(100, network.NewOracleError(1466), &attempts)
+		c, _ := newScriptedCatalogOracleConn(t, "HESPER_OWNER", false, script)
+		_, err := c.BrowseTableAtomic(context.Background(), dto.BrowseTableRequest{
+			Database: "FREEPDB1",
+			Schema:   "HESPER_OWNER",
+			Table:    "RETRY_TBL",
+			Page:     1,
+			PageSize: 20,
+		}, false)
+		var ae *dto.AppError
+		if !errors.As(err, &ae) || ae.Code != dto.ErrConcurrencyConflict || ae.Detail != "ORA-01466" {
+			t.Fatalf("expected ErrConcurrencyConflict (ORA-01466), got %v", err)
+		}
+		var oraErr *network.OracleError
+		if !errors.As(err, &oraErr) || oraErr.ErrCode != 1466 {
+			t.Fatalf("expected unwrapped ORA-01466 cause, got %v", err)
+		}
+		wantAttempts := oracleReadOnlyMaxRetries + 1
+		if attempts != wantAttempts {
+			t.Fatalf("attempts = %d, want %d", attempts, wantAttempts)
+		}
+	})
+
+	t.Run("non_1466_error_stops_without_retry", func(t *testing.T) {
+		attempts := 0
+		script := newBrowseScript(100, network.NewOracleError(942), &attempts)
+		c, _ := newScriptedCatalogOracleConn(t, "HESPER_OWNER", false, script)
+		_, err := c.BrowseTableAtomic(context.Background(), dto.BrowseTableRequest{
+			Database: "FREEPDB1",
+			Schema:   "HESPER_OWNER",
+			Table:    "RETRY_TBL",
+			Page:     1,
+			PageSize: 20,
+		}, false)
+		var ae *dto.AppError
+		if !errors.As(err, &ae) || ae.Code != dto.ErrNotFound {
+			t.Fatalf("expected ErrNotFound for ORA-00942, got %v", err)
+		}
+		if attempts != 1 {
+			t.Fatalf("non-1466 error must not retry: attempts=%d", attempts)
+		}
+	})
+
+	t.Run("canceled_context_aborts_retry_wait", func(t *testing.T) {
+		oracleReadOnlyRetryDelay = 5 * time.Second
+		t.Cleanup(func() { oracleReadOnlyRetryDelay = 0 })
+		attempts := 0
+		script := newBrowseScript(100, network.NewOracleError(1466), &attempts)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		// Cancel deterministically once attempt 1 fails with ORA-01466 and rolls back its tx,
+		// eliminating timing races on loaded CI runners while proving retry wait honors ctx.Done().
+		script.onRollback = func(rollbackCount int) {
+			if rollbackCount == 1 {
+				cancel()
+			}
+		}
+		c, _ := newScriptedCatalogOracleConn(t, "HESPER_OWNER", false, script)
+		start := time.Now()
+		_, err := c.BrowseTableAtomic(ctx, dto.BrowseTableRequest{
+			Database: "FREEPDB1",
+			Schema:   "HESPER_OWNER",
+			Table:    "RETRY_TBL",
+			Page:     1,
+			PageSize: 20,
+		}, false)
+		if err == nil {
+			t.Fatal("expected cancellation error during ORA-01466 retry wait")
+		}
+		if elapsed := time.Since(start); elapsed >= 2*time.Second {
+			t.Fatalf("retry wait did not abort promptly on ctx cancellation: elapsed=%v", elapsed)
+		}
+		if attempts != 1 {
+			t.Fatalf("canceled retry wait must stop after attempt 1, got attempts=%d", attempts)
+		}
+	})
 }
