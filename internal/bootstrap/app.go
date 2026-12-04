@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
@@ -31,6 +32,7 @@ import (
 
 func init() {
 	application.RegisterEvent[dto.SessionStateEvent]("session:state_changed")
+	application.RegisterEvent[dto.TransferProgressEvent]("transfer:progress")
 }
 
 // Run is the application Composition Root.
@@ -78,12 +80,16 @@ func Run(paths config.Paths, assets fs.FS) error {
 	planStore := changeset.NewPlanStore(changeset.PlanStoreOptions{})
 	changeSvc := service.NewChangeService(sessMgr, localDB, planStore)
 	changeSvc.SetSSHSecretPreparer(connSvc.PrepareRuntimeSSHCredential)
+	transferSvc := service.NewTransferService(sessMgr)
+	transferSvc.SetTargetSnapshotInspector(connSvc.InspectTargetSnapshot)
+	transferSvc.SetSSHSecretPreparer(connSvc.PrepareRuntimeSSHCredential)
 
 	// 6. Thin Wails v3 boundary adapters.
 	connBinding := binding.NewConnectionBinding(connSvc)
 	schemaBinding := binding.NewSchemaBinding(schemaSvc)
 	queryBinding := binding.NewQueryBinding(querySvc)
 	changeBinding := binding.NewChangeBinding(changeSvc)
+	transferBinding := binding.NewTransferBinding(transferSvc)
 	streamBinding := binding.NewStreamBinding(querySvc)
 
 	// Optional port override for headless `-tags server` mode.
@@ -104,6 +110,7 @@ func Run(paths config.Paths, assets fs.FS) error {
 			application.NewService(schemaBinding),
 			application.NewService(queryBinding),
 			application.NewService(changeBinding),
+			application.NewService(transferBinding),
 			application.NewServiceWithOptions(streamBinding, application.ServiceOptions{
 				Route: "/stream",
 			}),
@@ -120,6 +127,7 @@ func Run(paths config.Paths, assets fs.FS) error {
 			IdleTimeout:  10 * time.Minute,
 		},
 		OnShutdown: func() {
+			transferSvc.CancelAll()
 			sessMgr.CloseAll()
 			tunnelMgr.CloseAll()
 			resMgr.CloseAll()
@@ -129,6 +137,9 @@ func Run(paths config.Paths, assets fs.FS) error {
 
 	sessMgr.SetOnStateChanged(func(evt dto.SessionStateEvent) {
 		app.Event.Emit("session:state_changed", evt)
+	})
+	transferSvc.SetOnProgress(func(evt dto.TransferProgressEvent) {
+		app.Event.Emit("transfer:progress", evt)
 	})
 
 	mainWin := app.Window.NewWithOptions(application.WebviewWindowOptions{
@@ -171,6 +182,27 @@ func Run(paths config.Paths, assets fs.FS) error {
 			dlg.SetTitle("选择文件")
 		}
 		return dlg.AddFilter("所有文件 (*.*)", "*").PromptForSingleSelection()
+	})
+
+	binding.AttachExportSQLPathPicker(transferBinding, func(defaultFilename string) (string, error) {
+		dlg := app.Dialog.SaveFile().
+			AttachToWindow(mainWin).
+			SetMessage("选择导出 SQL 文件保存位置").
+			AddFilter("SQL 脚本 (*.sql)", "*.sql").
+			AddFilter("所有文件 (*.*)", "*")
+		if strings.TrimSpace(defaultFilename) != "" {
+			dlg.SetFilename(defaultFilename)
+		}
+		return dlg.PromptForSingleSelection()
+	})
+
+	binding.AttachImportSQLFilePicker(transferBinding, func() (string, error) {
+		return app.Dialog.OpenFile().
+			AttachToWindow(mainWin).
+			SetTitle("选择要导入的 SQL 脚本文件").
+			AddFilter("SQL 脚本 (*.sql)", "*.sql").
+			AddFilter("所有文件 (*.*)", "*").
+			PromptForSingleSelection()
 	})
 
 	return app.Run()

@@ -20,8 +20,14 @@ import {
   type DropVerifyResult,
   type ExecuteSQLRequest,
   type ExecuteSQLResponse,
+  type ExportSQLPreview,
+  type ExportSQLPreviewRequest,
+  type ExportSQLRequest,
   type FetchResultPageRequest,
   type FetchResultPageResponse,
+  type ImportSQLPreview,
+  type ImportSQLPreviewRequest,
+  type ImportSQLRequest,
   type MigrationReport,
   type ObjectSummary,
   type PreviewGridChangesRequest,
@@ -34,6 +40,8 @@ import {
   type TableSummary,
   type TabSessionInfo,
   type TestConnectionResult,
+  type TransferProgressEvent,
+  type TransferResult,
   type TruncateTablesRequest,
   type ViewDefinition,
 } from './types'
@@ -46,6 +54,7 @@ const connBinding = () => import('@bindings/hesper/internal/binding/connectionbi
 const schemaBinding = () => import('@bindings/hesper/internal/binding/schemabinding')
 const queryBinding = () => import('@bindings/hesper/internal/binding/querybinding')
 const changeBinding = () => import('@bindings/hesper/internal/binding/changebinding')
+const transferBinding = () => import('@bindings/hesper/internal/binding/transferbinding')
 
 export function isAppError(err: unknown): err is AppError {
   if (!err || typeof err !== 'object') return false
@@ -348,7 +357,78 @@ export const api = {
     return call(async () => (await changeBinding()).ApplyGridChangesWithSSHSecret(req, sshSecret, saveSecret))
   },
 
+  // --- Streaming SQL Export / Import (PR #15) ---
+  pickExportSQLPath(defaultFilename: string): Promise<string> {
+    return call(async () => (await transferBinding()).PickExportSQLPath(defaultFilename))
+  },
+  pickImportSQLFile(): Promise<string> {
+    return call(async () => (await transferBinding()).PickImportSQLFile())
+  },
+  previewExportSQL(req: ExportSQLPreviewRequest): Promise<ExportSQLPreview> {
+    return call(async () => (await transferBinding()).PreviewExportSQL(req))
+  },
+  previewExportSQLWithSSHSecret(
+    req: ExportSQLPreviewRequest,
+    sshSecret: string,
+    saveSecret: boolean,
+  ): Promise<ExportSQLPreview> {
+    return call(async () => (await transferBinding()).PreviewExportSQLWithSSHSecret(req, sshSecret, saveSecret))
+  },
+  exportTablesSQL(req: ExportSQLRequest): Promise<TransferResult> {
+    return call(async () => (await transferBinding()).ExportTablesSQL(req))
+  },
+  exportTablesSQLWithSSHSecret(
+    req: ExportSQLRequest,
+    sshSecret: string,
+    saveSecret: boolean,
+  ): Promise<TransferResult> {
+    return call(async () => (await transferBinding()).ExportTablesSQLWithSSHSecret(req, sshSecret, saveSecret))
+  },
+  previewImportSQL(req: ImportSQLPreviewRequest): Promise<ImportSQLPreview> {
+    return call(async () => (await transferBinding()).PreviewImportSQL(req))
+  },
+  importSQLFile(req: ImportSQLRequest): Promise<TransferResult> {
+    return call(async () => (await transferBinding()).ImportSQLFile(req))
+  },
+  importSQLFileWithSSHSecret(
+    req: ImportSQLRequest,
+    sshSecret: string,
+    saveSecret: boolean,
+  ): Promise<TransferResult> {
+    return call(async () => (await transferBinding()).ImportSQLFileWithSSHSecret(req, sshSecret, saveSecret))
+  },
+  cancelTransfer(taskID: string): Promise<boolean> {
+    return call(async () => (await transferBinding()).CancelTransfer(taskID))
+  },
+
   // --- Background Wails Events ---
+  onTransferProgress(handler: (evt: TransferProgressEvent) => void): () => void {
+    // Avoid booting @wailsio/runtime background timers/fetches in headless unit tests.
+    if ((import.meta as { env?: { MODE?: string } }).env?.MODE === 'test') {
+      return () => {}
+    }
+    let canceled = false
+    let unsub: (() => void) | null = null
+    void import('@wailsio/runtime')
+      .then(({ Events }) => {
+        if (canceled) return
+        unsub = Events.On('transfer:progress', (ev: { data?: TransferProgressEvent }) => {
+          if (ev?.data && typeof ev.data.taskId === 'string') {
+            handler(ev.data)
+          }
+        })
+      })
+      .catch(() => {
+        // Ignore in non-Wails preview environments
+      })
+    return () => {
+      canceled = true
+      if (unsub) {
+        unsub()
+        unsub = null
+      }
+    }
+  },
   onSessionStateChanged(handler: (evt: SessionStateEvent) => void): () => void {
     // Avoid booting @wailsio/runtime background timers/fetches in headless unit tests.
     if ((import.meta as { env?: { MODE?: string } }).env?.MODE === 'test') {

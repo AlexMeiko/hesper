@@ -674,6 +674,97 @@ func (c *Conn) CancelInFlight(ctx context.Context, controlConn driver.Conn) (boo
 	return true, nil
 }
 
+// AbortInFlight implements driver.InFlightAborter, providing a thread-safe fallback to unblock
+// an in-flight network read/write when bypass KILL QUERY fails or times out.
+// Never closes the connection across goroutines; the owning task goroutine remains solely
+// responsible for calling Close() / OperationLease.Release().
+func (c *Conn) AbortInFlight() {
+	c.mu.Lock()
+	cancel := c.connCancel
+	tracked := c.tracked
+	st := c.sessionTrack
+	c.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if tracked != nil {
+		_ = tracked.SetDeadline(time.Unix(1, 0))
+	} else if st != nil {
+		_ = st.SetDeadline(time.Unix(1, 0))
+	}
+}
+
+// InspectTxState implements driver.TxStateInspector, returning the authoritative live transaction
+// state on this physical MySQL / MariaDB connection.
+// On the hot path (after any OK/EOF packet), it reads SERVER_STATUS_IN_TRANS directly from
+// sessionTrackConn with zero SQL queries. After an ERR packet (which carries no status_flags),
+// it probes live server state via SELECT @@in_transaction (MariaDB) or DO 0 + protocol status_flags
+// (MySQL, since @@in_transaction does not exist on MySQL 8.4).
+func (c *Conn) InspectTxState(ctx context.Context) (driver.ConnTxState, error) {
+	c.mu.Lock()
+	closed := c.closed
+	conn := c.conn
+	st := c.sessionTrack
+	isMaria := c.detectedType == dto.EngineMariaDB
+	c.mu.Unlock()
+
+	if closed || conn == nil {
+		return driver.ConnTxUnknown, dto.NewAppError(dto.ErrSessionLost, "MySQL 连接已关闭", "")
+	}
+	if st != nil {
+		if inTrans, known := st.ProtocolTxState(); known {
+			if inTrans {
+				return driver.ConnTxInTx, nil
+			}
+			return driver.ConnTxIdle, nil
+		}
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if isMaria {
+		var inTx int
+		if err := conn.QueryRowContext(ctx, "SELECT @@in_transaction").Scan(&inTx); err != nil {
+			return driver.ConnTxUnknown, classifyMySQLError(err, false)
+		}
+		if inTx != 0 {
+			return driver.ConnTxInTx, nil
+		}
+		return driver.ConnTxIdle, nil
+	}
+	if st != nil && !st.IsDesynced() {
+		if _, err := conn.ExecContext(ctx, "DO 0"); err != nil {
+			return driver.ConnTxUnknown, classifyMySQLError(err, false)
+		}
+		if inTrans, known := st.ProtocolTxState(); known {
+			if inTrans {
+				return driver.ConnTxInTx, nil
+			}
+			return driver.ConnTxIdle, nil
+		}
+	}
+	// Fallback when protocol tracking is unavailable or desynced on MySQL.
+	var activeCount int
+	err := conn.QueryRowContext(ctx, `
+		SELECT COUNT(*)
+		FROM performance_schema.events_transactions_current
+		WHERE THREAD_ID = PS_CURRENT_THREAD_ID() AND STATE = 'ACTIVE'`).Scan(&activeCount)
+	if err != nil {
+		appErr := classifyMySQLError(err, false)
+		if appErr != nil && (appErr.Code == dto.ErrSessionLost || appErr.Code == dto.ErrConnectionFailed || appErr.Code == dto.ErrStatementCanceled) {
+			return driver.ConnTxUnknown, appErr
+		}
+		return driver.ConnTxUnknown, nil
+	}
+	if activeCount > 0 {
+		return driver.ConnTxInTx, nil
+	}
+	// activeCount == 0 in performance_schema does not prove ConnTxIdle if transaction
+	// instrumentation or consumers are disabled; fail safe with ConnTxUnknown.
+	return driver.ConnTxUnknown, nil
+}
+
 // ProtocolDatabaseState implements optional driver.ProtocolDatabaseTracker by returning the
 // active database observed from MySQL/MariaDB CLIENT_SESSION_TRACK OK/EOF packets (zero SQL queries).
 func (c *Conn) ProtocolDatabaseState() driver.ProtocolDatabaseState {
@@ -1633,8 +1724,10 @@ const (
 	// MariaDB extended capability flag (sent in bytes 32..35 when capLongPassword/MySQL flag bit 0 is clear).
 	extCapCacheMetadata uint32 = 1 << 4
 
+	statusInTrans             uint16 = 0x0001
 	statusMoreResultsExists   uint16 = 0x0008
 	statusDBDropped           uint16 = 0x0100
+	statusInTransReadOnly     uint16 = 0x2000
 	statusSessionStateChanged uint16 = 0x4000
 
 	sessionTrackSysVars     byte = 0x00
@@ -1788,6 +1881,8 @@ type sessionTrackConn struct {
 	dbKnown              bool
 	currentDB            string
 	schemaSeq            uint64
+	inTrans              bool
+	txStateKnown         bool
 	desynced             bool
 }
 
@@ -1816,6 +1911,30 @@ func (s *sessionTrackConn) SessionTrackNegotiated() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.sessionTrackNegotiated
+}
+
+// ProtocolTxState returns the last authoritative SERVER_STATUS_IN_TRANS flag observed
+// from a completed server OK or EOF packet while the connection is idle (respIdle).
+// Returns known=false whenever a command is in flight, an ERR packet or I/O error occurred, or desynced.
+func (s *sessionTrackConn) ProtocolTxState() (inTrans bool, known bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.desynced || !s.txStateKnown || s.respState != respIdle {
+		return false, false
+	}
+	return s.inTrans, true
+}
+
+func (s *sessionTrackConn) invalidateTxState() {
+	s.mu.Lock()
+	s.txStateKnown = false
+	s.mu.Unlock()
+}
+
+func (s *sessionTrackConn) IsDesynced() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.desynced
 }
 
 // MarkTrackingActive initializes trusted protocol DB tracking without session_track_state_change
@@ -1951,6 +2070,9 @@ func (s *sessionTrackConn) Read(p []byte) (int, error) {
 		if n > 0 {
 			s.feedServerBytes(p[:n])
 		}
+		if err != nil {
+			s.invalidateTxState()
+		}
 		return n, err
 	}
 
@@ -2038,6 +2160,9 @@ func (s *sessionTrackConn) Write(p []byte) (int, error) {
 		n, err := s.getWireConn().Write(p)
 		if n > 0 {
 			s.feedClientBytes(p[:n])
+		}
+		if err != nil {
+			s.invalidateTxState()
 		}
 		return n, err
 	}
@@ -2349,12 +2474,16 @@ func (s *sessionTrackConn) onClientCommandLocked(cmd byte) {
 	s.reqCapturingStmtID = false
 	s.reqStmtIDPos = 0
 	switch cmd {
-	case comQuit, comStmtSendLong:
+	case comQuit:
+		s.txStateKnown = false
+		s.respState = respIdle
+	case comStmtSendLong:
 		s.respState = respIdle
 	case comStmtClose:
 		s.reqCapturingStmtID = true
 		s.respState = respIdle
 	case comResetConnection:
+		s.txStateKnown = false
 		s.trackTrusted = false
 		s.revokeStateChangeLocked()
 		s.sqlModeTracked = false
@@ -2367,15 +2496,19 @@ func (s *sessionTrackConn) onClientCommandLocked(cmd byte) {
 		s.pendingPrepareFlags = preparedCmdFlags{}
 		s.respState = respSingleOK
 	case comPing, comInitDB, comStmtReset:
+		s.txStateKnown = false
 		s.respState = respSingleOK
 	case comQuery:
+		s.txStateKnown = false
 		s.reqStream.Reset(s.currentLexConfigLocked(), true)
 		s.reqStreamingSQL = true
 		s.respState = respQueryHeader
 	case comStmtExecute:
+		s.txStateKnown = false
 		s.reqCapturingStmtID = true
 		s.respState = respQueryHeader
 	case comStmtPrepare:
+		s.txStateKnown = false
 		s.pendingPrepareFlags = preparedCmdFlags{}
 		s.reqStream.Reset(s.currentLexConfigLocked(), false)
 		s.reqStreamingSQL = true
@@ -3469,6 +3602,7 @@ func (s *sessionTrackConn) feedServerBytes(data []byte) {
 func (s *sessionTrackConn) markDesyncedLocked() {
 	s.desynced = true
 	s.trackTrusted = false
+	s.txStateKnown = false
 	s.respState = respDesynced
 }
 
@@ -3568,6 +3702,10 @@ func (s *sessionTrackConn) onServerPacketCompleteLocked(pkt []byte, pktLen uint3
 					s.trackTrusted = false
 				}
 				more = (status & statusMoreResultsExists) != 0
+				if !more {
+					s.inTrans = (status & (statusInTrans | statusInTransReadOnly)) != 0
+					s.txStateKnown = true
+				}
 			}
 			if more {
 				s.respState = respQueryHeader
@@ -3662,6 +3800,7 @@ func (s *sessionTrackConn) onServerPacketCompleteLocked(pkt []byte, pktLen uint3
 }
 
 func (s *sessionTrackConn) onServerErrorPacketLocked() {
+	s.txStateKnown = false
 	// An ERR packet cannot carry post-exit SESSION_TRACK_SCHEMA or SYSVAR changes.
 	// If a multi-result command / CALL / EXECUTE failed (including after an intermediate in-routine
 	// SESSION_TRACK_SCHEMA("") from a cross-DB procedure or a tracking-var change before SIGNAL),
@@ -3815,6 +3954,8 @@ func (s *sessionTrackConn) parseOKPacketLocked(pkt []byte) bool {
 	}
 
 	if !more {
+		s.inTrans = (status & (statusInTrans | statusInTransReadOnly)) != 0
+		s.txStateKnown = true
 		// MySQL/MariaDB omits the SYSVAR notification whenever SET session_track_system_variables
 		// removes session_track_system_variables from the new watch list (e.g. = DEFAULT / '' / 'autocommit').
 		// Revoke trust whenever a SET touched session_track_system_variables or session_track_schema

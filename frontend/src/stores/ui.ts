@@ -14,6 +14,8 @@ import type {
 } from '@/api/types'
 import { useGridEditStore } from './gridEdit'
 import { useSettingsStore } from './settings'
+import { useTransferStore } from './transfer'
+import { TransferKind } from '@/api/types'
 
 export interface ToastItem {
   id: number
@@ -95,6 +97,19 @@ export interface CleanupModalRequest {
   objects?: ObjectRef[]
 }
 
+export interface SqlExportModalRequest {
+  connectionId: string
+  database: string
+  schema: string
+  tables: string[]
+}
+
+export interface SqlImportModalRequest {
+  connectionId: string
+  database: string
+  schema: string
+}
+
 export interface DDLReportModalState {
   connectionId: string
   database: string
@@ -144,6 +159,8 @@ export const useUiStore = defineStore('ui', () => {
   let cleanupExecSeq = 0
   const cleanupExecuting = computed(() => cleanupExecToken.value !== null)
   const ddlReportModal = ref<DDLReportModalState | null>(null)
+  const sqlExportModal = ref<SqlExportModalRequest | null>(null)
+  const sqlImportModal = ref<SqlImportModalRequest | null>(null)
   const confirmDialog = ref<ConfirmDialogState | null>(null)
   let confirmResolver: ((ok: boolean) => void) | null = null
   const sshSecretPrompt = ref<SSHAuthPrompt | null>(null)
@@ -245,6 +262,39 @@ export const useUiStore = defineStore('ui', () => {
     ddlReportModal.value = null
   }
 
+  function openSqlExportModal(req: SqlExportModalRequest) {
+    sqlExportModal.value = {
+      connectionId: req.connectionId,
+      database: req.database,
+      schema: req.schema,
+      tables: [...req.tables],
+    }
+  }
+
+  function closeSqlExportModal() {
+    const transfer = useTransferStore()
+    if (sqlExportModal.value && transfer.hasActiveTransfersByKind(TransferKind.TransferKindExportSQL, sqlExportModal.value.connectionId)) {
+      return
+    }
+    sqlExportModal.value = null
+  }
+
+  function openSqlImportModal(req: SqlImportModalRequest) {
+    sqlImportModal.value = {
+      connectionId: req.connectionId,
+      database: req.database,
+      schema: req.schema,
+    }
+  }
+
+  function closeSqlImportModal() {
+    const transfer = useTransferStore()
+    if (sqlImportModal.value && transfer.hasActiveTransfersByKind(TransferKind.TransferKindImportSQL, sqlImportModal.value.connectionId)) {
+      return
+    }
+    sqlImportModal.value = null
+  }
+
   function requestConfirm(opts: ConfirmOptions): Promise<boolean> {
     if (confirmResolver) {
       confirmResolver(false)
@@ -299,6 +349,8 @@ export const useUiStore = defineStore('ui', () => {
       Boolean(changePlanTabId.value) ||
       Boolean(cleanupModal.value) ||
       Boolean(ddlReportModal.value) ||
+      Boolean(sqlExportModal.value) ||
+      Boolean(sqlImportModal.value) ||
       Boolean(inspectedCell.value) ||
       gridEdit.activeEditor?.surface === 'modal' ||
       commandPaletteOpen.value ||
@@ -339,6 +391,20 @@ export const useUiStore = defineStore('ui', () => {
     }
     if (ddlReportModal.value) {
       closeDdlReportModal()
+      return true
+    }
+    if (sqlImportModal.value) {
+      if (useTransferStore().hasActiveTransfersByKind(TransferKind.TransferKindImportSQL, sqlImportModal.value.connectionId)) {
+        return true
+      }
+      closeSqlImportModal()
+      return true
+    }
+    if (sqlExportModal.value) {
+      if (useTransferStore().hasActiveTransfersByKind(TransferKind.TransferKindExportSQL, sqlExportModal.value.connectionId)) {
+        return true
+      }
+      closeSqlExportModal()
       return true
     }
     if (inspectedCell.value) {
@@ -413,6 +479,8 @@ export const useUiStore = defineStore('ui', () => {
     cleanupModal,
     cleanupExecuting,
     ddlReportModal,
+    sqlExportModal,
+    sqlImportModal,
     confirmDialog,
     sshSecretPrompt,
     sshSecretSaveMode,
@@ -437,6 +505,10 @@ export const useUiStore = defineStore('ui', () => {
     endCleanupExecution,
     openDdlReportModal,
     closeDdlReportModal,
+    openSqlExportModal,
+    closeSqlExportModal,
+    openSqlImportModal,
+    closeSqlImportModal,
     requestConfirm,
     resolveConfirm,
     requestSSHSecret,

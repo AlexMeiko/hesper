@@ -505,6 +505,47 @@ func (c *Conn) CancelInFlight(ctx context.Context, _ driver.Conn) (bool, error) 
 	return false, nil
 }
 
+// AbortInFlight implements driver.InFlightAborter, providing a thread-safe fallback to unblock
+// an in-flight network read/write when asynchronous CancelRequest fails or times out.
+// Never closes the connection across goroutines; the owning task goroutine remains solely
+// responsible for calling Close() / OperationLease.Release().
+func (c *Conn) AbortInFlight() {
+	c.mu.Lock()
+	cancel := c.connCancel
+	tracked := c.tracked
+	c.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if tracked != nil {
+		_ = tracked.SetDeadline(time.Unix(1, 0))
+	}
+}
+
+// InspectTxState implements driver.TxStateInspector using PostgreSQL's wire-protocol
+// ReadyForQuery transaction status indicator ('I' idle, 'T' in transaction, 'E' failed tx).
+func (c *Conn) InspectTxState(_ context.Context) (driver.ConnTxState, error) {
+	c.mu.Lock()
+	closed := c.closed
+	conn := c.conn
+	c.mu.Unlock()
+
+	if closed || conn == nil || conn.IsClosed() {
+		return driver.ConnTxUnknown, dto.NewAppError(dto.ErrSessionLost, "PostgreSQL 连接已关闭", "")
+	}
+	switch conn.PgConn().TxStatus() {
+	case 'I':
+		return driver.ConnTxIdle, nil
+	case 'T':
+		return driver.ConnTxInTx, nil
+	case 'E':
+		return driver.ConnTxFailed, nil
+	default:
+		return driver.ConnTxUnknown, nil
+	}
+}
+
 // --- MetaInspector & optional SequenceInspector ---
 
 func (c *Conn) ListDatabases(ctx context.Context) ([]dto.DatabaseInfo, error) {

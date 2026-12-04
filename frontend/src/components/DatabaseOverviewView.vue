@@ -4,9 +4,11 @@ import { useVirtualizer } from '@tanstack/vue-virtual'
 import {
   Copy,
   Database,
+  Download,
   Eraser,
   Eye,
   FileCode2,
+  FileUp,
   Hash,
   Layers,
   Loader2,
@@ -22,6 +24,7 @@ import {
 import { api, parseAppError } from '@/api/client'
 import {
   CleanupAction,
+  EngineType,
   ObjectKind,
   type DatabaseInfo,
   type ObjectRef,
@@ -61,9 +64,28 @@ const conn = computed(() => connStore.getConnection(props.tab.connectionId))
 const activeConn = computed(() => connStore.getActive(props.tab.connectionId))
 const caps = computed(() => activeConn.value?.capabilities)
 const dialect = computed(() => activeConn.value?.detectedType || conn.value?.driver)
+const isOracle = computed(() => dialect.value === EngineType.EngineOracle)
 const isReadOnly = computed(() => Boolean(conn.value?.readOnly))
 const isRestrictedReadOnly = computed(() => Boolean(caps.value?.restrictedReadOnlyQuery))
 const cleanupDisabled = computed(() => isReadOnly.value || Boolean(caps.value?.viewDefinitionsOnly))
+const sqlTransferDisabled = computed(() => isOracle.value || !isSchemaConfirmed.value)
+const sqlImportDisabled = computed(() => isOracle.value || isReadOnly.value || !isSchemaConfirmed.value)
+const sqlExportDisabledTitle = computed(() =>
+  isOracle.value
+    ? 'Oracle 暂不支持 SQL 文件流式导出，将在后续版本单独开放'
+    : !isSchemaConfirmed.value
+      ? '请先确认当前 Schema 后再导出'
+      : '导出所选表为同方言 .sql 文件',
+)
+const sqlImportDisabledTitle = computed(() =>
+  isOracle.value
+    ? 'Oracle 暂不支持 SQL 文件流式导入，将在后续版本单独开放'
+    : isReadOnly.value
+      ? '当前连接处于只读模式，已禁用 SQL 文件导入'
+      : !isSchemaConfirmed.value
+        ? '请先确认当前 Schema 后再导入'
+        : '流式导入本地 .sql 文件',
+)
 const viewsDefinitionOnly = computed(() => Boolean(caps.value?.viewDefinitionsOnly || caps.value?.viewsDefinitionOnly))
 const isMultiDb = computed(() => caps.value?.hasDatabases !== false)
 const hasSchemas = computed(() => Boolean(caps.value?.hasSchemas))
@@ -308,6 +330,35 @@ function openQuickQuery(name?: string) {
   void wsStore.openOverviewQuery(props.tab.id, name)
 }
 
+function openSqlExport(tables?: string[]) {
+  if (sqlTransferDisabled.value) return
+  const storedSelectedTables =
+    props.tab.activeSection === 'tables'
+      ? allTables.value.filter((t) => selectedSet.value.has(t.name)).map((t) => t.name)
+      : []
+  const targetTables =
+    tables && tables.length > 0
+      ? tables
+      : storedSelectedTables.length > 0
+        ? storedSelectedTables
+        : allTables.value.map((t) => t.name)
+  uiStore.openSqlExportModal({
+    connectionId: props.tab.connectionId,
+    database: props.tab.database,
+    schema: props.tab.schema,
+    tables: targetTables,
+  })
+}
+
+function openSqlImport() {
+  if (sqlImportDisabled.value) return
+  uiStore.openSqlImportModal({
+    connectionId: props.tab.connectionId,
+    database: props.tab.database,
+    schema: props.tab.schema,
+  })
+}
+
 async function copyNames(names: string[]) {
   if (!isSchemaConfirmed.value || names.length === 0) return
   const formatted = names.map((n) => (props.tab.schema ? `${props.tab.schema}.${n}` : n)).join('\n')
@@ -523,6 +574,28 @@ onBeforeUnmount(() => {
         >
           <Play class="w-3.5 h-3.5" />
           新建查询
+        </button>
+        <button
+          type="button"
+          data-testid="overview-export-sql-btn"
+          class="btn btn-sm"
+          :disabled="sqlTransferDisabled"
+          :title="sqlExportDisabledTitle"
+          @click="openSqlExport()"
+        >
+          <Download class="w-3.5 h-3.5" />
+          导出 SQL
+        </button>
+        <button
+          type="button"
+          data-testid="overview-import-sql-btn"
+          class="btn btn-sm"
+          :disabled="sqlImportDisabled"
+          :title="sqlImportDisabledTitle"
+          @click="openSqlImport()"
+        >
+          <FileUp class="w-3.5 h-3.5" />
+          导入 SQL
         </button>
         <button
           type="button"
@@ -895,6 +968,19 @@ onBeforeUnmount(() => {
         <button
           v-if="tab.activeSection === 'tables'"
           type="button"
+          data-testid="overview-batch-export-sql"
+          class="btn btn-sm"
+          :disabled="sqlTransferDisabled"
+          :title="sqlExportDisabledTitle"
+          @click="openSqlExport(selectedRows.map((r) => r.name))"
+        >
+          <Download class="w-3.5 h-3.5" />
+          导出 SQL 文件
+        </button>
+
+        <button
+          v-if="tab.activeSection === 'tables'"
+          type="button"
           data-testid="overview-batch-truncate"
           class="btn btn-danger btn-sm"
           :disabled="cleanupDisabled"
@@ -949,6 +1035,18 @@ onBeforeUnmount(() => {
         @click="copyDdls([rowMenu.name]); closeRowMenu()"
       >
         {{ !rowMenu.isTable && viewsDefinitionOnly ? '复制视图声明' : '复制 DDL' }}
+      </button>
+      <button
+        v-if="rowMenu.isTable"
+        type="button"
+        data-testid="overview-row-menu-export-sql"
+        class="w-full text-left px-3 py-1.5 text-xs border-0 bg-transparent"
+        :class="sqlTransferDisabled ? 'text-ink-faint cursor-not-allowed' : 'text-ink hover:bg-subtle cursor-pointer'"
+        :disabled="sqlTransferDisabled"
+        :title="sqlExportDisabledTitle"
+        @click="!sqlTransferDisabled && (openSqlExport([rowMenu.name]), closeRowMenu())"
+      >
+        导出 SQL 文件
       </button>
       <div class="my-1 border-t border-border" />
       <button

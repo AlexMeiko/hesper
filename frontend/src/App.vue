@@ -6,6 +6,7 @@ import { useDragResize } from '@/composables/useDragResize'
 import { useShortcuts } from '@/composables/useShortcuts'
 import { useConnectionsStore } from '@/stores/connections'
 import { useSettingsStore } from '@/stores/settings'
+import { useTransferStore } from '@/stores/transfer'
 import { useUiStore } from '@/stores/ui'
 import { useWorkspaceStore, type WorkspaceTab } from '@/stores/workspace'
 import { envColorHex } from '@/utils/format'
@@ -20,6 +21,8 @@ import DDLReportModal from './components/DDLReportModal.vue'
 import ExplorerSidebar from './components/ExplorerSidebar.vue'
 import QueryTabView from './components/QueryTabView.vue'
 import SettingsModal from './components/SettingsModal.vue'
+import SqlExportModal from './components/SqlExportModal.vue'
+import SqlImportModal from './components/SqlImportModal.vue'
 import SSHSecretModal from './components/SSHSecretModal.vue'
 import TableBrowseView from './components/TableBrowseView.vue'
 import TableDdlModal from './components/TableDdlModal.vue'
@@ -30,6 +33,7 @@ import ValueInspector from './components/ValueInspector.vue'
 const connStore = useConnectionsStore()
 const wsStore = useWorkspaceStore()
 const settings = useSettingsStore()
+const transferStore = useTransferStore()
 const uiStore = useUiStore()
 const firstQueryConnection = computed(() =>
   connStore.connections.find((conn) => !connStore.getActive(conn.id)?.capabilities.viewDefinitionsOnly),
@@ -65,17 +69,23 @@ function tabTooltip(tab: WorkspaceTab): string {
 }
 
 let unsubSessionState: (() => void) | null = null
+let unsubTransferProgress: (() => void) | null = null
 
 onMounted(() => {
   void connStore.loadConnections()
   unsubSessionState = api.onSessionStateChanged((evt) => {
     wsStore.applySessionStateEvent(evt)
   })
+  unsubTransferProgress = api.onTransferProgress((evt) => {
+    transferStore.applyProgressEvent(evt)
+  })
 })
 
 onUnmounted(() => {
   unsubSessionState?.()
   unsubSessionState = null
+  unsubTransferProgress?.()
+  unsubTransferProgress = null
 })
 </script>
 
@@ -223,6 +233,8 @@ onUnmounted(() => {
     <ChangePlanModal />
     <CleanupConfirmModal />
     <DDLReportModal />
+    <SqlExportModal />
+    <SqlImportModal />
     <ValueInspector />
     <ConfirmDialog />
     <SSHSecretModal />

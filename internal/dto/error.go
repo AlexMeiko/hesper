@@ -26,6 +26,7 @@ const (
 	ErrLockTimeout          ErrorCode = "ERR_LOCK_TIMEOUT"
 	ErrPlanInvalidated      ErrorCode = "ERR_PLAN_INVALIDATED"
 	ErrPrecisionUnsupported ErrorCode = "ERR_PRECISION_UNSUPPORTED"
+	ErrStatementTooLarge    ErrorCode = "ERR_STATEMENT_TOO_LARGE"
 	ErrInvalidArgument      ErrorCode = "ERR_INVALID_ARGUMENT"
 	ErrNotFound             ErrorCode = "ERR_NOT_FOUND"
 	ErrUnsupported          ErrorCode = "ERR_UNSUPPORTED"

@@ -653,6 +653,7 @@ export enum ErrorCode {
      */
     ErrLockTimeout = "ERR_LOCK_TIMEOUT",
     ErrPlanInvalidated = "ERR_PLAN_INVALIDATED",
+    ErrStatementTooLarge = "ERR_STATEMENT_TOO_LARGE",
     ErrPrecisionUnsupported = "ERR_PRECISION_UNSUPPORTED",
     ErrInvalidArgument = "ERR_INVALID_ARGUMENT",
     ErrNotFound = "ERR_NOT_FOUND",
@@ -1409,6 +1410,193 @@ export enum ValueKind {
     KindArray = "array",
     KindEnum = "enum",
 };
+
+/**
+ * TransferKind identifies a streaming SQL file transfer task direction.
+ */
+export enum TransferKind {
+    /**
+     * The Go zero value for the underlying type of the enum.
+     */
+    $zero = "",
+
+    TransferKindExportSQL = "export_sql",
+    TransferKindImportSQL = "import_sql",
+};
+
+/**
+ * TransferStatus reports the authoritative lifecycle or terminal status of a transfer task.
+ */
+export enum TransferStatus {
+    /**
+     * The Go zero value for the underlying type of the enum.
+     */
+    $zero = "",
+
+    TransferStatusRunning = "running",
+    TransferStatusSucceeded = "succeeded",
+    TransferStatusPartialFailed = "partial_failed",
+    TransferStatusFailed = "failed",
+    TransferStatusCanceled = "canceled",
+    TransferStatusOutcomeUnknown = "outcome_unknown",
+};
+
+/**
+ * ExportSQLPreviewRequest previews exportability, missing FK parents, and snapshot warnings
+ * without creating any PlanStore entry or temporary file.
+ */
+export interface ExportSQLPreviewRequest {
+    "connectionId": string;
+    "database": string;
+    "schema"?: string;
+    "tables": string[] | null;
+    "includeDdl": boolean;
+    "includeData": boolean;
+}
+
+/**
+ * ExportUnsupportedObject lists one table that cannot be faithfully round-tripped and why.
+ */
+export interface ExportUnsupportedObject {
+    "table": string;
+    "reasons": string[] | null;
+}
+
+/**
+ * ExportSQLPreview carries target identity snapshot, blocking unsupported objects,
+ * missing same-schema/same-DB parents (ExternalFKParents), cross-schema/cross-DB parents,
+ * and snapshot consistency warnings.
+ */
+export interface ExportSQLPreview {
+    "targetSnapshot": OperationTargetSnapshot;
+    "unsupportedObjects"?: ExportUnsupportedObject[] | null;
+    "externalFkParents"?: string[] | null;
+    "crossSchemaFkParents"?: string[] | null;
+    "snapshotWarnings"?: string[] | null;
+    "canExport": boolean;
+    "credentialSaved"?: boolean;
+    "saveWarning"?: string;
+}
+
+/**
+ * ExportSQLRequest runs a streaming same-dialect SQL export to FilePath using TargetSnapshot.
+ */
+export interface ExportSQLRequest {
+    "taskId": string;
+    "connectionId": string;
+    "database": string;
+    "schema"?: string;
+    "tables": string[] | null;
+    "filePath": string;
+    "includeDdl": boolean;
+    "includeData": boolean;
+    "includeDropTable"?: boolean;
+    "batchRows"?: number;
+    "maxBatchBytes"?: number;
+    "targetSnapshot": OperationTargetSnapshot;
+}
+
+/**
+ * ImportSQLPreviewRequest inspects local file metadata and a bounded text preview (<= 8 KiB / 20 lines)
+ * plus the credential-free OperationTargetSnapshot without dialing the database.
+ */
+export interface ImportSQLPreviewRequest {
+    "connectionId": string;
+    "database": string;
+    "schema"?: string;
+    "filePath": string;
+}
+
+/**
+ * ImportSQLPreview describes the selected SQL script and starting execution target before import.
+ */
+export interface ImportSQLPreview {
+    "targetSnapshot": OperationTargetSnapshot;
+    "filePath": string;
+    "fileSizeBytes": number;
+    "fileModTimeNs"?: number;
+    "fileHeadSha256"?: string;
+    "startingDb": string;
+    "startingSchema"?: string;
+    "previewText": string;
+    "previewTruncated": boolean;
+    "confirmTarget": string;
+    "warnings"?: string[] | null;
+}
+
+/**
+ * ImportSQLRequest streams a SQL file through sqlsplit.Scan into a dedicated physical connection.
+ */
+export interface ImportSQLRequest {
+    "taskId": string;
+    "connectionId": string;
+    "database": string;
+    "schema"?: string;
+    "filePath": string;
+    "continueOnError"?: boolean;
+    "targetSnapshot": OperationTargetSnapshot;
+    "expectedFileSizeBytes"?: number;
+    "expectedFileModTimeNs"?: number;
+    "expectedFileHeadSha256"?: string;
+}
+
+/**
+ * TransferProgressEvent is pushed at throttled intervals (~100ms) over Wails event "transfer:progress".
+ */
+export interface TransferProgressEvent {
+    "taskId": string;
+    "kind": TransferKind;
+    "status": TransferStatus;
+    "currentObject"?: string;
+    "completedTables"?: number;
+    "totalTables"?: number;
+    "rowsProcessed"?: number;
+    "bytesProcessed": number;
+    "totalBytes"?: number;
+    "executedStmts"?: number;
+    "executedSucceededStmts"?: number;
+    "failedStmts"?: number;
+    "currentLine"?: number;
+}
+
+/**
+ * ImportStatementError records one failed or outcome-unknown statement during SQL import.
+ */
+export interface ImportStatementError {
+    "index": number;
+    "line": number;
+    "sqlPreview": string;
+    "errorCode": ErrorCode;
+    "message": string;
+    "outcome": StepOutcome;
+}
+
+/**
+ * TransferResult is the authoritative terminal report returned by ExportTablesSQL and ImportSQLFile.
+ */
+export interface TransferResult {
+    "taskId": string;
+    "kind": TransferKind;
+    "status": TransferStatus;
+    "filePath": string;
+    "durationMs": number;
+    "tablesExported"?: number;
+    "rowsExported"?: number;
+    "bytesWritten"?: number;
+    "snapshotWarnings"?: string[] | null;
+    "externalFkPrerequisites"?: string[] | null;
+    "executedStmts"?: number;
+    "executedSucceededStmts"?: number;
+    "failedStmts"?: number;
+    "txRolledBackOnError"?: boolean;
+    "uncommittedTxRolledBack"?: boolean;
+    "requireInspectDdl"?: boolean;
+    "unknownStmtIndex"?: number;
+    "unknownStmtLine"?: number;
+    "errors"?: ImportStatementError[] | null;
+    "credentialSaved"?: boolean;
+    "saveWarning"?: string;
+}
 
 /**
  * ViewDefinition distinguishes a complete server-generated declaration from
