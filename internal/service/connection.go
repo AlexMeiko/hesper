@@ -128,7 +128,6 @@ func (s *ConnectionService) ResolveConfig(ctx context.Context, connID string, ov
 			s.cfgMu.RUnlock()
 			return driver.ResolvedConfig{}, dto.NewAppError(dto.ErrInvalidArgument, "此连接仅可访问已配置的 Oracle service", "")
 		}
-		ent.ReadOnly = true
 	}
 	var password string
 	if ent.SecretRef != "" && s.secrets != nil {
@@ -234,7 +233,6 @@ func (s *ConnectionService) InspectTargetSnapshot(
 		if overrideDB != "" && overrideDB != params.DefaultDatabase {
 			return TargetSnapshotInfo{}, dto.NewAppError(dto.ErrInvalidArgument, "此连接仅可访问已配置的 Oracle service", "")
 		}
-		ent.ReadOnly = true
 	}
 
 	db := overrideDB
@@ -306,7 +304,6 @@ func (s *ConnectionService) SaveConnection(ctx context.Context, req dto.SaveConn
 		if err := driver.NormalizeOracleParams(&req.Params); err != nil {
 			return dto.ConnectionDTO{}, err
 		}
-		req.ReadOnly = true
 	}
 	if req.Driver == dto.EngineSQLite {
 		req.Params.FilePath = strings.TrimSpace(req.Params.FilePath)
@@ -549,7 +546,6 @@ func (s *ConnectionService) TestConnection(ctx context.Context, req dto.SaveConn
 		if err := driver.NormalizeOracleParams(&req.Params); err != nil {
 			return dto.TestConnectionResult{Success: false, Error: err}
 		}
-		req.ReadOnly = true
 	}
 	errorCharset, charsetErr := normalizeAndValidateErrorCharset(req.Driver, req.Params.ErrorCharset)
 	if charsetErr != nil {

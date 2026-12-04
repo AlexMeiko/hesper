@@ -1451,3 +1451,393 @@ func TestPostgreSQLRequiresCompleteTableIdentityInPlanAndExecute(t *testing.T) {
 	planForMismatchLiveID.SchemaFingerprint = changeset.ComputeSchemaFingerprint(wsMismatchedID)
 	checkExecReject("live mismatched Identity", &planForMismatchLiveID, wsMismatchedID)
 }
+
+func sampleOracleWriteSchema() driver.WriteSchema {
+	return driver.WriteSchema{
+		Dialect:         dto.EngineOracle,
+		Database:        "FREEPDB1",
+		Schema:          "HESPER_OWNER",
+		Table:           "ORDERS",
+		Identity:        &dto.TableIdentity{DatabaseOID: 9001, SchemaOID: 108, RelationOID: 77801},
+		StorageEngine:   "Heap",
+		TableDefinition: "oracle|db=FREE|con=FREEPDB1|svc=freepdb1|global=FREEPDB1|user=HESPER_OWNER|owner=HESPER_OWNER(uid=108)|table=ORDERS|obj=77801|data_obj=77801|ro=false|temp=false",
+		Editability: dto.TableEditability{
+			CanWrite:           true,
+			RowIdentity:        dto.RowIdentityPrimaryKey,
+			KeyColumns:         []string{"ID"},
+			BatchTransactional: true,
+			StorageEngine:      "Heap",
+		},
+		Columns: []driver.WriteColumn{
+			{
+				Detail:          dto.ColumnDetail{Name: "ID", DataType: "NUMBER", ColumnType: "NUMBER(18)", IsPrimaryKey: true, HasDefault: true, IdentityKind: "always", Insertable: false, Updatable: false, ReadOnlyReason: "GENERATED ALWAYS", OrdinalPos: 1},
+				NativeType:      "NUMBER",
+				Deterministic:   true,
+				CompareStrategy: driver.CompareOracleNumber,
+				KeyComparable:   true,
+			},
+			{
+				Detail:          dto.ColumnDetail{Name: "TITLE", DataType: "VARCHAR2", ColumnType: "VARCHAR2(100 CHAR)", Nullable: false, Insertable: true, Updatable: true, OrdinalPos: 2},
+				NativeType:      "VARCHAR2",
+				Deterministic:   true,
+				CompareStrategy: driver.CompareOracleString,
+				KeyComparable:   true,
+			},
+			{
+				Detail:          dto.ColumnDetail{Name: "CODE", DataType: "CHAR", ColumnType: "CHAR(6 BYTE)", Nullable: true, Insertable: true, Updatable: true, OrdinalPos: 3},
+				NativeType:      "CHAR",
+				Deterministic:   true,
+				CompareStrategy: driver.CompareOracleChar,
+				KeyComparable:   true,
+			},
+			{
+				Detail:          dto.ColumnDetail{Name: "AMOUNT", DataType: "NUMBER", ColumnType: "NUMBER(38,10)", Nullable: true, Insertable: true, Updatable: true, OrdinalPos: 4},
+				NativeType:      "NUMBER",
+				Deterministic:   true,
+				CompareStrategy: driver.CompareOracleNumber,
+				KeyComparable:   true,
+			},
+			{
+				Detail:          dto.ColumnDetail{Name: "ACTIVE", DataType: "BOOLEAN", ColumnType: "BOOLEAN", Nullable: true, Insertable: true, Updatable: true, OrdinalPos: 5},
+				NativeType:      "BOOLEAN",
+				Deterministic:   true,
+				CompareStrategy: driver.CompareOracleBool,
+				KeyComparable:   true,
+			},
+			{
+				Detail:          dto.ColumnDetail{Name: "CREATED_ON", DataType: "DATE", ColumnType: "DATE", Nullable: true, Insertable: true, Updatable: true, OrdinalPos: 6},
+				NativeType:      "DATE",
+				Deterministic:   true,
+				CompareStrategy: driver.CompareOracleDate,
+				KeyComparable:   true,
+			},
+			{
+				Detail:          dto.ColumnDetail{Name: "UPDATED_AT", DataType: "TIMESTAMP(6)", ColumnType: "TIMESTAMP(6)", Nullable: true, Insertable: true, Updatable: true, OrdinalPos: 7},
+				NativeType:      "TIMESTAMP(6)",
+				Deterministic:   true,
+				CompareStrategy: driver.CompareOracleTimestamp,
+				KeyComparable:   true,
+			},
+			{
+				Detail:          dto.ColumnDetail{Name: "EVENT_TZ", DataType: "TIMESTAMP(6) WITH TIME ZONE", ColumnType: "TIMESTAMP(6) WITH TIME ZONE", Nullable: true, Insertable: true, Updatable: true, OrdinalPos: 8},
+				NativeType:      "TIMESTAMP(6) WITH TIME ZONE",
+				Deterministic:   true,
+				CompareStrategy: driver.CompareOracleTimestampTZ,
+				KeyComparable:   false,
+			},
+			{
+				Detail:          dto.ColumnDetail{Name: "LOCAL_TS", DataType: "TIMESTAMP(3) WITH LOCAL TIME ZONE", ColumnType: "TIMESTAMP(3) WITH LOCAL TIME ZONE", Nullable: true, Insertable: true, Updatable: true, OrdinalPos: 9},
+				NativeType:      "TIMESTAMP(3) WITH LOCAL TIME ZONE",
+				Deterministic:   true,
+				CompareStrategy: driver.CompareOracleTimestampLTZ,
+				KeyComparable:   true,
+			},
+			{
+				Detail:          dto.ColumnDetail{Name: "NOTE", DataType: "VARCHAR2", ColumnType: "VARCHAR2(200 CHAR)", Nullable: true, HasDefault: true, Insertable: true, Updatable: true, OrdinalPos: 10},
+				NativeType:      "VARCHAR2",
+				Deterministic:   true,
+				CompareStrategy: driver.CompareOracleString,
+				KeyComparable:   true,
+			},
+		},
+	}
+}
+
+func sampleOracleSourceRef() changeset.SourceRef {
+	return changeset.SourceRef{
+		ConnectionID:   "ora-1",
+		ConfigVersion:  1,
+		LifecycleEpoch: 0,
+		Target: changeset.ResolvedTarget{
+			Engine:   dto.EngineOracle,
+			Host:     "127.0.0.1",
+			Port:     1521,
+			Database: "FREEPDB1",
+			Schema:   "HESPER_OWNER",
+			Table:    "ORDERS",
+		},
+	}
+}
+
+func TestOracleBuildChangePlanFullSyntaxAndOrdering(t *testing.T) {
+	ws := sampleOracleWriteSchema()
+	src := sampleOracleSourceRef()
+	const exact38 = "12345678901234567890.123456789012345678"
+
+	plan, previews, err := changeset.BuildChangePlan(src, ws, dto.PreviewGridChangesRequest{
+		ConnectionID:  "ora-1",
+		Database:      "FREEPDB1",
+		Schema:        "HESPER_OWNER",
+		Table:         "ORDERS",
+		TableIdentity: ws.Identity,
+		Deletes: []dto.GridRowDelete{{
+			RowKey:    "del-1",
+			KeyValues: map[string]dto.OriginalCellValue{"ID": {Kind: dto.KindInt, Text: "10"}},
+		}},
+		Updates: []dto.GridRowUpdate{{
+			RowKey:    "upd-1",
+			KeyValues: map[string]dto.OriginalCellValue{"ID": {Kind: dto.KindInt, Text: "20"}},
+			OriginalValues: map[string]dto.OriginalCellValue{
+				"TITLE":      {Kind: dto.KindString, Text: "Old"},
+				"CODE":       {Kind: dto.KindString, Text: "AB    "},
+				"AMOUNT":     {Kind: dto.KindDecimal, Text: "10.50"},
+				"ACTIVE":     {Kind: dto.KindBool, Text: "true"},
+				"CREATED_ON": {Kind: dto.KindDateTime, Text: "2026-11-29 10:00:00"},
+				"UPDATED_AT": {Kind: dto.KindDateTime, Text: "2026-11-29 10:00:00.123456"},
+				"EVENT_TZ":   {Kind: dto.KindDateTime, Text: "2026-11-29 10:00:00.123456 +08:00 Asia/Shanghai"},
+				"LOCAL_TS":   {Kind: dto.KindDateTime, Text: "2026-11-29 10:00:00.123 UTC"},
+				"NOTE":       {Kind: dto.KindNull},
+			},
+			NewValues: map[string]dto.NewCellValue{
+				"TITLE":      {Mode: dto.CellInputLiteral, Text: "New"},
+				"CODE":       {Mode: dto.CellInputLiteral, Text: "CD"},
+				"AMOUNT":     {Mode: dto.CellInputLiteral, Text: exact38},
+				"ACTIVE":     {Mode: dto.CellInputLiteral, Text: "FALSE"},
+				"CREATED_ON": {Mode: dto.CellInputLiteral, Text: "2026-12-01"},
+				"UPDATED_AT": {Mode: dto.CellInputLiteral, Text: "2026-12-01 08:30:00.000001"},
+				"EVENT_TZ":   {Mode: dto.CellInputLiteral, Text: "2026-12-01 08:30:00.000001 +08:00"},
+				"LOCAL_TS":   {Mode: dto.CellInputLiteral, Text: "2026-12-01 08:30:00.500 +08:00"},
+				"NOTE":       {Mode: dto.CellInputNull}, // NULL -> NULL no-op must be stripped!
+			},
+		}},
+		Inserts: []dto.GridRowInsert{{
+			RowKey: "ins-1",
+			Values: map[string]dto.NewCellValue{
+				"TITLE":  {Mode: dto.CellInputLiteral, Text: "Inserted"},
+				"AMOUNT": {Mode: dto.CellInputNull},
+				"NOTE":   {Mode: dto.CellInputDefault},
+			},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("BuildChangePlan Oracle: %v", err)
+	}
+	if plan.DeleteCount != 1 || plan.UpdateCount != 1 || plan.InsertCount != 1 || len(plan.Steps) != 3 || len(previews) != 3 {
+		t.Fatalf("unexpected step counts: del=%d upd=%d ins=%d steps=%d", plan.DeleteCount, plan.UpdateCount, plan.InsertCount, len(plan.Steps))
+	}
+
+	// Step 0: DELETE using "OWNER"."TABLE" (never service FREEPDB1) and :1 bind with OracleNumberParam.
+	delStep := plan.Steps[0]
+	if delStep.Stmt.SQL != `DELETE FROM "HESPER_OWNER"."ORDERS" WHERE "ID" = :1` {
+		t.Fatalf("unexpected Oracle DELETE SQL: %s", delStep.Stmt.SQL)
+	}
+	if num, ok := delStep.Stmt.Args[0].(driver.OracleNumberParam); !ok || string(num) != "10" {
+		t.Fatalf("expected OracleNumberParam(10), got %T(%#v)", delStep.Stmt.Args[0], delStep.Stmt.Args[0])
+	}
+
+	// Step 1: UPDATE with sequential :1..:18 placeholders, exact CHAR trailing-space original,
+	// DATE/TIMESTAMP/TSTZ AT TIME ZONE/TSLTZ CAST wrappers, and stripped NOTE no-op.
+	updStep := plan.Steps[1]
+	if strings.Contains(updStep.Stmt.SQL, `"NOTE"`) {
+		t.Fatalf("NULL -> NULL no-op NOTE column should be stripped from UPDATE: %s", updStep.Stmt.SQL)
+	}
+	for _, wantFrag := range []string{
+		`UPDATE "HESPER_OWNER"."ORDERS" SET `,
+		`"TITLE" = :1`,
+		`"CODE" = :2`,
+		`"AMOUNT" = :3`,
+		`"ACTIVE" = :4`,
+		`"CREATED_ON" = TO_DATE(:5, 'SYYYY-MM-DD HH24:MI:SS', 'NLS_CALENDAR=GREGORIAN')`,
+		`"UPDATED_AT" = TO_TIMESTAMP(:6, 'SYYYY-MM-DD HH24:MI:SS.FF9', 'NLS_CALENDAR=GREGORIAN')`,
+		`"EVENT_TZ" = TO_TIMESTAMP_TZ(:7, 'SYYYY-MM-DD HH24:MI:SS.FF9 TZH:TZM', 'NLS_CALENDAR=GREGORIAN')`,
+		`"LOCAL_TS" = CAST(TO_TIMESTAMP_TZ(:8, 'SYYYY-MM-DD HH24:MI:SS.FF9 TZH:TZM', 'NLS_CALENDAR=GREGORIAN') AS TIMESTAMP(9) WITH LOCAL TIME ZONE)`,
+		`WHERE "ID" = :9`,
+		`"CODE" = :11`,
+		`TO_TIMESTAMP_TZ(:16, 'SYYYY-MM-DD HH24:MI:SS.FF9 TZH:TZM', 'NLS_CALENDAR=GREGORIAN') AT TIME ZONE :17`,
+		`CAST(TO_TIMESTAMP_TZ(:18, 'SYYYY-MM-DD HH24:MI:SS.FF9 TZR', 'NLS_CALENDAR=GREGORIAN') AS TIMESTAMP(9) WITH LOCAL TIME ZONE)`,
+	} {
+		if !strings.Contains(updStep.Stmt.SQL, wantFrag) {
+			t.Fatalf("Oracle UPDATE SQL missing %q:\n%s", wantFrag, updStep.Stmt.SQL)
+		}
+	}
+	if len(updStep.Stmt.Args) != 18 {
+		t.Fatalf("expected 18 args on UPDATE, got %d (%#v)", len(updStep.Stmt.Args), updStep.Stmt.Args)
+	}
+	if got, ok := updStep.Stmt.Args[2].(driver.OracleNumberParam); !ok || string(got) != exact38 {
+		t.Fatalf("expected exact 38-digit OracleNumberParam, got %T(%#v)", updStep.Stmt.Args[2], updStep.Stmt.Args[2])
+	}
+	if got, ok := updStep.Stmt.Args[3].(bool); !ok || got != false {
+		t.Fatalf("expected bool(false) for ACTIVE, got %T(%#v)", updStep.Stmt.Args[3], updStep.Stmt.Args[3])
+	}
+	if got, ok := updStep.Stmt.Args[10].(string); !ok || got != "AB    " {
+		t.Fatalf("expected trailing-space-preserved CHAR original 'AB    ', got %T(%#v)", updStep.Stmt.Args[10], updStep.Stmt.Args[10])
+	}
+	if got, ok := updStep.Stmt.Args[16].(string); !ok || got != "Asia/Shanghai" {
+		t.Fatalf("expected bound AT TIME ZONE region 'Asia/Shanghai', got %T(%#v)", updStep.Stmt.Args[16], updStep.Stmt.Args[16])
+	}
+
+	// Step 2: INSERT emits literal NULL (no placeholder!) for CellInputNull and omits CellInputDefault.
+	insStep := plan.Steps[2]
+	if insStep.Stmt.SQL != `INSERT INTO "HESPER_OWNER"."ORDERS" ("TITLE", "AMOUNT") VALUES (:1, NULL)` {
+		t.Fatalf("unexpected Oracle INSERT SQL: %s", insStep.Stmt.SQL)
+	}
+	if len(insStep.Stmt.Args) != 1 || insStep.Stmt.Args[0] != "Inserted" {
+		t.Fatalf("unexpected Oracle INSERT args: %#v", insStep.Stmt.Args)
+	}
+}
+
+func TestOracleEmptyStringNullPolicyAndValidation(t *testing.T) {
+	ws := sampleOracleWriteSchema()
+	src := sampleOracleSourceRef()
+
+	// 1. Empty string literal "" on VARCHAR2 or CHAR MUST be rejected with ErrInvalidArgument.
+	for _, col := range []string{"TITLE", "CODE"} {
+		_, _, err := changeset.BuildChangePlan(src, ws, dto.PreviewGridChangesRequest{
+			ConnectionID:  "ora-1",
+			Database:      "FREEPDB1",
+			Schema:        "HESPER_OWNER",
+			Table:         "ORDERS",
+			TableIdentity: ws.Identity,
+			Inserts: []dto.GridRowInsert{{
+				RowKey: "ins-empty",
+				Values: map[string]dto.NewCellValue{col: {Mode: dto.CellInputLiteral, Text: ""}},
+			}},
+		})
+		assertAppErrorCode(t, err, dto.ErrInvalidArgument)
+	}
+
+	// 2. GENERATED ALWAYS column cannot be explicitly inserted or updated.
+	_, _, err := changeset.BuildChangePlan(src, ws, dto.PreviewGridChangesRequest{
+		ConnectionID:  "ora-1",
+		Database:      "FREEPDB1",
+		Schema:        "HESPER_OWNER",
+		Table:         "ORDERS",
+		TableIdentity: ws.Identity,
+		Inserts: []dto.GridRowInsert{{
+			RowKey: "ins-always",
+			Values: map[string]dto.NewCellValue{"ID": {Mode: dto.CellInputLiteral, Text: "99"}},
+		}},
+	})
+	assertAppErrorCode(t, err, dto.ErrInvalidArgument)
+
+	// 3. Precision overflow (>40 sig digits for NUMBER, >9 frac digits for TIMESTAMP) -> ErrPrecisionUnsupported.
+	_, _, err = changeset.BuildChangePlan(src, ws, dto.PreviewGridChangesRequest{
+		ConnectionID:  "ora-1",
+		Database:      "FREEPDB1",
+		Schema:        "HESPER_OWNER",
+		Table:         "ORDERS",
+		TableIdentity: ws.Identity,
+		Inserts: []dto.GridRowInsert{{
+			RowKey: "ins-num-overflow",
+			Values: map[string]dto.NewCellValue{"AMOUNT": {Mode: dto.CellInputLiteral, Text: "12345678901234567890123456789012345678901"}},
+		}},
+	})
+	assertAppErrorCode(t, err, dto.ErrPrecisionUnsupported)
+
+	_, _, err = changeset.BuildChangePlan(src, ws, dto.PreviewGridChangesRequest{
+		ConnectionID:  "ora-1",
+		Database:      "FREEPDB1",
+		Schema:        "HESPER_OWNER",
+		Table:         "ORDERS",
+		TableIdentity: ws.Identity,
+		Inserts: []dto.GridRowInsert{{
+			RowKey: "ins-ts-overflow",
+			Values: map[string]dto.NewCellValue{"UPDATED_AT": {Mode: dto.CellInputLiteral, Text: "2026-11-29 10:00:00.1234567890"}},
+		}},
+	})
+	assertAppErrorCode(t, err, dto.ErrPrecisionUnsupported)
+
+	// 4. All-default INSERT emits INSERT INTO "OWNER"."TABLE" ("COL") VALUES (DEFAULT), never DEFAULT VALUES.
+	defPlan, _, err := changeset.BuildChangePlan(src, ws, dto.PreviewGridChangesRequest{
+		ConnectionID:  "ora-1",
+		Database:      "FREEPDB1",
+		Schema:        "HESPER_OWNER",
+		Table:         "ORDERS",
+		TableIdentity: ws.Identity,
+		Inserts:       []dto.GridRowInsert{{RowKey: "ins-default", Values: map[string]dto.NewCellValue{}}},
+	})
+	if err != nil {
+		t.Fatalf("Oracle all-default INSERT: %v", err)
+	}
+	if defPlan.Steps[0].Stmt.SQL != `INSERT INTO "HESPER_OWNER"."ORDERS" ("CODE") VALUES (DEFAULT)` {
+		t.Fatalf("unexpected Oracle all-default INSERT SQL: %s", defPlan.Steps[0].Stmt.SQL)
+	}
+
+	// 5. Keyless Oracle table allows INSERT, rejects UPDATE/DELETE with ErrRowNotIdentifiable.
+	wsKeyless := sampleOracleWriteSchema()
+	wsKeyless.Editability.RowIdentity = dto.RowIdentityNone
+	wsKeyless.Editability.KeyColumns = nil
+	if _, _, err := changeset.BuildChangePlan(src, wsKeyless, dto.PreviewGridChangesRequest{
+		ConnectionID:  "ora-1",
+		Database:      "FREEPDB1",
+		Schema:        "HESPER_OWNER",
+		Table:         "ORDERS",
+		TableIdentity: wsKeyless.Identity,
+		Inserts: []dto.GridRowInsert{{
+			RowKey: "ins-keyless",
+			Values: map[string]dto.NewCellValue{"TITLE": {Mode: dto.CellInputLiteral, Text: "LogRow"}},
+		}},
+	}); err != nil {
+		t.Fatalf("keyless Oracle INSERT should succeed, got %v", err)
+	}
+	_, _, err = changeset.BuildChangePlan(src, wsKeyless, dto.PreviewGridChangesRequest{
+		ConnectionID:  "ora-1",
+		Database:      "FREEPDB1",
+		Schema:        "HESPER_OWNER",
+		Table:         "ORDERS",
+		TableIdentity: wsKeyless.Identity,
+		Deletes: []dto.GridRowDelete{{
+			RowKey:    "del-keyless",
+			KeyValues: map[string]dto.OriginalCellValue{"ID": {Kind: dto.KindInt, Text: "1"}},
+		}},
+	})
+	assertAppErrorCode(t, err, dto.ErrRowNotIdentifiable)
+}
+
+func TestOracleRequiresCompleteTableIdentityAndFingerprintInPlanAndExecute(t *testing.T) {
+	ws := sampleOracleWriteSchema()
+	src := sampleOracleSourceRef()
+
+	makeReq := func(id *dto.TableIdentity) dto.PreviewGridChangesRequest {
+		return dto.PreviewGridChangesRequest{
+			ConnectionID:  "ora-1",
+			Database:      "FREEPDB1",
+			Schema:        "HESPER_OWNER",
+			Table:         "ORDERS",
+			TableIdentity: id,
+			Inserts: []dto.GridRowInsert{{
+				RowKey: "ins-1",
+				Values: map[string]dto.NewCellValue{"TITLE": {Mode: dto.CellInputLiteral, Text: "Alpha"}},
+			}},
+		}
+	}
+
+	for _, badID := range []*dto.TableIdentity{
+		nil,
+		{DatabaseOID: 0, SchemaOID: 108, RelationOID: 77801},
+		{DatabaseOID: 9001, SchemaOID: 0, RelationOID: 77801},
+		{DatabaseOID: 9001, SchemaOID: 108, RelationOID: 0},
+		{DatabaseOID: 9001, SchemaOID: 108, RelationOID: 99999},
+	} {
+		_, _, err := changeset.BuildChangePlan(src, ws, makeReq(badID))
+		assertAppErrorCode(t, err, dto.ErrSchemaChanged)
+	}
+
+	plan, _, err := changeset.BuildChangePlan(src, ws, makeReq(ws.Identity))
+	if err != nil {
+		t.Fatalf("valid Oracle plan failed: %v", err)
+	}
+
+	// Simulate DATA_OBJECT_ID change (e.g. TRUNCATE TABLE) between Preview and Apply -> ExecutePlan rejects BEFORE Exec!
+	wsTruncated := sampleOracleWriteSchema()
+	wsTruncated.TableDefinition = strings.Replace(wsTruncated.TableDefinition, "data_obj=77801", "data_obj=77999", 1)
+	opener := fake.NewOpener(fake.FaultBehavior{
+		WriteSchema:      &wsTruncated,
+		ExecAffectedRows: []int64{1},
+	})
+	conn, _ := opener.Open(context.Background(), driver.ResolvedConfig{})
+	tx, err := conn.(driver.TableWriteStarter).BeginTableWrite(context.Background(), driver.WriteTarget{
+		Database: "FREEPDB1", Schema: "HESPER_OWNER", Table: "ORDERS",
+	}, false)
+	if err != nil {
+		t.Fatalf("BeginTableWrite: %v", err)
+	}
+	res := changeset.ExecutePlan(context.Background(), tx, plan, nil)
+	if res.Outcome != dto.GridApplyNotCommitted {
+		t.Fatalf("expected NotCommitted on DATA_OBJECT_ID drift, got %+v", res)
+	}
+	assertAppErrorCode(t, res.Err, dto.ErrSchemaChanged)
+	if len(opener.ExecutedStatements()) != 0 {
+		t.Fatalf("expected 0 SQL statements executed on DATA_OBJECT_ID drift, got %d", len(opener.ExecutedStatements()))
+	}
+}

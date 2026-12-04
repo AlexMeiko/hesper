@@ -69,7 +69,7 @@ func ExecutePlan(
 		}
 	}
 
-	if plan.Source.Target.Engine == dto.EnginePostgres {
+	if plan.Source.Target.Engine == dto.EnginePostgres || plan.Source.Target.Engine == dto.EngineOracle {
 		if !isCompleteTableIdentity(plan.ExpectedIdentity) || !isCompleteTableIdentity(liveSchema.Identity) || !sameTableIdentity(plan.ExpectedIdentity, liveSchema.Identity) {
 			rollbackWithTimeout(tx)
 			return ExecuteResult{

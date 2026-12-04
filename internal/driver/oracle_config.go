@@ -11,6 +11,28 @@ import (
 	"hesper/internal/dto"
 )
 
+// Oracle-specific CompareStrategy values shared between internal/driver/oracle and internal/changeset.
+const (
+	CompareOracleNumber       CompareStrategy = "oracle_number"
+	CompareOracleString       CompareStrategy = "oracle_string"
+	CompareOracleChar         CompareStrategy = "oracle_char"
+	CompareOracleDate         CompareStrategy = "oracle_date"
+	CompareOracleTimestamp    CompareStrategy = "oracle_timestamp"
+	CompareOracleTimestampTZ  CompareStrategy = "oracle_timestamp_tz"
+	CompareOracleTimestampLTZ CompareStrategy = "oracle_timestamp_ltz"
+	CompareOracleBool         CompareStrategy = "oracle_bool"
+)
+
+// OracleNumberParam carries a validated exact decimal/scientific string literal for
+// Oracle NUMBER/FLOAT bind parameters so internal/driver/oracle encodes it directly
+// into Oracle's binary NUMBER wire representation without float64 rounding or
+// session NLS_NUMERIC_CHARACTERS dependence.
+type OracleNumberParam string
+
+func (p OracleNumberParam) String() string {
+	return string(p)
+}
+
 var (
 	oracleServiceName = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.$#-]*$`)
 	oracleUserName    = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_$#]*$`)

@@ -157,6 +157,7 @@ type Conn struct {
 	identity      Identity
 	route         string
 	transportMode string
+	readOnly      bool
 }
 
 type dialFunc func(context.Context, string, string) (net.Conn, error)
@@ -216,6 +217,7 @@ func (o *Opener) Open(ctx context.Context, cfg driver.ResolvedConfig) (driver.Co
 	c := &Conn{
 		route:         cfg.Database,
 		transportMode: oracleTransportMode(tlsMode, false, viaSSH),
+		readOnly:      cfg.ReadOnly,
 		active:        make(chan struct{}, 1),
 	}
 	connector := go_ora.NewConnector(u.String()).(*go_ora.OracleConnector)
@@ -566,14 +568,38 @@ func classify(err error, opening bool) *dto.AppError {
 			code, msg = dto.ErrConnectionFailed, "Oracle 监听器无法提供请求的 service"
 		case 1013:
 			code, msg = dto.ErrStatementCanceled, "Oracle 已确认中断当前操作"
+		case 54:
+			code, msg = dto.ErrConcurrencyConflict, "目标表或行当前被其他会话锁定，请稍后重试"
+		case 60:
+			code, msg = dto.ErrTxAborted, "Oracle 检测到死锁，当前事务已中止"
+		case 2091, 2092:
+			code, msg = dto.ErrTxAborted, "延迟约束校验失败，Oracle 已回滚当前事务"
+		case 1:
+			code, msg = dto.ErrInvalidArgument, "违反唯一约束，写入已被 Oracle 拒绝"
+		case 1400, 1407:
+			code, msg = dto.ErrInvalidArgument, "目标列不允许写入 NULL，操作已被 Oracle 拒绝"
+		case 1438:
+			code, msg = dto.ErrInvalidArgument, "数值精度或位数超出目标列定义范围"
+		case 2290:
+			code, msg = dto.ErrInvalidArgument, "违反 CHECK 约束，写入已被 Oracle 拒绝"
+		case 2291, 2292, 2266, 2449:
+			code, msg = dto.ErrInvalidArgument, "违反外键引用约束，操作已被 Oracle 拒绝"
+		case 12899:
+			code, msg = dto.ErrInvalidArgument, "字段值长度超出目标列最大允许长度"
+		case 32795, 32796:
+			code, msg = dto.ErrInvalidArgument, "GENERATED ALWAYS 标识列不可手动写入"
+		case 54013, 54017:
+			code, msg = dto.ErrInvalidArgument, "虚拟列不可手动写入"
 		case 1456:
 			code, msg = dto.ErrReadOnlyDenied, "Oracle 只读事务已拒绝写入操作"
+		case 12081:
+			code, msg = dto.ErrReadOnlyDenied, "目标 Oracle 表处于只读状态，已拒绝写入"
 		case 1435:
 			code, msg = dto.ErrNotFound, "指定的 Oracle Schema (owner) 不存在或当前账号不可见"
 		case 1722, 1830, 1839, 1840, 1841, 1843, 1847, 1850, 1851, 1852, 1858, 1861:
 			code, msg = dto.ErrInvalidArgument, "Oracle 字面量格式与目标列类型不兼容"
-		case 31603, 942:
-			code, msg = dto.ErrNotFound, "当前 Oracle 账号无法查看该对象或其声明"
+		case 31603, 942, 2289, 4043, 12003:
+			code, msg = dto.ErrNotFound, "目标对象不存在或当前 Oracle 账号无权查看"
 		case 20001:
 			code, msg = dto.ErrUnsupported, "对象声明超过显示上限"
 		case 1031:

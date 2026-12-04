@@ -26,14 +26,14 @@ func BuildChangePlan(
 	req dto.PreviewGridChangesRequest,
 ) (*ChangePlan, []dto.ChangeStepPreview, error) {
 	// 0. Enforce physical table identity binding before building any write plan (including pure INSERT drafts).
-	// For PostgreSQL, all three OIDs (database, schema, relation) MUST be present on both the browse snapshot
-	// request and the live WriteSchema and match identically; missing, incomplete, or mismatched identities
+	// For PostgreSQL and Oracle, all three OIDs (database, schema, relation) MUST be present on both the browse
+	// snapshot request and the live WriteSchema and match identically; missing, incomplete, or mismatched identities
 	// fail closed with ErrSchemaChanged so stale or legacy drafts never bind to a replacement table.
-	if ws.Dialect == dto.EnginePostgres {
+	if ws.Dialect == dto.EnginePostgres || ws.Dialect == dto.EngineOracle {
 		if !isCompleteTableIdentity(req.TableIdentity) || !isCompleteTableIdentity(ws.Identity) {
 			return nil, nil, dto.NewAppError(
 				dto.ErrSchemaChanged,
-				"缺少或无法核实 PostgreSQL 表的完整物理对象标识，为防止旧草稿写入同名新表已拒绝生成变更计划，请重新读取表数据",
+				fmt.Sprintf("缺少或无法核实 %s 表的完整物理对象标识，为防止旧草稿写入同名新表已拒绝生成变更计划，请重新读取表数据", ws.Dialect),
 				fmt.Sprintf("requested=%+v live=%+v", req.TableIdentity, ws.Identity),
 			)
 		}
@@ -194,6 +194,7 @@ func BuildChangePlan(
 
 		type pendingSet struct {
 			col      driver.WriteColumn
+			newVal   dto.NewCellValue
 			boundVal any
 			origVal  dto.OriginalCellValue
 		}
@@ -255,7 +256,7 @@ func BuildChangePlan(
 				return nil, nil, err
 			}
 
-			noop, err := isCellNoop(ws.Dialect, origVal, newVal, boundVal, targetSC)
+			noop, err := isCellNoop(ws.Dialect, col, origVal, newVal, boundVal, targetSC)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -265,6 +266,7 @@ func BuildChangePlan(
 
 			effectiveSets = append(effectiveSets, pendingSet{
 				col:      col,
+				newVal:   newVal,
 				boundVal: boundVal,
 				origVal:  origVal,
 			})
@@ -281,12 +283,14 @@ func BuildChangePlan(
 		var args []any
 
 		for _, s := range effectiveSets {
-			paramIdx++
 			qCol := quoteIdent(ws.Dialect, s.col.Detail.Name)
-			ph := placeholder(ws.Dialect, paramIdx)
-			setSQL = append(setSQL, fmt.Sprintf("%s = %s", qCol, ph))
-			setPreview = append(setPreview, fmt.Sprintf("%s = %s", qCol, formatSQLPreviewLiteral(s.boundVal)))
-			args = append(args, s.boundVal)
+			expr, err := buildAssignExpr(ws.Dialect, s.col, s.newVal, s.boundVal, &paramIdx)
+			if err != nil {
+				return nil, nil, err
+			}
+			setSQL = append(setSQL, fmt.Sprintf("%s = %s", qCol, expr.SQL))
+			setPreview = append(setPreview, fmt.Sprintf("%s = %s", qCol, expr.PreviewSQL))
+			args = append(args, expr.Args...)
 		}
 
 		// WHERE starts with original stable key values (even when PK columns themselves are modified in SET).
@@ -363,19 +367,34 @@ func BuildChangePlan(
 			if err != nil {
 				return nil, nil, err
 			}
-			paramIdx++
+			expr, err := buildAssignExpr(ws.Dialect, col, val, boundVal, &paramIdx)
+			if err != nil {
+				return nil, nil, err
+			}
 			colNamesSQL = append(colNamesSQL, quoteIdent(ws.Dialect, col.Detail.Name))
-			placeholdersSQL = append(placeholdersSQL, placeholder(ws.Dialect, paramIdx))
-			previewVals = append(previewVals, formatSQLPreviewLiteral(boundVal))
-			args = append(args, boundVal)
+			placeholdersSQL = append(placeholdersSQL, expr.SQL)
+			previewVals = append(previewVals, expr.PreviewSQL)
+			args = append(args, expr.Args...)
 		}
 
 		var sqlStr, prevStr string
 		if len(colNamesSQL) == 0 {
-			if ws.Dialect == dto.EngineMySQL || ws.Dialect == dto.EngineMariaDB {
+			switch ws.Dialect {
+			case dto.EngineMySQL, dto.EngineMariaDB:
 				sqlStr = fmt.Sprintf("INSERT INTO %s () VALUES ()", tableRef)
 				prevStr = sqlStr
-			} else {
+			case dto.EngineOracle:
+				defaultCol, ok := pickOracleDefaultInsertColumn(orderedCols)
+				if !ok {
+					return nil, nil, dto.NewAppError(
+						dto.ErrInvalidArgument,
+						"Oracle 无法对该表生成全默认值的空行 INSERT，请至少填写一列",
+						"",
+					)
+				}
+				sqlStr = fmt.Sprintf("INSERT INTO %s (%s) VALUES (DEFAULT)", tableRef, quoteIdent(ws.Dialect, defaultCol))
+				prevStr = sqlStr
+			default:
 				sqlStr = fmt.Sprintf("INSERT INTO %s DEFAULT VALUES", tableRef)
 				prevStr = sqlStr
 			}
@@ -424,9 +443,32 @@ func BuildChangePlan(
 	return plan, previews, nil
 }
 
+// pickOracleDefaultInsertColumn picks a column for Oracle all-default row insertion
+// ("INSERT INTO tbl (col) VALUES (DEFAULT)") since Oracle rejects "DEFAULT VALUES".
+// Prefers an insertable column with DEFAULT/NULLABLE, then any insertable column,
+// and finally a non-virtual GENERATED ALWAYS identity column (where Oracle accepts DEFAULT).
+func pickOracleDefaultInsertColumn(orderedCols []driver.WriteColumn) (string, bool) {
+	for _, col := range orderedCols {
+		if col.Detail.Insertable && (col.Detail.HasDefault || col.Detail.Nullable) {
+			return col.Detail.Name, true
+		}
+	}
+	for _, col := range orderedCols {
+		if col.Detail.Insertable {
+			return col.Detail.Name, true
+		}
+	}
+	for _, col := range orderedCols {
+		if col.Detail.GeneratedKind == "" && strings.EqualFold(col.Detail.IdentityKind, "always") {
+			return col.Detail.Name, true
+		}
+	}
+	return "", false
+}
+
 // isCellNoop reports whether a requested cell update equals the original read-time fact,
 // distinguishing NULL vs empty string "" and SQLite storage classes accurately.
-func isCellNoop(dialect dto.EngineType, orig dto.OriginalCellValue, newVal dto.NewCellValue, boundVal any, sqliteTargetSC string) (bool, error) {
+func isCellNoop(dialect dto.EngineType, col driver.WriteColumn, orig dto.OriginalCellValue, newVal dto.NewCellValue, boundVal any, sqliteTargetSC string) (bool, error) {
 	if newVal.Mode == dto.CellInputNull {
 		if orig.Kind != dto.KindNull {
 			return false, nil
@@ -446,6 +488,14 @@ func isCellNoop(dialect dto.EngineType, orig dto.OriginalCellValue, newVal dto.N
 	}
 	if orig.Truncated || orig.Kind == dto.KindBinary {
 		return false, nil
+	}
+	if dialect == dto.EngineOracle && col.CompareStrategy == driver.CompareOracleBool {
+		origBool, err := parseOracleBoolLiteral(col.Detail.Name, orig.Text)
+		if err == nil {
+			if newBool, ok := boundVal.(bool); ok {
+				return origBool == newBool, nil
+			}
+		}
 	}
 	if dialect == dto.EngineSQLite {
 		origSC, err := normalizeSQLiteOriginalStorageClass(orig)
