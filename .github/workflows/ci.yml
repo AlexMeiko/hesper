@@ -109,3 +109,106 @@ jobs:
         run: |
           docker compose -f docker-compose.test.yml -f docker-compose.tls.test.yml down -v || true
           rm -rf test/.tls-certs
+
+  oracle-real-db:
+    name: Oracle Free Real DB Integration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Start Oracle Free PDB (pinned digest) and provision fixture
+        env:
+          ORACLE_IMAGE: gvenzl/oracle-free@sha256:1f27bbaa38e7410090fd75e8a09215c64b1af7bba055e6b462cf31c6be4ee0a8
+        run: |
+          set -euo pipefail
+          SYS_PW="Sys$(openssl rand -hex 12)"
+          OWNER_PW="Own$(openssl rand -hex 12)"
+          OWNER2_PW="Own2$(openssl rand -hex 12)"
+          QA_PW="Qa$(openssl rand -hex 12)"
+          echo "::add-mask::${SYS_PW}"
+          echo "::add-mask::${OWNER_PW}"
+          echo "::add-mask::${OWNER2_PW}"
+          echo "::add-mask::${QA_PW}"
+
+          docker run -d --name hesper-oracle-free \
+            -p 127.0.0.1:1521:1521 \
+            -e ORACLE_PASSWORD="${SYS_PW}" \
+            "${ORACLE_IMAGE}"
+
+          echo "Waiting for Oracle Free PDB readiness..."
+          ready=0
+          for i in $(seq 1 90); do
+            status="$(docker inspect -f '{{.State.Health.Status}}' hesper-oracle-free 2>/dev/null || echo starting)"
+            if [ "${status}" = "healthy" ]; then
+              ready=1
+              break
+            fi
+            sleep 5
+          done
+          if [ "${ready}" -ne 1 ]; then
+            echo "Oracle Free did not become healthy in time"
+            docker logs --tail=200 hesper-oracle-free || true
+            exit 1
+          fi
+
+          docker cp test/oracle/init_fixture.sql hesper-oracle-free:/tmp/init_fixture.sql
+          docker exec \
+            -e NLS_LANG=AMERICAN_AMERICA.AL32UTF8 \
+            -e SYS_PW="${SYS_PW}" -e OWNER_PW="${OWNER_PW}" -e OWNER2_PW="${OWNER2_PW}" -e QA_PW="${QA_PW}" \
+            hesper-oracle-free bash -ceu '
+              sqlplus -s "sys/${SYS_PW}@//localhost:1521/FREEPDB1 as sysdba" @/tmp/init_fixture.sql "${OWNER_PW}" "${OWNER2_PW}" "${QA_PW}"
+              echo "SELECT 1 FROM SYS.DUAL;" | sqlplus -s "HESPER_QA/${QA_PW}@//localhost:1521/FREEPDB1" >/dev/null
+            '
+
+          {
+            echo "ORACLE_HOST=127.0.0.1"
+            echo "ORACLE_PORT=1521"
+            echo "ORACLE_SERVICE=FREEPDB1"
+            echo "ORACLE_USER=HESPER_QA"
+            echo "ORACLE_PASSWORD=${QA_PW}"
+            echo "ORACLE_OWNER_USER=HESPER_OWNER"
+            echo "ORACLE_OWNER_PASSWORD=${OWNER_PW}"
+            echo "HESPER_ORACLE_FIXTURE_OWNER=HESPER_OWNER"
+            echo "HESPER_ORACLE_FIXTURE_OWNER2=HESPER_OWNER2"
+          } >> "${GITHUB_ENV}"
+
+      - name: Run Oracle Go driver, session, service, and sqlsplit tests (-race)
+        env:
+          HESPER_REQUIRE_ORACLE: "1"
+          HESPER_REQUIRE_ORACLE_VIEWS: "1"
+          HESPER_ORACLE_TEST_OWNER: "HESPER_OWNER"
+          HESPER_ORACLE_TEST_VIEW: "V_ORDERS_SHORT"
+          HESPER_ORACLE_EXPECT_KIND: "query_text"
+          HESPER_ORACLE_INVISIBLE_VIEW: "SECRET_UNGRANTED_VIEW"
+        run: |
+          go test -v -race -count=1 ./internal/driver/oracle ./internal/sqlsplit ./internal/session ./internal/service
+
+      - name: Verify Oracle owner full GET_DDL view declaration (-race)
+        env:
+          HESPER_REQUIRE_ORACLE: "1"
+          HESPER_REQUIRE_ORACLE_VIEWS: "1"
+          ORACLE_USER: "${{ env.ORACLE_OWNER_USER }}"
+          ORACLE_PASSWORD: "${{ env.ORACLE_OWNER_PASSWORD }}"
+          HESPER_ORACLE_TEST_OWNER: "HESPER_OWNER"
+          HESPER_ORACLE_TEST_VIEW: "V_ORDERS_SHORT"
+          HESPER_ORACLE_EXPECT_KIND: "ddl"
+        run: |
+          go test -v -race -count=1 ./internal/driver/oracle -run TestOracleRealViewDefinition
+
+      - name: Dump Oracle container logs on failure
+        if: failure()
+        run: |
+          docker logs --tail=200 hesper-oracle-free || true
+
+      - name: Tear down Oracle Free container
+        if: always()
+        run: |
+          docker rm -fv hesper-oracle-free || true
