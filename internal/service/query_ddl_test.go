@@ -1649,16 +1649,32 @@ type pgSearchPathSimConn struct {
 	curSchema string
 	pathSig   string
 	onExec    func(sql string)
+	execLog   []string
 }
 
 func (c *pgSearchPathSimConn) Exec(ctx context.Context, stmt driver.BoundStatement) (driver.ExecFact, error) {
 	c.mu.Lock()
 	fn := c.onExec
+	c.execLog = append(c.execLog, strings.TrimSpace(stmt.SQL))
 	c.mu.Unlock()
 	if fn != nil {
 		fn(stmt.SQL)
 	}
 	return c.pgSimConn.Exec(ctx, stmt)
+}
+
+func (c *pgSearchPathSimConn) resetExecLog() {
+	c.mu.Lock()
+	c.execLog = nil
+	c.mu.Unlock()
+}
+
+func (c *pgSearchPathSimConn) snapshotExecLog() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]string, len(c.execLog))
+	copy(out, c.execLog)
+	return out
 }
 
 func (c *pgSearchPathSimConn) ServerFact(ctx context.Context) (driver.ServerFact, error) {
@@ -2027,6 +2043,7 @@ func TestExecuteSQL_PGMultiSchemaSearchPathMarksUnqualifiedObjectDDLUnknown(t *t
 		}
 	}
 	sc.mu.Unlock()
+	sc.resetExecLog()
 	rTxDollarCTAS, err := qSvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
 		TabID:        "tab-sp",
 		ExecID:       "e-tx-ctas-dollar-ident",
@@ -2042,9 +2059,79 @@ func TestExecuteSQL_PGMultiSchemaSearchPathMarksUnqualifiedObjectDDLUnknown(t *t
 	if err != nil || rTxDollarCTAS.Error != nil {
 		t.Fatalf("tx CTAS report$tag$ failed: err=%v respErr=%+v", err, rTxDollarCTAS.Error)
 	}
+	wantDollarLog := []string{
+		"BEGIN",
+		"CREATE TABLE report$tag$ AS SELECT set_config('search_path', 'public', false)",
+		"CREATE TABLE next_report (id int)",
+		"COMMIT",
+	}
+	if gotLog := sc.snapshotExecLog(); len(gotLog) != len(wantDollarLog) ||
+		gotLog[0] != wantDollarLog[0] || gotLog[1] != wantDollarLog[1] ||
+		gotLog[2] != wantDollarLog[2] || gotLog[3] != wantDollarLog[3] {
+		t.Fatalf("expected simulator exec log %q, got %q", wantDollarLog, gotLog)
+	}
 	if rTxDollarCTAS.SchemaChanges == nil || len(rTxDollarCTAS.SchemaChanges.ChangedObjects) != 1 ||
 		rTxDollarCTAS.SchemaChanges.ChangedObjects[0].Schema != "" {
 		t.Fatalf("unprobed tx CTAS report$tag$ + next_report MUST emit wildcard Schema: \"\" (never stale archive), got %+v", rTxDollarCTAS.SchemaChanges)
+	}
+
+	// 6e. CodeRabbit r9 #3: PostgreSQL '--' line comments end at bare CR (\r) as well as LF (\n),
+	// so CTAS with -- comment\rAS SELECT set_config(...) invalidates cached archive search_path.
+	sc.mu.Lock()
+	sc.curSchema = "archive"
+	sc.pathSig = `schemas=["pg_catalog","archive"]|raw=7:archive`
+	sc.mu.Unlock()
+	if rSetArch4, err := qSvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		TabID:        "tab-sp",
+		ExecID:       "e-set-archive-4",
+		ConnectionID: "pg-sp",
+		Database:     "app_db",
+		Schema:       "public",
+		SQL:          "SET search_path TO archive;",
+		RunMode:      "all",
+	}); err != nil || rSetArch4.Error != nil {
+		t.Fatalf("SET search_path archive #4 failed: err=%v respErr=%+v", err, rSetArch4.Error)
+	}
+	sc.mu.Lock()
+	sc.onExec = func(sql string) {
+		if strings.Contains(sql, "set_config") {
+			sc.mu.Lock()
+			sc.curSchema = "public"
+			sc.pathSig = `schemas=["pg_catalog","public"]|raw=6:public`
+			sc.mu.Unlock()
+		}
+	}
+	sc.mu.Unlock()
+	sc.resetExecLog()
+	rTxCRCTAS, err := qSvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		TabID:        "tab-sp",
+		ExecID:       "e-tx-ctas-cr-comment",
+		ConnectionID: "pg-sp",
+		Database:     "app_db",
+		Schema:       "archive",
+		SQL:          "BEGIN; CREATE TABLE report -- comment\rAS SELECT set_config('search_path', 'public', false); CREATE TABLE next_report (id int); COMMIT;",
+		RunMode:      "all",
+	})
+	sc.mu.Lock()
+	sc.onExec = nil
+	sc.mu.Unlock()
+	if err != nil || rTxCRCTAS.Error != nil {
+		t.Fatalf("tx CTAS bare-CR comment failed: err=%v respErr=%+v", err, rTxCRCTAS.Error)
+	}
+	wantCRLog := []string{
+		"BEGIN",
+		"CREATE TABLE report -- comment\rAS SELECT set_config('search_path', 'public', false)",
+		"CREATE TABLE next_report (id int)",
+		"COMMIT",
+	}
+	if gotLog := sc.snapshotExecLog(); len(gotLog) != len(wantCRLog) ||
+		gotLog[0] != wantCRLog[0] || gotLog[1] != wantCRLog[1] ||
+		gotLog[2] != wantCRLog[2] || gotLog[3] != wantCRLog[3] {
+		t.Fatalf("expected CR simulator exec log %q, got %q", wantCRLog, gotLog)
+	}
+	if rTxCRCTAS.SchemaChanges == nil || len(rTxCRCTAS.SchemaChanges.ChangedObjects) != 1 ||
+		rTxCRCTAS.SchemaChanges.ChangedObjects[0].Schema != "" {
+		t.Fatalf("unprobed tx CTAS with bare-CR comment MUST emit wildcard Schema: \"\" (covering public), got %+v", rTxCRCTAS.SchemaChanges)
 	}
 
 	// 7. Missing search_path signature on a LiveSearchPathInspector connection fails closed to Schema: "".

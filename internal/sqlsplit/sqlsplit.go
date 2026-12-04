@@ -203,10 +203,10 @@ func Split(src string, dialect Dialect) []Statement {
 			continue
 		}
 
-		// Single-line comment: -- ...
+		// Single-line comment: -- ... (PostgreSQL ends line comments at either CR or LF per scan.l)
 		if ch == '-' && i+1 < n && src[i+1] == '-' && (i+2 == n || src[i+2] == ' ' || src[i+2] == '\t' || src[i+2] == '\r' || src[i+2] == '\n' || src[i+2] == '\f' || src[i+2] == '\v' || dialect != DialectMySQL) {
 			i += 2
-			for i < n && src[i] != '\n' {
+			for i < n && src[i] != '\n' && !(dialect == DialectPostgres && src[i] == '\r') {
 				i++
 			}
 			continue
@@ -520,10 +520,10 @@ func tokenizeSQL(s string, dialect Dialect) []sqlToken {
 			continue
 		}
 
-		// Single-line comment --
+		// Single-line comment -- (PostgreSQL ends line comments at either CR or LF per scan.l)
 		if ch == '-' && i+1 < n && s[i+1] == '-' && (i+2 == n || s[i+2] == ' ' || s[i+2] == '\t' || s[i+2] == '\r' || s[i+2] == '\n' || s[i+2] == '\f' || s[i+2] == '\v' || dialect != DialectMySQL) {
 			i += 2
-			for i < n && s[i] != '\n' {
+			for i < n && s[i] != '\n' && !(dialect == DialectPostgres && s[i] == '\r') {
 				i++
 			}
 			continue
@@ -1309,7 +1309,8 @@ func stripCommentsAndStrings(s string, dialect Dialect) string {
 			continue
 		}
 		if ch == '-' && i+1 < n && s[i+1] == '-' && (i+2 == n || s[i+2] == ' ' || s[i+2] == '\t' || s[i+2] == '\r' || s[i+2] == '\n' || s[i+2] == '\f' || s[i+2] == '\v' || dialect != DialectMySQL) {
-			for i < n && s[i] != '\n' {
+			i += 2
+			for i < n && s[i] != '\n' && !(dialect == DialectPostgres && s[i] == '\r') {
 				i++
 			}
 			b.WriteByte(' ')

@@ -440,18 +440,30 @@ func TestClassifyPGSchemaDDLTargets(t *testing.T) {
 		t.Fatalf("ordinary schema 'u' in list must keep exact ExtraObjects, got %+v", plainUList)
 	}
 
-	// CodeRabbit r8 #4: HasTopLevelKeyword keeps '$' inside PG identifiers while still skipping dollar-quoted strings.
+	// CodeRabbit r8 #4 & r9 nitpick #1 / #3: HasTopLevelKeyword keeps '$' inside PG identifiers,
+	// ignores dollar-quoted AS at depth 0, and ends PG '--' line comments at bare CR (\r).
 	if !HasTopLevelKeyword(`CREATE TABLE report$tag$ AS SELECT set_config('search_path', 'public', false)`, DialectPostgres, "AS") {
 		t.Fatalf("expected HasTopLevelKeyword to find AS after identifier report$tag$")
 	}
 	if !HasTopLevelKeyword(`CREATE TABLE report AS SELECT 1`, DialectPostgres, "AS") {
 		t.Fatalf("expected HasTopLevelKeyword to find AS after identifier report")
 	}
-	if HasTopLevelKeyword(`CREATE TABLE t (x text DEFAULT $tag$ AS $tag$)`, DialectPostgres, "AS") {
-		t.Fatalf("expected HasTopLevelKeyword to ignore AS inside dollar-quoted string")
+	if HasTopLevelKeyword(`SELECT $tag$ AS $tag$`, DialectPostgres, "AS") {
+		t.Fatalf("expected HasTopLevelKeyword to ignore AS inside depth-0 tagged dollar-quoted string")
 	}
-	if HasTopLevelKeyword(`CREATE TABLE t (x text DEFAULT $$ AS $$)`, DialectPostgres, "AS") {
-		t.Fatalf("expected HasTopLevelKeyword to ignore AS inside $$ dollar-quoted string")
+	if HasTopLevelKeyword(`SELECT $$ AS $$`, DialectPostgres, "AS") {
+		t.Fatalf("expected HasTopLevelKeyword to ignore AS inside depth-0 $$ dollar-quoted string")
+	}
+	if !HasTopLevelKeyword("CREATE TABLE report -- comment\rAS SELECT set_config('search_path', 'public', false)", DialectPostgres, "AS") {
+		t.Fatalf("expected HasTopLevelKeyword to end PG line comment at bare CR and find AS")
+	}
+	crStmts := Split("SELECT 1 -- comment\r; SELECT 2", DialectPostgres)
+	if len(crStmts) != 2 {
+		t.Fatalf("expected PG Split to end line comment at bare CR and produce 2 statements, got %d (%+v)", len(crStmts), crStmts)
+	}
+	crDDL := InspectDDL("DROP TABLE -- comment\rarchive.orders RESTRICT;", DialectPostgres)
+	if crDDL.Scope != DDLScopeObject || crDDL.TargetSchema != "archive" {
+		t.Fatalf("expected PG InspectDDL to end line comment at bare CR and parse archive.orders, got %+v", crDDL)
 	}
 
 	// Long MySQL cross-DB DROP TABLE (>128 tokens) must preserve trailing database scopes.

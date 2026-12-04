@@ -2931,10 +2931,10 @@ func sqlKeywordsPrefix(sqlText string, n int) []string {
 		if i >= len(sqlText) {
 			break
 		}
-		// Skip -- line comment
+		// Skip -- line comment (PostgreSQL ends line comments at either CR or LF per scan.l)
 		if i+1 < len(sqlText) && sqlText[i] == '-' && sqlText[i+1] == '-' {
 			i += 2
-			for i < len(sqlText) && sqlText[i] != '\n' {
+			for i < len(sqlText) && sqlText[i] != '\n' && sqlText[i] != '\r' {
 				i++
 			}
 			continue

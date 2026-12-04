@@ -688,10 +688,10 @@ func scanDDLTokensWithLimit(s string, dialect Dialect, maxTokens int) ([]ddlToke
 			continue
 		}
 
-		// Single-line comment --
+		// Single-line comment -- (PostgreSQL ends line comments at either CR or LF per scan.l)
 		if ch == '-' && i+1 < n && s[i+1] == '-' && (i+2 == n || s[i+2] == ' ' || s[i+2] == '\t' || s[i+2] == '\r' || s[i+2] == '\n' || dialect != DialectMySQL) {
 			i += 2
-			for i < n && s[i] != '\n' {
+			for i < n && s[i] != '\n' && !(dialect == DialectPostgres && s[i] == '\r') {
 				i++
 			}
 			continue
