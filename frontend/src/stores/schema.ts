@@ -956,14 +956,23 @@ export const useSchemaStore = defineStore('schema', () => {
    * Records an unverified cleanup outcome for (connId, db, schema) and immediately evicts stale
    * object & completion caches for that scope so closing/reopening the cleanup modal cannot reuse
    * stale pre-cleanup catalog state or blindly re-dispatch the same targets.
+   * When expectedConnEpoch is provided, writes are skipped if the connection epoch has already
+   * advanced (e.g. after disconnect/reconnect or connection edit), matching the success-path guard.
    */
   function markScopeCleanupUncertain(
     connId: string,
     db: string,
     schema: string,
     notice: UncertainCleanupNotice,
-  ) {
-    if (!connId) return
+    expectedConnEpoch?: number,
+  ): boolean {
+    if (!connId) return false
+    if (
+      expectedConnEpoch !== undefined &&
+      useConnectionsStore().getConnectionEpoch(connId) !== expectedConnEpoch
+    ) {
+      return false
+    }
     const effectiveDb = resolveEffectiveDatabase(connId, db)
     const key = objKey(connId, effectiveDb, schema)
     uncertainCleanupMap[key] = {
@@ -978,6 +987,7 @@ export const useSchemaStore = defineStore('schema', () => {
     inflightObjects.delete(key)
     inflightCatalog.delete(key)
     objectsLoadVer[key] = (objectsLoadVer[key] ?? 0) + 1
+    return true
   }
 
   function getScopeCleanupUncertain(connId: string, db: string, schema: string): UncertainCleanupNotice | null {

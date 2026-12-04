@@ -493,18 +493,36 @@ async function handleExecute() {
       if (outcome.failedStage !== 'trust_host_key' && !PRE_DISPATCH_ERROR_CODES.has(parsedErr.code)) {
         // Generic / transport / unknown RPC rejection may occur after backend already began dispatching.
         // Persist the uncertain-outcome gate across modal close/reopen, evict stale cached objects,
+        // mark affected browse tabs stale (matching applyCleanupReport's StepOutcomeUnknown containment),
         // and require explicit refresh + user acknowledgment rather than allowing blind replay.
+        // Guard store writes with capturedConnEpoch (matching the success path) so a late rejection after
+        // connection reset/reconnect never overwrites the reset or evicts/stales new-lifetime state.
         const reason =
           '清理请求可能已派发但未收到明确执行报告，当前预览已作废。请刷新对象列表并核对目标实际状态，确认后再解除警告，切勿直接重复执行。'
         execUncertainReason.value = reason
-        schemaStore.markScopeCleanupUncertain(currentReq.connectionId, currentReq.database, currentReq.schema, {
-          reason,
-          targets: explicitTargetNames.value,
-          errorMessage: parsedErr.message,
-        })
-        if (preview.value?.mayAffectOtherTables) {
-          const effectiveDb = schemaStore.resolveEffectiveDatabase(currentReq.connectionId, currentReq.database)
-          schemaStore.invalidateDatabaseOtherSchemas(currentReq.connectionId, effectiveDb, currentReq.schema)
+        if (connStore.getConnectionEpoch(currentReq.connectionId) === capturedConnEpoch) {
+          schemaStore.markScopeCleanupUncertain(
+            currentReq.connectionId,
+            currentReq.database,
+            currentReq.schema,
+            {
+              reason,
+              targets: targetsForBlock,
+              errorMessage: parsedErr.message,
+            },
+            capturedConnEpoch,
+          )
+          if (mayAffectOther) {
+            const effectiveDb = schemaStore.resolveEffectiveDatabase(currentReq.connectionId, currentReq.database)
+            schemaStore.invalidateDatabaseOtherSchemas(currentReq.connectionId, effectiveDb, currentReq.schema)
+          }
+          wsStore.markBrowseTabsUncertainForCleanup(
+            currentReq.connectionId,
+            currentReq.database,
+            currentReq.schema,
+            targetsForBlock,
+            mayAffectOther,
+          )
         }
         preview.value = null
         previewLoading.value = false

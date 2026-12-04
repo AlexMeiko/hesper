@@ -2454,6 +2454,45 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     return schemaStore.refreshSchemaAfterDDL(connectionId, effectiveDb, schema, { reloadObjects: true })
   }
 
+  /**
+   * Applies the same browse-tab containment as applyCleanupReport's StepOutcomeUnknown branch when a
+   * cleanup RPC rejects with an ambiguous/transport error that may have occurred after backend dispatch:
+   * marks matching target browse tabs stale (preserving local drafts, never setting droppedNotice) and,
+   * when mayAffectOtherTables is true, also marks all other open same-database browse tabs stale.
+   */
+  function markBrowseTabsUncertainForCleanup(
+    connectionId: string,
+    database: string,
+    schema: string,
+    targets: string[],
+    mayAffectOtherTables: boolean,
+  ) {
+    const handledTabIds = new Set<string>()
+    const targetSet = new Set(targets)
+    for (const tab of tabs.value) {
+      if (tab.kind !== 'browse') continue
+      if (!isSameDatabaseBrowseTab(tab, connectionId, database)) continue
+      if (tab.schema === schema && targetSet.has(tab.table)) {
+        handledTabIds.add(tab.id)
+        markBrowseTabStale(
+          tab.id,
+          `对「${tab.table}」的清理操作可能已派发但结果未知，本地草稿已保留，请先核对数据库现状，切勿直接重试。`,
+        )
+      }
+    }
+    if (mayAffectOtherTables) {
+      for (const tab of tabs.value) {
+        if (tab.kind !== 'browse') continue
+        if (!isSameDatabaseBrowseTab(tab, connectionId, database)) continue
+        if (handledTabIds.has(tab.id) || tab.droppedNotice) continue
+        markBrowseTabStale(
+          tab.id,
+          '同库执行了可能波及其他表的清理操作且未收到明确报告，当前页数据可能已变化，已保留本地草稿，请重新读取表数据。',
+        )
+      }
+    }
+  }
+
   async function closeTabsByConnection(connectionId: string) {
     const toClose = tabs.value.filter((t) => t.connectionId === connectionId).map((t) => t.id)
     for (const id of toClose) {
@@ -2658,6 +2697,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     setOverviewSearch,
     findBlockingBrowseTabsForCleanup,
     applyCleanupReport,
+    markBrowseTabsUncertainForCleanup,
     refreshBrowseTab,
     refreshBrowseForUnknownVerify,
     setBrowseFilterInput,
