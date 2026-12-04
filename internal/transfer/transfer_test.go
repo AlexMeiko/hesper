@@ -17,6 +17,7 @@ import (
 
 	mysqldrv "github.com/go-sql-driver/mysql"
 	"github.com/jackc/pgx/v5/pgconn"
+	oranet "github.com/sijms/go-ora/v3/network"
 
 	"hesper/internal/driver"
 	"hesper/internal/dto"
@@ -332,9 +333,26 @@ func TestExportPlanTopoSortCyclesExternalParentsAndValidation(t *testing.T) {
 	if _, _, _, err := ValidateExportArgs(dto.EnginePostgres, []string{"t"}, false, true, true, 0, 0); err == nil || err.Code != dto.ErrInvalidArgument {
 		t.Fatalf("IncludeDropTable without IncludeDDL must fail with ErrInvalidArgument, got %v", err)
 	}
-	// Oracle rejected
-	if _, _, _, err := ValidateExportArgs(dto.EngineOracle, []string{"t"}, true, true, false, 0, 0); err == nil || err.Code != dto.ErrUnsupported {
-		t.Fatalf("Oracle export must fail with ErrUnsupported, got %v", err)
+	// Oracle export args accepted; empty Oracle owner rejected in InspectExportPlan; non-empty owner works with identity warning.
+	if _, _, _, err := ValidateExportArgs(dto.EngineOracle, []string{"ORDERS"}, true, true, false, 0, 0); err != nil {
+		t.Fatalf("Oracle ValidateExportArgs must succeed, got %v", err)
+	}
+	oraConn := newMockTransferConn(dto.EngineOracle)
+	oraConn.specs["ORDERS"] = &driver.ExportTableSpec{
+		Schema: "APP", Table: "ORDERS", IsTransactional: true,
+		Columns: []driver.ExportColumnSpec{{Name: "ID", Kind: dto.KindInt, IdentityKind: "always"}},
+	}
+	if _, err := InspectExportPlan(context.Background(), oraConn, dto.EngineOracle, "FREEPDB1", "", []string{"ORDERS"}, true, true); err == nil {
+		t.Fatal("Oracle InspectExportPlan without owner must fail")
+	} else {
+		var ae *dto.AppError
+		if !errors.As(err, &ae) || ae.Code != dto.ErrInvalidArgument {
+			t.Fatalf("Oracle InspectExportPlan without owner must return ErrInvalidArgument, got %v", err)
+		}
+	}
+	oraPlan, err := InspectExportPlan(context.Background(), oraConn, dto.EngineOracle, "FREEPDB1", "APP", []string{"ORDERS"}, true, true)
+	if err != nil || !oraPlan.CanExport || len(oraPlan.SnapshotWarnings) == 0 {
+		t.Fatalf("Oracle InspectExportPlan with owner + identity expected CanExport=true + identity warning, got plan=%+v err=%v", oraPlan, err)
 	}
 
 	// Topo order [child, parent] -> [parent, child] + missing parent + cross-schema parent + warnings
@@ -1061,6 +1079,597 @@ func TestAuditEdgeCases_EOFRollbackFailNonSideEffectCancelSetImplicitCommitDelim
 		if !plan.CanExport || len(plan.ExternalFKParents) != 0 || len(plan.Specs) != 2 ||
 			plan.Specs[0].Table != "parent" || plan.Specs[1].Table != "child" {
 			t.Fatalf("expected canonicalized topo order [parent, child] with 0 ExternalFKParents, got %+v", plan)
+		}
+	})
+}
+
+// mockOracleTransferConn enforces fail-closed QueryExecutor.Exec (just like real oracle.Conn) while
+// implementing ExportSnapshotStarter, TableExportRowStreamer, SQLImportExecutor, SchemaSwitcher, and TxStateInspector.
+type mockOracleTransferConn struct {
+	mu               sync.Mutex
+	specs            map[string]*driver.ExportTableSpec
+	streams          map[string]*mockTransferRowStream
+	switchedSchemas  []string
+	importExecuted   []string
+	execCalled       atomic.Int32
+	snapBegins       atomic.Int32
+	snapCleanups     atomic.Int32
+	importRollbacks  atomic.Int32
+	importExecFn     func(sql string) (driver.ExecFact, bool, error)
+	rollbackFn       func() error
+	txState          driver.ConnTxState
+	writeSent        bool
+}
+
+func newMockOracleTransferConn() *mockOracleTransferConn {
+	return &mockOracleTransferConn{
+		specs:   make(map[string]*driver.ExportTableSpec),
+		streams: make(map[string]*mockTransferRowStream),
+		txState: driver.ConnTxIdle,
+	}
+}
+
+func (c *mockOracleTransferConn) Ping(context.Context) error { return nil }
+func (c *mockOracleTransferConn) Close() error               { return nil }
+func (c *mockOracleTransferConn) Dialect() dto.EngineType    { return dto.EngineOracle }
+func (c *mockOracleTransferConn) ServerFact(context.Context) (driver.ServerFact, error) {
+	return driver.ServerFact{DetectedType: dto.EngineOracle, CurrentDB: "FREEPDB1"}, nil
+}
+func (c *mockOracleTransferConn) Capabilities(string) dto.Capabilities { return dto.Capabilities{} }
+func (c *mockOracleTransferConn) ResetWireTracker() {
+	c.mu.Lock()
+	c.writeSent = false
+	c.mu.Unlock()
+}
+func (c *mockOracleTransferConn) WriteSent() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.writeSent
+}
+func (c *mockOracleTransferConn) WriteSentWithoutResponse() bool { return c.WriteSent() }
+func (c *mockOracleTransferConn) ClassifyError(err error, _ bool) *dto.AppError {
+	if err == nil {
+		return nil
+	}
+	var ae *dto.AppError
+	if errors.As(err, &ae) {
+		return ae
+	}
+	var oe *oranet.OracleError
+	if errors.As(err, &oe) {
+		switch oe.ErrCode {
+		case 1:
+			return &dto.AppError{Code: dto.ErrConcurrencyConflict, Message: oe.ErrMsg}
+		case 942:
+			return &dto.AppError{Code: dto.ErrNotFound, Message: oe.ErrMsg}
+		case 1013:
+			return &dto.AppError{Code: dto.ErrStatementCanceled, Message: oe.ErrMsg}
+		case 28, 1089, 3113, 3114, 3135, 12570, 12571:
+			return &dto.AppError{Code: dto.ErrSessionLost, Message: oe.ErrMsg}
+		default:
+			return &dto.AppError{Code: dto.ErrSQLSyntax, Message: oe.ErrMsg}
+		}
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return &dto.AppError{Code: dto.ErrSessionLost, Message: err.Error()}
+	}
+	return dto.NewAppError(dto.ErrInternal, err.Error(), "")
+}
+func (c *mockOracleTransferConn) Exec(_ context.Context, _ driver.BoundStatement) (driver.ExecFact, error) {
+	c.execCalled.Add(1)
+	return driver.ExecFact{}, dto.NewAppError(dto.ErrUnsupported, "Oracle SQL Editor Exec is fail-closed", "")
+}
+func (c *mockOracleTransferConn) Query(_ context.Context, _ driver.BoundStatement) (driver.RowStream, error) {
+	return nil, dto.NewAppError(dto.ErrUnsupported, "Oracle transfer must use TableExportRowStreamer", "")
+}
+func (c *mockOracleTransferConn) SwitchSchema(_ context.Context, schema string) error {
+	c.mu.Lock()
+	c.switchedSchemas = append(c.switchedSchemas, schema)
+	c.mu.Unlock()
+	return nil
+}
+func (c *mockOracleTransferConn) BeginExportSnapshot(_ context.Context) (func(), error) {
+	c.snapBegins.Add(1)
+	return func() { c.snapCleanups.Add(1) }, nil
+}
+func (c *mockOracleTransferConn) InspectTableForExport(_ context.Context, _, _, table string) (*driver.ExportTableSpec, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	spec, ok := c.specs[table]
+	if !ok {
+		return nil, dto.NewAppError(dto.ErrNotFound, "table not found: "+table, table)
+	}
+	return spec, nil
+}
+func (c *mockOracleTransferConn) StreamTableForExport(_ context.Context, _, _, table string, _ []string) (driver.RowStream, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if st, ok := c.streams[table]; ok {
+		return st, nil
+	}
+	return &mockTransferRowStream{}, nil
+}
+func (c *mockOracleTransferConn) InspectTxState(_ context.Context) (driver.ConnTxState, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.txState, nil
+}
+func (c *mockOracleTransferConn) ExecImportStmt(_ context.Context, stmt driver.BoundStatement) (driver.ExecFact, error) {
+	c.mu.Lock()
+	c.importExecuted = append(c.importExecuted, stmt.SQL)
+	fn := c.importExecFn
+	c.mu.Unlock()
+	if fn != nil {
+		fact, ws, err := fn(stmt.SQL)
+		c.mu.Lock()
+		c.writeSent = ws
+		c.mu.Unlock()
+		return fact, err
+	}
+	upper := strings.ToUpper(strings.TrimSpace(stmt.SQL))
+	c.mu.Lock()
+	c.writeSent = true
+	switch {
+	case strings.HasPrefix(upper, "INSERT") || strings.HasPrefix(upper, "UPDATE") ||
+		strings.HasPrefix(upper, "DELETE") || strings.HasPrefix(upper, "MERGE") ||
+		strings.HasPrefix(upper, "DECLARE") || strings.HasPrefix(upper, "BEGIN"):
+		c.txState = driver.ConnTxInTx
+	case upper == "COMMIT" || strings.HasPrefix(upper, "ROLLBACK"):
+		c.txState = driver.ConnTxIdle
+	}
+	c.mu.Unlock()
+	return driver.ExecFact{AffectedRows: 1}, nil
+}
+func (c *mockOracleTransferConn) RollbackImportTx(_ context.Context) error {
+	c.importRollbacks.Add(1)
+	if c.rollbackFn != nil {
+		return c.rollbackFn()
+	}
+	c.mu.Lock()
+	c.txState = driver.ConnTxIdle
+	c.mu.Unlock()
+	return nil
+}
+
+func TestOracleSQLFormatExportAndImport(t *testing.T) {
+	// 1. Oracle literal & row formatting across all supported types.
+	t.Run("oracle_literal_and_lob_formatting", func(t *testing.T) {
+		if got := ExportTableIdent(dto.EngineOracle, "HESPER_OWNER", "ORDERS"); got != `"HESPER_OWNER"."ORDERS"` {
+			t.Fatalf("Oracle ExportTableIdent = %q", got)
+		}
+		if got, err := FormatCellLiteral(dto.EngineOracle, dto.CellValue{Kind: dto.KindNull}, dto.ColumnMeta{Name: "c"}, nil); err != nil || got != "NULL" {
+			t.Fatalf("Oracle NULL = (%q, %v)", got, err)
+		}
+		if got, err := FormatCellLiteral(dto.EngineOracle, dto.CellValue{Kind: dto.KindBool, Text: "true"}, dto.ColumnMeta{Name: "b", DatabaseType: "BOOLEAN"}, nil); err != nil || got != "TRUE" {
+			t.Fatalf("Oracle BOOLEAN true = (%q, %v)", got, err)
+		}
+		if got, err := FormatCellLiteral(dto.EngineOracle, dto.CellValue{Kind: dto.KindBool, Text: "false"}, dto.ColumnMeta{Name: "b", DatabaseType: "BOOLEAN"}, nil); err != nil || got != "FALSE" {
+			t.Fatalf("Oracle BOOLEAN false = (%q, %v)", got, err)
+		}
+
+		// Exact 38-digit NUMBER & negative decimal (no float64 rounding).
+		bigNum := "99999999999999999999999999999999999999"
+		if got, err := FormatCellLiteral(dto.EngineOracle, dto.CellValue{Kind: dto.KindDecimal, Text: bigNum}, dto.ColumnMeta{Name: "n", DatabaseType: "NUMBER(38)"}, nil); err != nil || got != bigNum {
+			t.Fatalf("Oracle NUMBER(38) = (%q, %v)", got, err)
+		}
+		if got, err := FormatCellLiteral(dto.EngineOracle, dto.CellValue{Kind: dto.KindFloat, Text: "NaN"}, dto.ColumnMeta{Name: "f", DatabaseType: "BINARY_FLOAT"}, nil); err != nil || got != "BINARY_FLOAT_NAN" {
+			t.Fatalf("Oracle BINARY_FLOAT NaN = (%q, %v)", got, err)
+		}
+		if got, err := FormatCellLiteral(dto.EngineOracle, dto.CellValue{Kind: dto.KindFloat, Text: "-Infinity"}, dto.ColumnMeta{Name: "d", DatabaseType: "BINARY_DOUBLE"}, nil); err != nil || got != "-BINARY_DOUBLE_INFINITY" {
+			t.Fatalf("Oracle BINARY_DOUBLE -Inf = (%q, %v)", got, err)
+		}
+
+		// VARCHAR2 with single quote + control bytes (\r, \n, \0).
+		if got, err := FormatCellLiteral(dto.EngineOracle, dto.CellValue{Kind: dto.KindString, Text: "a'b\r\nc\x00d"}, dto.ColumnMeta{Name: "v", DatabaseType: "VARCHAR2(100 BYTE)"}, nil); err != nil ||
+			got != `'a''b' || CHR(13) || CHR(10) || 'c' || CHR(0) || 'd'` {
+			t.Fatalf("Oracle VARCHAR2 ctrl = (%q, %v)", got, err)
+		}
+
+		// CLOB / NCLOB: empty -> EMPTY_CLOB(), NULL -> NULL, >4000B UTF-8 -> chunked TO_CLOB / TO_NCLOB.
+		if got, err := FormatCellLiteral(dto.EngineOracle, dto.CellValue{Kind: dto.KindString, Text: ""}, dto.ColumnMeta{Name: "c", DatabaseType: "CLOB"}, nil); err != nil || got != "EMPTY_CLOB()" {
+			t.Fatalf("Oracle empty CLOB = (%q, %v)", got, err)
+		}
+		longUTF8 := strings.Repeat("汉a", 1200) // 4800 UTF-8 bytes
+		gotCLOB, err := FormatCellLiteral(dto.EngineOracle, dto.CellValue{Kind: dto.KindString, Text: longUTF8}, dto.ColumnMeta{Name: "c", DatabaseType: "CLOB"}, nil)
+		if err != nil || strings.Count(gotCLOB, "TO_CLOB(") < 4 {
+			t.Fatalf("Oracle long CLOB must chunk with TO_CLOB, got len=%d count=%d err=%v", len(gotCLOB), strings.Count(gotCLOB, "TO_CLOB("), err)
+		}
+		gotNCLOB, err := FormatCellLiteral(dto.EngineOracle, dto.CellValue{Kind: dto.KindString, Text: "中文"}, dto.ColumnMeta{Name: "nc", DatabaseType: "NCLOB"}, nil)
+		if err != nil || gotNCLOB != "TO_NCLOB('中文')" {
+			t.Fatalf("Oracle NCLOB = (%q, %v)", gotNCLOB, err)
+		}
+
+		// RAW & BLOB: EMPTY_BLOB(), TO_BLOB(HEXTORAW(...)), HEXTORAW(...).
+		if got, err := FormatCellLiteral(dto.EngineOracle, dto.CellValue{Kind: dto.KindBinary, StreamRef: "r1"}, dto.ColumnMeta{Name: "r", DatabaseType: "RAW(16)"}, map[string][]byte{"r1": {0xde, 0xad, 0xbe, 0xef}}); err != nil || got != "HEXTORAW('DEADBEEF')" {
+			t.Fatalf("Oracle RAW = (%q, %v)", got, err)
+		}
+		if got, err := FormatCellLiteral(dto.EngineOracle, dto.CellValue{Kind: dto.KindBinary, StreamRef: "b0"}, dto.ColumnMeta{Name: "b", DatabaseType: "BLOB"}, map[string][]byte{"b0": {}}); err != nil || got != "EMPTY_BLOB()" {
+			t.Fatalf("Oracle empty BLOB = (%q, %v)", got, err)
+		}
+		if got, err := FormatCellLiteral(dto.EngineOracle, dto.CellValue{Kind: dto.KindBinary, StreamRef: "b1"}, dto.ColumnMeta{Name: "b", DatabaseType: "BLOB"}, map[string][]byte{"b1": {0x01, 0x02, 0x03}}); err != nil || got != "TO_BLOB(HEXTORAW('010203'))" {
+			t.Fatalf("Oracle small BLOB = (%q, %v)", got, err)
+		}
+
+		// DATE (AD & BC), TIMESTAMP(6), TSTZ (offset & region), TSLTZ, INTERVALs.
+		if got, err := FormatCellLiteral(dto.EngineOracle, dto.CellValue{Kind: dto.KindDateTime, Text: "2026-07-01 10:20:30"}, dto.ColumnMeta{Name: "dt", DatabaseType: "DATE"}, nil); err != nil ||
+			got != "TO_DATE('2026-07-01 10:20:30', 'YYYY-MM-DD HH24:MI:SS', 'NLS_CALENDAR=GREGORIAN')" {
+			t.Fatalf("Oracle DATE = (%q, %v)", got, err)
+		}
+		if got, err := FormatCellLiteral(dto.EngineOracle, dto.CellValue{Kind: dto.KindDateTime, Text: "-0044-03-15 12:00:00"}, dto.ColumnMeta{Name: "dt", DatabaseType: "DATE"}, nil); err != nil ||
+			got != "TO_DATE('-0044-03-15 12:00:00', 'SYYYY-MM-DD HH24:MI:SS', 'NLS_CALENDAR=GREGORIAN')" {
+			t.Fatalf("Oracle BC DATE = (%q, %v)", got, err)
+		}
+		if got, err := FormatCellLiteral(dto.EngineOracle, dto.CellValue{Kind: dto.KindDateTime, Text: "2026-07-01 10:20:30.123456"}, dto.ColumnMeta{Name: "ts", DatabaseType: "TIMESTAMP(6)"}, nil); err != nil ||
+			got != "TO_TIMESTAMP('2026-07-01 10:20:30.123456', 'YYYY-MM-DD HH24:MI:SS.FF6', 'NLS_CALENDAR=GREGORIAN')" {
+			t.Fatalf("Oracle TIMESTAMP = (%q, %v)", got, err)
+		}
+		if got, err := FormatCellLiteral(dto.EngineOracle, dto.CellValue{Kind: dto.KindDateTime, Text: "2026-07-01 10:20:30.123456 +05:30"}, dto.ColumnMeta{Name: "tz", DatabaseType: "TIMESTAMP(6) WITH TIME ZONE"}, nil); err != nil ||
+			got != "TO_TIMESTAMP_TZ('2026-07-01 10:20:30.123456 +05:30', 'YYYY-MM-DD HH24:MI:SS.FF6 TZH:TZM', 'NLS_CALENDAR=GREGORIAN')" {
+			t.Fatalf("Oracle TSTZ offset = (%q, %v)", got, err)
+		}
+		if got, err := FormatCellLiteral(dto.EngineOracle, dto.CellValue{Kind: dto.KindDateTime, Text: "2026-07-01 10:20:30.123456 -04:00 AMERICA/NEW_YORK"}, dto.ColumnMeta{Name: "tz", DatabaseType: "TIMESTAMP(6) WITH TIME ZONE"}, nil); err != nil ||
+			got != "TO_TIMESTAMP_TZ('2026-07-01 10:20:30.123456 AMERICA/NEW_YORK', 'YYYY-MM-DD HH24:MI:SS.FF6 TZR', 'NLS_CALENDAR=GREGORIAN')" {
+			t.Fatalf("Oracle TSTZ region = (%q, %v)", got, err)
+		}
+		if got, err := FormatCellLiteral(dto.EngineOracle, dto.CellValue{Kind: dto.KindDateTime, Text: "2026-07-01 10:20:30.123456 +00:00"}, dto.ColumnMeta{Name: "ltz", DatabaseType: "TIMESTAMP(6) WITH LOCAL TIME ZONE"}, nil); err != nil ||
+			got != "CAST(TO_TIMESTAMP_TZ('2026-07-01 10:20:30.123456 +00:00', 'YYYY-MM-DD HH24:MI:SS.FF6 TZH:TZM', 'NLS_CALENDAR=GREGORIAN') AS TIMESTAMP WITH LOCAL TIME ZONE)" {
+			t.Fatalf("Oracle TSLTZ = (%q, %v)", got, err)
+		}
+		if got, err := FormatCellLiteral(dto.EngineOracle, dto.CellValue{Kind: dto.KindString, Text: "+02-05"}, dto.ColumnMeta{Name: "iy", DatabaseType: "INTERVAL YEAR(2) TO MONTH"}, nil); err != nil ||
+			got != "TO_YMINTERVAL('+02-05')" {
+			t.Fatalf("Oracle INTERVAL YEAR = (%q, %v)", got, err)
+		}
+		if got, err := FormatCellLiteral(dto.EngineOracle, dto.CellValue{Kind: dto.KindString, Text: "+03 04:05:06.123456"}, dto.ColumnMeta{Name: "id", DatabaseType: "INTERVAL DAY(2) TO SECOND(6)"}, nil); err != nil ||
+			got != "TO_DSINTERVAL('+03 04:05:06.123456')" {
+			t.Fatalf("Oracle INTERVAL DAY = (%q, %v)", got, err)
+		}
+
+		// Large BLOB (>1500B) & large CLOB (>32KiB) use self-contained PL/SQL DBMS_LOB block terminated by "/".
+		bigBlob := bytes.Repeat([]byte{0xAB, 0xCD}, 2048) // 4096 bytes
+		bigClob := strings.Repeat("Z", 34000)
+		stmt, err := formatOracleRowStatement(
+			`"APP"."FILES"`,
+			`"ID", "PAYLOAD", "BODY"`,
+			[]dto.CellValue{
+				{Kind: dto.KindInt, Text: "1"},
+				{Kind: dto.KindBinary, StreamRef: "blob1"},
+				{Kind: dto.KindString, StreamRef: "clob1"},
+			},
+			[]dto.ColumnMeta{
+				{Name: "ID", DatabaseType: "NUMBER(10)"},
+				{Name: "PAYLOAD", DatabaseType: "BLOB"},
+				{Name: "BODY", DatabaseType: "CLOB"},
+			},
+			map[string][]byte{"blob1": bigBlob, "clob1": []byte(bigClob)},
+		)
+		if err != nil {
+			t.Fatalf("formatOracleRowStatement large LOBs: %v", err)
+		}
+		for _, want := range []string{
+			"DECLARE\n  v_lob_0 BLOB;\n  v_lob_1 CLOB;\nBEGIN\n",
+			"DBMS_LOB.CREATETEMPORARY(v_lob_0, TRUE, DBMS_LOB.CALL);",
+			"DBMS_LOB.WRITEAPPEND(v_lob_0, 1500, HEXTORAW('",
+			"DBMS_LOB.APPEND(v_lob_1, TO_CLOB('",
+			`INSERT INTO "APP"."FILES" ("ID", "PAYLOAD", "BODY") VALUES (1, v_lob_0, v_lob_1);`,
+			"DBMS_LOB.FREETEMPORARY(v_lob_0);",
+			"EXCEPTION\n  WHEN OTHERS THEN\n",
+			"\nEND;\n/\n",
+		} {
+			if !strings.Contains(stmt, want) {
+				t.Fatalf("large LOB PL/SQL missing %q:\n%s", want, stmt)
+			}
+		}
+	})
+
+	// 2. Oracle 4-phase export via ExportSnapshotStarter + TableExportRowStreamer (fail-closed Conn.Exec untouched!).
+	t.Run("oracle_four_phase_export", func(t *testing.T) {
+		tmp := t.TempDir()
+		outPath := filepath.Join(tmp, "oracle_export.sql")
+		conn := newMockOracleTransferConn()
+		conn.specs["PARENT"] = &driver.ExportTableSpec{
+			Database: "FREEPDB1", Schema: "APP", Table: "PARENT", IsTransactional: true,
+			CreateTableSQL: `CREATE TABLE "APP"."PARENT" ("ID" NUMBER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, "PAYLOAD" BLOB, "V_COL" NUMBER GENERATED ALWAYS AS ("ID" * 2) VIRTUAL)`,
+			Columns: []driver.ExportColumnSpec{
+				{Name: "ID", DatabaseType: "NUMBER", Kind: dto.KindInt, IdentityKind: "always"},
+				{Name: "PAYLOAD", DatabaseType: "BLOB", Kind: dto.KindBinary},
+				{Name: "V_COL", DatabaseType: "NUMBER", Kind: dto.KindInt, IsGenerated: true},
+			},
+			StandaloneIndexes: []string{`CREATE UNIQUE INDEX "APP"."UQ_PARENT_ID" ON "APP"."PARENT" ("ID")`},
+			PostDataTriggers: []string{
+				`CREATE OR REPLACE TRIGGER "APP"."TRG_PARENT_AUD" AFTER INSERT ON "APP"."PARENT" FOR EACH ROW BEGIN NULL; END;`,
+			},
+			PostDataAlters: []string{
+				`ALTER TRIGGER "APP"."TRG_PARENT_AUD" DISABLE`,
+				`ALTER TABLE "APP"."PARENT" MODIFY ("ID" GENERATED ALWAYS AS IDENTITY (START WITH LIMIT VALUE))`,
+			},
+		}
+		conn.specs["CHILD"] = &driver.ExportTableSpec{
+			Database: "FREEPDB1", Schema: "APP", Table: "CHILD", IsTransactional: true,
+			ForeignKeyParents: []string{"PARENT"},
+			CreateTableSQL:    `CREATE TABLE "APP"."CHILD" ("ID" NUMBER PRIMARY KEY, "PARENT_ID" NUMBER REFERENCES "APP"."PARENT"("ID"))`,
+			Columns: []driver.ExportColumnSpec{
+				{Name: "ID", DatabaseType: "NUMBER", Kind: dto.KindInt},
+				{Name: "PARENT_ID", DatabaseType: "NUMBER", Kind: dto.KindInt},
+			},
+		}
+		conn.streams["PARENT"] = &mockTransferRowStream{
+			cols: []dto.ColumnMeta{{Name: "ID", DatabaseType: "NUMBER"}, {Name: "PAYLOAD", DatabaseType: "BLOB"}},
+			rows: [][]dto.CellValue{
+				{{Kind: dto.KindInt, Text: "10"}, {Kind: dto.KindBinary}},
+			},
+			blobs: map[int]map[int][]byte{
+				0: {1: bytes.Repeat([]byte{0x42}, 2000)},
+			},
+		}
+		conn.streams["CHILD"] = &mockTransferRowStream{
+			cols: []dto.ColumnMeta{{Name: "ID", DatabaseType: "NUMBER"}, {Name: "PARENT_ID", DatabaseType: "NUMBER"}},
+			rows: [][]dto.CellValue{
+				{{Kind: dto.KindInt, Text: "100"}, {Kind: dto.KindInt, Text: "10"}},
+			},
+		}
+
+		res, err := ExportTablesSQL(context.Background(), conn, ExportOptions{
+			TaskID: "ora-exp-1", Dialect: dto.EngineOracle, Database: "FREEPDB1", Schema: "APP",
+			Tables: []string{"CHILD", "PARENT"}, FilePath: outPath,
+			IncludeDDL: true, IncludeData: true, IncludeDropTable: true,
+		})
+		if err != nil {
+			t.Fatalf("Oracle ExportTablesSQL: %v", err)
+		}
+		if res.Status != dto.TransferStatusSucceeded || res.TablesExported != 2 || res.RowsExported != 2 {
+			t.Fatalf("unexpected export result: %+v", res)
+		}
+		if conn.execCalled.Load() != 0 {
+			t.Fatalf("Oracle export must NEVER call fail-closed Conn.Exec, called=%d", conn.execCalled.Load())
+		}
+		if conn.snapBegins.Load() != 1 || conn.snapCleanups.Load() != 1 {
+			t.Fatalf("expected 1 BeginExportSnapshot + 1 cleanup, got begins=%d cleanups=%d", conn.snapBegins.Load(), conn.snapCleanups.Load())
+		}
+
+		raw, err := os.ReadFile(outPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sqlText := string(raw)
+		if strings.Contains(sqlText, `"V_COL"`) && strings.Contains(sqlText, `INSERT INTO "APP"."PARENT" ("ID", "PAYLOAD", "V_COL")`) {
+			t.Fatalf("virtual generated column V_COL must be skipped from INSERT:\n%s", sqlText)
+		}
+		// Verify strict phase ordering:
+		// DROP CHILD < DROP PARENT < CREATE PARENT < CREATE CHILD < INSERT PARENT (PLSQL) < INSERT CHILD < COMMIT < TRIGGER (/) < ALTER TRIGGER < ALTER IDENTITY
+		markers := []string{
+			`DROP TABLE IF EXISTS "APP"."CHILD";`,
+			`DROP TABLE IF EXISTS "APP"."PARENT";`,
+			`CREATE TABLE "APP"."PARENT"`,
+			`CREATE UNIQUE INDEX "APP"."UQ_PARENT_ID"`,
+			`CREATE TABLE "APP"."CHILD"`,
+			"DBMS_LOB.WRITEAPPEND(v_lob_0, 1500, HEXTORAW('",
+			"END;\n/\n",
+			`INSERT INTO "APP"."CHILD" ("ID", "PARENT_ID") VALUES (100, 10);`,
+			"COMMIT;\n",
+			"CREATE OR REPLACE TRIGGER \"APP\".\"TRG_PARENT_AUD\" AFTER INSERT ON \"APP\".\"PARENT\" FOR EACH ROW BEGIN NULL; END;\n/\n",
+			`ALTER TRIGGER "APP"."TRG_PARENT_AUD" DISABLE;`,
+			`ALTER TABLE "APP"."PARENT" MODIFY ("ID" GENERATED ALWAYS AS IDENTITY (START WITH LIMIT VALUE));`,
+		}
+		cursor := 0
+		for _, m := range markers {
+			rel := strings.Index(sqlText[cursor:], m)
+			if rel < 0 {
+				t.Fatalf("Oracle export missing %q after offset %d:\n%s", m, cursor, sqlText)
+			}
+			cursor += rel + len(m)
+		}
+	})
+
+	// 3. Oracle import safety & fault-injection suite.
+	tmp := t.TempDir()
+	writeFile := func(name, content string) string {
+		p := filepath.Join(tmp, name)
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	t.Run("oracle_import_dispatches_via_SQLImportExecutor_and_switches_schema", func(t *testing.T) {
+		conn := newMockOracleTransferConn()
+		fPath := writeFile("ok.sql", "CREATE TABLE t (id NUMBER);\nINSERT INTO t VALUES (1);\nCOMMIT;\n")
+		res, err := ImportSQLFile(context.Background(), conn, ImportOptions{
+			TaskID: "ora-imp-ok", Dialect: dto.EngineOracle, Database: "FREEPDB1", Schema: "APP", FilePath: fPath,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Status != dto.TransferStatusSucceeded || res.ExecutedSucceededStmts != 3 {
+			t.Fatalf("unexpected Oracle import result: %+v", res)
+		}
+		if conn.execCalled.Load() != 0 {
+			t.Fatalf("Oracle import must NEVER call fail-closed Conn.Exec, called=%d", conn.execCalled.Load())
+		}
+		if !slices.Equal(conn.switchedSchemas, []string{"APP"}) {
+			t.Fatalf("expected SwitchSchema([APP]), got %v", conn.switchedSchemas)
+		}
+	})
+
+	t.Run("oracle_implicit_commit_ddl_and_set_tx_rejected_in_open_tx_before_dispatch", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			second string
+		}{
+			{"create_table", "CREATE TABLE leak_tbl (id NUMBER);"},
+			{"alter_table", "ALTER TABLE t ADD (x NUMBER);"},
+			{"drop_table", "DROP TABLE t;"},
+			{"truncate_table", "TRUNCATE TABLE t;"},
+			{"set_transaction", "SET TRANSACTION READ WRITE;"},
+		}
+		for _, tc := range cases {
+			conn := newMockOracleTransferConn()
+			fPath := writeFile("ora_tx_"+tc.name+".sql", "INSERT INTO t VALUES (1);\n"+tc.second+"\nCOMMIT;\n")
+			res, err := ImportSQLFile(context.Background(), conn, ImportOptions{
+				TaskID: "ora-tx-" + tc.name, Dialect: dto.EngineOracle, Schema: "APP", FilePath: fPath,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Status != dto.TransferStatusFailed || !res.TxRolledBackOnError ||
+				len(res.Errors) != 1 || res.Errors[0].ErrorCode != dto.ErrUnsupported || res.Errors[0].Line != 2 {
+				t.Fatalf("%s expected ERR_UNSUPPORTED at line 2 + TxRolledBackOnError=true, got %+v", tc.name, res)
+			}
+			if conn.importRollbacks.Load() != 1 {
+				t.Fatalf("%s expected 1 RollbackImportTx, got %d", tc.name, conn.importRollbacks.Load())
+			}
+			if len(conn.importExecuted) != 1 {
+				t.Fatalf("%s disallowed statement must NEVER be dispatched: executed=%v", tc.name, conn.importExecuted)
+			}
+		}
+	})
+
+	t.Run("oracle_uncommitted_dml_at_eof_rolls_back", func(t *testing.T) {
+		conn := newMockOracleTransferConn()
+		fPath := writeFile("ora_eof.sql", "INSERT INTO t VALUES (1);\n")
+		res, err := ImportSQLFile(context.Background(), conn, ImportOptions{
+			TaskID: "ora-eof", Dialect: dto.EngineOracle, Schema: "APP", FilePath: fPath,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Status != dto.TransferStatusFailed || !res.UncommittedTxRolledBack ||
+			len(res.Errors) != 1 || res.Errors[0].ErrorCode != dto.ErrTxAborted {
+			t.Fatalf("uncommitted Oracle DML at EOF must fail + roll back, got %+v", res)
+		}
+		if conn.importRollbacks.Load() != 1 {
+			t.Fatalf("expected 1 RollbackImportTx at EOF, got %d", conn.importRollbacks.Load())
+		}
+	})
+
+	t.Run("oracle_write_sent_ora3113_beats_cancel_with_outcome_unknown", func(t *testing.T) {
+		var canceled atomic.Bool
+		conn := newMockOracleTransferConn()
+		conn.importExecFn = func(sql string) (driver.ExecFact, bool, error) {
+			canceled.Store(true)
+			return driver.ExecFact{}, true, &oranet.OracleError{ErrCode: 3113, ErrMsg: "ORA-03113: end-of-file on communication channel"}
+		}
+		fPath := writeFile("ora_3113.sql", "INSERT INTO t VALUES (1);\nINSERT INTO t VALUES (2);\n")
+		res, err := ImportSQLFile(context.Background(), conn, ImportOptions{
+			TaskID: "ora-3113", Dialect: dto.EngineOracle, Schema: "APP", FilePath: fPath, CancelRequested: &canceled,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Status != dto.TransferStatusOutcomeUnknown || !res.RequireInspectDDL ||
+			res.UnknownStmtIndex != 1 || res.UnknownStmtLine != 1 {
+			t.Fatalf("ORA-03113 after WriteSent must report outcome_unknown beating canceled, got %+v", res)
+		}
+		if len(conn.importExecuted) != 1 {
+			t.Fatalf("second statement must not run after outcome_unknown: %v", conn.importExecuted)
+		}
+	})
+
+	t.Run("oracle_continue_on_error_definitive_ora00942_outside_tx_vs_halt_inside_tx", func(t *testing.T) {
+		// Outside tx: ORA-00942 definitive server error with ContinueOnError=true continues cleanly.
+		connIdle := newMockOracleTransferConn()
+		connIdle.importExecFn = func(sql string) (driver.ExecFact, bool, error) {
+			if strings.Contains(sql, "MISSING_TBL") {
+				return driver.ExecFact{}, true, &oranet.OracleError{ErrCode: 942, ErrMsg: "ORA-00942: table or view does not exist"}
+			}
+			return driver.ExecFact{AffectedRows: 1}, true, nil
+		}
+		resIdle, err := ImportSQLFile(context.Background(), connIdle, ImportOptions{
+			TaskID: "ora-cont-idle", Dialect: dto.EngineOracle, Schema: "APP", ContinueOnError: true,
+			FilePath: writeFile("ora_cont_idle.sql", "DROP TABLE MISSING_TBL;\nCREATE TABLE OK_TBL (id NUMBER);\n"),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resIdle.Status != dto.TransferStatusPartialFailed || resIdle.ExecutedSucceededStmts != 1 || resIdle.FailedStmts != 1 {
+			t.Fatalf("expected partial_failed (1 ok, 1 failed) on definitive ORA-00942 outside tx, got %+v", resIdle)
+		}
+
+		// Inside open DML tx: ORA-00001 halts and rolls back even with ContinueOnError=true!
+		connTx := newMockOracleTransferConn()
+		connTx.importExecFn = func(sql string) (driver.ExecFact, bool, error) {
+			if strings.Contains(sql, "DUP_KEY") {
+				return driver.ExecFact{}, true, &oranet.OracleError{ErrCode: 1, ErrMsg: "ORA-00001: unique constraint violated"}
+			}
+			connTx.mu.Lock()
+			connTx.txState = driver.ConnTxInTx
+			connTx.mu.Unlock()
+			return driver.ExecFact{AffectedRows: 1}, true, nil
+		}
+		resTx, err := ImportSQLFile(context.Background(), connTx, ImportOptions{
+			TaskID: "ora-cont-tx", Dialect: dto.EngineOracle, Schema: "APP", ContinueOnError: true,
+			FilePath: writeFile("ora_cont_tx.sql", "INSERT INTO t VALUES (1);\nINSERT INTO t VALUES ('DUP_KEY');\nINSERT INTO t VALUES (3);\nCOMMIT;\n"),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resTx.Status != dto.TransferStatusFailed || !resTx.TxRolledBackOnError || len(connTx.importExecuted) != 2 {
+			t.Fatalf("error inside open Oracle DML tx must halt + rollback even with ContinueOnError, got res=%+v exec=%v", resTx, connTx.importExecuted)
+		}
+	})
+
+	t.Run("oracle_plsql_slash_trigger_roundtrip_sqlplus_reject_and_begin_unknown", func(t *testing.T) {
+		// 1. Exported 4-phase script with DECLARE/DBMS_LOB block + COMMIT + TRIGGER/ + ALTERs parses & executes cleanly.
+		conn := newMockOracleTransferConn()
+		script := strings.Join([]string{
+			`DROP TABLE IF EXISTS "APP"."CHILD";`,
+			`CREATE TABLE "APP"."PARENT" ("ID" NUMBER PRIMARY KEY, "PAYLOAD" BLOB);`,
+			`DECLARE`,
+			`  v_lob_0 BLOB;`,
+			`BEGIN`,
+			`  DBMS_LOB.CREATETEMPORARY(v_lob_0, TRUE, DBMS_LOB.CALL);`,
+			`  DBMS_LOB.WRITEAPPEND(v_lob_0, 2, HEXTORAW('ABCD'));`,
+			`  INSERT INTO "APP"."PARENT" ("ID", "PAYLOAD") VALUES (1, v_lob_0);`,
+			`  DBMS_LOB.FREETEMPORARY(v_lob_0);`,
+			`END;`,
+			`/`,
+			`COMMIT;`,
+			`CREATE OR REPLACE TRIGGER "APP"."TRG_P" AFTER INSERT ON "APP"."PARENT" FOR EACH ROW BEGIN NULL; END;`,
+			`/`,
+			`ALTER TABLE "APP"."PARENT" MODIFY ("ID" GENERATED ALWAYS AS IDENTITY (START WITH LIMIT VALUE));`,
+			``,
+		}, "\n")
+		res, err := ImportSQLFile(context.Background(), conn, ImportOptions{
+			TaskID: "ora-plsql-ok", Dialect: dto.EngineOracle, Schema: "APP",
+			FilePath: writeFile("ora_plsql_ok.sql", script),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Status != dto.TransferStatusSucceeded || res.ExecutedSucceededStmts != 6 {
+			t.Fatalf("expected 6 succeeded Oracle stmts (DROP+CREATE+DECLARE/+COMMIT+TRIGGER/+ALTER), got %+v", res)
+		}
+
+		// 2. SQL*Plus directives rejected upfront via sqlsplit.Scan (ErrUnsupported + line 1, 0 stmts dispatched).
+		connSP := newMockOracleTransferConn()
+		resSP, err := ImportSQLFile(context.Background(), connSP, ImportOptions{
+			TaskID: "ora-sp", Dialect: dto.EngineOracle, Schema: "APP",
+			FilePath: writeFile("ora_sp.sql", "SET DEFINE OFF\nINSERT INTO t VALUES ('&var');\nCOMMIT;\n"),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resSP.Status != dto.TransferStatusFailed || len(resSP.Errors) != 1 ||
+			resSP.Errors[0].ErrorCode != dto.ErrUnsupported || resSP.Errors[0].Line != 1 || len(connSP.importExecuted) != 0 {
+			t.Fatalf("SQL*Plus SET DEFINE OFF must fail at line 1 with 0 dispatched stmts, got res=%+v exec=%v", resSP, connSP.importExecuted)
+		}
+
+		// 3. Oracle PL/SQL BEGIN ... END;/ with WriteSent + EOF + CancelRequested -> outcome_unknown (beats canceled).
+		var canceled atomic.Bool
+		connBegin := newMockOracleTransferConn()
+		connBegin.importExecFn = func(sql string) (driver.ExecFact, bool, error) {
+			canceled.Store(true)
+			return driver.ExecFact{}, true, io.EOF
+		}
+		resBegin, err := ImportSQLFile(context.Background(), connBegin, ImportOptions{
+			TaskID: "ora-begin-unk", Dialect: dto.EngineOracle, Schema: "APP", CancelRequested: &canceled,
+			FilePath: writeFile("ora_begin_unk.sql", "BEGIN\n  INSERT INTO t VALUES (1);\nEND;\n/\n"),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resBegin.Status != dto.TransferStatusOutcomeUnknown || !resBegin.RequireInspectDDL ||
+			resBegin.UnknownStmtIndex != 1 || resBegin.UnknownStmtLine != 1 {
+			t.Fatalf("Oracle PL/SQL BEGIN lost response must return outcome_unknown, got %+v", resBegin)
 		}
 	})
 }

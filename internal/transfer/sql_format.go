@@ -51,6 +51,7 @@ func QualifyTable(dialect dto.EngineType, db, schema, table string) string {
 //   - MySQL / MariaDB: unqualified `table` matching SHOW CREATE TABLE so restoring into either
 //     the same database or a different empty database targets the active connection database.
 //   - PostgreSQL: explicit "schema"."table" matching pg_dump and CREATE TABLE / setval DDL.
+//   - Oracle: explicit "OWNER"."TABLE" when schema/owner is set, else "TABLE".
 //   - SQLite: unqualified "table" matching sqlite_master DDL.
 func ExportTableIdent(dialect dto.EngineType, schema, table string) string {
 	switch dialect {
@@ -59,6 +60,11 @@ func ExportTableIdent(dialect dto.EngineType, schema, table string) string {
 			schema = "public"
 		}
 		return QuoteIdent(dialect, schema) + "." + QuoteIdent(dialect, table)
+	case dto.EngineOracle:
+		if schema != "" {
+			return QuoteIdent(dialect, schema) + "." + QuoteIdent(dialect, table)
+		}
+		return QuoteIdent(dialect, table)
 	default:
 		return QuoteIdent(dialect, table)
 	}
@@ -114,6 +120,12 @@ func FormatCellLiteral(dialect dto.EngineType, cell dto.CellValue, col dto.Colum
 			}
 			return formatSQLiteString(text), nil
 		}
+	}
+
+	// Oracle requires explicit NLS-independent DATE/TIMESTAMP functions, EMPTY_CLOB()/EMPTY_BLOB(),
+	// HEXTORAW/TO_BLOB, and chunked TO_CLOB/TO_NCLOB literals.
+	if dialect == dto.EngineOracle {
+		return formatOracleCellLiteral(cell, col, blobs)
 	}
 
 	switch cell.Kind {
@@ -450,4 +462,368 @@ func isValidSQLNumber(s string) bool {
 // FormatSingleQuotedLiteral formats a simple SQL single-quoted string literal (for setval / sqlite_sequence).
 func FormatSingleQuotedLiteral(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+}
+
+const (
+	oracleMaxRawChunkBytes   = 1500
+	oracleMaxStrChunkBytes   = 1000
+	oracleMaxInlineCLOBBytes = 32 * 1024
+)
+
+func isOracleBLOBType(dbType string) bool {
+	return strings.EqualFold(strings.TrimSpace(dbType), "BLOB")
+}
+
+func isOracleCLOBType(dbType string) bool {
+	u := strings.ToUpper(strings.TrimSpace(dbType))
+	return u == "CLOB" || u == "NCLOB"
+}
+
+func isOracleNCLOBType(dbType string) bool {
+	return strings.EqualFold(strings.TrimSpace(dbType), "NCLOB")
+}
+
+func formatOracleCellLiteral(cell dto.CellValue, col dto.ColumnMeta, blobs map[string][]byte) (string, error) {
+	upperType := strings.ToUpper(strings.TrimSpace(col.DatabaseType))
+
+	switch cell.Kind {
+	case dto.KindBool:
+		if isTruthyBoolText(cell.Text) {
+			return "TRUE", nil
+		}
+		return "FALSE", nil
+
+	case dto.KindBinary:
+		raw, err := resolveFullBinary(cell, col, blobs)
+		if err != nil {
+			return "", err
+		}
+		if isOracleBLOBType(upperType) {
+			if len(raw) == 0 {
+				return "EMPTY_BLOB()", nil
+			}
+			if len(raw) > oracleMaxRawChunkBytes {
+				return "", dto.NewAppError(
+					dto.ErrInternal,
+					fmt.Sprintf("列 %s 的 BLOB 超过单条内联字面量上限 (%d 字节)，应使用 PL/SQL DBMS_LOB 块写出", col.Name, oracleMaxRawChunkBytes),
+					"",
+				)
+			}
+			return "TO_BLOB(HEXTORAW('" + strings.ToUpper(hex.EncodeToString(raw)) + "'))", nil
+		}
+		if len(raw) == 0 {
+			return "NULL", nil
+		}
+		return "HEXTORAW('" + strings.ToUpper(hex.EncodeToString(raw)) + "')", nil
+
+	case dto.KindInt, dto.KindBigInt, dto.KindDecimal, dto.KindFloat:
+		text, err := resolveFullText(cell, col, blobs)
+		if err != nil {
+			return "", err
+		}
+		trimmed := strings.TrimSpace(text)
+		if isValidSQLNumber(trimmed) {
+			return trimmed, nil
+		}
+		switch strings.ToLower(trimmed) {
+		case "nan":
+			if upperType == "BINARY_FLOAT" {
+				return "BINARY_FLOAT_NAN", nil
+			}
+			return "BINARY_DOUBLE_NAN", nil
+		case "inf", "+inf", "infinity", "+infinity":
+			if upperType == "BINARY_FLOAT" {
+				return "BINARY_FLOAT_INFINITY", nil
+			}
+			return "BINARY_DOUBLE_INFINITY", nil
+		case "-inf", "-infinity":
+			if upperType == "BINARY_FLOAT" {
+				return "-BINARY_FLOAT_INFINITY", nil
+			}
+			return "-BINARY_DOUBLE_INFINITY", nil
+		}
+		return formatOracleVarcharLiteral(text), nil
+
+	case dto.KindDateTime:
+		text, err := resolveFullText(cell, col, blobs)
+		if err != nil {
+			return "", err
+		}
+		return formatOracleDateTimeLiteral(text, upperType), nil
+
+	default:
+		text, err := resolveFullText(cell, col, blobs)
+		if err != nil {
+			return "", err
+		}
+		if isOracleCLOBType(upperType) {
+			if len(text) == 0 {
+				return "EMPTY_CLOB()", nil
+			}
+			return formatOracleInlineCLOBLiteral(text, isOracleNCLOBType(upperType)), nil
+		}
+		if strings.HasPrefix(upperType, "INTERVAL YEAR") {
+			return "TO_YMINTERVAL(" + FormatSingleQuotedLiteral(strings.TrimSpace(text)) + ")", nil
+		}
+		if strings.HasPrefix(upperType, "INTERVAL DAY") {
+			return "TO_DSINTERVAL(" + FormatSingleQuotedLiteral(strings.TrimSpace(text)) + ")", nil
+		}
+		return formatOracleVarcharLiteral(text), nil
+	}
+}
+
+func formatOracleVarcharLiteral(s string) string {
+	if s == "" {
+		return "''"
+	}
+	if !hasControlBytes(s) {
+		return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+	}
+	var parts []string
+	var textRun strings.Builder
+	flushText := func() {
+		if textRun.Len() == 0 {
+			return
+		}
+		parts = append(parts, "'"+strings.ReplaceAll(textRun.String(), "'", "''")+"'")
+		textRun.Reset()
+	}
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b < 0x20 || b == 0x7f {
+			flushText()
+			parts = append(parts, "CHR("+strconv.Itoa(int(b))+")")
+		} else {
+			textRun.WriteByte(b)
+		}
+	}
+	flushText()
+	if len(parts) == 0 {
+		return "''"
+	}
+	return strings.Join(parts, " || ")
+}
+
+func splitOracleUTF8Chunks(s string, maxBytes int) []string {
+	if len(s) <= maxBytes {
+		return []string{s}
+	}
+	var chunks []string
+	start := 0
+	for start < len(s) {
+		end := start + maxBytes
+		if end >= len(s) {
+			chunks = append(chunks, s[start:])
+			break
+		}
+		// Never split mid-UTF-8 rune.
+		for end > start && !utf8.RuneStart(s[end]) {
+			end--
+		}
+		if end == start {
+			_, sz := utf8.DecodeRuneInString(s[start:])
+			if sz <= 0 {
+				sz = 1
+			}
+			end = start + sz
+		}
+		chunks = append(chunks, s[start:end])
+		start = end
+	}
+	return chunks
+}
+
+func formatOracleInlineCLOBLiteral(s string, isNCLOB bool) string {
+	fn := "TO_CLOB"
+	if isNCLOB {
+		fn = "TO_NCLOB"
+	}
+	chunks := splitOracleUTF8Chunks(s, oracleMaxStrChunkBytes)
+	parts := make([]string, len(chunks))
+	for i, ch := range chunks {
+		parts[i] = fn + "(" + formatOracleVarcharLiteral(ch) + ")"
+	}
+	return strings.Join(parts, " || ")
+}
+
+func formatOracleDateTimeLiteral(rawText, upperType string) string {
+	s := strings.TrimSpace(rawText)
+	if s == "" {
+		return "NULL"
+	}
+	yearFmt := "YYYY"
+	if strings.HasPrefix(s, "-") {
+		yearFmt = "SYYYY"
+	}
+	if upperType == "DATE" {
+		return fmt.Sprintf("TO_DATE(%s, '%s-MM-DD HH24:MI:SS', 'NLS_CALENDAR=GREGORIAN')", FormatSingleQuotedLiteral(s), yearFmt)
+	}
+
+	isLTZ := strings.Contains(upperType, "LOCAL TIME ZONE")
+	isTZ := !isLTZ && strings.Contains(upperType, "TIME ZONE")
+
+	if isLTZ || isTZ {
+		fields := strings.Fields(s)
+		// Expected shapes:
+		//   [date, time, tz]           -> e.g. 2026-07-01 10:00:00.123456 +05:30 or America/New_York
+		//   [date, time, offset, tzr]  -> decode.go TZH:TZM TZR shape; pass date+time+tzr to avoid ORA-01810
+		if len(fields) >= 3 {
+			datePart := fields[0]
+			timePart := fields[1]
+			tzPart := fields[2]
+			if len(fields) >= 4 && (strings.HasPrefix(tzPart, "+") || strings.HasPrefix(tzPart, "-")) {
+				tzPart = fields[3]
+			}
+			tsFmt := oracleTimestampFormat(yearFmt, timePart)
+			tzFmt := "TZR"
+			if strings.HasPrefix(tzPart, "+") || strings.HasPrefix(tzPart, "-") {
+				tzFmt = "TZH:TZM"
+			}
+			lit := FormatSingleQuotedLiteral(datePart + " " + timePart + " " + tzPart)
+			expr := fmt.Sprintf("TO_TIMESTAMP_TZ(%s, '%s %s', 'NLS_CALENDAR=GREGORIAN')", lit, tsFmt, tzFmt)
+			if isLTZ {
+				return "CAST(" + expr + " AS TIMESTAMP WITH LOCAL TIME ZONE)"
+			}
+			return expr
+		}
+	}
+
+	// Plain TIMESTAMP (or fallback when timezone token absent).
+	fields := strings.Fields(s)
+	timePart := ""
+	if len(fields) >= 2 {
+		timePart = fields[1]
+	}
+	tsFmt := oracleTimestampFormat(yearFmt, timePart)
+	return fmt.Sprintf("TO_TIMESTAMP(%s, '%s', 'NLS_CALENDAR=GREGORIAN')", FormatSingleQuotedLiteral(s), tsFmt)
+}
+
+func oracleTimestampFormat(yearFmt, timePart string) string {
+	base := yearFmt + "-MM-DD HH24:MI:SS"
+	if dot := strings.IndexByte(timePart, '.'); dot >= 0 && dot+1 < len(timePart) {
+		frac := len(timePart) - dot - 1
+		if frac > 9 {
+			frac = 9
+		}
+		if frac > 0 {
+			return fmt.Sprintf("%s.FF%d", base, frac)
+		}
+	}
+	return base
+}
+
+type oracleLOBVar struct {
+	varName string
+	isBLOB  bool
+	isNCLOB bool
+	raw     []byte
+	text    string
+}
+
+// formatOracleRowStatement builds either a plain single-row INSERT statement or, when any
+// BLOB exceeds 1500 bytes or any CLOB/NCLOB exceeds 32 KiB, a self-contained PL/SQL DECLARE
+// block using DBMS_LOB.CREATETEMPORARY + DBMS_LOB.APPEND terminated by a standalone "/" line.
+func formatOracleRowStatement(
+	emitTbl, colList string,
+	row []dto.CellValue,
+	cols []dto.ColumnMeta,
+	blobs map[string][]byte,
+) (string, error) {
+	var lobVars []oracleLOBVar
+	valExprs := make([]string, len(cols))
+
+	for i, col := range cols {
+		cell := row[i]
+		if cell.Truncated && cell.StreamRef == "" {
+			return "", dto.NewAppError(
+				dto.ErrInternal,
+				fmt.Sprintf("列 %s 的数据已被截断且缺少完整数据引用，已终止导出以避免数据丢失", col.Name),
+				"",
+			)
+		}
+		if cell.Kind == dto.KindNull {
+			valExprs[i] = "NULL"
+			continue
+		}
+		upperType := strings.ToUpper(strings.TrimSpace(col.DatabaseType))
+		if cell.Kind == dto.KindBinary && isOracleBLOBType(upperType) {
+			raw, err := resolveFullBinary(cell, col, blobs)
+			if err != nil {
+				return "", err
+			}
+			if len(raw) > oracleMaxRawChunkBytes {
+				vn := fmt.Sprintf("v_lob_%d", len(lobVars))
+				lobVars = append(lobVars, oracleLOBVar{varName: vn, isBLOB: true, raw: raw})
+				valExprs[i] = vn
+				continue
+			}
+		} else if isOracleCLOBType(upperType) {
+			text, err := resolveFullText(cell, col, blobs)
+			if err != nil {
+				return "", err
+			}
+			if len(text) > oracleMaxInlineCLOBBytes {
+				vn := fmt.Sprintf("v_lob_%d", len(lobVars))
+				lobVars = append(lobVars, oracleLOBVar{varName: vn, isNCLOB: isOracleNCLOBType(upperType), text: text})
+				valExprs[i] = vn
+				continue
+			}
+		}
+		lit, err := formatOracleCellLiteral(cell, col, blobs)
+		if err != nil {
+			return "", err
+		}
+		valExprs[i] = lit
+	}
+
+	insertStmt := fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s);", emitTbl, colList, strings.Join(valExprs, ", "))
+	if len(lobVars) == 0 {
+		return insertStmt + "\n", nil
+	}
+
+	var sb strings.Builder
+	sb.WriteString("DECLARE\n")
+	for _, lv := range lobVars {
+		switch {
+		case lv.isBLOB:
+			fmt.Fprintf(&sb, "  %s BLOB;\n", lv.varName)
+		case lv.isNCLOB:
+			fmt.Fprintf(&sb, "  %s NCLOB;\n", lv.varName)
+		default:
+			fmt.Fprintf(&sb, "  %s CLOB;\n", lv.varName)
+		}
+	}
+	sb.WriteString("BEGIN\n")
+	for _, lv := range lobVars {
+		fmt.Fprintf(&sb, "  DBMS_LOB.CREATETEMPORARY(%s, TRUE, DBMS_LOB.CALL);\n", lv.varName)
+		if lv.isBLOB {
+			for off := 0; off < len(lv.raw); off += oracleMaxRawChunkBytes {
+				end := off + oracleMaxRawChunkBytes
+				if end > len(lv.raw) {
+					end = len(lv.raw)
+				}
+				chunk := lv.raw[off:end]
+				fmt.Fprintf(&sb, "  DBMS_LOB.WRITEAPPEND(%s, %d, HEXTORAW('%s'));\n",
+					lv.varName, len(chunk), strings.ToUpper(hex.EncodeToString(chunk)))
+			}
+		} else {
+			fn := "TO_CLOB"
+			if lv.isNCLOB {
+				fn = "TO_NCLOB"
+			}
+			for _, ch := range splitOracleUTF8Chunks(lv.text, oracleMaxStrChunkBytes) {
+				fmt.Fprintf(&sb, "  DBMS_LOB.APPEND(%s, %s(%s));\n", lv.varName, fn, formatOracleVarcharLiteral(ch))
+			}
+		}
+	}
+	fmt.Fprintf(&sb, "  %s\n", insertStmt)
+	for _, lv := range lobVars {
+		fmt.Fprintf(&sb, "  DBMS_LOB.FREETEMPORARY(%s);\n", lv.varName)
+	}
+	sb.WriteString("EXCEPTION\n  WHEN OTHERS THEN\n")
+	for _, lv := range lobVars {
+		fmt.Fprintf(&sb, "    IF %s IS NOT NULL AND DBMS_LOB.ISTEMPORARY(%s) = 1 THEN DBMS_LOB.FREETEMPORARY(%s); END IF;\n", lv.varName, lv.varName, lv.varName)
+	}
+	sb.WriteString("    RAISE;\nEND;\n/\n")
+	return sb.String(), nil
 }

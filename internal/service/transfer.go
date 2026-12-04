@@ -184,9 +184,11 @@ func (s *TransferService) previewExportSQLInternal(
 		return dto.ExportSQLPreview{}, appErr
 	}
 	if info.Snapshot.Engine == dto.EngineOracle || info.EffectiveDialect == dto.EngineOracle {
-		appErr := dto.NewAppError(dto.ErrUnsupported, "Oracle 暂不支持流式 SQL 文件导出", string(dto.EngineOracle))
-		attachSaveOutcomeToError(appErr, carrier)
-		return dto.ExportSQLPreview{}, appErr
+		if strings.TrimSpace(info.Snapshot.Schema) == "" {
+			appErr := dto.NewAppError(dto.ErrInvalidArgument, "Oracle 导出必须指定目标 Schema (Owner)", "")
+			attachSaveOutcomeToError(appErr, carrier)
+			return dto.ExportSQLPreview{}, appErr
+		}
 	}
 	if info.Snapshot.Engine == dto.EngineSQLite || info.EffectiveDialect == dto.EngineSQLite {
 		if dbErr := validateSQLiteCleanupDB(req.Database); dbErr != nil {
@@ -235,11 +237,6 @@ func (s *TransferService) previewExportSQLInternal(
 	defer lease.Release()
 
 	dialect := lease.Conn().Dialect()
-	if dialect == dto.EngineOracle {
-		appErr := dto.NewAppError(dto.ErrUnsupported, "Oracle 暂不支持流式 SQL 文件导出", string(dialect))
-		attachSaveOutcomeToError(appErr, carrier)
-		return dto.ExportSQLPreview{}, appErr
-	}
 
 	plan, err := transfer.InspectExportPlan(
 		lease.Context(),
@@ -285,11 +282,13 @@ func (s *TransferService) PreviewImportSQL(ctx context.Context, req dto.ImportSQ
 	if err != nil {
 		return dto.ImportSQLPreview{}, asAppError(err, dto.ErrInternal, "读取连接目标快照失败")
 	}
-	if info.Snapshot.Engine == dto.EngineOracle || info.EffectiveDialect == dto.EngineOracle {
-		return dto.ImportSQLPreview{}, dto.NewAppError(dto.ErrUnsupported, "Oracle 暂不支持流式 SQL 文件导入", string(dto.EngineOracle))
-	}
 	if info.Snapshot.ReadOnly {
 		return dto.ImportSQLPreview{}, dto.NewAppError(dto.ErrReadOnlyDenied, "当前连接处于只读模式，已拦截 SQL 导入操作", "")
+	}
+	if info.Snapshot.Engine == dto.EngineOracle || info.EffectiveDialect == dto.EngineOracle {
+		if strings.TrimSpace(info.Snapshot.Schema) == "" {
+			return dto.ImportSQLPreview{}, dto.NewAppError(dto.ErrInvalidArgument, "Oracle 导入必须指定目标 Schema (Owner)", "")
+		}
 	}
 	if info.Snapshot.Engine == dto.EngineSQLite || info.EffectiveDialect == dto.EngineSQLite {
 		if dbErr := validateSQLiteCleanupDB(req.Database); dbErr != nil {
@@ -318,6 +317,8 @@ func (s *TransferService) PreviewImportSQL(ctx context.Context, req dto.ImportSQ
 		warnings = append(warnings, "MySQL / MariaDB 导入会话将先确认 autocommit=1，并拦截修改 autocommit、XA 及显式事务内的隐式提交 DDL")
 	} else if info.EffectiveDialect == dto.EnginePostgres {
 		warnings = append(warnings, "PostgreSQL 导入将拦截 COPY ... FROM stdin、psql 元命令以及两阶段提交 (PREPARE TRANSACTION) 语句")
+	} else if info.EffectiveDialect == dto.EngineOracle {
+		warnings = append(warnings, "Oracle 导入支持标准 SQL 与以独立 / 行结尾的 PL/SQL 块，将拦截 SQL*Plus 客户端指令 (SET DEFINE/SPOOL/@script/&var 等) 以及未提交事务内的隐式提交 DDL")
 	}
 
 	return dto.ImportSQLPreview{
@@ -362,9 +363,11 @@ func (s *TransferService) exportTablesSQLInternal(
 		return dto.TransferResult{}, snapErr
 	}
 	if req.TargetSnapshot.Engine == dto.EngineOracle {
-		appErr := dto.NewAppError(dto.ErrUnsupported, "Oracle 暂不支持流式 SQL 文件导出", string(dto.EngineOracle))
-		attachSaveOutcomeToError(appErr, carrier)
-		return dto.TransferResult{}, appErr
+		if strings.TrimSpace(req.Schema) == "" && strings.TrimSpace(req.TargetSnapshot.Schema) == "" {
+			appErr := dto.NewAppError(dto.ErrInvalidArgument, "Oracle 导出必须指定目标 Schema (Owner)", "")
+			attachSaveOutcomeToError(appErr, carrier)
+			return dto.TransferResult{}, appErr
+		}
 	}
 	if req.TargetSnapshot.Engine == dto.EngineSQLite {
 		if dbErr := validateSQLiteCleanupDB(req.Database); dbErr != nil {
@@ -386,11 +389,6 @@ func (s *TransferService) exportTablesSQLInternal(
 		liveInfo, err := s.inspectSnapshot(ctx, req.ConnectionID, req.Database, req.Schema)
 		if err != nil {
 			appErr := asAppError(err, dto.ErrInternal, "读取连接配置失败")
-			attachSaveOutcomeToError(appErr, carrier)
-			return dto.TransferResult{}, appErr
-		}
-		if liveInfo.Snapshot.Engine == dto.EngineOracle || liveInfo.EffectiveDialect == dto.EngineOracle {
-			appErr := dto.NewAppError(dto.ErrUnsupported, "Oracle 暂不支持流式 SQL 文件导出", string(dto.EngineOracle))
 			attachSaveOutcomeToError(appErr, carrier)
 			return dto.TransferResult{}, appErr
 		}
@@ -541,15 +539,17 @@ func (s *TransferService) importSQLFileInternal(
 		attachSaveOutcomeToError(snapErr, carrier)
 		return dto.TransferResult{}, snapErr
 	}
-	if req.TargetSnapshot.Engine == dto.EngineOracle {
-		appErr := dto.NewAppError(dto.ErrUnsupported, "Oracle 暂不支持流式 SQL 文件导入", string(dto.EngineOracle))
-		attachSaveOutcomeToError(appErr, carrier)
-		return dto.TransferResult{}, appErr
-	}
 	if req.TargetSnapshot.ReadOnly {
 		appErr := dto.NewAppError(dto.ErrReadOnlyDenied, "当前连接处于只读模式，已拦截 SQL 导入操作", "")
 		attachSaveOutcomeToError(appErr, carrier)
 		return dto.TransferResult{}, appErr
+	}
+	if req.TargetSnapshot.Engine == dto.EngineOracle {
+		if strings.TrimSpace(req.Schema) == "" && strings.TrimSpace(req.TargetSnapshot.Schema) == "" {
+			appErr := dto.NewAppError(dto.ErrInvalidArgument, "Oracle 导入必须指定目标 Schema (Owner)", "")
+			attachSaveOutcomeToError(appErr, carrier)
+			return dto.TransferResult{}, appErr
+		}
 	}
 	if req.TargetSnapshot.Engine == dto.EngineSQLite {
 		if dbErr := validateSQLiteCleanupDB(req.Database); dbErr != nil {
@@ -571,11 +571,6 @@ func (s *TransferService) importSQLFileInternal(
 		liveInfo, err := s.inspectSnapshot(ctx, req.ConnectionID, req.Database, req.Schema)
 		if err != nil {
 			appErr := asAppError(err, dto.ErrInternal, "读取连接配置失败")
-			attachSaveOutcomeToError(appErr, carrier)
-			return dto.TransferResult{}, appErr
-		}
-		if liveInfo.Snapshot.Engine == dto.EngineOracle || liveInfo.EffectiveDialect == dto.EngineOracle {
-			appErr := dto.NewAppError(dto.ErrUnsupported, "Oracle 暂不支持流式 SQL 文件导入", string(dto.EngineOracle))
 			attachSaveOutcomeToError(appErr, carrier)
 			return dto.TransferResult{}, appErr
 		}

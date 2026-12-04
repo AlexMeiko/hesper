@@ -17,6 +17,7 @@ import (
 
 	mysqldrv "github.com/go-sql-driver/mysql"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/sijms/go-ora/v3/network"
 	moderncsqlite "modernc.org/sqlite"
 
 	"hesper/internal/driver"
@@ -70,14 +71,16 @@ func ImportSQLFile(ctx context.Context, conn driver.Conn, opts ImportOptions) (d
 		FilePath: opts.FilePath,
 	}
 
-	if opts.Dialect == dto.EngineOracle {
-		return result, dto.NewAppError(dto.ErrUnsupported, "Oracle 暂不支持流式 SQL 文件导入", string(opts.Dialect))
-	}
 	if strings.TrimSpace(opts.FilePath) == "" {
 		return result, dto.NewAppError(dto.ErrInvalidArgument, "导入文件路径不能为空", "")
 	}
-	qExec, ok := conn.(driver.QueryExecutor)
-	if !ok {
+	importExec, hasImportExec := conn.(driver.SQLImportExecutor)
+	qExec, hasQueryExec := conn.(driver.QueryExecutor)
+	if opts.Dialect == dto.EngineOracle {
+		if !hasImportExec {
+			return result, dto.NewAppError(dto.ErrUnsupported, "当前 Oracle 驱动不支持受控 SQL 导入执行", string(opts.Dialect))
+		}
+	} else if !hasQueryExec && !hasImportExec {
 		return result, dto.NewAppError(dto.ErrUnsupported, "当前数据库驱动不支持 SQL 导入执行", string(opts.Dialect))
 	}
 
@@ -140,12 +143,12 @@ func ImportSQLFile(ctx context.Context, conn driver.Conn, opts ImportOptions) (d
 			}
 			return result, wrapDriverErr(conn, initErr, "初始化 MySQL/MariaDB 导入会话 autocommit=1 失败")
 		}
-	} else if opts.Dialect == dto.EnginePostgres && opts.Schema != "" {
+	} else if (opts.Dialect == dto.EnginePostgres || opts.Dialect == dto.EngineOracle) && opts.Schema != "" {
 		if switcher, ok := conn.(driver.SchemaSwitcher); ok {
 			if swErr := switcher.SwitchSchema(ctx, opts.Schema); swErr != nil {
 				return result, wrapDriverErr(conn, swErr, fmt.Sprintf("设置导入起始 Schema %q 失败", opts.Schema))
 			}
-		} else {
+		} else if opts.Dialect == dto.EnginePostgres {
 			if _, swErr := qExec.Exec(ctx, driver.BoundStatement{SQL: "SET search_path TO " + QuoteIdent(dto.EnginePostgres, opts.Schema)}); swErr != nil {
 				return result, wrapDriverErr(conn, swErr, fmt.Sprintf("设置导入起始 Schema %q 失败", opts.Schema))
 			}
@@ -191,7 +194,9 @@ func ImportSQLFile(ctx context.Context, conn driver.Conn, opts ImportOptions) (d
 			rbSQL = "ROLLBACK AND NO CHAIN NO RELEASE"
 		}
 		var rbErr error
-		if ctxExec, ok := conn.(driver.ContextExecutor); ok {
+		if hasImportExec && opts.Dialect == dto.EngineOracle {
+			rbErr = importExec.RollbackImportTx(rbCtx)
+		} else if ctxExec, ok := conn.(driver.ContextExecutor); ok {
 			_, rbErr = ctxExec.ExecWithContext(rbCtx, driver.BoundStatement{SQL: rbSQL})
 		} else {
 			_, rbErr = qExec.Exec(rbCtx, driver.BoundStatement{SQL: rbSQL})
@@ -282,7 +287,7 @@ func ImportSQLFile(ctx context.Context, conn driver.Conn, opts ImportOptions) (d
 			st := inspectLiveTx(inTx)
 			wasInTx = st == driver.ConnTxInTx || st == driver.ConnTxFailed
 			inTx = wasInTx
-		} else if opts.Dialect == dto.EngineSQLite && hasTxInspector {
+		} else if (opts.Dialect == dto.EngineSQLite || opts.Dialect == dto.EngineOracle) && hasTxInspector {
 			st := inspectLiveTx(inTx)
 			if st == driver.ConnTxInTx || st == driver.ConnTxFailed {
 				wasInTx = true
@@ -326,10 +331,26 @@ func ImportSQLFile(ctx context.Context, conn driver.Conn, opts ImportOptions) (d
 			return errStopImport
 		}
 
-		// 2. MySQL / MariaDB explicit-tx implicit-commit pre-rejection (BEFORE sending to DB!).
-		//    Explicitly allows CREATE TEMPORARY TABLE / DROP TEMPORARY TABLE while preserving inTx=true.
+		// 2. MySQL / MariaDB & Oracle explicit/open-tx implicit-commit pre-rejection (BEFORE sending to DB!).
+		//    MySQL/MariaDB explicitly allow CREATE/DROP TEMPORARY TABLE while preserving inTx=true.
+		//    Oracle rejects implicit-commit DDL and SET TRANSACTION / ambiguous tx control while an open tx is active.
 		if (opts.Dialect == dto.EngineMySQL || opts.Dialect == dto.EngineMariaDB) && wasInTx {
 			if reason := checkMySQLDisallowedInExplicitTx(stmt); reason != "" {
+				result.ExecutedStmts++
+				result.FailedStmts++
+				outcome := dto.StepFailed
+				if !hadImplicitCommitInTx && rollbackActiveTx(true) {
+					result.TxRolledBackOnError = true
+					outcome = dto.StepRolledBack
+					inTx = false
+				}
+				appendImportErr(stmtIndex, stmt.StartLine, stmt.Text, dto.ErrUnsupported, fmt.Sprintf("第 %d 行: %s", stmt.StartLine, reason), outcome)
+				result.Status = dto.TransferStatusFailed
+				stopped = true
+				return errStopImport
+			}
+		} else if opts.Dialect == dto.EngineOracle && wasInTx {
+			if reason := checkOracleDisallowedInOpenTx(stmt); reason != "" {
 				result.ExecutedStmts++
 				result.FailedStmts++
 				outcome := dto.StepFailed
@@ -361,7 +382,9 @@ func ImportSQLFile(ctx context.Context, conn driver.Conn, opts ImportOptions) (d
 		conn.ResetWireTracker()
 
 		var execErr error
-		if stmt.ReturnsRows {
+		if opts.Dialect == dto.EngineOracle && hasImportExec {
+			_, execErr = importExec.ExecImportStmt(ctx, driver.BoundStatement{SQL: stmt.Text})
+		} else if stmt.ReturnsRows {
 			stream, qErr := qExec.Query(ctx, driver.BoundStatement{SQL: stmt.Text})
 			if qErr != nil {
 				execErr = qErr
@@ -588,8 +611,31 @@ func advanceTxStateAfterSuccess(
 			sqliteSavepointDepth = 0
 			hadImplicitCommit = false
 		}
+	case sqlsplit.KindWrite:
+		if dialect == dto.EngineOracle {
+			words := extractImportWordsLimit(stmt.Text, dialect, 1)
+			if len(words) > 0 {
+				switch words[0].upper {
+				case "INSERT", "UPDATE", "DELETE", "MERGE", "CALL":
+					inTx = true
+					hadImplicitCommit = false
+				}
+			}
+		}
 	default:
-		if dialect == dto.EngineSQLite {
+		if dialect == dto.EngineOracle {
+			if stmt.Kind == sqlsplit.KindQuery && stmt.MutatesData {
+				// SELECT ... FOR UPDATE acquires row locks and starts an Oracle transaction.
+				inTx = true
+				hadImplicitCommit = false
+			} else {
+				words := extractImportWordsLimit(stmt.Text, dialect, 1)
+				if len(words) > 0 && (words[0].upper == "DECLARE" || words[0].upper == "BEGIN" || words[0].upper == "LOCK") {
+					inTx = true
+					hadImplicitCommit = false
+				}
+			}
+		} else if dialect == dto.EngineSQLite {
 			words := extractImportWordsLimit(stmt.Text, dialect, 1)
 			if len(words) > 0 {
 				switch words[0].upper {
@@ -1008,11 +1054,36 @@ func checkMySQLDisallowedInExplicitTx(stmt sqlsplit.Statement) string {
 	}
 }
 
+// checkOracleDisallowedInOpenTx enforces pre-dispatch rejection of Oracle implicit-commit DDL,
+// SET TRANSACTION / SET ROLE, and unrecognized transaction control statements while an uncommitted
+// transaction is active, while permitting DML, COMMIT, ROLLBACK, SAVEPOINT, and anonymous PL/SQL
+// blocks (needed for large DBMS_LOB inserts).
+func checkOracleDisallowedInOpenTx(stmt sqlsplit.Statement) string {
+	toks := extractImportWordsLimit(stmt.Text, dto.EngineOracle, 3)
+	if len(toks) == 0 {
+		return ""
+	}
+	first := toks[0].upper
+	switch first {
+	case "INSERT", "UPDATE", "DELETE", "MERGE", "SELECT", "WITH",
+		"COMMIT", "ROLLBACK", "SAVEPOINT", "DECLARE", "BEGIN":
+		return ""
+	case "SET":
+		return "Oracle 未提交事务内禁止执行 SET TRANSACTION / SET CONSTRAINTS / SET ROLE 等会话事务控制语句，已于发送前拦截"
+	default:
+		return fmt.Sprintf("Oracle 未提交事务内禁止执行会触发隐式提交或边界不明的语句 (%s)，已于发送前拦截", first)
+	}
+}
+
 // cannotExcludePersistentSideEffect reports whether stmt could have caused persistent side effects
 // if bytes reached the database wire before an ambiguous transport error.
 // Covers all writes, DDL, COMMIT, and queries that may invoke mutating functions (such as
 // PostgreSQL SELECT pg_catalog.setval(...)) without maintaining a brittle function blacklist.
 func cannotExcludePersistentSideEffect(dialect dto.EngineType, stmt sqlsplit.Statement) bool {
+	if dialect == dto.EngineOracle && stmt.Kind == sqlsplit.KindBegin {
+		// In Oracle, BEGIN ... END; is an executable PL/SQL block that may mutate data.
+		return true
+	}
 	switch stmt.Kind {
 	case sqlsplit.KindRollback, sqlsplit.KindRollbackToSavepoint, sqlsplit.KindBegin, sqlsplit.KindUse:
 		return false
@@ -1112,6 +1183,25 @@ func isDefinitiveImportServerOutcome(
 		var se *moderncsqlite.Error
 		if errors.As(rawErr, &se) && (se.Code()&0xFF) == 19 { // SQLITE_CONSTRAINT
 			return true
+		}
+		return false
+	case dto.EngineOracle:
+		var oe *network.OracleError
+		if errors.As(rawErr, &oe) {
+			if oe.Bad() || oe.ErrCode == 28 || oe.ErrCode == 1089 ||
+				oe.ErrCode == 3113 || oe.ErrCode == 3114 || oe.ErrCode == 3135 ||
+				oe.ErrCode == 12570 || oe.ErrCode == 12571 {
+				return false
+			}
+			return true
+		}
+		if appErr != nil {
+			switch appErr.Code {
+			case dto.ErrSQLSyntax, dto.ErrInvalidArgument, dto.ErrNotFound, dto.ErrUnsupported,
+				dto.ErrReadOnlyDenied, dto.ErrTxAborted, dto.ErrConcurrencyConflict,
+				dto.ErrStatementCanceled:
+				return true
+			}
 		}
 		return false
 	}

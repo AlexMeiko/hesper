@@ -236,6 +236,7 @@ jobs:
           );
           INSERT INTO HESPER_OWNER.E2E_DROP_SCRATCH VALUES (1, 'to drop');
           COMMIT;
+          GRANT CREATE TRIGGER TO HESPER_OWNER;
           GRANT READ ON HESPER_OWNER.ORDER_ITEMS TO HESPER_QA;
           GRANT READ ON HESPER_OWNER.MV_ORDER_SUMMARY TO HESPER_QA;
           GRANT SELECT ON HESPER_OWNER.SEQ_ORDER_NO TO HESPER_QA;
@@ -263,7 +264,7 @@ jobs:
           HESPER_ORACLE_EXPECT_KIND: "query_text"
           HESPER_ORACLE_INVISIBLE_VIEW: "SECRET_UNGRANTED_VIEW"
         run: |
-          go test -tags "server purego" -v -race -count=1 ./internal/driver/oracle ./internal/changeset ./internal/sqlsplit ./internal/session ./internal/service
+          go test -tags "server purego" -v -race -count=1 ./internal/driver/oracle ./internal/changeset ./internal/sqlsplit ./internal/session ./internal/service ./internal/transfer
 
       - name: Verify Oracle owner full GET_DDL view declaration (-race)
         env:

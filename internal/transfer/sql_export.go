@@ -56,9 +56,6 @@ type ExportOptions struct {
 
 // ValidateExportArgs validates request arguments independent of database inspection.
 func ValidateExportArgs(dialect dto.EngineType, tables []string, includeDDL, includeData, includeDropTable bool, batchRows, maxBatchBytes int) ([]string, int, int, *dto.AppError) {
-	if dialect == dto.EngineOracle {
-		return nil, 0, 0, dto.NewAppError(dto.ErrUnsupported, "Oracle 暂不支持流式 SQL 文件导出", string(dialect))
-	}
 	if !includeDDL && !includeData {
 		return nil, 0, 0, dto.NewAppError(dto.ErrInvalidArgument, "请至少选择导出表结构 (DDL) 或表数据 (INSERT)", "")
 	}
@@ -129,9 +126,6 @@ func InspectExportPlan(
 	tables []string,
 	includeDDL, includeData bool,
 ) (*ExportPlan, error) {
-	if dialect == dto.EngineOracle {
-		return nil, dto.NewAppError(dto.ErrUnsupported, "Oracle 暂不支持流式 SQL 文件导出", string(dialect))
-	}
 	inspector, ok := conn.(driver.TableExportInspector)
 	if !ok {
 		return nil, dto.NewAppError(dto.ErrUnsupported, "当前数据库驱动不支持流式 SQL 导出结构探测", string(dialect))
@@ -142,6 +136,9 @@ func InspectExportPlan(
 	}
 	if len(cleanTables) == 0 {
 		return nil, dto.NewAppError(dto.ErrInvalidArgument, "请至少选择一张要导出的表", "")
+	}
+	if dialect == dto.EngineOracle && strings.TrimSpace(schema) == "" {
+		return nil, dto.NewAppError(dto.ErrInvalidArgument, "Oracle 导出必须指定目标 Schema (Owner)", "")
 	}
 	if dialect == dto.EnginePostgres && schema == "" {
 		schema = "public"
@@ -219,6 +216,7 @@ func buildExportPlanFromSpecs(
 	var nonTxTables []string
 	var specWarnings []string
 	hasPGSequences := false
+	hasOracleIdentity := false
 
 	// Build directed dependency graph: parentIdx -> childIdx (parents must precede children).
 	n := len(cleanTables)
@@ -255,6 +253,18 @@ func buildExportPlanFromSpecs(
 		}
 		if dialect == dto.EnginePostgres && includeDDL && len(spec.PostDataSequences) > 0 {
 			hasPGSequences = true
+		}
+		if dialect == dto.EngineOracle && includeDDL {
+			if len(spec.PostDataAlters) > 0 {
+				hasOracleIdentity = true
+			} else {
+				for _, col := range spec.Columns {
+					if col.IdentityKind != "" {
+						hasOracleIdentity = true
+						break
+					}
+				}
+			}
 		}
 
 		seenParent := make(map[string]struct{})
@@ -356,6 +366,11 @@ func buildExportPlanFromSpecs(
 	if hasPGSequences {
 		plan.SnapshotWarnings = append(plan.SnapshotWarnings,
 			"PostgreSQL 序列状态 (last_value, is_called) 不受表数据 MVCC 读快照约束，导出文件记录的是读取序列瞬间的观察值",
+		)
+	}
+	if hasOracleIdentity {
+		plan.SnapshotWarnings = append(plan.SnapshotWarnings,
+			"Oracle 身份列恢复后将通过 START WITH LIMIT VALUE 从已装载数据继续发号 (不消耗源库 NEXTVAL)；ALL_SEQUENCES.LAST_NUMBER 受序列缓存影响，不能代表精确下一发号值",
 		)
 	}
 	for _, w := range specWarnings {
@@ -470,14 +485,20 @@ func ExportTablesSQL(ctx context.Context, conn driver.Conn, opts ExportOptions) 
 		sameFilePathIdentity(opts.SourceFilePath, opts.FilePath) {
 		return result, dto.NewAppError(dto.ErrInvalidArgument, "导出目标文件路径不能与源 SQLite 数据库文件相同，避免覆盖源库", opts.FilePath)
 	}
-	qExec, ok := conn.(driver.QueryExecutor)
-	if !ok {
+	qExec, hasQueryExec := conn.(driver.QueryExecutor)
+	rowStreamerCheck, hasRowStreamerCheck := conn.(driver.TableExportRowStreamer)
+	snapStarter, hasSnapStarter := conn.(driver.ExportSnapshotStarter)
+	_ = rowStreamerCheck
+	if !hasQueryExec && !(hasRowStreamerCheck && hasSnapStarter) {
 		return result, dto.NewAppError(dto.ErrUnsupported, "当前数据库驱动不支持流式导出查询", string(opts.Dialect))
 	}
 
 	dialect := opts.Dialect
 	db := opts.Database
 	schema := opts.Schema
+	if dialect == dto.EngineOracle && strings.TrimSpace(schema) == "" {
+		return result, dto.NewAppError(dto.ErrInvalidArgument, "Oracle 导出必须指定目标 Schema (Owner)", "")
+	}
 	if dialect == dto.EnginePostgres && schema == "" {
 		schema = "public"
 	}
@@ -486,7 +507,17 @@ func ExportTablesSQL(ctx context.Context, conn driver.Conn, opts ExportOptions) 
 	}
 
 	// Open single-connection consistent read snapshot BEFORE inspecting specs and streaming rows.
-	cleanupSnapshot, snapErr := beginExportSnapshot(ctx, qExec, dialect)
+	// Drivers implementing ExportSnapshotStarter (such as Oracle using session.BeginTx +
+	// SET TRANSACTION READ ONLY) manage the read-only snapshot transaction directly without exposing Conn.Exec.
+	var (
+		cleanupSnapshot func()
+		snapErr         error
+	)
+	if hasSnapStarter {
+		cleanupSnapshot, snapErr = snapStarter.BeginExportSnapshot(ctx)
+	} else {
+		cleanupSnapshot, snapErr = beginExportSnapshot(ctx, qExec, dialect)
+	}
 	if snapErr != nil {
 		if isCanceled() {
 			result.Status = dto.TransferStatusCanceled
@@ -495,7 +526,9 @@ func ExportTablesSQL(ctx context.Context, conn driver.Conn, opts ExportOptions) 
 		}
 		return result, wrapDriverErr(conn, snapErr, "开启导出只读一致快照失败")
 	}
-	defer cleanupSnapshot()
+	if cleanupSnapshot != nil {
+		defer cleanupSnapshot()
+	}
 
 	// For PostgreSQL, acquire ACCESS SHARE locks in deterministic sorted order BEFORE the first
 	// query establishes the REPEATABLE READ snapshot (matching pg_dump), preventing concurrent TRUNCATE
@@ -600,7 +633,11 @@ func ExportTablesSQL(ctx context.Context, conn driver.Conn, opts ExportOptions) 
 
 	// Phase 1: Reverse-topological DROP TABLE IF EXISTS (children before parents).
 	if opts.IncludeDDL && opts.IncludeDropTable {
-		if _, err := bw.WriteString("-- Phase 1: DROP TABLE (reverse dependency order)\n"); err != nil {
+		phase1Header := "-- Phase 1: DROP TABLE (reverse dependency order)\n"
+		if dialect == dto.EngineOracle {
+			phase1Header = "-- Phase 1: DROP TABLE (reverse dependency order; DROP TABLE IF EXISTS requires Oracle 23ai+)\n"
+		}
+		if _, err := bw.WriteString(phase1Header); err != nil {
 			return result, dto.NewAppError(dto.ErrInternal, "写入导出文件失败", err.Error())
 		}
 		for i := len(plan.Specs) - 1; i >= 0; i-- {
@@ -750,8 +787,21 @@ func ExportTablesSQL(ctx context.Context, conn driver.Conn, opts ExportOptions) 
 			if len(streamCols) < len(insertCols) {
 				streamCols = make([]dto.ColumnMeta, len(insertCols))
 				for i, c := range insertCols {
-					streamCols[i] = dto.ColumnMeta{Name: c.Name, Kind: c.Kind}
+					streamCols[i] = dto.ColumnMeta{Name: c.Name, DatabaseType: c.DatabaseType, Kind: c.Kind}
 				}
+			} else {
+				// Copy and backfill DatabaseType from inspected ExportColumnSpec when omitted by the stream.
+				enriched := make([]dto.ColumnMeta, len(insertCols))
+				for i, c := range insertCols {
+					enriched[i] = streamCols[i]
+					if enriched[i].DatabaseType == "" {
+						enriched[i].DatabaseType = c.DatabaseType
+					}
+					if enriched[i].Name == "" {
+						enriched[i].Name = c.Name
+					}
+				}
+				streamCols = enriched
 			}
 
 			var batchBuf strings.Builder
@@ -812,6 +862,34 @@ func ExportTablesSQL(ctx context.Context, conn driver.Conn, opts ExportOptions) 
 						fmt.Sprintf("表 %s 第 %d 行返回列数不足 (%d < %d)", spec.Table, tableRowNum, len(row), len(insertCols)),
 						"",
 					)
+				}
+
+				if dialect == dto.EngineOracle {
+					rowStmt, fmtErr := formatOracleRowStatement(emitTbl, colList, row[:len(insertCols)], streamCols, rowBlobs)
+					// Release per-row blob references immediately after formatting this row.
+					rowBlobs = nil
+					if fmtErr != nil {
+						_ = stream.Close()
+						return result, fmtErr
+					}
+					if len(rowStmt) > ImportMaxStmtBytes {
+						_ = stream.Close()
+						return result, dto.NewAppError(
+							dto.ErrStatementTooLarge,
+							fmt.Sprintf(
+								"表 %s 第 %d 行编码后的单条 INSERT 语句大小 (%d 字节) 超过上限 (%d 字节)，已终止导出以确保文件可被流式导入",
+								spec.Table, tableRowNum, len(rowStmt), ImportMaxStmtBytes,
+							),
+							fmt.Sprintf("table=%s row=%d bytes=%d limit=%d", spec.Table, tableRowNum, len(rowStmt), ImportMaxStmtBytes),
+						)
+					}
+					if _, wErr := bw.WriteString(rowStmt); wErr != nil {
+						_ = stream.Close()
+						return result, dto.NewAppError(dto.ErrInternal, "写入 Oracle INSERT 语句失败", wErr.Error())
+					}
+					rowsExported++
+					emitProgress(dto.TransferStatusRunning, spec.Table, false)
+					continue
 				}
 
 				tupleBuf.Reset()
@@ -886,6 +964,13 @@ func ExportTablesSQL(ctx context.Context, conn driver.Conn, opts ExportOptions) 
 				return result, dto.NewAppError(dto.ErrInternal, "写入 MySQL sql_mode 恢复语句失败", err.Error())
 			}
 		}
+		if dialect == dto.EngineOracle && rowsExported > 0 {
+			// Explicitly commit Phase 3 DML before Phase 4 DDL (triggers / identity alters)
+			// so Oracle import enters Phase 4 with an idle transaction.
+			if _, err := bw.WriteString("COMMIT;\n\n"); err != nil {
+				return result, dto.NewAppError(dto.ErrInternal, "写入 Oracle COMMIT 语句失败", err.Error())
+			}
+		}
 	} else {
 		completedTables = totalTables
 	}
@@ -951,6 +1036,18 @@ func ExportTablesSQL(ctx context.Context, conn driver.Conn, opts ExportOptions) 
 				}
 				if _, err := fmt.Fprintf(bw, "INSERT INTO sqlite_sequence(name, seq) VALUES (%s, %d);\n", lit, *spec.SQLiteSeqValue); err != nil {
 					return result, dto.NewAppError(dto.ErrInternal, "写入 SQLite 序列恢复语句失败", err.Error())
+				}
+			}
+			for _, alter := range spec.PostDataAlters {
+				trimmed := strings.TrimSpace(alter)
+				if trimmed == "" {
+					continue
+				}
+				if err := ensurePostHeader(); err != nil {
+					return result, dto.NewAppError(dto.ErrInternal, "写入导出文件失败", err.Error())
+				}
+				if err := writeBoundedDDLStmt(bw, spec.Table, "后置结构调整 DDL", ensureTrailingSemicolon(trimmed)); err != nil {
+					return result, err
 				}
 			}
 		}
@@ -1034,6 +1131,16 @@ func beginExportSnapshot(ctx context.Context, qExec driver.QueryExecutor, dialec
 			_, _ = qExec.Exec(rbCtx, driver.BoundStatement{SQL: "PRAGMA query_only = OFF"})
 		}, nil
 
+	case dto.EngineOracle:
+		if _, err := qExec.Exec(ctx, driver.BoundStatement{SQL: "SET TRANSACTION READ ONLY"}); err != nil {
+			return func() {}, err
+		}
+		return func() {
+			rbCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_, _ = qExec.Exec(rbCtx, driver.BoundStatement{SQL: "ROLLBACK"})
+		}, nil
+
 	default:
 		return func() {}, nil
 	}
@@ -1098,6 +1205,21 @@ func writeBoundedDDLStmt(bw *bufio.Writer, table, label, stmt string) error {
 }
 
 func writeTriggerDDL(bw *bufio.Writer, dialect dto.EngineType, table, ddl, triggerSQLMode string) error {
+	if dialect == dto.EngineOracle {
+		body := strings.TrimSpace(ddl)
+		block := body + "\n/\n"
+		if len(block) > ImportMaxStmtBytes {
+			return dto.NewAppError(
+				dto.ErrStatementTooLarge,
+				fmt.Sprintf("表 %s 的触发器 DDL 大小 (%d 字节) 超过上限 (%d 字节)", table, len(block), ImportMaxStmtBytes),
+				fmt.Sprintf("table=%s bytes=%d limit=%d", table, len(block), ImportMaxStmtBytes),
+			)
+		}
+		if _, err := bw.WriteString(block); err != nil {
+			return dto.NewAppError(dto.ErrInternal, "写入 Oracle 触发器 DDL 失败", err.Error())
+		}
+		return nil
+	}
 	if dialect == dto.EngineMySQL || dialect == dto.EngineMariaDB {
 		body := strings.TrimRight(ddl, " \t\r\n;")
 		if len(body)+1 > ImportMaxStmtBytes {
