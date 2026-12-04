@@ -1,0 +1,368 @@
+// Package oracle opens a single password-authenticated Oracle PDB session for
+// catalog access. It exposes no user SQL executor.
+package oracle
+
+import (
+	"context"
+	"database/sql"
+	sqldriver "database/sql/driver"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	go_ora "github.com/sijms/go-ora/v3"
+	"github.com/sijms/go-ora/v3/network"
+
+	"hesper/internal/driver"
+	"hesper/internal/dto"
+)
+
+const engine = dto.EngineOracle
+
+var errRedirect = errors.New("Oracle listener requested another dial")
+
+type Opener struct {
+	dial dialFunc
+}
+
+func NewOpener() *Opener { return &Opener{} }
+
+func (*Opener) Type() dto.EngineType { return engine }
+
+func connectURL(cfg driver.ResolvedConfig) (url.URL, time.Duration, error) {
+	if cfg.Engine != "" && cfg.Engine != engine {
+		return url.URL{}, 0, dto.NewAppError(dto.ErrInvalidArgument, "连接配置与 Oracle 驱动不匹配", "")
+	}
+	if cfg.Password == "" {
+		return url.URL{}, 0, dto.NewAppError(dto.ErrInvalidArgument, "Oracle 普通密码认证需要密码", "")
+	}
+	if cfg.TunnelGen != 0 || cfg.DialContext != nil {
+		return url.URL{}, 0, dto.NewAppError(dto.ErrUnsupported, "Oracle 目前仅支持直接 TCP 连接", "")
+	}
+	p := dto.ConnectionParams{Host: cfg.Host, Port: cfg.Port, DefaultDatabase: cfg.Database, Username: cfg.Username, TLS: cfg.TLS, ConnectTimeoutS: cfg.TimeoutSec}
+	if err := driver.NormalizeOracleParams(&p); err != nil {
+		return url.URL{}, 0, err
+	}
+	timeout := time.Duration(cfg.TimeoutSec) * time.Second
+	if timeout == 0 {
+		timeout = 10 * time.Second
+	}
+	return url.URL{
+		Scheme: "oracle",
+		User:   url.UserPassword(cfg.Username, cfg.Password),
+		Host:   net.JoinHostPort(p.Host, strconv.Itoa(p.Port)),
+		Path:   "/" + cfg.Database,
+		RawQuery: url.Values{
+			// Negotiate each physical session independently of the process-wide cookie.
+			"FAST LOGIN": {"FALSE"},
+			// Catalogs return text. Skip go-ora's timezone probe against an
+			// unqualified DUAL that could resolve to an application view.
+			"SERVER LOCATION": {"UTC"},
+		}.Encode(),
+	}, timeout, nil
+}
+
+// Identity records the server's answers. Service is independent of the
+// caller's configured route, which may have a different spelling.
+type Identity struct {
+	Product, Version          string
+	Service, PDB, ContainerID string
+	DatabaseUniqueName        string
+	SessionUser, Schema       string
+	Instance, SID             string
+}
+
+const identitySQL = `SELECT p.product, p.version_full,
+	SYS_CONTEXT('USERENV', 'SERVICE_NAME'), SYS_CONTEXT('USERENV', 'CON_NAME'),
+	SYS_CONTEXT('USERENV', 'CON_ID'), SYS_CONTEXT('USERENV', 'DB_UNIQUE_NAME'),
+	SYS_CONTEXT('USERENV', 'SESSION_USER'), SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'),
+	SYS_CONTEXT('USERENV', 'INSTANCE'), SYS_CONTEXT('USERENV', 'SID'),
+	SYS_CONTEXT('USERENV', 'ISDBA')
+	FROM SYS.PRODUCT_COMPONENT_VERSION p
+	WHERE p.product LIKE 'Oracle Database%' OR p.product LIKE 'Oracle AI Database%'`
+
+// Conn owns exactly one physical session. active serializes go-ora calls. A
+// canceler only touches the underlying net.Conn, which is safe to close while
+// the sole driver caller is performing the handshake, fetch, or logoff.
+type Conn struct {
+	active    chan struct{}
+	wire      atomic.Pointer[driver.TrackedConn]
+	closed    atomic.Bool
+	closeOnce sync.Once
+	closeErr  error
+	db        *sql.DB
+	session   *sql.Conn
+	identity  Identity
+	route     string
+}
+
+type dialFunc func(context.Context, string, string) (net.Conn, error)
+
+func (f dialFunc) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	return f(ctx, network, address)
+}
+
+func (o *Opener) Open(ctx context.Context, cfg driver.ResolvedConfig) (driver.Conn, error) {
+	u, timeout, err := connectURL(cfg)
+	if err != nil {
+		return nil, err
+	}
+	openCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	c := &Conn{route: cfg.Database, active: make(chan struct{}, 1)}
+	connector := go_ora.NewConnector(u.String()).(*go_ora.OracleConnector)
+	dial := o.dial
+	if dial == nil {
+		dial = (&net.Dialer{}).DialContext
+	}
+	dialed := false
+	connector.Dialer(dialFunc(func(_ context.Context, network, address string) (net.Conn, error) {
+		// go-ora follows listener redirects by calling Connect/DialContext
+		// again, including when the advertised address is unchanged.
+		if dialed || network != "tcp" || address != u.Host {
+			return nil, errRedirect
+		}
+		dialed = true
+		sock, err := dial(openCtx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		tracked := driver.NewTrackedConn(sock)
+		c.wire.Store(tracked)
+		if c.closed.Load() {
+			_ = tracked.Close()
+			return nil, net.ErrClosed
+		}
+		return tracked, nil
+	}))
+	c.db = sql.OpenDB(connector)
+	c.db.SetMaxOpenConns(1)
+	c.db.SetMaxIdleConns(0)
+	err = c.withInterrupt(openCtx, func() error {
+		// Own interruption via the socket. go-ora's context watcher can
+		// issue a late Break and does not cover every network fetch.
+		physicalCtx := context.WithoutCancel(openCtx)
+		var connectErr error
+		c.session, connectErr = c.db.Conn(physicalCtx)
+		if connectErr != nil {
+			return connectErr
+		}
+		return c.readIdentity(physicalCtx)
+	})
+	if err != nil {
+		c.AbortInFlight()
+		_ = c.Close()
+		return nil, classify(err, true)
+	}
+	c.ResetWireTracker()
+	return c, nil
+}
+
+func (c *Conn) readIdentity(ctx context.Context) (err error) {
+	rows, err := c.session.QueryContext(ctx, identitySQL)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, rows.Close()) }()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		return dto.NewAppError(dto.ErrUnsupported, "无法确定 Oracle 数据库版本", "")
+	}
+	id := &c.identity
+	var isDBA string
+	if err := rows.Scan(&id.Product, &id.Version, &id.Service, &id.PDB, &id.ContainerID,
+		&id.DatabaseUniqueName, &id.SessionUser, &id.Schema, &id.Instance, &id.SID, &isDBA); err != nil {
+		return err
+	}
+	if rows.Next() {
+		return dto.NewAppError(dto.ErrUnsupported, "Oracle 返回了多个产品版本，无法确定目标", "")
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	container, err := strconv.Atoi(id.ContainerID)
+	if err != nil || container < 3 || strings.EqualFold(id.PDB, "CDB$ROOT") || strings.EqualFold(id.PDB, "PDB$SEED") ||
+		!strings.EqualFold(isDBA, "FALSE") || strings.EqualFold(id.SessionUser, "SYS") {
+		return dto.NewAppError(dto.ErrUnsupported, "Oracle 连接诊断只支持使用普通身份连接业务 PDB", "")
+	}
+	if id.Version == "" || id.Service == "" || id.PDB == "" || id.DatabaseUniqueName == "" || id.SessionUser == "" || id.Schema == "" || id.Instance == "" || id.SID == "" {
+		return dto.NewAppError(dto.ErrUnsupported, "Oracle 返回的会话身份不完整", "")
+	}
+	return nil
+}
+
+func (c *Conn) withInterrupt(ctx context.Context, run func() error) error {
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		c.AbortInFlight()
+		close(done)
+	})
+	err := run()
+	if !stop() {
+		<-done
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		c.AbortInFlight()
+		return ctxErr
+	}
+	return err
+}
+
+func (c *Conn) Identity() Identity { return c.identity }
+
+func (c *Conn) ServerFact(ctx context.Context) (driver.ServerFact, error) {
+	if err := ctx.Err(); err != nil {
+		return driver.ServerFact{}, err
+	}
+	if c.closed.Load() {
+		return driver.ServerFact{}, classify(net.ErrClosed, false)
+	}
+	id := c.identity
+	return driver.ServerFact{
+		DetectedType: engine, ServerVersion: id.Version, CurrentDB: c.route,
+		CurrentSchema: id.Schema, ServerConnID: id.Instance + "/" + id.SID,
+	}, nil
+}
+
+func (c *Conn) use(ctx context.Context, run func(context.Context) error) error {
+	select {
+	case c.active <- struct{}{}:
+		defer func() { <-c.active }()
+	case <-ctx.Done():
+		return dto.NewAppError(dto.ErrStatementCanceled, "Oracle 操作尚未发出", "").WithCause(ctx.Err())
+	}
+	if c.closed.Load() {
+		return classify(net.ErrClosed, false)
+	}
+	if err := ctx.Err(); err != nil {
+		return dto.NewAppError(dto.ErrStatementCanceled, "Oracle 操作尚未发出", "").WithCause(err)
+	}
+	err := c.withInterrupt(ctx, func() error { return run(context.WithoutCancel(ctx)) })
+	if err == nil {
+		return nil
+	}
+	appErr := classify(err, false)
+	if c.closed.Load() && appErr.Code != dto.ErrSessionLost {
+		return classify(net.ErrClosed, false)
+	}
+	if appErr.Code == dto.ErrSessionLost {
+		c.AbortInFlight()
+	}
+	return appErr
+}
+
+func (c *Conn) Ping(ctx context.Context) error { return c.use(ctx, c.session.PingContext) }
+
+func (c *Conn) cutWire() {
+	if w := c.wire.Load(); w != nil {
+		_ = w.Close()
+	}
+}
+
+func (c *Conn) AbortInFlight() {
+	c.closed.Store(true)
+	c.cutWire()
+}
+
+func (c *Conn) Close() error {
+	c.closeOnce.Do(func() {
+		interrupted := c.closed.Swap(true)
+		select {
+		case c.active <- struct{}{}:
+		default:
+			interrupted = true
+			c.cutWire()
+			c.active <- struct{}{}
+		}
+		defer func() { <-c.active }()
+		timeout := time.AfterFunc(2*time.Second, c.cutWire)
+		defer timeout.Stop()
+		var err error
+		if c.session != nil {
+			err = c.session.Close()
+		}
+		if c.db != nil {
+			err = errors.Join(err, c.db.Close())
+		}
+		c.cutWire()
+		if err != nil && !interrupted {
+			c.closeErr = classify(err, false)
+		}
+	})
+	return c.closeErr
+}
+
+func (*Conn) Dialect() dto.EngineType { return engine }
+func (*Conn) Capabilities(string) dto.Capabilities {
+	return dto.Capabilities{HasDatabases: true, HasSchemas: true, SupportsViews: true, ViewDefinitionsOnly: true}
+}
+func (c *Conn) WriteSent() bool                               { return c.wire.Load().WriteSent() }
+func (c *Conn) WriteSentWithoutResponse() bool                { return c.wire.Load().WriteSentWithoutResponse() }
+func (c *Conn) ClassifyError(err error, _ bool) *dto.AppError { return classify(err, false) }
+func (c *Conn) ResetWireTracker() {
+	if wire := c.wire.Load(); wire != nil {
+		wire.Reset()
+	}
+}
+
+func classify(err error, opening bool) *dto.AppError {
+	if err == nil {
+		return nil
+	}
+	var appErr *dto.AppError
+	if errors.As(err, &appErr) {
+		return appErr
+	}
+	if errors.Is(err, errRedirect) {
+		return dto.NewAppError(dto.ErrUnsupported, "Oracle 监听重定向或重复拨号不受支持", "")
+	}
+	code, msg := dto.ErrInternal, "Oracle 读取元数据失败"
+	if opening {
+		code, msg = dto.ErrConnectionFailed, "无法连接或识别 Oracle 数据库"
+	} else {
+		var opErr *net.OpError
+		if errors.As(err, &opErr) || errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) ||
+			errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, sqldriver.ErrBadConn) || errors.Is(err, sql.ErrConnDone) ||
+			errors.Is(err, network.ErrConnReset) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			code, msg = dto.ErrSessionLost, "Oracle 物理会话已断开"
+		}
+	}
+	var dbErr *network.OracleError
+	if errors.As(err, &dbErr) {
+		if !opening && dbErr.Bad() {
+			code, msg = dto.ErrSessionLost, "Oracle 物理会话已断开"
+		}
+		switch dbErr.ErrCode {
+		case 1017, 28000, 28001:
+			code, msg = dto.ErrAuthFailed, "Oracle 账号认证失败"
+		case 12514, 12504:
+			code, msg = dto.ErrConnectionFailed, "Oracle 监听器无法提供请求的 service"
+		case 1013:
+			code, msg = dto.ErrStatementCanceled, "Oracle 已确认中断当前操作"
+		case 31603, 942:
+			code, msg = dto.ErrNotFound, "当前 Oracle 账号无法查看该对象或其声明"
+		case 20001:
+			code, msg = dto.ErrUnsupported, "视图声明超过显示上限"
+		case 1031:
+			code, msg = dto.ErrUnsupported, "当前 Oracle 账号缺少执行此操作的权限"
+		}
+		// Credentials, raw descriptors and arbitrary server error text must
+		// never escape through the message, detail or unwrapped error.
+		return dto.NewAppError(code, msg, fmt.Sprintf("ORA-%05d", dbErr.ErrCode)).WithCause(network.NewOracleError(dbErr.ErrCode))
+	}
+	for _, cause := range []error{context.DeadlineExceeded, context.Canceled, net.ErrClosed} {
+		if errors.Is(err, cause) {
+			return dto.NewAppError(code, msg, cause.Error()).WithCause(cause)
+		}
+	}
+	return dto.NewAppError(code, msg, "")
+}

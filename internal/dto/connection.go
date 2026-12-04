@@ -8,6 +8,7 @@ const (
 	EnginePostgres EngineType = "postgres"
 	EngineMariaDB  EngineType = "mariadb"
 	EngineSQLite   EngineType = "sqlite"
+	EngineOracle   EngineType = "oracle"
 	EngineFake     EngineType = "fake"
 )
 
@@ -123,6 +124,7 @@ type ConnectResult struct {
 // Capabilities declares what objects and behaviors a connected database supports.
 // Frontend renders tree nodes and controls strictly from this struct.
 type Capabilities struct {
+	ViewDefinitionsOnly        bool `json:"viewDefinitionsOnly,omitempty"`
 	HasDatabases               bool `json:"hasDatabases"`
 	HasSchemas                 bool `json:"hasSchemas"`
 	SwitchDBReconnects         bool `json:"switchDbReconnects"`

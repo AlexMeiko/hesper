@@ -1,5 +1,12 @@
 package dto
 
+// ViewDefinition distinguishes a complete server-generated declaration from
+// just the SELECT body available to a reader with limited catalog privileges.
+type ViewDefinition struct {
+	Kind string `json:"kind"` // ddl | query_text
+	Text string `json:"text"`
+}
+
 // DatabaseInfo represents a database entry in the explorer tree.
 type DatabaseInfo struct {
 	Name      string `json:"name"`
