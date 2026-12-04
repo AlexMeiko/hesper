@@ -3,8 +3,22 @@ import { nextTick } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { api } from '@/api/client'
-import { EngineType, ErrorCode, RowIdentityKind, SessionState, ValueKind } from '@/api/types'
+import {
+  CellInputMode,
+  CleanupAction,
+  DDLAtomicity,
+  EngineType,
+  ErrorCode,
+  GridApplyOutcome,
+  ObjectKind,
+  RowIdentityKind,
+  SessionState,
+  StepOutcome,
+  ValueKind,
+} from '@/api/types'
 import App from '@/App.vue'
+import ChangePlanModal from '@/components/ChangePlanModal.vue'
+import CleanupConfirmModal from '@/components/CleanupConfirmModal.vue'
 import CommandPalette from '@/components/CommandPalette.vue'
 import ConnectionModal from '@/components/ConnectionModal.vue'
 import DatabaseOverviewView from '@/components/DatabaseOverviewView.vue'
@@ -13,6 +27,7 @@ import QueryTabView from '@/components/QueryTabView.vue'
 import TableBrowseView from '@/components/TableBrowseView.vue'
 import TableDdlModal from '@/components/TableDdlModal.vue'
 import { useConnectionsStore } from '@/stores/connections'
+import { useGridEditStore } from '@/stores/gridEdit'
 import { useSchemaStore } from '@/stores/schema'
 import { useUiStore } from '@/stores/ui'
 import { useWorkspaceStore } from '@/stores/workspace'
@@ -292,7 +307,7 @@ describe('Oracle Read-Only Query Edition UI', () => {
     await modal.findAll('button').find((button) => button.text() === 'Oracle')!.trigger('click')
     const serviceInput = modal.get('input[placeholder*="FREEPDB1"]')
     await serviceInput.setValue('MY_SVC_ALIAS')
-    expect(modal.text()).toContain('Oracle 受限只读查询模式')
+    expect(modal.text()).toContain('只读模式 (默认勾选，拦截网格写入与对象清理)')
 
     vi.spyOn(api, 'testConnection').mockResolvedValueOnce({
       success: true,
@@ -1600,5 +1615,455 @@ describe('Oracle Read-Only Query Edition UI', () => {
     expect(previewCleanupSpy).not.toHaveBeenCalled()
     expect(dropSpy).not.toHaveBeenCalled()
     expect(ui.cleanupModal).toBeNull()
+  })
+
+  it('defaults new Oracle profiles to read-only while allowing opt-in writable mode and preserving saved writable profiles on edit', async () => {
+    const ui = useUiStore()
+    ui.openNewConnectionModal()
+    const modal = mount(ConnectionModal, { global: { stubs: { teleport: true } } })
+    await modal.findAll('button').find((button) => button.text() === 'Oracle')!.trigger('click')
+    await modal.get('input[placeholder*="FREEPDB1"]').setValue(database)
+
+    const roCheckbox = modal.get('[data-testid="connection-readonly-checkbox"]')
+    expect(roCheckbox.attributes('disabled')).toBeUndefined()
+    expect((roCheckbox.element as HTMLInputElement).checked).toBe(true)
+    expect(modal.get('[data-testid="oracle-readonly-helper"]').text()).toContain('取消勾选后可启用参数化事务网格编辑与对象清理')
+
+    // Explicitly uncheck read-only -> opt into writable grid & cleanup while SQL workbench stays restricted RO.
+    await roCheckbox.setValue(false)
+    expect((roCheckbox.element as HTMLInputElement).checked).toBe(false)
+    expect(modal.get('[data-testid="oracle-readonly-helper"]').text()).toContain('已开放参数化事务网格编辑')
+    expect(modal.get('[data-testid="oracle-readonly-helper"]').text()).toContain('SQL 查询工作台仍保持受限只读查询')
+
+    const testSpy = vi.spyOn(api, 'testConnection').mockResolvedValueOnce({
+      success: true,
+      detectedType: EngineType.EngineOracle,
+      serverVersion: '23.26.4.0.0',
+      currentSchema: 'HESPER_OWNER',
+      serverService: 'freepdb1',
+      serverPdb: 'FREEPDB1',
+      transportMode: 'TCP',
+      latencyMs: 5,
+      capabilities: oracleReadOnlyConnection().capabilities,
+    })
+    await modal.get('[data-testid="test-connection-btn"]').trigger('click')
+    await flushPromises()
+    expect(testSpy).toHaveBeenCalledOnce()
+    expect(testSpy.mock.calls[0][0].readOnly).toBe(false)
+    ui.closeConnectionModal()
+
+    // Editing a saved writable Oracle profile preserves readOnly: false (never forces readOnly back to true).
+    ui.openEditConnectionModal(
+      makeConn({
+        id: 'oracle-rw-1',
+        name: 'Oracle Writable',
+        driver: EngineType.EngineOracle,
+        readOnly: false,
+        params: { host: '127.0.0.1', port: 1521, username: 'HESPER_OWNER', defaultDatabase: database, tls: { mode: 'disable' } },
+      }),
+    )
+    await nextTick()
+    expect((modal.get('[data-testid="connection-readonly-checkbox"]').element as HTMLInputElement).checked).toBe(false)
+    ui.closeConnectionModal()
+  })
+
+  it('enables transactional grid editing, ChangePlan :1/:2 preview & commit, empty-string=NULL hints, and keyless insert-only on writable Oracle while locking read-only Oracle', async () => {
+    const conns = useConnectionsStore()
+    const ws = useWorkspaceStore()
+    const gridEdit = useGridEditStore()
+    const ui = useUiStore()
+    const rwConnId = 'oracle-grid-rw'
+
+    conns.connections = [
+      makeConn({
+        id: rwConnId,
+        name: 'Oracle Writable',
+        driver: EngineType.EngineOracle,
+        envColor: 'green',
+        readOnly: false,
+        params: { host: '127.0.0.1', port: 1521, username: 'HESPER_OWNER', defaultDatabase: database, tls: { mode: 'disable' } },
+      }),
+    ]
+    conns.activeMap[rwConnId] = oracleReadOnlyConnection({ connectionId: rwConnId, currentSchema: 'HESPER_OWNER' })
+
+    const keyedEditability = {
+      canWrite: true,
+      rowIdentity: RowIdentityKind.RowIdentityPrimaryKey,
+      keyColumns: ['ORDER_ID'],
+      batchTransactional: true,
+      storageEngine: 'Heap',
+      reasons: [],
+    }
+    const keyedDetail = {
+      database,
+      schema: 'HESPER_OWNER',
+      name: 'ORDERS',
+      engine: 'Heap',
+      columns: [
+        {
+          name: 'ORDER_ID',
+          dataType: 'NUMBER',
+          columnType: 'NUMBER(18)',
+          nullable: false,
+          isPrimaryKey: true,
+          autoIncrement: false,
+          identityKind: 'always',
+          ordinalPos: 1,
+          hasDefault: false,
+          insertable: false,
+          updatable: false,
+          readOnlyReason: 'IDENTITY ALWAYS 列不可手动写入',
+        },
+        {
+          name: 'NOTE',
+          dataType: 'VARCHAR2',
+          columnType: 'VARCHAR2(200 CHAR)',
+          nullable: true,
+          isPrimaryKey: false,
+          autoIncrement: false,
+          ordinalPos: 2,
+          hasDefault: false,
+          insertable: true,
+          updatable: true,
+        },
+        {
+          name: 'VIRT_COL',
+          dataType: 'NUMBER',
+          columnType: 'NUMBER',
+          nullable: true,
+          isPrimaryKey: false,
+          autoIncrement: false,
+          generatedKind: 'virtual',
+          ordinalPos: 3,
+          hasDefault: false,
+          insertable: false,
+          updatable: false,
+          readOnlyReason: '虚拟生成列不可写入',
+        },
+      ],
+      indexes: [],
+      editability: keyedEditability,
+    }
+    const browseResp = {
+      columns: [
+        { name: 'ORDER_ID', databaseType: 'NUMBER(18)', kind: ValueKind.KindInt, nullable: false, isPrimaryKey: true },
+        { name: 'NOTE', databaseType: 'VARCHAR2(200 CHAR)', kind: ValueKind.KindString, nullable: true },
+        { name: 'VIRT_COL', databaseType: 'NUMBER', kind: ValueKind.KindDecimal, nullable: true },
+      ],
+      rows: [
+        [
+          { kind: ValueKind.KindInt, text: '1' },
+          { kind: ValueKind.KindString, text: 'initial' },
+          { kind: ValueKind.KindDecimal, text: '2' },
+        ],
+      ],
+      page: 1,
+      pageSize: 200,
+      hasMore: false,
+      totalKnown: false,
+      totalRows: 0,
+      durationMs: 4,
+      executedSql: 'SELECT "ORDER_ID", "NOTE", "VIRT_COL" FROM "HESPER_OWNER"."ORDERS"',
+      stableOrderUsed: true,
+      editability: keyedEditability,
+    }
+    vi.spyOn(api, 'browseTable').mockResolvedValue(browseResp)
+    vi.spyOn(api, 'getTableDetail').mockResolvedValue(keyedDetail)
+    const previewSpy = vi.spyOn(api, 'previewGridChanges').mockResolvedValueOnce({
+      planId: 'ora-plan-1',
+      isProduction: false,
+      deleteCount: 0,
+      updateCount: 1,
+      insertCount: 1,
+      steps: [
+        {
+          index: 0,
+          op: 'update',
+          rowKey: 'row-1',
+          sql: 'UPDATE "HESPER_OWNER"."ORDERS" SET "NOTE" = :1 WHERE "ORDER_ID" = :2 AND "NOTE" = :3',
+          previewSql: 'UPDATE "HESPER_OWNER"."ORDERS" SET "NOTE" = \'updated\' WHERE "ORDER_ID" = 1 AND "NOTE" = \'initial\'',
+          params: ['updated', '1', 'initial'],
+        },
+        {
+          index: 1,
+          op: 'insert',
+          rowKey: 'insert-1',
+          sql: 'INSERT INTO "HESPER_OWNER"."ORDERS" ("NOTE") VALUES (:1)',
+          previewSql: 'INSERT INTO "HESPER_OWNER"."ORDERS" ("NOTE") VALUES (\'new-row\')',
+          params: ['new-row'],
+        },
+      ],
+    })
+    const applySpy = vi.spyOn(api, 'applyGridChanges').mockResolvedValueOnce({
+      planId: 'ora-plan-1',
+      outcome: GridApplyOutcome.GridApplyCommitted,
+      appliedCount: 2,
+      deleteCount: 0,
+      updateCount: 1,
+      insertCount: 1,
+    })
+
+    const tab = (await ws.openTableBrowse(rwConnId, database, 'HESPER_OWNER', 'ORDERS'))!
+    await flushPromises()
+    const wrapper = mount(
+      {
+        components: { TableBrowseView, ChangePlanModal },
+        setup: () => ({ tab }),
+        template: '<div><TableBrowseView :tab="tab" :active="true" /><ChangePlanModal /></div>',
+      },
+      { global: { stubs: { teleport: true } } },
+    )
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="browse-editability-summary"]').text()).toContain('可编辑')
+    expect((wrapper.get('[data-testid="browse-add-row-btn"]').element as HTMLButtonElement).disabled).toBe(false)
+
+    // Click row-1 NOTE cell -> delete button unlocks AND DataGrid displays Oracle empty-string=NULL hint.
+    await wrapper.get('[data-row-key="row-1"][data-cell-col="1"]').trigger('click')
+    await nextTick()
+    expect((wrapper.get('[data-testid="browse-delete-row-btn"]').element as HTMLButtonElement).disabled).toBe(false)
+    expect(wrapper.get('[data-testid="grid-oracle-empty-null-hint"]').text()).toContain('Oracle: 字符列 "" 等价 NULL')
+
+    // Stage UPDATE + INSERT -> draft bar shows Oracle empty-string=NULL hint.
+    gridEdit.setExistingCell(tab.id, 0, 'NOTE', browseResp.rows[0][1], {
+      mode: CellInputMode.CellInputLiteral,
+      text: 'updated',
+    })
+    const insKey = gridEdit.addInsertRow(tab.id)!
+    gridEdit.setInsertCell(tab.id, insKey, 'NOTE', {
+      mode: CellInputMode.CellInputLiteral,
+      text: 'new-row',
+    })
+    await nextTick()
+    expect(wrapper.get('[data-testid="oracle-empty-string-hint"]').text()).toContain('空字符串 "" 在服务端等价于 NULL')
+
+    // Open ChangePlanModal -> verifies Oracle notice, :1/:2 parameterized template, and commits cleanly.
+    await wrapper.get('[data-testid="browse-preview-commit-btn"]').trigger('click')
+    await flushPromises()
+    expect(previewSpy).toHaveBeenCalledOnce()
+    expect(wrapper.get('[data-testid="change-plan-oracle-notice"]').text()).toContain(':1/:2 参数化绑定')
+    const toggleBtns = wrapper.findAll('[data-testid="toggle-step-params-btn"]')
+    await toggleBtns[0].trigger('click')
+    expect(wrapper.get('[data-testid="change-plan-step-params"]').text()).toContain('SET "NOTE" = :1 WHERE "ORDER_ID" = :2')
+
+    await wrapper.get('[data-testid="change-plan-submit-btn"]').trigger('click')
+    await flushPromises()
+    expect(applySpy).toHaveBeenCalledWith({ connectionId: rwConnId, planId: 'ora-plan-1' })
+    expect(ui.changePlanTabId).toBeNull()
+    expect(gridEdit.hasChanges(tab.id)).toBe(false)
+    wrapper.unmount()
+
+    // Keyless writable Oracle table: + 新增行 enabled, 删除行 disabled.
+    const keylessEditability = {
+      canWrite: true,
+      rowIdentity: RowIdentityKind.RowIdentityNone,
+      keyColumns: [],
+      batchTransactional: true,
+      storageEngine: 'Heap',
+      reasons: [],
+    }
+    vi.spyOn(api, 'browseTable').mockResolvedValueOnce({ ...browseResp, stableOrderUsed: false, editability: keylessEditability })
+    vi.spyOn(api, 'getTableDetail').mockResolvedValueOnce({ ...keyedDetail, name: 'KEYLESS_LOGS', editability: keylessEditability })
+    const keylessTab = (await ws.openTableBrowse(rwConnId, database, 'HESPER_OWNER', 'KEYLESS_LOGS'))!
+    await flushPromises()
+    const keylessView = mount(TableBrowseView, { props: { tab: keylessTab, active: true } })
+    await flushPromises()
+    expect(keylessView.get('[data-testid="browse-editability-summary"]').text()).toContain('仅支持新增行')
+    expect((keylessView.get('[data-testid="browse-add-row-btn"]').element as HTMLButtonElement).disabled).toBe(false)
+    await keylessView.get('[data-row-key="row-1"][data-cell-col="1"]').trigger('click')
+    expect((keylessView.get('[data-testid="browse-delete-row-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+    keylessView.unmount()
+
+    // Read-only Oracle profile locks both + 新增行 and 删除行 even when backend editability reports canWrite: true.
+    conns.connections[0].readOnly = true
+    const roView = mount(TableBrowseView, { props: { tab, active: true } })
+    await flushPromises()
+    expect(roView.get('[data-testid="browse-editability-summary"]').text()).toContain('只读连接')
+    expect((roView.get('[data-testid="browse-add-row-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+    await roView.get('[data-row-key="row-1"][data-cell-col="1"]').trigger('click')
+    expect((roView.get('[data-testid="browse-delete-row-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+    roView.unmount()
+  })
+
+  it('enables TRUNCATE/DROP cleanup UI on writable Oracle while keeping QueryTabView restricted read-only and read-only Oracle locked', async () => {
+    const conns = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const ws = useWorkspaceStore()
+    const ui = useUiStore()
+    const rwConnId = 'oracle-cleanup-rw'
+
+    conns.connections = [
+      makeConn({
+        id: rwConnId,
+        name: 'Oracle Writable',
+        driver: EngineType.EngineOracle,
+        envColor: 'green',
+        readOnly: false,
+        params: { host: '127.0.0.1', port: 1521, username: 'HESPER_OWNER', defaultDatabase: database, tls: { mode: 'disable' } },
+      }),
+    ]
+    conns.activeMap[rwConnId] = oracleReadOnlyConnection({ connectionId: rwConnId, currentSchema: 'HESPER_OWNER' })
+    schemaStore.setDatabases(rwConnId, [{ name: database, isSystem: false }])
+    vi.spyOn(api, 'listDatabases').mockResolvedValue([{ name: database, isSystem: false }])
+    vi.spyOn(api, 'listSchemaInfos').mockResolvedValue([{ name: 'HESPER_OWNER' }])
+    vi.spyOn(api, 'listTables').mockResolvedValue([
+      { database, schema: 'HESPER_OWNER', name: 'SCRATCH_T', oid: 1001, engine: 'Heap', estimatedRows: 3 },
+    ])
+    vi.spyOn(api, 'listViews').mockResolvedValue([
+      { database, schema: 'HESPER_OWNER', name: 'MV_SCRATCH', oid: 1002, kind: 'matview' },
+    ])
+    vi.spyOn(api, 'listSequences').mockResolvedValue([
+      { database, schema: 'HESPER_OWNER', name: 'SEQ_SCRATCH', oid: 1003, kind: 'sequence', comment: 'min=1, max=999, inc=1, cache=20, cycle=N, last=1' },
+    ])
+    vi.spyOn(api, 'fetchCompletionCatalog').mockResolvedValue({ database, schema: 'HESPER_OWNER', tables: {} })
+    vi.spyOn(api, 'openTabSession').mockResolvedValueOnce({
+      tabId: 'q-ora-rw',
+      connectionId: rwConnId,
+      currentDb: database,
+      currentDbKnown: true,
+      currentSchema: 'HESPER_OWNER',
+      currentSchemaKnown: true,
+      contextVersion: 1,
+      sessionState: SessionState.SessionAliveIdle,
+      sessionEpoch: 1,
+      serverConnId: '1/55',
+      serverService: 'freepdb1',
+      serverPdb: 'FREEPDB1',
+      transportMode: 'TCP',
+      readOnly: false,
+    })
+
+    // 1. QueryTabView MUST keep 受限只读查询 badge and notice even when connection is writable!
+    const qTab = (await ws.openQueryTab(rwConnId, database, 'HESPER_OWNER'))!
+    const qView = mount(QueryTabView, { props: { tab: qTab, active: true } })
+    await flushPromises()
+    expect(qView.get('[data-testid="query-restricted-ro-badge"]').text()).toContain('受限只读查询')
+    expect(qView.get('[data-testid="query-restricted-notice"]').text()).toContain('自由编辑器 SQL 保持只读，数据写入请使用表浏览事务网格')
+    qView.unmount()
+
+    // 2. DatabaseOverviewView + CleanupConfirmModal: TRUNCATE/DROP enabled on writable Oracle (tables, matviews, sequences).
+    const previewCleanupSpy = vi
+      .spyOn(api, 'previewCleanup')
+      .mockResolvedValueOnce({
+        action: CleanupAction.CleanupActionTruncate,
+        engine: EngineType.EngineOracle,
+        targetSnapshot: {
+          connectionId: rwConnId,
+          configVersion: 1,
+          lifecycleEpoch: 1,
+          engine: EngineType.EngineOracle,
+          host: '127.0.0.1',
+          port: 1521,
+          database,
+          schema: 'HESPER_OWNER',
+          readOnly: false,
+        },
+        planAtomicity: DDLAtomicity.AtomicitySingleStmt,
+        steps: [{ index: 0, targets: ['SCRATCH_T'], title: '清空表 SCRATCH_T', sql: 'TRUNCATE TABLE "HESPER_OWNER"."SCRATCH_T"' }],
+        warnings: ['存在入向启用外键引用，清空可能受外键约束拦截'],
+        mayAffectOtherTables: true,
+        confirmTarget: 'SCRATCH_T',
+      })
+      .mockResolvedValueOnce({
+        action: CleanupAction.CleanupActionDrop,
+        engine: EngineType.EngineOracle,
+        targetSnapshot: {
+          connectionId: rwConnId,
+          configVersion: 1,
+          lifecycleEpoch: 1,
+          engine: EngineType.EngineOracle,
+          host: '127.0.0.1',
+          port: 1521,
+          database,
+          schema: 'HESPER_OWNER',
+          readOnly: false,
+        },
+        planAtomicity: DDLAtomicity.AtomicityNonAtomic,
+        steps: [
+          { index: 0, targets: ['SEQ_SCRATCH'], title: '删除序列 SEQ_SCRATCH', sql: 'DROP SEQUENCE "HESPER_OWNER"."SEQ_SCRATCH"' },
+        ],
+        warnings: ['Oracle DDL 会自动隐式提交，不支持整批回滚'],
+        mayAffectOtherTables: false,
+        confirmTarget: 'SEQ_SCRATCH',
+      })
+    const truncateSpy = vi.spyOn(api, 'truncateTables').mockResolvedValueOnce({
+      action: CleanupAction.CleanupActionTruncate,
+      planAtomicity: DDLAtomicity.AtomicitySingleStmt,
+      overallStatus: 'succeeded',
+      stepResults: [{ index: 0, targets: ['SCRATCH_T'], title: '清空表 SCRATCH_T', sql: 'TRUNCATE TABLE "HESPER_OWNER"."SCRATCH_T"', outcome: StepOutcome.StepApplied }],
+      requireInspectDdl: false,
+      succeededCount: 1,
+      failedCount: 0,
+      unknownCount: 0,
+    })
+
+    const overviewTab = (await ws.openDatabaseOverview(rwConnId, database, 'HESPER_OWNER'))!
+    const host = mount(
+      {
+        components: { DatabaseOverviewView, CleanupConfirmModal },
+        setup: () => ({ tab: overviewTab }),
+        template: '<div><DatabaseOverviewView :tab="tab" :active="true" /><CleanupConfirmModal /></div>',
+      },
+      { global: { stubs: { teleport: true } } },
+    )
+    await flushPromises()
+
+    expect(host.get('[data-testid="overview-writable-restricted-sql-badge"]').text()).toContain('网格与清理可写')
+    await host.get('[data-testid="overview-row-check-SCRATCH_T"]').trigger('change')
+    expect((host.get('[data-testid="overview-batch-truncate"]').element as HTMLButtonElement).disabled).toBe(false)
+    expect((host.get('[data-testid="overview-batch-drop"]').element as HTMLButtonElement).disabled).toBe(false)
+
+    // Open CleanupConfirmModal for TRUNCATE: Oracle hides RESTART IDENTITY & CASCADE and renders single_stmt badge + warning.
+    await host.get('[data-testid="overview-batch-truncate"]').trigger('click')
+    await flushPromises()
+    expect(previewCleanupSpy).toHaveBeenCalledTimes(1)
+    expect(host.find('[data-testid="cleanup-opt-restart-identity"]').exists()).toBe(false)
+    expect(host.find('[data-testid="cleanup-opt-cascade"]').exists()).toBe(false)
+    expect(host.get('[data-testid="cleanup-atomicity-badge"]').text()).toContain('Oracle 单语句 DDL')
+    expect(host.get('[data-testid="cleanup-warnings"]').text()).toContain('外键')
+    expect(host.get('[data-testid="cleanup-preview-sql"]').text()).toBe('TRUNCATE TABLE "HESPER_OWNER"."SCRATCH_T"')
+
+    await host.get('[data-testid="cleanup-confirm-btn"]').trigger('click')
+    await flushPromises()
+    expect(truncateSpy).toHaveBeenCalledOnce()
+    expect(ui.cleanupModal).toBeNull()
+
+    // MatView row menu DROP enabled on writable Oracle (while 查看声明 stays read-only), Sequence row DROP enabled!
+    await host.get('[data-testid="overview-section-views"]').trigger('click')
+    await flushPromises()
+    await host.get('[data-testid="overview-row-menu-btn-MV_SCRATCH"]').trigger('click')
+    expect((host.get('[data-testid="overview-row-menu-drop"]').element as HTMLButtonElement).disabled).toBe(false)
+
+    await host.get('[data-testid="overview-section-sequences"]').trigger('click')
+    await flushPromises()
+    const dropSeqBtn = host.get('[data-testid="overview-row-drop-seq-SEQ_SCRATCH"]')
+    expect((dropSeqBtn.element as HTMLButtonElement).disabled).toBe(false)
+    await dropSeqBtn.trigger('click')
+    await flushPromises()
+    expect(previewCleanupSpy).toHaveBeenCalledTimes(2)
+    expect(host.get('[data-testid="cleanup-atomicity-badge"]').text()).toContain('Oracle 非原子逐项 DDL')
+    expect(host.get('[data-testid="cleanup-preview-sql"]').text()).toBe('DROP SEQUENCE "HESPER_OWNER"."SEQ_SCRATCH"')
+    ui.closeCleanupModal()
+    host.unmount()
+
+    // 3. ExplorerSidebar table context menu enables 清空表/删除表 on writable Oracle and disables them on read-only Oracle.
+    const sidebar = mount(ExplorerSidebar)
+    await sidebar.get('[data-testid="explorer-conn-chevron"]').trigger('click')
+    await flushPromises()
+    await sidebar.get('[data-testid="explorer-db-chevron"]').trigger('click')
+    await flushPromises()
+    const tableRow = sidebar.findAll('[title]').find((el) => el.attributes('title')?.startsWith('SCRATCH_T - '))!
+    await tableRow.trigger('contextmenu')
+    await nextTick()
+    const ctxTrunc = sidebar.findAll('button').find((b) => b.text() === '清空表')!
+    const ctxDrop = sidebar.findAll('button').find((b) => b.text() === '删除表')!
+    expect((ctxTrunc.element as HTMLButtonElement).disabled).toBe(false)
+    expect((ctxDrop.element as HTMLButtonElement).disabled).toBe(false)
+
+    conns.connections[0].readOnly = true
+    await nextTick()
+    expect((ctxTrunc.element as HTMLButtonElement).disabled).toBe(true)
+    expect((ctxDrop.element as HTMLButtonElement).disabled).toBe(true)
+    sidebar.unmount()
   })
 })

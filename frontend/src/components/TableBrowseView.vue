@@ -726,6 +726,13 @@ function onGridCopied(notice: GridCopyNotice) {
           {{ changeCounts.deleteCount }}
         </span>
         <span class="text-ink-muted">变更仅存于本地，提交前不会写入数据库</span>
+        <span
+          v-if="dialect === EngineType.EngineOracle"
+          data-testid="oracle-empty-string-hint"
+          class="text-[11px] text-ink-secondary"
+        >
+          Oracle 提示：VARCHAR2 / CHAR 中空字符串 "" 在服务端等价于 NULL；为防静默转 NULL，请显式设为 NULL (空串文本会在预览时拦截)
+        </span>
       </div>
 
       <div class="flex items-center gap-1.5">

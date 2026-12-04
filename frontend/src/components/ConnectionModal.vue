@@ -147,7 +147,7 @@ watch(
       form.name = editing.name
       form.driver = editing.driver
       form.envColor = editing.envColor || 'default'
-      form.readOnly = editing.driver === EngineType.EngineOracle || editing.readOnly
+      form.readOnly = editing.readOnly
       form.host = editing.params.host || '127.0.0.1'
       form.tlsMode = loadedTlsMode
       form.port = editing.params.port || defaultPortForDriverAndTls(editing.driver, loadedTlsMode) || 3306
@@ -239,7 +239,9 @@ function onDriverChange(drv: EngineType) {
     form.sshEnabled = false
   }
   if (drv === EngineType.EngineOracle) {
-    form.readOnly = true
+    if (!form.id) {
+      form.readOnly = true
+    }
     const mode = normalizeTlsMode(form.tlsMode)
     if (mode !== 'disable' && mode !== 'verify-full') {
       form.tlsMode = 'disable'
@@ -962,11 +964,18 @@ const envColors = ['default', 'green', 'amber', 'red'] as const
 
       <!-- Read-Only Protection Toggle -->
       <label class="flex items-start gap-2.5 rounded-lg border border-border bg-surface p-3 cursor-pointer">
-        <input v-model="form.readOnly" :disabled="isOracle" type="checkbox" class="mt-0.5 accent-accent" />
+        <input
+          v-model="form.readOnly"
+          data-testid="connection-readonly-checkbox"
+          type="checkbox"
+          class="mt-0.5 accent-accent"
+        />
         <div class="space-y-0.5 text-xs">
           <div class="font-medium text-ink flex items-center gap-1.5">
             <Shield class="w-3.5 h-3.5 text-warning" />
-            <template v-if="isOracle">Oracle 受限只读查询模式</template>
+            <template v-if="isOracle">
+              {{ form.readOnly ? '只读模式 (默认勾选，拦截网格写入与对象清理)' : '已开启 Oracle 可写模式 (网格写入与对象清理可用)' }}
+            </template>
             <template v-else-if="isSQLite">
               以只读模式打开文件 (引擎级 mode=ro + query_only=ON)
             </template>
@@ -974,8 +983,15 @@ const envColors = ['default', 'green', 'amber', 'red'] as const
               启用客户端只读保护 (防误写提示与只读会话)
             </template>
           </div>
-          <div class="text-[11px] leading-relaxed text-ink-muted">
-            <template v-if="isOracle">支持直连 TCP、SSH 隧道及 TCPS verify-full / mTLS 访问指定 service，提供对象目录 (表、视图、物化视图与序列)、表数据浏览、视图与物化视图声明查看及受限只读 SELECT 查询；网格写入与对象清理暂未开放，数据权限始终由数据库账号权限决定。</template>
+          <div data-testid="oracle-readonly-helper" class="text-[11px] leading-relaxed text-ink-muted">
+            <template v-if="isOracle">
+              <template v-if="form.readOnly">
+                默认以只读模式保护：全部表网格写入 (新增/修改/删除) 与对象清理 (TRUNCATE/DROP) 均在前后端拦截。取消勾选后可启用参数化事务网格编辑与对象清理 (受数据库账号权限约束)；SQL 查询工作台始终保持受限只读查询。
+              </template>
+              <template v-else>
+                已开放参数化事务网格编辑 (INSERT/UPDATE/DELETE) 与对象清理 (TRUNCATE/DROP)，实际权限始终由数据库账号决定；SQL 查询工作台仍保持受限只读查询 (不支持自由 DML/DDL/PLSQL)。
+              </template>
+            </template>
             <template v-else-if="isSQLite">
               SQLite 引擎将以只读权限打开文件并启用 query_only，从底层拦截所有写入与 DDL 操作。
             </template>

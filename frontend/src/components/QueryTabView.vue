@@ -396,7 +396,11 @@ function onGridCopied(notice: GridCopyNotice) {
           v-if="isRestrictedReadOnly"
           data-testid="query-restricted-ro-badge"
           class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-warning-soft text-warning"
-          title="受限查询，数据库权限由账号决定 (支持单条受限 SELECT / JOIN / CTE / 聚合，禁止写入/DDL/PLSQL)"
+          :title="
+            conn?.readOnly
+              ? '受限查询，数据库权限由账号决定 (支持单条受限 SELECT / JOIN / CTE / 聚合，禁止写入/DDL/PLSQL)'
+              : '自由 SQL 编辑器仍保持受限只读查询 (仅支持单条受限 SELECT / JOIN / CTE / 聚合)；数据增删改请使用表浏览事务网格，对象清理请使用库总览'
+          "
         >
           <Shield class="w-3 h-3" />
           受限只读查询
@@ -639,7 +643,12 @@ function onGridCopied(notice: GridCopyNotice) {
             </div>
             <template v-else>
               <div v-if="isRestrictedReadOnly" data-testid="query-restricted-notice">
-                受限查询，数据库权限由账号决定 · 每个查询标签页独占一条只读物理连接
+                <template v-if="conn?.readOnly">
+                  受限查询，数据库权限由账号决定 · 每个查询标签页独占一条只读物理连接
+                </template>
+                <template v-else>
+                  受限查询，数据库权限由账号决定 · 自由编辑器 SQL 保持只读，数据写入请使用表浏览事务网格
+                </template>
               </div>
               <div v-else>准备就绪 · 每个查询标签页独占一条物理连接</div>
               <div class="opacity-80">

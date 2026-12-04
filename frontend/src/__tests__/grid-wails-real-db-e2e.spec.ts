@@ -9,6 +9,7 @@ import {
   EngineType,
   ErrorCode,
   ObjectKind,
+  RowIdentityKind,
   SessionState,
   ValueKind,
   type CellValue,
@@ -18,6 +19,7 @@ import {
   type TLSConfig,
 } from '@/api/types'
 import ChangePlanModal from '@/components/ChangePlanModal.vue'
+import CleanupConfirmModal from '@/components/CleanupConfirmModal.vue'
 import DatabaseOverviewView from '@/components/DatabaseOverviewView.vue'
 import ExplorerSidebar from '@/components/ExplorerSidebar.vue'
 import QueryTabView from '@/components/QueryTabView.vue'
@@ -255,7 +257,7 @@ describe.runIf(nodeEnv.HESPER_E2E_ORACLE === '1')('Real Frontend -> Wails -> Ora
       name,
       driver: EngineType.EngineOracle,
       envColor: 'red',
-      readOnly: false, // Must be forced true by Oracle policy
+      readOnly: true,
       params: {
         host: required('ORACLE_HOST'),
         port: Number(required('ORACLE_PORT')),
@@ -491,18 +493,19 @@ describe.runIf(nodeEnv.HESPER_E2E_ORACLE === '1')('Real Frontend -> Wails -> Ora
         expect(qTab.bannerError?.code).toBe(ErrorCode.ErrUnsupported)
         expect(JSON.stringify(qTab.bannerError)).not.toContain(password)
 
-        // Direct Wails write/cleanup bindings fail closed on Oracle.
+        // Direct Wails write/cleanup bindings fail closed on read-only Oracle.
         await expect(
           api.previewGridChanges({
             connectionId: saved.id,
             database: db,
             schema: fixtureOwner,
             table: 'ORDERS',
+            tableIdentity: ordersTab.response?.tableIdentity,
             inserts: [],
             updates: [],
             deletes: [],
           }),
-        ).rejects.toMatchObject({ code: ErrorCode.ErrUnsupported })
+        ).rejects.toMatchObject({ code: ErrorCode.ErrReadOnlyDenied })
         await expect(
           api.previewCleanup({
             action: CleanupAction.CleanupActionTruncate,
@@ -557,6 +560,247 @@ describe.runIf(nodeEnv.HESPER_E2E_ORACLE === '1')('Real Frontend -> Wails -> Ora
         await api.disconnect(saved.id)
       } finally {
         await api.deleteConnection(saved.id)
+      }
+    }
+  }, 60_000)
+
+  it('completes real Oracle writable opt-in grid INSERT/UPDATE/DELETE + ChangePlan + TRUNCATE/DROP cleanup and enforces ReadOnly=true fail-closed on owner account', async () => {
+    const ownerUser = nodeEnv.ORACLE_OWNER_USER || ''
+    const ownerPassword = nodeEnv.ORACLE_OWNER_PASSWORD || ''
+    const fixtureOwner = nodeEnv.HESPER_ORACLE_FIXTURE_OWNER || ownerUser
+    if (!ownerUser || !ownerPassword) return
+
+    const required = (key: string) => {
+      if (!nodeEnv[key]) throw new Error(`Oracle fixture requires ${key}`)
+      return nodeEnv[key]
+    }
+    const db = required('ORACLE_SERVICE')
+    const host = required('ORACLE_HOST')
+    const port = Number(required('ORACLE_PORT'))
+    const suffix = uniqueSuffix()
+
+    const conns = useConnectionsStore()
+    const ws = useWorkspaceStore()
+    const gridEdit = useGridEditStore()
+    const ui = useUiStore()
+
+    let roSavedId = ''
+    let rwSavedId = ''
+    let browseHost: ReturnType<typeof mount> | undefined
+    let queryWrapper: ReturnType<typeof mount> | undefined
+    let overviewHost: ReturnType<typeof mount> | undefined
+
+    try {
+      // 1. ReadOnly=true profile with business owner HESPER_OWNER MUST still fail closed on grid write & cleanup!
+      const roSaved = await conns.saveConnection({
+        name: `oracle-owner-ro-${suffix}`,
+        driver: EngineType.EngineOracle,
+        envColor: 'amber',
+        readOnly: true,
+        params: { host, port, username: ownerUser, defaultDatabase: db, tls: { mode: 'disable' } },
+        password: ownerPassword,
+        updatePassword: true,
+      })
+      roSavedId = roSaved.id
+      expect(roSaved.readOnly).toBe(true)
+      const roConnected = await conns.connect(roSaved.id)
+      expect(roConnected).not.toBeNull()
+
+      const roTab = (await ws.openTableBrowse(roSaved.id, db, fixtureOwner, 'E2E_WRITE_SCRATCH'))!
+      await waitUntil(() => Boolean(roTab.response && !roTab.loading), 'Oracle RO owner browse', 400)
+      expect(roTab.response?.editability?.canWrite).toBe(false)
+      await expect(
+        api.previewGridChanges({
+          connectionId: roSaved.id,
+          database: db,
+          schema: fixtureOwner,
+          table: 'E2E_WRITE_SCRATCH',
+          tableIdentity: roTab.response?.tableIdentity,
+          inserts: [],
+          updates: [],
+          deletes: [],
+        }),
+      ).rejects.toMatchObject({ code: ErrorCode.ErrReadOnlyDenied })
+      await expect(
+        api.previewCleanup({
+          action: CleanupAction.CleanupActionTruncate,
+          connectionId: roSaved.id,
+          database: db,
+          schema: fixtureOwner,
+          tables: ['E2E_WRITE_SCRATCH'],
+        }),
+      ).rejects.toMatchObject({ code: ErrorCode.ErrReadOnlyDenied })
+
+      // 2. Writable opt-in profile (readOnly: false) with HESPER_OWNER: full Grid INSERT/UPDATE/DELETE + ChangePlan.
+      const rwSaved = await conns.saveConnection({
+        name: `oracle-owner-rw-${suffix}`,
+        driver: EngineType.EngineOracle,
+        envColor: 'green',
+        readOnly: false,
+        params: { host, port, username: ownerUser, defaultDatabase: db, tls: { mode: 'disable' } },
+        password: ownerPassword,
+        updatePassword: true,
+      })
+      rwSavedId = rwSaved.id
+      expect(rwSaved.readOnly).toBe(false)
+      const rwConnected = await conns.connect(rwSaved.id)
+      expect(rwConnected).not.toBeNull()
+      expect(rwConnected?.capabilities.restrictedReadOnlyQuery).toBe(true)
+
+      const tab = (await ws.openTableBrowse(rwSaved.id, db, fixtureOwner, 'E2E_WRITE_SCRATCH'))!
+      await waitUntil(() => Boolean(tab.response && !tab.loading && tab.tableDetail), 'Oracle RW scratch browse', 400)
+      expect(tab.error).toBeNull()
+      expect(tab.response?.rows).toHaveLength(2)
+      expect(tab.response?.editability?.canWrite).toBe(true)
+      expect(tab.response?.editability?.batchTransactional).toBe(true)
+      expect(tab.response?.editability?.rowIdentity).toBe(RowIdentityKind.RowIdentityPrimaryKey)
+
+      browseHost = mount(
+        {
+          components: { TableBrowseView, ChangePlanModal },
+          setup: () => ({ tab }),
+          template: '<div><TableBrowseView :tab="tab" :active="true" /><ChangePlanModal /></div>',
+        },
+        { attachTo: document.body },
+      )
+      await flushPromises()
+      expect((browseHost.get('[data-testid="browse-add-row-btn"]').element as HTMLButtonElement).disabled).toBe(false)
+
+      const cols = tab.response!.columns!
+      const colIdx = (cName: string) => cols.findIndex((c) => c.name === cName)
+      const row0 = tab.response!.rows![0]!
+      const updatedRowId = row0[colIdx('ID')].text
+      gridEdit.setExistingCell(tab.id, 0, 'TITLE', row0[colIdx('TITLE')], {
+        mode: CellInputMode.CellInputLiteral,
+        text: 'updated-via-e2e',
+      })
+      gridEdit.setExistingCell(tab.id, 0, 'AMOUNT', row0[colIdx('AMOUNT')], {
+        mode: CellInputMode.CellInputLiteral,
+        text: '123.45',
+      })
+      gridEdit.setExistingCell(tab.id, 0, 'NOTE', row0[colIdx('NOTE')], {
+        mode: CellInputMode.CellInputNull,
+        text: '',
+      })
+      gridEdit.toggleDeleteExistingRow(tab.id, 1)
+
+      const insKey = gridEdit.addInsertRow(tab.id)!
+      gridEdit.setInsertCell(tab.id, insKey, 'ID', { mode: CellInputMode.CellInputLiteral, text: '3' })
+      gridEdit.setInsertCell(tab.id, insKey, 'TITLE', { mode: CellInputMode.CellInputLiteral, text: 'inserted-via-e2e' })
+      gridEdit.setInsertCell(tab.id, insKey, 'AMOUNT', { mode: CellInputMode.CellInputLiteral, text: '99.95' })
+      gridEdit.setInsertCell(tab.id, insKey, 'NOTE', { mode: CellInputMode.CellInputLiteral, text: 'e2e-note' })
+      await nextTick()
+      expect(browseHost.find('[data-testid="oracle-empty-string-hint"]').exists()).toBe(true)
+
+      await browseHost.get('[data-testid="browse-preview-commit-btn"]').trigger('click')
+      await waitUntil(
+        () => !browseHost!.find('[data-testid="change-plan-loading"]').exists() && browseHost!.findAll('[data-testid="change-plan-step"]').length === 3,
+        'Oracle ChangePlanModal preview',
+        400,
+      )
+      expect(browseHost.find('[data-testid="change-plan-oracle-notice"]').exists()).toBe(true)
+      await browseHost.findAll('[data-testid="toggle-step-params-btn"]')[0].trigger('click')
+      expect(browseHost.get('[data-testid="change-plan-step-params"]').text()).toContain(':1')
+
+      await browseHost.get('[data-testid="change-plan-submit-btn"]').trigger('click')
+      await waitUntil(() => ui.changePlanTabId === null && !tab.loading, 'Oracle ChangePlanModal commit & refresh', 400)
+      expect(gridEdit.hasChanges(tab.id)).toBe(false)
+      expect(tab.response?.rows).toHaveLength(2)
+
+      const refreshedCols = tab.response!.columns!
+      const rColIdx = (cName: string) => refreshedCols.findIndex((c) => c.name === cName)
+      const rUpdated = tab.response!.rows!.find((r) => r?.[rColIdx('ID')]?.text === updatedRowId)
+      const rInserted = tab.response!.rows!.find((r) => r?.[rColIdx('ID')]?.text === '3')
+      expect(rUpdated).toBeDefined()
+      expect(rInserted).toBeDefined()
+      expect(rUpdated![rColIdx('TITLE')].text).toBe('updated-via-e2e')
+      expect(rUpdated![rColIdx('AMOUNT')].text).toBe('123.45')
+      expect(rUpdated![rColIdx('NOTE')].kind).toBe(ValueKind.KindNull)
+      expect(rInserted![rColIdx('TITLE')].text).toBe('inserted-via-e2e')
+      expect(rInserted![rColIdx('AMOUNT')].text).toBe('99.95')
+      expect(rInserted![rColIdx('NOTE')].text).toBe('e2e-note')
+
+      browseHost.unmount()
+      browseHost = undefined
+
+      // 3. QueryTabView on writable Oracle STILL enforces restricted read-only SQL workbench!
+      const qTab = (await ws.openQueryTab(rwSaved.id, db, fixtureOwner))!
+      await waitUntil(() => qTab.sessionEstablished && !qTab.pendingOp, 'Oracle RW query tab open', 400)
+      queryWrapper = mount(QueryTabView, { props: { tab: qTab, active: true } })
+      await flushPromises()
+      expect(queryWrapper.get('[data-testid="query-restricted-ro-badge"]').text()).toContain('受限只读查询')
+      expect(queryWrapper.get('[data-testid="query-restricted-notice"]').text()).toContain('自由编辑器 SQL 保持只读')
+      ws.setQuerySql(qTab.id, `DELETE FROM "E2E_WRITE_SCRATCH" WHERE "ID" = 3`)
+      await ws.executeQuery(qTab.id, { runMode: 'all', cursorOffset: 0 })
+      await waitUntil(() => !qTab.running, 'Oracle RW query tab blocked DELETE', 400)
+      expect(qTab.bannerError?.code).toBe(ErrorCode.ErrUnsupported)
+      queryWrapper.unmount()
+      queryWrapper = undefined
+
+      // 4. DatabaseOverviewView + CleanupConfirmModal: real TRUNCATE TABLE on E2E_WRITE_SCRATCH + DROP TABLE on E2E_DROP_SCRATCH.
+      const overviewTab = (await ws.openDatabaseOverview(rwSaved.id, db, fixtureOwner))!
+      await waitUntil(() => {
+        const objs = useSchemaStore().objectsMap[useSchemaStore().objKey(rwSaved.id, db, fixtureOwner)]
+        return Boolean(objs?.loaded && objs.tables.some((t) => t.name === 'E2E_WRITE_SCRATCH'))
+      }, 'Oracle RW overview objects loaded', 400)
+
+      overviewHost = mount(
+        {
+          components: { DatabaseOverviewView, CleanupConfirmModal },
+          setup: () => ({ tab: overviewTab }),
+          template: '<div><DatabaseOverviewView :tab="tab" :active="true" /><CleanupConfirmModal /></div>',
+        },
+        { attachTo: document.body },
+      )
+      await flushPromises()
+      expect(overviewHost.get('[data-testid="overview-writable-restricted-sql-badge"]').text()).toContain('网格与清理可写')
+
+      await overviewHost.get('[data-testid="overview-row-check-E2E_WRITE_SCRATCH"]').trigger('change')
+      await overviewHost.get('[data-testid="overview-batch-truncate"]').trigger('click')
+      await waitUntil(() => overviewHost!.find('[data-testid="cleanup-preview-sql"]').exists(), 'Oracle TRUNCATE preview', 400)
+      expect(overviewHost.find('[data-testid="cleanup-opt-restart-identity"]').exists()).toBe(false)
+      expect(overviewHost.find('[data-testid="cleanup-opt-cascade"]').exists()).toBe(false)
+      expect(overviewHost.get('[data-testid="cleanup-atomicity-badge"]').text()).toContain('Oracle 单语句 DDL')
+      expect(overviewHost.get('[data-testid="cleanup-preview-sql"]').text()).toBe(`TRUNCATE TABLE "${fixtureOwner}"."E2E_WRITE_SCRATCH"`)
+
+      await overviewHost.get('[data-testid="cleanup-confirm-btn"]').trigger('click')
+      await waitUntil(() => ui.cleanupModal === null && !ui.cleanupExecuting, 'Oracle TRUNCATE executed', 400)
+      await waitUntil(() => {
+        const objs = useSchemaStore().objectsMap[useSchemaStore().objKey(rwSaved.id, db, fixtureOwner)]
+        return Boolean(objs?.loaded && !objs.loading)
+      }, 'Oracle post-TRUNCATE catalog settled', 400)
+      const afterTrunc = await api.browseTable({
+        connectionId: rwSaved.id,
+        database: db,
+        schema: fixtureOwner,
+        table: 'E2E_WRITE_SCRATCH',
+        page: 1,
+        pageSize: 50,
+      })
+      expect(afterTrunc?.rows ?? []).toHaveLength(0)
+
+      if (overviewHost.find('[data-testid="overview-batch-clear"]').exists()) {
+        await overviewHost.get('[data-testid="overview-batch-clear"]').trigger('click')
+        await nextTick()
+      }
+      await overviewHost.get('[data-testid="overview-row-check-E2E_DROP_SCRATCH"]').trigger('change')
+      await overviewHost.get('[data-testid="overview-batch-drop"]').trigger('click')
+      await waitUntil(() => overviewHost!.find('[data-testid="cleanup-preview-sql"]').exists(), 'Oracle DROP preview', 400)
+      expect(overviewHost.get('[data-testid="cleanup-preview-sql"]').text()).toBe(`DROP TABLE "${fixtureOwner}"."E2E_DROP_SCRATCH"`)
+
+      await overviewHost.get('[data-testid="cleanup-confirm-btn"]').trigger('click')
+      await waitUntil(() => ui.cleanupModal === null && !ui.cleanupExecuting, 'Oracle DROP executed', 400)
+      const tablesAfterDrop = await api.listTables(rwSaved.id, db, fixtureOwner)
+      expect(tablesAfterDrop.some((t) => t.name === 'E2E_DROP_SCRATCH')).toBe(false)
+    } finally {
+      overviewHost?.unmount()
+      queryWrapper?.unmount()
+      browseHost?.unmount()
+      for (const id of [rwSavedId, roSavedId]) {
+        if (!id) continue
+        await ws.closeTabsByConnection(id).catch(() => {})
+        await api.disconnect(id).catch(() => {})
+        await api.deleteConnection(id).catch(() => {})
       }
     }
   }, 60_000)

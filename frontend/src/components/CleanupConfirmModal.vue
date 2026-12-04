@@ -232,7 +232,8 @@ function hasObservedMissingOrReplacedTargetInLoadedCatalog(targetReq: NonNullabl
   if (!objEntry || !objEntry.loaded || objEntry.loading || objEntry.error) {
     return false
   }
-  const isPostgres = effectiveEngine.value === EngineType.EnginePostgres
+  const checkOid =
+    effectiveEngine.value === EngineType.EnginePostgres || effectiveEngine.value === EngineType.EngineOracle
   for (const target of initialTargets.value) {
     const found = schemaStore.findCatalogObject(
       targetReq.connectionId,
@@ -242,7 +243,7 @@ function hasObservedMissingOrReplacedTargetInLoadedCatalog(targetReq: NonNullabl
       target.name,
     )
     if (!found.exists) return true
-    if (isPostgres && target.initialOid !== undefined && found.oid !== target.initialOid) {
+    if (checkOid && target.initialOid !== undefined && found.oid !== undefined && found.oid !== target.initialOid) {
       return true
     }
   }
@@ -315,13 +316,16 @@ const modalTitle = computed(() => {
 })
 
 const atomicityLabel = computed(() => {
+  const isOracle = effectiveEngine.value === EngineType.EngineOracle
   switch (preview.value?.planAtomicity) {
     case DDLAtomicity.AtomicityTransactional:
       return '单表事务保护'
     case DDLAtomicity.AtomicitySingleStmt:
-      return '单语句原子执行'
+      return isOracle ? 'Oracle 单语句 DDL (隐式提交，不可回滚)' : '单语句原子执行'
     case DDLAtomicity.AtomicityNonAtomic:
-      return '非原子逐项执行 (不支持整批回滚)'
+      return isOracle
+        ? 'Oracle 非原子逐项 DDL (每步隐式提交，不支持整批回滚)'
+        : '非原子逐项执行 (不支持整批回滚)'
     default:
       return ''
   }
