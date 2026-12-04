@@ -2419,19 +2419,7 @@ func (ts *TabSession) ExecuteStatement(
 	dialect := ts.dialect
 	curDB := ts.currentDB
 	curSchema := ts.currentSchema
-	ts.activeExecID = execID
-	ts.cancelSent = false
-	ts.cancelConfirmed = false
-	ts.cancelFailed = false
-	ts.inFlightMayCommit = false
 	ts.stateMu.Unlock()
-
-	interruptedByCancel := false
-	// Guarantee activeExecID is cleared AND any in-flight cancel fence has fully drained BEFORE execMu unlocks!
-	defer func() {
-		ts.finishExecutionAndDrainCancelFence(execID, interruptedByCancel)
-		outcome.SessionState, outcome.SessionEpoch = ts.snapshotState()
-	}()
 
 	if stmt.SplitError != "" {
 		st, ep := ts.snapshotState()
@@ -2485,13 +2473,7 @@ func (ts *TabSession) ExecuteStatement(
 		(!wasInTx && (stmt.MutatesData || stmt.Kind == sqlsplit.KindWrite || stmt.Kind == sqlsplit.KindDDL))
 
 	conn.ResetWireTracker()
-	ts.stateMu.Lock()
-	if ts.conn == conn {
-		ts.inFlightMayCommit = mayCommitOnServer
-	}
-	ts.stateMu.Unlock()
 
-	start := time.Now()
 	bound := driver.BoundStatement{SQL: stmt.Text}
 	var beforeRollbackCount uint64
 	rbCounter, hasRollbackCounter := conn.(driver.RollbackCounter)
@@ -2563,6 +2545,64 @@ func (ts *TabSession) ExecuteStatement(
 			}
 		}
 	}
+
+	// Dispatch-boundary lifecycle & liveness fence: re-verify connection lifecycle and session
+	// identity immediately before driver dispatch, atomically publishing activeExecID and
+	// inFlightMayCommit under stateMu. Any AdvanceConnectionLifecycle or teardown ordered before
+	// this lock rejects the statement without calling executor.Query/Exec (and without falsely
+	// marking SessionCommitUnknown); any teardown ordered after sees inFlightMayCommit cleanly.
+	ts.stateMu.Lock()
+	if stale, staleInfo, staleErr := ts.invalidateIfLifecycleStaleLocked(); stale {
+		return StatementOutcome{
+			SessionState: staleInfo.SessionState,
+			SessionEpoch: staleInfo.SessionEpoch,
+			Error:        staleErr,
+		}
+	}
+	if ts.closed || ts.conn != conn || ts.state == dto.SessionLost {
+		ep := ts.sessionEpoch
+		ts.stateMu.Unlock()
+		return StatementOutcome{
+			SessionState: dto.SessionLost,
+			SessionEpoch: ep,
+			Error: &dto.AppError{
+				Code:         dto.ErrSessionLost,
+				Message:      "原会话已结束 (临时表与未提交事务已失效)，请重新连接后再执行",
+				Session:      dto.SessionLost,
+				SessionEpoch: ep,
+			},
+		}
+	}
+	if ts.state == dto.SessionCommitUnknown {
+		ep := ts.sessionEpoch
+		ts.stateMu.Unlock()
+		return StatementOutcome{
+			SessionState: dto.SessionCommitUnknown,
+			SessionEpoch: ep,
+			Error: &dto.AppError{
+				Code:         dto.ErrCommitOutcomeUnknown,
+				Message:      "上次写入或提交结果未知，请先核对数据库数据并显式重新连接后再执行",
+				RetrySafe:    false,
+				Session:      dto.SessionCommitUnknown,
+				SessionEpoch: ep,
+			},
+		}
+	}
+	ts.activeExecID = execID
+	ts.cancelSent = false
+	ts.cancelConfirmed = false
+	ts.cancelFailed = false
+	ts.inFlightMayCommit = mayCommitOnServer
+	ts.stateMu.Unlock()
+
+	interruptedByCancel := false
+	// Guarantee activeExecID is cleared AND any in-flight cancel fence has fully drained BEFORE execMu unlocks!
+	defer func() {
+		ts.finishExecutionAndDrainCancelFence(execID, interruptedByCancel)
+		outcome.SessionState, outcome.SessionEpoch = ts.snapshotState()
+	}()
+
+	start := time.Now()
 
 	if stmt.ReturnsRows {
 		stream, err := executor.Query(ctx, bound)

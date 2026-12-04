@@ -1253,3 +1253,272 @@ func (o *newLifeOpener) Open(ctx context.Context, cfg driver.ResolvedConfig) (dr
 	}
 	return o.inner.Open(ctx, cfg)
 }
+
+type dispatchFenceConn struct {
+	driver.Conn
+	onResetWire func()
+	onExec      func(ctx context.Context, stmt driver.BoundStatement) (driver.ExecFact, error)
+	execCalls   atomic.Int32
+	closed      atomic.Bool
+	writeSent   atomic.Bool
+}
+
+func (c *dispatchFenceConn) Close() error {
+	c.closed.Store(true)
+	return c.Conn.Close()
+}
+
+func (c *dispatchFenceConn) ResetWireTracker() {
+	c.writeSent.Store(false)
+	c.Conn.ResetWireTracker()
+	if c.onResetWire != nil {
+		c.onResetWire()
+	}
+}
+
+func (c *dispatchFenceConn) WriteSent() bool {
+	return c.writeSent.Load() || c.Conn.WriteSent()
+}
+
+func (c *dispatchFenceConn) WriteSentWithoutResponse() bool {
+	return c.writeSent.Load() || c.Conn.WriteSentWithoutResponse()
+}
+
+func (c *dispatchFenceConn) Exec(ctx context.Context, stmt driver.BoundStatement) (driver.ExecFact, error) {
+	c.execCalls.Add(1)
+	if c.onExec != nil {
+		return c.onExec(ctx, stmt)
+	}
+	return c.Conn.(driver.QueryExecutor).Exec(ctx, stmt)
+}
+
+func (c *dispatchFenceConn) Query(ctx context.Context, stmt driver.BoundStatement) (driver.RowStream, error) {
+	return c.Conn.(driver.QueryExecutor).Query(ctx, stmt)
+}
+
+type dispatchFenceOpener struct {
+	inner driver.Opener
+	mu    sync.Mutex
+	last  *dispatchFenceConn
+	hook  func(c *dispatchFenceConn)
+}
+
+func (o *dispatchFenceOpener) Type() dto.EngineType { return dto.EngineFake }
+
+func (o *dispatchFenceOpener) Open(ctx context.Context, cfg driver.ResolvedConfig) (driver.Conn, error) {
+	innerConn, err := o.inner.Open(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	wrapped := &dispatchFenceConn{Conn: innerConn}
+	o.mu.Lock()
+	if o.hook != nil {
+		o.hook(wrapped)
+	}
+	o.last = wrapped
+	o.mu.Unlock()
+	return wrapped, nil
+}
+
+func TestExecuteStatementDispatchBoundaryLifecycleFence(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("lifecycle_advance_before_dispatch_refuses_exec", func(t *testing.T) {
+		var op *dispatchFenceOpener
+		st := newCleanupTestStack(t, fake.FaultBehavior{DetectedType: dto.EnginePostgres}, func(base *fake.Opener) driver.Opener {
+			op = &dispatchFenceOpener{inner: base}
+			return op
+		})
+		var lostEvents atomic.Int32
+		st.sessMgr.SetOnStateChanged(func(evt dto.SessionStateEvent) {
+			if evt.TabID == "tab-df-1" && evt.SessionState == dto.SessionLost {
+				lostEvents.Add(1)
+			}
+		})
+		qSvc := service.NewQueryService(st.sessMgr, resultbuf.NewManager(resultbuf.Options{}), st.repo)
+		conn, err := st.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+			Name:   "df-conn-1",
+			Driver: dto.EngineFake,
+			Params: dto.ConnectionParams{Host: "127.0.0.1", Port: 5432, DefaultDatabase: "app_db", Username: "u1"},
+		})
+		if err != nil {
+			t.Fatalf("SaveConnection: %v", err)
+		}
+		openInfo, err := qSvc.OpenTabSession(ctx, "tab-df-1", conn.ID, "app_db", "public")
+		if err != nil {
+			t.Fatalf("OpenTabSession: %v", err)
+		}
+
+		// Trigger AdvanceConnectionLifecycle AFTER ExecuteStatement's entry lifecycle check
+		// (inside ResetWireTracker) and BEFORE driver Exec dispatch.
+		var advancedLife uint64
+		var once sync.Once
+		op.mu.Lock()
+		wrapped := op.last
+		op.mu.Unlock()
+		wrapped.onResetWire = func() {
+			once.Do(func() {
+				advancedLife = st.sessMgr.AdvanceConnectionLifecycle(conn.ID)
+			})
+		}
+
+		resp, err := qSvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+			TabID:                  "tab-df-1",
+			ExecID:                 "exec-df-1",
+			ConnectionID:           conn.ID,
+			Database:               "app_db",
+			Schema:                 "public",
+			ExpectedContextVersion: openInfo.ContextVersion,
+			SQL:                    "DELETE FROM orders;",
+			RunMode:                "all",
+		})
+		if err != nil {
+			t.Fatalf("ExecuteSQL transport err: %v", err)
+		}
+		if resp.Error == nil || resp.Error.Code != dto.ErrSessionLost || resp.SessionState != dto.SessionLost {
+			t.Fatalf("expected ErrSessionLost (not CommitUnknown) when lifecycle advances before dispatch, got %+v", resp)
+		}
+		if wrapped.execCalls.Load() != 0 {
+			t.Fatalf("driver Exec MUST NOT be called after lifecycle advanced before dispatch, got %d calls", wrapped.execCalls.Load())
+		}
+		if !wrapped.closed.Load() {
+			t.Fatalf("stale physical connection must be closed when dispatch fence rejects it")
+		}
+		// Subsequent teardown for the same lifecycle must not emit duplicate SessionLost.
+		st.sessMgr.TeardownConnectionForLifecycle(conn.ID, advancedLife)
+		if got := lostEvents.Load(); got != 1 {
+			t.Fatalf("expected exactly 1 SessionLost event, got %d", got)
+		}
+	})
+
+	t.Run("teardown_before_dispatch_refuses_exec", func(t *testing.T) {
+		var op *dispatchFenceOpener
+		st := newCleanupTestStack(t, fake.FaultBehavior{DetectedType: dto.EnginePostgres}, func(base *fake.Opener) driver.Opener {
+			op = &dispatchFenceOpener{inner: base}
+			return op
+		})
+		qSvc := service.NewQueryService(st.sessMgr, resultbuf.NewManager(resultbuf.Options{}), st.repo)
+		conn, err := st.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+			Name:   "df-conn-2",
+			Driver: dto.EngineFake,
+			Params: dto.ConnectionParams{Host: "127.0.0.1", Port: 5432, DefaultDatabase: "app_db", Username: "u1"},
+		})
+		if err != nil {
+			t.Fatalf("SaveConnection: %v", err)
+		}
+		openInfo, err := qSvc.OpenTabSession(ctx, "tab-df-2", conn.ID, "app_db", "public")
+		if err != nil {
+			t.Fatalf("OpenTabSession: %v", err)
+		}
+
+		// Trigger FULL InvalidateConnectionForConfigChange (both advance AND teardown setting ts.conn = nil)
+		// between entry check and driver dispatch.
+		var once sync.Once
+		op.mu.Lock()
+		wrapped := op.last
+		op.mu.Unlock()
+		wrapped.onResetWire = func() {
+			once.Do(func() {
+				st.sessMgr.InvalidateConnectionForConfigChange(conn.ID)
+			})
+		}
+
+		resp, err := qSvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+			TabID:                  "tab-df-2",
+			ExecID:                 "exec-df-2",
+			ConnectionID:           conn.ID,
+			Database:               "app_db",
+			Schema:                 "public",
+			ExpectedContextVersion: openInfo.ContextVersion,
+			SQL:                    "DELETE FROM orders;",
+			RunMode:                "all",
+		})
+		if err != nil {
+			t.Fatalf("ExecuteSQL transport err: %v", err)
+		}
+		if resp.Error == nil || resp.Error.Code != dto.ErrSessionLost || resp.SessionState != dto.SessionLost {
+			t.Fatalf("expected ErrSessionLost when teardown completed before dispatch, got %+v", resp)
+		}
+		if wrapped.execCalls.Load() != 0 {
+			t.Fatalf("driver Exec MUST NOT be called when ts.conn was already torn down, got %d calls", wrapped.execCalls.Load())
+		}
+	})
+
+	t.Run("config_change_after_dispatch_preserves_commit_unknown_without_blocking_advance", func(t *testing.T) {
+		var op *dispatchFenceOpener
+		st := newCleanupTestStack(t, fake.FaultBehavior{DetectedType: dto.EnginePostgres}, func(base *fake.Opener) driver.Opener {
+			op = &dispatchFenceOpener{inner: base}
+			return op
+		})
+		qSvc := service.NewQueryService(st.sessMgr, resultbuf.NewManager(resultbuf.Options{}), st.repo)
+		conn, err := st.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+			Name:   "df-conn-3",
+			Driver: dto.EngineFake,
+			Params: dto.ConnectionParams{Host: "127.0.0.1", Port: 5432, DefaultDatabase: "app_db", Username: "u1"},
+		})
+		if err != nil {
+			t.Fatalf("SaveConnection: %v", err)
+		}
+		openInfo, err := qSvc.OpenTabSession(ctx, "tab-df-3", conn.ID, "app_db", "public")
+		if err != nil {
+			t.Fatalf("OpenTabSession: %v", err)
+		}
+
+		execEntered := make(chan struct{})
+		releaseExec := make(chan struct{})
+		op.mu.Lock()
+		wrapped := op.last
+		op.mu.Unlock()
+		wrapped.onExec = func(_ context.Context, _ driver.BoundStatement) (driver.ExecFact, error) {
+			wrapped.writeSent.Store(true)
+			close(execEntered)
+			<-releaseExec
+			return driver.ExecFact{}, dto.NewAppError(dto.ErrSessionLost, "connection closed during write", "")
+		}
+
+		respCh := make(chan *dto.ExecuteSQLResponse, 1)
+		go func() {
+			resp, _ := qSvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+				TabID:                  "tab-df-3",
+				ExecID:                 "exec-df-3",
+				ConnectionID:           conn.ID,
+				Database:               "app_db",
+				Schema:                 "public",
+				ExpectedContextVersion: openInfo.ContextVersion,
+				SQL:                    "DELETE FROM orders;",
+				RunMode:                "all",
+			})
+			respCh <- resp
+		}()
+
+		select {
+		case <-execEntered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for driver Exec entry")
+		}
+
+		// InvalidateConnectionForConfigChange MUST NOT block on execMu while Exec is in flight,
+		// and MUST preserve SessionCommitUnknown because inFlightMayCommit was already published.
+		invDone := make(chan struct{})
+		go func() {
+			st.sessMgr.InvalidateConnectionForConfigChange(conn.ID)
+			close(invDone)
+		}()
+		select {
+		case <-invDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("InvalidateConnectionForConfigChange blocked behind running Exec")
+		}
+
+		close(releaseExec)
+		var resp *dto.ExecuteSQLResponse
+		select {
+		case resp = <-respCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for ExecuteSQL response")
+		}
+		if resp == nil || resp.Error == nil || resp.Error.Code != dto.ErrCommitOutcomeUnknown || resp.SessionState != dto.SessionCommitUnknown {
+			t.Fatalf("expected SessionCommitUnknown for write already dispatched before config edit, got %+v", resp)
+		}
+	})
+}
