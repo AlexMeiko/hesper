@@ -29,6 +29,7 @@ const (
 	binPreviewLen           = 64
 	sqlitePrimaryInterrupt  = 9  // SQLITE_INTERRUPT
 	sqlitePrimaryConstraint = 19 // SQLITE_CONSTRAINT
+	maxPairedTypeofCols     = 1000
 )
 
 var connIDSeq atomic.Uint64
@@ -490,6 +491,56 @@ func (c *Conn) CancelInFlight(_ context.Context, _ driver.Conn) (bool, error) {
 	return true, nil
 }
 
+// AbortInFlight implements driver.InFlightAborter by canceling the currently active
+// SQLite statement context (which modernc.org/sqlite hooks to sqlite3_interrupt).
+// Thread-safe and never closes the connection across goroutines.
+func (c *Conn) AbortInFlight() {
+	c.cancelMu.Lock()
+	cancelFn := c.activeCancel
+	c.activeCancel = nil
+	c.cancelMu.Unlock()
+
+	if cancelFn != nil {
+		cancelFn()
+	}
+}
+
+// InspectTxState implements driver.TxStateInspector for SQLite.
+// Checks autocommit state without mutating data, disturbing active transactions/savepoints,
+// or triggering sqlite3_rollback_hook:
+//   - Inside any active transaction (BEGIN or outermost SAVEPOINT), BEGIN DEFERRED immediately
+//     returns "cannot start a transaction within a transaction" -> ConnTxInTx.
+//   - Outside a transaction (autocommit=1), BEGIN DEFERRED + COMMIT acquires no write lock
+//     (works under mode=ro and PRAGMA query_only=ON) and returns ConnTxIdle.
+func (c *Conn) InspectTxState(ctx context.Context) (driver.ConnTxState, error) {
+	c.mu.Lock()
+	closed := c.closed
+	conn := c.conn
+	c.mu.Unlock()
+	if closed || conn == nil {
+		return driver.ConnTxUnknown, dto.NewAppError(dto.ErrSessionLost, "SQLite 连接已关闭", "")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return driver.ConnTxUnknown, classifySQLiteError(err)
+	}
+	if _, err := conn.ExecContext(ctx, "BEGIN DEFERRED"); err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "within a transaction") {
+			return driver.ConnTxInTx, nil
+		}
+		return driver.ConnTxUnknown, classifySQLiteError(err)
+	}
+	endCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, cerr := conn.ExecContext(endCtx, "COMMIT"); cerr != nil {
+		_, _ = conn.ExecContext(endCtx, "ROLLBACK")
+		return driver.ConnTxUnknown, classifySQLiteError(cerr)
+	}
+	return driver.ConnTxIdle, nil
+}
+
 func (c *Conn) setActiveCancel(fn context.CancelFunc) uint64 {
 	c.cancelMu.Lock()
 	c.activeCancelSeq++
@@ -791,7 +842,6 @@ func (c *Conn) BrowseTable(ctx context.Context, req dto.BrowseTableRequest, edit
 	//     so result columns stay <= SQLite's default 2000-column limit while still preventing modernc.org/sqlite
 	//     from reformatting DATETIME text, and derives StorageClass from the scanned Go driver value.
 	//   - Fallback (no colsInfo): SELECT *.
-	const maxPairedTypeofCols = 1000
 	var actualSQL string
 	useMetaCols := len(colsInfo) > 0
 	usePairedTypeof := useMetaCols && len(colsInfo) <= maxPairedTypeofCols
@@ -1131,6 +1181,153 @@ func (s *sqliteRowStream) Next(regBlob driver.BlobRegistrar) ([]dto.CellValue, b
 }
 
 func (s *sqliteRowStream) Close() error {
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	err := s.rows.Close()
+	s.conn.clearActiveCancel(s.cancelSeq)
+	s.qCancel()
+	if err != nil {
+		return classifySQLiteError(err)
+	}
+	return nil
+}
+
+// StreamTableForExport implements driver.TableExportRowStreamer for lossless streaming SQLite table export.
+// Reuses BrowseTable's maxPairedTypeofCols (1000) projection strategy:
+//   - <= 1000 columns: projects (CASE WHEN typeof(col)='text' THEN ''||col ELSE col END, typeof(col))
+//   - > 1000 columns:  projects single CASE expression per column (staying within SQLite's 2000-column limit)
+//     and derives StorageClass from the scanned Go driver value.
+func (c *Conn) StreamTableForExport(ctx context.Context, db, _, table string, columns []string) (driver.RowStream, error) {
+	if db == "" {
+		db = "main"
+	}
+	if strings.TrimSpace(table) == "" {
+		return nil, dto.NewAppError(dto.ErrInvalidArgument, "SQLite 导出缺少目标表名", "")
+	}
+	if len(columns) == 0 {
+		return nil, dto.NewAppError(dto.ErrInvalidArgument, "SQLite 导出缺少列清单", table)
+	}
+
+	colsInfo, _, err := c.readColumns(ctx, db, table)
+	if err != nil {
+		return nil, err
+	}
+	infoByName := make(map[string]dto.ColumnDetail, len(colsInfo))
+	for _, ci := range colsInfo {
+		infoByName[ci.Name] = ci
+		infoByName[strings.ToLower(ci.Name)] = ci
+	}
+
+	usePairedTypeof := len(columns) <= maxPairedTypeofCols
+	var sb strings.Builder
+	sb.WriteString("SELECT ")
+	metaCols := make([]dto.ColumnMeta, len(columns))
+	for i, colName := range columns {
+		if i > 0 {
+			sb.WriteString(", ")
+		}
+		qCol := QuoteIdent(colName)
+		if usePairedTypeof {
+			fmt.Fprintf(&sb, "CASE WHEN typeof(%s) = 'text' THEN '' || %s ELSE %s END, typeof(%s)", qCol, qCol, qCol, qCol)
+		} else {
+			fmt.Fprintf(&sb, "CASE WHEN typeof(%s) = 'text' THEN '' || %s ELSE %s END", qCol, qCol, qCol)
+		}
+		ci, ok := infoByName[colName]
+		if !ok {
+			ci = infoByName[strings.ToLower(colName)]
+		}
+		metaCols[i] = dto.ColumnMeta{
+			Name:         colName,
+			DatabaseType: ci.DataType,
+			Kind:         classifySQLiteColumnKind(ci.DataType),
+			Nullable:     ci.Nullable,
+			IsPrimaryKey: ci.IsPrimaryKey,
+		}
+	}
+	fmt.Fprintf(&sb, " FROM %s.%s", QuoteIdent(db), QuoteIdent(table))
+
+	qCtx, qCancel := context.WithCancel(ctx)
+	seq := c.setActiveCancel(qCancel)
+	rows, err := c.conn.QueryContext(qCtx, sb.String())
+	if err != nil {
+		c.clearActiveCancel(seq)
+		qCancel()
+		return nil, classifySQLiteError(err)
+	}
+
+	return &sqliteExportRowStream{
+		conn:            c,
+		rows:            rows,
+		cols:            metaCols,
+		usePairedTypeof: usePairedTypeof,
+		qCancel:         qCancel,
+		cancelSeq:       seq,
+	}, nil
+}
+
+type sqliteExportRowStream struct {
+	conn            *Conn
+	rows            *sql.Rows
+	cols            []dto.ColumnMeta
+	usePairedTypeof bool
+	qCancel         context.CancelFunc
+	cancelSeq       uint64
+	scanVals        []any
+	scanPtrs        []any
+	closed          bool
+}
+
+func (s *sqliteExportRowStream) Columns() []dto.ColumnMeta {
+	return s.cols
+}
+
+func (s *sqliteExportRowStream) Next(regBlob driver.BlobRegistrar) ([]dto.CellValue, bool, error) {
+	if !s.rows.Next() {
+		if err := s.rows.Err(); err != nil {
+			return nil, false, classifySQLiteError(err)
+		}
+		return nil, false, nil
+	}
+	if s.scanVals == nil {
+		n := len(s.cols)
+		if s.usePairedTypeof {
+			n *= 2
+		}
+		s.scanVals = make([]any, n)
+		s.scanPtrs = make([]any, n)
+		for i := range s.scanVals {
+			s.scanPtrs[i] = &s.scanVals[i]
+		}
+	}
+	if err := s.rows.Scan(s.scanPtrs...); err != nil {
+		return nil, false, classifySQLiteError(err)
+	}
+	out := make([]dto.CellValue, len(s.cols))
+	for i := range s.cols {
+		if s.usePairedTypeof {
+			val := s.scanVals[i*2]
+			sc, _ := s.scanVals[i*2+1].(string)
+			cell := convertSQLiteCell(val, s.cols[i], regBlob)
+			if sc != "" {
+				cell.StorageClass = sc
+			}
+			out[i] = cell
+		} else {
+			val := s.scanVals[i]
+			sc := inferSQLiteStorageClass(val)
+			cell := convertSQLiteCell(val, s.cols[i], regBlob)
+			if sc != "" {
+				cell.StorageClass = sc
+			}
+			out[i] = cell
+		}
+	}
+	return out, true, nil
+}
+
+func (s *sqliteExportRowStream) Close() error {
 	if s.closed {
 		return nil
 	}

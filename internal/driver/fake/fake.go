@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -99,6 +100,15 @@ type FaultBehavior struct {
 	GuardCommitSent            bool
 	GuardCommitRolledBack      bool
 	GuardRollbackErr           error
+	// Streaming SQL transfer (PR #15) inspection & fault hooks:
+	ExportSpecs        map[string]*driver.ExportTableSpec
+	ExportInspectErr   error
+	OnInspectExport    func(ctx context.Context, db, schema, table string) (*driver.ExportTableSpec, error)
+	ExportStreamAnswer func(ctx context.Context, db, schema, table string, columns []string) (driver.RowStream, error)
+	TxState            driver.ConnTxState
+	TxStateErr         error
+	OnInspectTxState   func(ctx context.Context) (driver.ConnTxState, error)
+	OnAbortInFlight    func()
 }
 
 type Opener struct {
@@ -106,6 +116,7 @@ type Opener struct {
 	Behavior            FaultBehavior
 	Opened              atomic.Int32
 	Closed              atomic.Int32
+	AbortCount          atomic.Int32
 	ExecLog             []driver.BoundStatement
 	QueryLog            []driver.BoundStatement
 	GuardLog            []GuardedDropCall
@@ -201,6 +212,7 @@ func (o *Opener) Open(ctx context.Context, cfg driver.ResolvedConfig) (driver.Co
 		behavior: b,
 		dbName:   cfg.Database,
 		readOnly: cfg.ReadOnly,
+		abortCh:  make(chan struct{}),
 	}, nil
 }
 
@@ -211,11 +223,14 @@ type Conn struct {
 	dbName      string
 	readOnly    bool
 	closed      bool
+	aborted     bool
 	writeSent   bool
 	partialResp bool
 	cancelCh    chan struct{}
+	abortCh     chan struct{}
 	QueryCount  atomic.Int32
 	ExecCount   atomic.Int32
+	AbortCount  atomic.Int32
 }
 
 func (c *Conn) Ping(ctx context.Context) error {
@@ -298,7 +313,7 @@ func (c *Conn) ClassifyError(err error, _ bool) *dto.AppError {
 		return ae
 	}
 	msg := err.Error()
-	if msg == "unexpected EOF" || msg == "EOF" || msg == "connection closed" {
+	if msg == "unexpected EOF" || msg == "EOF" || msg == "connection closed" || strings.Contains(msg, "i/o timeout") {
 		return dto.NewAppError(dto.ErrSessionLost, "fake session lost", msg)
 	}
 	return dto.NewAppError(dto.ErrInternal, msg, msg)
@@ -312,6 +327,7 @@ func (c *Conn) Query(_ context.Context, stmt driver.BoundStatement) (driver.RowS
 	c.mu.Lock()
 	ch := make(chan struct{})
 	c.cancelCh = ch
+	abortCh := c.abortCh
 	delay := c.behavior.QueryDelay
 	answer := c.behavior.QueryAnswer
 	c.mu.Unlock()
@@ -329,6 +345,8 @@ func (c *Conn) Query(_ context.Context, stmt driver.BoundStatement) (driver.RowS
 		case <-time.After(delay):
 		case <-ch:
 			return nil, dto.NewAppError(dto.ErrStatementCanceled, "fake query canceled", "")
+		case <-abortCh:
+			return nil, errors.New("read tcp: i/o timeout")
 		}
 	}
 	cols := []dto.ColumnMeta{{Name: "val", DatabaseType: "VARCHAR", Kind: dto.KindString}}
@@ -400,6 +418,9 @@ func (c *Conn) ExecWithContext(ctx context.Context, stmt driver.BoundStatement) 
 		c.opener.ExecLog = append(c.opener.ExecLog, stmt)
 		c.opener.mu.Unlock()
 		c.mu.Lock()
+		ch := make(chan struct{})
+		c.cancelCh = ch
+		abortCh := c.abortCh
 		c.writeSent = true
 		c.partialResp = false
 		c.mu.Unlock()
@@ -409,6 +430,10 @@ func (c *Conn) ExecWithContext(ctx context.Context, stmt driver.BoundStatement) 
 		if b.ExecDelay > 0 {
 			select {
 			case <-time.After(b.ExecDelay):
+			case <-ch:
+				return driver.ExecFact{}, dto.NewAppError(dto.ErrStatementCanceled, "fake exec canceled", "")
+			case <-abortCh:
+				return driver.ExecFact{}, errors.New("read tcp: i/o timeout")
 			case <-ctx.Done():
 				return driver.ExecFact{}, ctx.Err()
 			}
@@ -444,6 +469,112 @@ func (c *Conn) CancelInFlight(_ context.Context, _ driver.Conn) (bool, error) {
 	}
 	return true, nil
 }
+
+// AbortInFlight implements driver.InFlightAborter for deterministic timeout/forced-abort unit tests.
+// Never closes the connection across goroutines; wakes blocked Exec/Query with an i/o timeout while
+// preserving WriteSent() == true.
+func (c *Conn) AbortInFlight() {
+	c.AbortCount.Add(1)
+	c.opener.AbortCount.Add(1)
+	c.mu.Lock()
+	ch := c.abortCh
+	already := c.aborted
+	c.aborted = true
+	c.mu.Unlock()
+	if ch != nil && !already {
+		close(ch)
+	}
+	c.opener.mu.Lock()
+	cb := c.opener.Behavior.OnAbortInFlight
+	c.opener.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
+}
+
+// InspectTxState implements driver.TxStateInspector.
+func (c *Conn) InspectTxState(ctx context.Context) (driver.ConnTxState, error) {
+	c.mu.Lock()
+	closed := c.closed
+	c.mu.Unlock()
+	if closed {
+		return driver.ConnTxUnknown, dto.NewAppError(dto.ErrSessionLost, "fake connection closed", "")
+	}
+	c.opener.mu.Lock()
+	b := c.opener.Behavior
+	c.opener.mu.Unlock()
+	if b.OnInspectTxState != nil {
+		return b.OnInspectTxState(ctx)
+	}
+	if b.TxStateErr != nil {
+		return driver.ConnTxUnknown, b.TxStateErr
+	}
+	if b.TxState != "" {
+		return b.TxState, nil
+	}
+	return driver.ConnTxIdle, nil
+}
+
+// InspectTableForExport implements driver.TableExportInspector.
+func (c *Conn) InspectTableForExport(ctx context.Context, db, schema, table string) (*driver.ExportTableSpec, error) {
+	c.opener.mu.Lock()
+	b := c.opener.Behavior
+	c.opener.mu.Unlock()
+	if b.OnInspectExport != nil {
+		return b.OnInspectExport(ctx, db, schema, table)
+	}
+	if b.ExportInspectErr != nil {
+		return nil, b.ExportInspectErr
+	}
+	if b.ExportSpecs != nil {
+		keys := []string{table}
+		if schema != "" {
+			keys = append([]string{schema + "." + table}, keys...)
+		}
+		if db != "" {
+			keys = append([]string{db + "." + table}, keys...)
+		}
+		for _, k := range keys {
+			if spec, ok := b.ExportSpecs[k]; ok && spec != nil {
+				cp := *spec
+				return &cp, nil
+			}
+		}
+		return nil, dto.NewAppError(dto.ErrNotFound, "fake table not found", table)
+	}
+	return &driver.ExportTableSpec{
+		Database:        db,
+		Schema:          schema,
+		Table:           table,
+		StorageEngine:   "InnoDB",
+		IsTransactional: true,
+		CreateTableSQL:  fmt.Sprintf("CREATE TABLE %s (id BIGINT PRIMARY KEY, name VARCHAR(64));", table),
+		Columns: []driver.ExportColumnSpec{
+			{Name: "id", Kind: dto.KindBigInt, AutoIncrement: true},
+			{Name: "name", Kind: dto.KindString},
+		},
+	}, nil
+}
+
+// StreamTableForExport implements driver.TableExportRowStreamer.
+func (c *Conn) StreamTableForExport(ctx context.Context, db, schema, table string, columns []string) (driver.RowStream, error) {
+	c.opener.mu.Lock()
+	b := c.opener.Behavior
+	c.opener.mu.Unlock()
+	if b.ExportStreamAnswer != nil {
+		return b.ExportStreamAnswer(ctx, db, schema, table, columns)
+	}
+	return c.Query(ctx, driver.BoundStatement{
+		SQL: fmt.Sprintf("SELECT %s FROM %s", strings.Join(columns, ", "), table),
+	})
+}
+
+var (
+	_ driver.TableExportInspector   = (*Conn)(nil)
+	_ driver.TableExportRowStreamer = (*Conn)(nil)
+	_ driver.TxStateInspector       = (*Conn)(nil)
+	_ driver.InFlightAborter        = (*Conn)(nil)
+)
 
 func (c *Conn) SwitchDatabase(_ context.Context, db string) error {
 	c.mu.Lock()

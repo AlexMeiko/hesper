@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"hesper/internal/driver"
 	"hesper/internal/dto"
@@ -97,4 +98,78 @@ func TestExecGuardedDropCandidateLock42P01MapsToChanged(t *testing.T) {
 			t.Fatalf("unexpected 55P03 candidate error: %+v", gdErr)
 		}
 	})
+}
+
+func TestFakeConn_TransferHooks(t *testing.T) {
+	ctx := context.Background()
+	started := make(chan struct{}, 1)
+	opener := NewOpener(FaultBehavior{
+		ExecDelay: 2 * time.Second,
+		OnExecStart: func(_ int, _ driver.BoundStatement) {
+			started <- struct{}{}
+		},
+		TxState: driver.ConnTxInTx,
+		ExportSpecs: map[string]*driver.ExportTableSpec{
+			"orders": {
+				Database:        "app",
+				Table:           "orders",
+				StorageEngine:   "InnoDB",
+				IsTransactional: true,
+				CreateTableSQL:  "CREATE TABLE orders (id INT PRIMARY KEY);",
+			},
+		},
+	})
+
+	raw, err := opener.Open(ctx, driver.ResolvedConfig{Database: "app"})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	c := raw.(*Conn)
+	defer c.Close()
+
+	// 1. InspectTableForExport
+	spec, err := c.InspectTableForExport(ctx, "app", "", "orders")
+	if err != nil || spec.Table != "orders" {
+		t.Fatalf("InspectTableForExport = (%+v, %v)", spec, err)
+	}
+
+	// 2. InspectTxState
+	txState, err := c.InspectTxState(ctx)
+	if err != nil || txState != driver.ConnTxInTx {
+		t.Fatalf("InspectTxState = (%q, %v), want in_tx", txState, err)
+	}
+
+	// 3. AbortInFlight wakes blocked ExecWithContext with i/o timeout while preserving WriteSent() == true.
+	done := make(chan error, 1)
+	go func() {
+		_, e := c.ExecWithContext(ctx, driver.BoundStatement{SQL: "UPDATE orders SET id = 2"})
+		done <- e
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatalf("ExecWithContext did not start in time")
+	}
+	c.AbortInFlight()
+
+	select {
+	case execErr := <-done:
+		if execErr == nil {
+			t.Fatalf("expected i/o timeout after AbortInFlight")
+		}
+		if !c.WriteSent() {
+			t.Fatalf("expected WriteSent() == true after AbortInFlight")
+		}
+		appErr := c.ClassifyError(execErr, true)
+		if appErr == nil || appErr.Code != dto.ErrSessionLost {
+			t.Fatalf("expected ErrSessionLost for i/o timeout, got %+v", appErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("AbortInFlight did not unblock ExecWithContext")
+	}
+
+	if opener.AbortCount.Load() != 1 || c.AbortCount.Load() != 1 {
+		t.Fatalf("AbortCount = (opener=%d, conn=%d), want (1, 1)", opener.AbortCount.Load(), c.AbortCount.Load())
+	}
 }

@@ -645,6 +645,86 @@ type TableWriteTx interface {
 	Rollback(ctx context.Context) error
 }
 
+// --- Streaming SQL Export & Import Support Interfaces ---
+
+// InFlightAborter provides a thread-safe wakeup mechanism to interrupt blocking driver I/O
+// when bypass ExecutionCanceler fails or times out. Implementations MUST NOT call Conn.Close()
+// across goroutines; the task goroutine retains sole ownership of closing the connection.
+type InFlightAborter interface {
+	AbortInFlight()
+}
+
+// ExportColumnSpec describes one table column for same-dialect streaming SQL export.
+type ExportColumnSpec struct {
+	Name          string
+	Kind          dto.ValueKind
+	IsGenerated   bool   // VIRTUAL / STORED generated column: MUST be skipped in INSERT
+	IdentityKind  string // "" | "always" | "by_default" (PG attidentity: 'a' | 'd')
+	AutoIncrement bool
+}
+
+// ExportSequenceSpec describes a PostgreSQL owned sequence definition and the real
+// (last_value, is_called) state observed during export (covering both IDENTITY and SERIAL).
+type ExportSequenceSpec struct {
+	Schema        string
+	Name          string
+	OwnedByColumn string
+	IsIdentity    bool   // true: created implicitly by GENERATED ... AS IDENTITY; false: ordinary SERIAL needing CREATE SEQUENCE before table
+	CreateSQL     string // CREATE SEQUENCE ... definition for ordinary SERIAL/BIGSERIAL
+	AlterOwnedSQL string // ALTER SEQUENCE ... OWNED BY "s"."t"."col";
+	LastValue     int64  // Real value observed via SELECT last_value, is_called FROM <seq>
+	IsCalled      bool
+}
+
+// ExportTableSpec carries structured DDL, index, trigger, sequence, FK dependency,
+// and exportability metadata for one table so streaming SQL export can faithfully
+// round-trip structure and data in 4 deterministic phases.
+type ExportTableSpec struct {
+	Database           string
+	Schema             string
+	Table              string
+	StorageEngine      string               // InnoDB / MyISAM / heap / SQLite
+	IsTransactional    bool                 // Whether table participates in single-connection consistent read snapshot
+	PreTableSequences  []ExportSequenceSpec // Ordinary SERIAL/BIGSERIAL sequences created before table DDL
+	CreateTableSQL     string               // Table DDL with inline constraints (PK, inline UNIQUE, CHECK, FK)
+	PostTableAlterSeqs []string             // ALTER SEQUENCE ... OWNED BY statements emitted after table DDL
+	StandaloneIndexes  []string             // Indexes not already created by CreateTableSQL (excludes PG constraint-backing indexes, MySQL SHOW CREATE TABLE indexes, SQLite autoindexes; retains standalone unique indexes referenced by child FKs)
+	PostDataTriggers   []string             // Table trigger DDL emitted after data load
+	PostDataSequences  []ExportSequenceSpec // Sequences restored via setval after data load
+	ForeignKeyParents  []string             // Referenced parent table names in the SAME database/schema (used for topological sort & missing-parent detection)
+	ExternalFKParents  []string             // Referenced parent tables in OTHER schemas or OTHER databases (formatted qualified names)
+	Columns            []ExportColumnSpec
+	SQLiteSeqValue     *int64   // Real sqlite_sequence.seq if present for this SQLite table
+	UnsupportedReasons []string // Non-empty blocks export before creating any temp file
+}
+
+// TableExportInspector inspects one table's full exportable structure and dependencies.
+type TableExportInspector interface {
+	InspectTableForExport(ctx context.Context, db, schema, table string) (*ExportTableSpec, error)
+}
+
+// TableExportRowStreamer is an optional interface implemented by drivers (such as SQLite)
+// whose plain SELECT loses storage-class fidelity or needs a wide-table (>1000 col)
+// projection strategy during streaming SQL export.
+type TableExportRowStreamer interface {
+	StreamTableForExport(ctx context.Context, db, schema, table string, columns []string) (RowStream, error)
+}
+
+// ConnTxState is the driver-observed transaction state on a physical connection.
+type ConnTxState string
+
+const (
+	ConnTxIdle    ConnTxState = "idle"
+	ConnTxInTx    ConnTxState = "in_tx"
+	ConnTxFailed  ConnTxState = "failed"
+	ConnTxUnknown ConnTxState = "unknown"
+)
+
+// TxStateInspector inspects the authoritative live transaction state of a physical connection.
+type TxStateInspector interface {
+	InspectTxState(ctx context.Context) (ConnTxState, error)
+}
+
 // --- Static Driver Registry ---
 
 type Registry struct {
