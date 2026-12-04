@@ -4,12 +4,14 @@ import { Copy, KeyRound, Loader2 } from 'lucide-vue-next'
 import { api, parseAppError } from '@/api/client'
 import type { TableDetail } from '@/api/types'
 import { useConnectionsStore } from '@/stores/connections'
+import { useSchemaStore } from '@/stores/schema'
 import { useUiStore } from '@/stores/ui'
 import { copyToClipboard } from '@/utils/clipboard'
 import { formatEditabilitySummary, formatTablePath } from '@/utils/tableMeta'
 import BaseModal from './BaseModal.vue'
 
 const connStore = useConnectionsStore()
+const schemaStore = useSchemaStore()
 const uiStore = useUiStore()
 
 const activeSection = ref<'columns' | 'indexes' | 'ddl'>('columns')
@@ -19,6 +21,14 @@ const ddl = ref('')
 const errorMsg = ref('')
 const ddlErrorMsg = ref('')
 const isView = computed(() => uiStore.ddlTarget?.kind === 'view')
+const isMatView = computed(() => {
+  const t = uiStore.ddlTarget
+  if (!t || t.kind !== 'view') return false
+  const effectiveDb = schemaStore.resolveEffectiveDatabase(t.connectionId, t.database)
+  const objs = schemaStore.objectsMap[schemaStore.objKey(t.connectionId, effectiveDb, t.schema)]
+  return Boolean(objs?.views.some((v) => v.name === t.table && v.kind === 'matview'))
+})
+const viewLabel = computed(() => (isMatView.value ? '物化视图声明' : '视图声明'))
 const definitionKind = ref<'ddl' | 'query_text'>('ddl')
 
 watch(
@@ -104,7 +114,7 @@ async function copyDdl() {
   if (await copyToClipboard(ddl.value)) {
     uiStore.notify(
       'success',
-      isView.value ? (definitionKind.value === 'ddl' ? '已复制视图声明' : '已复制查询正文') : '已复制对象 DDL',
+      isView.value ? (definitionKind.value === 'ddl' ? `已复制${viewLabel.value}` : '已复制查询正文') : '已复制对象 DDL',
     )
   }
 }
@@ -113,7 +123,7 @@ async function copyDdl() {
 <template>
   <BaseModal
     :open="Boolean(uiStore.ddlTarget)"
-    :title="`${isView ? '视图声明' : '表结构与 DDL'} · ${displayTargetPath}`"
+    :title="`${isView ? viewLabel : '表结构与 DDL'} · ${displayTargetPath}`"
     :subtitle="editabilitySummary"
     max-width-class="max-w-3xl"
     max-height-class="max-h-[85vh]"
@@ -163,7 +173,7 @@ async function copyDdl() {
     <div class="flex-1 min-h-0 overflow-auto p-4">
       <div v-if="loading" class="py-16 flex items-center justify-center gap-2 text-xs text-ink-muted">
         <Loader2 class="w-4 h-4 animate-spin" />
-        {{ isView ? '正在读取视图声明...' : '正在读取表元数据...' }}
+        {{ isView ? `正在读取${viewLabel}...` : '正在读取表元数据...' }}
       </div>
 
       <div v-else-if="errorMsg" class="rounded-lg border border-danger bg-danger-soft text-danger p-3 text-xs">

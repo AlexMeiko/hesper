@@ -50,15 +50,23 @@ describe('Oracle view definitions', () => {
     vi.restoreAllMocks()
   })
 
-  it('sends a single service, default Oracle port and read-only settings when testing the profile', async () => {
+  it('sends a single service, default Oracle port, allowed TLS modes and optional SSH settings when testing the profile', async () => {
     useUiStore().openNewConnectionModal()
     const modal = mount(ConnectionModal)
     await modal.findAll('button').find((button) => button.text() === 'Oracle')!.trigger('click')
     const service = modal.get('input[placeholder*="FREEPDB1"]')
     expect(service.attributes('required')).toBeDefined()
     await service.setValue(database)
-    expect(modal.get('[data-testid="tls-mode-select"]').attributes('disabled')).toBeDefined()
-    expect(modal.find('[data-testid="ssh-tunnel-section"]').exists()).toBe(false)
+    const tlsSelect = modal.get('[data-testid="tls-mode-select"]')
+    expect(tlsSelect.attributes('disabled')).toBeUndefined()
+    expect(tlsSelect.get('option[value="disable"]').attributes('disabled')).toBeUndefined()
+    expect(tlsSelect.get('option[value="verify-full"]').attributes('disabled')).toBeUndefined()
+    expect(tlsSelect.get('option[value="prefer"]').attributes('disabled')).toBeDefined()
+    expect(tlsSelect.get('option[value="require"]').attributes('disabled')).toBeDefined()
+    expect(tlsSelect.get('option[value="verify-ca"]').attributes('disabled')).toBeDefined()
+    expect(modal.get('[data-testid="oracle-tls-helper"]').text()).toContain('校验失败绝不降级为 TCP')
+    expect(modal.find('[data-testid="ssh-tunnel-section"]').exists()).toBe(true)
+    expect((modal.get('[data-testid="ssh-enabled-checkbox"]').element as HTMLInputElement).checked).toBe(false)
     const test = vi.spyOn(api, 'testConnection').mockResolvedValue({
       success: true, detectedType: EngineType.EngineOracle, serverVersion: '23', latencyMs: 1,
       capabilities: oracleConnection().capabilities,
@@ -212,7 +220,7 @@ describe('Oracle view definitions', () => {
   })
 })
 
-function oracleReadOnlyConnection() {
+function oracleReadOnlyConnection(overrides: Partial<ReturnType<typeof makeConnectResult>> = {}) {
   return makeConnectResult({
     connectionId,
     detectedType: EngineType.EngineOracle,
@@ -232,15 +240,16 @@ function oracleReadOnlyConnection() {
       switchDbReconnects: false,
       supportsCancel: false,
       supportsViews: true,
-      supportsMatViews: false,
+      supportsMatViews: true,
       supportsRoutines: false,
       supportsTriggers: false,
-      supportsSequences: false,
+      supportsSequences: true,
       supportsSavepoint: false,
       supportsExplain: false,
       ddlTransactional: false,
       supportsSingleStmtAlterAll: false,
     },
+    ...overrides,
   })
 }
 
@@ -331,6 +340,7 @@ describe('Oracle Read-Only Query Edition UI', () => {
     vi.spyOn(api, 'listViews').mockResolvedValue([
       { database, schema: 'HESPER_OWNER', name: 'V_ORDERS_SHORT', kind: 'view' },
     ])
+    vi.spyOn(api, 'listSequences').mockResolvedValue([])
     const browseSpy = vi.spyOn(api, 'browseTable')
     const viewDefSpy = vi.spyOn(api, 'getViewDefinition').mockResolvedValue({ kind: 'query_text', text: body })
     vi.spyOn(api, 'getTableDetail').mockResolvedValue({
@@ -816,6 +826,7 @@ describe('Oracle Read-Only Query Edition UI', () => {
       { database, schema: 'HESPER_OWNER', name: 'V_A', kind: 'view' },
       { database, schema: 'HESPER_OWNER', name: 'V_B', kind: 'view' },
     ])
+    vi.spyOn(api, 'listSequences').mockResolvedValue([])
 
     let resolveFirstView!: (v: { kind: string; text: string }) => void
     const viewDefSpy = vi
@@ -1133,5 +1144,461 @@ describe('Oracle Read-Only Query Edition UI', () => {
     expect(ws.tabs).toHaveLength(1)
     expect(ws.tabs[0].kind).toBe('query')
     expect(ui.toasts.some((t) => t.message.includes('查看声明'))).toBe(false)
+  })
+
+  it('supports Oracle SSH + TCPS verify-full/mTLS form submission, default port switching, host-key & secret flow, and transportMode badges', async () => {
+    const ui = useUiStore()
+    const conns = useConnectionsStore()
+    const ws = useWorkspaceStore()
+    ui.openNewConnectionModal()
+    const modal = mount(ConnectionModal, {
+      global: { stubs: { teleport: true } },
+    })
+    await modal.findAll('button').find((button) => button.text() === 'Oracle')!.trigger('click')
+    const hostInput = modal.findAll('input[type="text"]').find((i) => (i.element as HTMLInputElement).value === '127.0.0.1')!
+    const portInput = modal.get('input[type="number"]')
+    const serviceInput = modal.get('input[placeholder*="FREEPDB1"]')
+    const tlsSelect = modal.get('[data-testid="tls-mode-select"]')
+
+    expect((portInput.element as HTMLInputElement).value).toBe('1521')
+    await hostInput.setValue('oracle-db.internal')
+    await serviceInput.setValue(database)
+
+    // Switching TCP -> TCPS verify-full auto-switches default port 1521 -> 2484 and back;
+    // explicit user input (even 1521 or custom 12484) is preserved across TLS mode changes.
+    await tlsSelect.setValue('verify-full')
+    expect((portInput.element as HTMLInputElement).value).toBe('2484')
+    await tlsSelect.setValue('disable')
+    expect((portInput.element as HTMLInputElement).value).toBe('1521')
+    await portInput.setValue('1521')
+    await tlsSelect.setValue('verify-full')
+    expect((portInput.element as HTMLInputElement).value).toBe('1521')
+    await portInput.setValue('12484')
+    await tlsSelect.setValue('disable')
+    await tlsSelect.setValue('verify-full')
+    expect((portInput.element as HTMLInputElement).value).toBe('12484')
+
+    // Fill CA + paired mTLS client cert/key and enable SSH tunnel.
+    await modal.get('[data-testid="tls-ca-input"]').setValue('/etc/oracle/ca.pem')
+    await modal.get('[data-testid="tls-cert-input"]').setValue('/etc/oracle/client.pem')
+    await modal.get('[data-testid="tls-key-input"]').setValue('/etc/oracle/client.key')
+    await modal.get('[data-testid="ssh-enabled-checkbox"]').setValue(true)
+    await modal.get('[data-testid="ssh-host-input"]').setValue('bastion.internal')
+    await modal.get('[data-testid="ssh-username-input"]').setValue('ops')
+    await modal.get('[data-testid="ssh-save-credential-checkbox"]').setValue(false)
+
+    expect(modal.get('[data-testid="oracle-ssh-tcps-note"]').text()).toContain('oracle-db.internal')
+
+    const trustSpy = vi.spyOn(api, 'trustSSHHostKey').mockResolvedValue()
+    const testSpy = vi
+      .spyOn(api, 'testConnection')
+      .mockResolvedValueOnce({
+        success: false,
+        detectedType: EngineType.EngineOracle,
+        serverVersion: '',
+        latencyMs: 5,
+        capabilities: oracleReadOnlyConnection().capabilities,
+        error: {
+          code: ErrorCode.ErrTunnelFailed,
+          message: '首次连接 SSH 主机',
+          retrySafe: false,
+          hostKeyChallenge: {
+            hostPort: 'bastion.internal:22',
+            algorithm: 'ssh-ed25519',
+            fingerprint: 'SHA256:oracle-bastion',
+            mismatch: false,
+          },
+        },
+      })
+      .mockResolvedValueOnce({
+        success: false,
+        detectedType: EngineType.EngineOracle,
+        serverVersion: '',
+        latencyMs: 6,
+        capabilities: oracleReadOnlyConnection().capabilities,
+        error: {
+          code: ErrorCode.ErrAuthFailed,
+          message: '请输入 SSH 密码',
+          retrySafe: false,
+          sshAuthPrompt: {
+            connectionId: '',
+            hostPort: 'bastion.internal:22',
+            username: 'ops',
+            authMethod: 'password',
+            reason: '请输入 SSH 密码',
+          },
+        },
+      })
+      .mockResolvedValueOnce({
+        success: true,
+        detectedType: EngineType.EngineOracle,
+        serverVersion: '23.26.4.0.0',
+        currentSchema: 'HESPER_QA',
+        serverService: 'freepdb1',
+        serverPdb: 'FREEPDB1',
+        transportMode: 'SSH+TCPS (mTLS)',
+        latencyMs: 18,
+        capabilities: oracleReadOnlyConnection().capabilities,
+      })
+
+    const clickPromise = modal.get('[data-testid="test-connection-btn"]').trigger('click')
+    await vi.waitFor(() => expect(ui.confirmDialog).not.toBeNull())
+    ui.resolveConfirm(true)
+    await vi.waitFor(() => expect(ui.sshSecretPrompt).not.toBeNull())
+    ui.resolveSSHSecret({ secret: 'runtime-ssh-pw', saveSecret: false })
+    await clickPromise
+    await flushPromises()
+
+    expect(trustSpy).toHaveBeenCalledWith('bastion.internal:22', 'ssh-ed25519', 'SHA256:oracle-bastion')
+    expect(testSpy).toHaveBeenCalledTimes(3)
+    const lastReq = testSpy.mock.calls[2][0]
+    expect(lastReq).toMatchObject({
+      driver: EngineType.EngineOracle,
+      readOnly: true,
+      sshPassword: 'runtime-ssh-pw',
+      params: {
+        host: 'oracle-db.internal',
+        port: 12484,
+        defaultDatabase: database,
+        tls: {
+          mode: 'verify-full',
+          caCertPath: '/etc/oracle/ca.pem',
+          certPath: '/etc/oracle/client.pem',
+          keyPath: '/etc/oracle/client.key',
+        },
+        ssh: {
+          enabled: true,
+          host: 'bastion.internal',
+          port: 22,
+          username: 'ops',
+          authMethod: 'password',
+          saveCredential: false,
+        },
+      },
+    })
+    expect(modal.get('[data-testid="test-connection-identity"]').text()).toContain('传输: SSH+TCPS (mTLS)')
+
+    // Switching back to disable strips hidden TLS cert paths from the request payload.
+    await tlsSelect.setValue('disable')
+    testSpy.mockResolvedValueOnce({
+      success: true,
+      detectedType: EngineType.EngineOracle,
+      serverVersion: '23.26.4.0.0',
+      currentSchema: 'HESPER_QA',
+      serverService: 'freepdb1',
+      serverPdb: 'FREEPDB1',
+      transportMode: 'SSH+TCP',
+      latencyMs: 9,
+      capabilities: oracleReadOnlyConnection().capabilities,
+    })
+    await modal.get('[data-testid="test-connection-btn"]').trigger('click')
+    await flushPromises()
+    const tcpReq = testSpy.mock.calls[3][0]
+    expect(tcpReq.params.tls).toEqual({ mode: 'disable' })
+    expect(modal.get('[data-testid="test-connection-identity"]').text()).toContain('传输: SSH+TCP')
+    ui.closeConnectionModal()
+
+    // Verify exact TransportMode strings across ExplorerSidebar, DatabaseOverviewView, and QueryTabView.
+    conns.connections = [
+      makeConn({
+        id: connectionId,
+        name: 'Oracle SSH TCPS',
+        driver: EngineType.EngineOracle,
+        readOnly: true,
+        params: {
+          host: 'oracle-db.internal',
+          port: 2484,
+          username: 'HESPER_QA',
+          defaultDatabase: database,
+          tls: { mode: 'verify-full' },
+          ssh: { enabled: true, host: 'bastion.internal', port: 22, username: 'ops', authMethod: 'agent', saveCredential: false },
+        },
+      }),
+    ]
+    conns.activeMap[connectionId] = oracleReadOnlyConnection({ transportMode: 'SSH+TCPS (verify-full)' })
+    useSchemaStore().setDatabases(connectionId, [{ name: database, isSystem: false }])
+    vi.spyOn(api, 'listSchemaInfos').mockResolvedValue([{ name: 'HESPER_OWNER' }])
+    vi.spyOn(api, 'listTables').mockResolvedValue([])
+    vi.spyOn(api, 'listViews').mockResolvedValue([])
+    vi.spyOn(api, 'listSequences').mockResolvedValue([])
+    vi.spyOn(api, 'fetchCompletionCatalog').mockResolvedValue({ database, schema: 'HESPER_OWNER', tables: {} })
+    vi.spyOn(api, 'openTabSession').mockResolvedValueOnce({
+      tabId: 'q-tcps-1',
+      connectionId,
+      currentDb: database,
+      currentDbKnown: true,
+      currentSchema: 'HESPER_OWNER',
+      currentSchemaKnown: true,
+      contextVersion: 1,
+      sessionState: SessionState.SessionAliveIdle,
+      sessionEpoch: 1,
+      serverConnId: '1/88',
+      serverService: 'freepdb1',
+      serverPdb: 'FREEPDB1',
+      transportMode: 'SSH+TCPS (verify-full)',
+      readOnly: true,
+    })
+
+    const sidebar = mount(ExplorerSidebar)
+    const connRow = sidebar.get('[data-testid="explorer-conn-row"]')
+    expect(connRow.text()).toContain('SSH+TCPS (verify-full)')
+    expect(connRow.find('[title*="传输: SSH+TCPS (verify-full)"]').exists()).toBe(true)
+
+    const overviewTab = (await ws.openDatabaseOverview(connectionId, database, 'HESPER_OWNER'))!
+    const overview = mount(DatabaseOverviewView, { props: { tab: overviewTab, active: true } })
+    await flushPromises()
+    expect(overview.get('[data-testid="overview-oracle-identity-badge"]').text()).toContain('SSH+TCPS (verify-full)')
+
+    const qTab = (await ws.openQueryTab(connectionId, database, 'HESPER_OWNER'))!
+    const qView = mount(QueryTabView, { props: { tab: qTab, active: true } })
+    await flushPromises()
+    expect(qView.get('[data-testid="query-oracle-identity-pill"]').text()).toContain('SSH+TCPS (verify-full)')
+  })
+
+  it('prevents disallowed Oracle TLS modes and half-configured mTLS client keypairs before calling backend APIs', async () => {
+    const ui = useUiStore()
+    const conns = useConnectionsStore()
+    const testSpy = vi.spyOn(api, 'testConnection')
+    const saveSpy = vi.spyOn(conns, 'saveConnection')
+
+    // 1. Switching from MySQL require -> Oracle coerces tlsMode to disable.
+    ui.openNewConnectionModal()
+    const modal = mount(ConnectionModal, { global: { stubs: { teleport: true } } })
+    await modal.get('[data-testid="tls-mode-select"]').setValue('require')
+    await modal.findAll('button').find((button) => button.text() === 'Oracle')!.trigger('click')
+    expect((modal.get('[data-testid="tls-mode-select"]').element as HTMLSelectElement).value).toBe('disable')
+    expect(modal.find('[data-testid="tls-cert-section"]').exists()).toBe(false)
+
+    // 2. Half-configured mTLS (cert without key) is blocked locally for both test and save.
+    await modal.get('input[placeholder*="FREEPDB1"]').setValue(database)
+    await modal.get('[data-testid="tls-mode-select"]').setValue('verify-full')
+    await modal.get('[data-testid="tls-cert-input"]').setValue('/etc/oracle/client.pem')
+    await modal.get('[data-testid="test-connection-btn"]').trigger('click')
+    expect(modal.text()).toContain('必须成对填写')
+    await modal.get('form').trigger('submit')
+    expect(testSpy).not.toHaveBeenCalled()
+    expect(saveSpy).not.toHaveBeenCalled()
+    ui.closeConnectionModal()
+
+    // 3. Editing a legacy Oracle profile saved with unsupported TLS mode (require / prefer / verify-ca) warns & blocks RPCs.
+    for (const badMode of ['prefer', 'require', 'verify-ca'] as const) {
+      ui.openEditConnectionModal(
+        makeConn({
+          id: `legacy-${badMode}`,
+          name: `Legacy Oracle ${badMode}`,
+          driver: EngineType.EngineOracle,
+          readOnly: true,
+          params: {
+            host: '127.0.0.1',
+            port: 1521,
+            username: 'HESPER_QA',
+            defaultDatabase: database,
+            tls: { mode: badMode },
+          },
+        }),
+      )
+      await nextTick()
+      expect(modal.get('[data-testid="oracle-tls-helper"]').text()).toContain(`(${badMode})`)
+      expect(modal.find('[data-testid="tls-cert-section"]').exists()).toBe(false)
+      await modal.get('[data-testid="test-connection-btn"]').trigger('click')
+      expect(modal.text()).toContain('Oracle 仅支持 disable (TCP) 与 verify-full (TCPS / mTLS)')
+      await modal.get('form').trigger('submit')
+      expect(testSpy).not.toHaveBeenCalled()
+      expect(saveSpy).not.toHaveBeenCalled()
+      ui.closeConnectionModal()
+    }
+
+    // 4. Editing a saved Oracle profile with whitespace/uppercase ' VERIFY-FULL ' normalizes to 'verify-full',
+    //    defaults stored port 0 -> 2484 (while preserving explicit nonzero port 1521), and allows testing.
+    ui.openEditConnectionModal(
+      makeConn({
+        id: 'oracle-edit-normalized-zero-port',
+        name: 'Oracle VerifyFull Zero Port',
+        driver: EngineType.EngineOracle,
+        readOnly: true,
+        params: {
+          host: 'oracle-db.internal',
+          port: 0,
+          username: 'HESPER_QA',
+          defaultDatabase: database,
+          tls: { mode: ' VERIFY-FULL ', caCertPath: '/etc/oracle/ca.pem' },
+        },
+      }),
+    )
+    await nextTick()
+    expect((modal.get('[data-testid="tls-mode-select"]').element as HTMLSelectElement).value).toBe('verify-full')
+    expect((modal.get('[data-testid="connection-port-input"]').element as HTMLInputElement).value).toBe('2484')
+    expect(modal.find('[data-testid="tls-cert-section"]').exists()).toBe(true)
+    expect(modal.get('[data-testid="oracle-tls-helper"]').text()).not.toContain('不受 Oracle 支持')
+    testSpy.mockResolvedValueOnce({
+      success: true,
+      detectedType: EngineType.EngineOracle,
+      serverVersion: '23.26.4.0.0',
+      currentSchema: 'HESPER_QA',
+      serverService: 'freepdb1',
+      serverPdb: 'FREEPDB1',
+      transportMode: 'TCPS (verify-full)',
+      latencyMs: 7,
+      capabilities: oracleReadOnlyConnection().capabilities,
+    })
+    await modal.get('[data-testid="test-connection-btn"]').trigger('click')
+    await flushPromises()
+    expect(testSpy).toHaveBeenCalledTimes(1)
+    expect(testSpy.mock.calls[0][0].params).toMatchObject({
+      port: 2484,
+      tls: { mode: 'verify-full', caCertPath: '/etc/oracle/ca.pem' },
+    })
+    ui.closeConnectionModal()
+
+    ui.openEditConnectionModal(
+      makeConn({
+        id: 'oracle-edit-explicit-1521',
+        name: 'Oracle VerifyFull Port 1521',
+        driver: EngineType.EngineOracle,
+        readOnly: true,
+        params: {
+          host: 'oracle-db.internal',
+          port: 1521,
+          username: 'HESPER_QA',
+          defaultDatabase: database,
+          tls: { mode: 'verify-full' },
+        },
+      }),
+    )
+    await nextTick()
+    expect((modal.get('[data-testid="connection-port-input"]').element as HTMLInputElement).value).toBe('1521')
+    ui.closeConnectionModal()
+  })
+
+  it('lists Oracle Materialized Views (read-only definition & copy, never browse/DROP) and Sequences (read-only metadata & copy, DROP disabled)', async () => {
+    const conns = useConnectionsStore()
+    const ws = useWorkspaceStore()
+    const ui = useUiStore()
+    const mvDDL = 'CREATE MATERIALIZED VIEW "HESPER_OWNER"."MV_ORDER_SUMMARY" AS SELECT "STATE", COUNT(*) FROM "HESPER_OWNER"."ORDERS" GROUP BY "STATE"'
+    const mvQueryBody = 'SELECT "STATE", COUNT(*) FROM "HESPER_OWNER"."ORDERS" GROUP BY "STATE"'
+    const seqMeta = 'min=1, max=999999, inc=10, cache=20, cycle=N, last=100'
+
+    conns.connections = [
+      makeConn({
+        id: connectionId,
+        name: 'Oracle Catalog',
+        driver: EngineType.EngineOracle,
+        readOnly: true,
+        params: { host: '127.0.0.1', port: 1521, username: 'HESPER_QA', defaultDatabase: database, tls: { mode: 'disable' } },
+      }),
+    ]
+    vi.spyOn(api, 'connect').mockResolvedValue(oracleReadOnlyConnection())
+    vi.spyOn(api, 'listDatabases').mockResolvedValue([{ name: database, isSystem: false }])
+    vi.spyOn(api, 'listSchemaInfos').mockResolvedValue([{ name: 'HESPER_OWNER' }])
+    vi.spyOn(api, 'listTables').mockResolvedValue([
+      { database, schema: 'HESPER_OWNER', name: 'ORDERS', engine: 'Heap', estimatedRows: 5 },
+    ])
+    vi.spyOn(api, 'listViews').mockResolvedValue([
+      { database, schema: 'HESPER_OWNER', name: 'V_ORDERS_SHORT', kind: 'view' },
+      { database, schema: 'HESPER_OWNER', name: 'MV_ORDER_SUMMARY', kind: 'matview', comment: '订单按状态汇总物化视图' },
+    ])
+    const seqSpy = vi.spyOn(api, 'listSequences').mockResolvedValue([
+      { database, schema: 'HESPER_OWNER', name: 'SEQ_ORDER_NO', kind: 'sequence', comment: seqMeta },
+    ])
+    const viewDefSpy = vi
+      .spyOn(api, 'getViewDefinition')
+      .mockResolvedValueOnce({ kind: 'ddl', text: mvDDL })
+      .mockResolvedValueOnce({ kind: 'query_text', text: mvQueryBody })
+      .mockResolvedValueOnce({ kind: 'query_text', text: mvQueryBody })
+    const browseSpy = vi.spyOn(api, 'browseTable')
+    const previewCleanupSpy = vi.spyOn(api, 'previewCleanup')
+    const dropSpy = vi.spyOn(api, 'dropObjects')
+    const writeClip = vi.spyOn(clipboard, 'copyToClipboard').mockResolvedValue(true)
+
+    // 1. ExplorerSidebar: MatView badge, definition modal (ddl), Sequence row + copy name, NEVER browseTable.
+    const sidebar = mount(ExplorerSidebar)
+    const modal = mount(TableDdlModal)
+    await sidebar.get('.cursor-pointer').trigger('click')
+    await flushPromises()
+    expect(seqSpy).toHaveBeenCalledWith(connectionId, database, 'HESPER_OWNER')
+
+    const mvNode = sidebar.get('[data-object-kind="matview"]')
+    expect(mvNode.get('[data-testid="explorer-matview-badge"]').text()).toBe('物化')
+    await mvNode.trigger('dblclick')
+    await flushPromises()
+    expect(viewDefSpy).toHaveBeenNthCalledWith(1, connectionId, database, 'HESPER_OWNER', 'MV_ORDER_SUMMARY')
+    expect(modal.text()).toContain('物化视图声明')
+    expect(modal.get('pre').element.textContent).toBe(mvDDL)
+    writeClip.mockClear()
+    await modal.findAll('button').find((b) => b.text() === '复制 DDL')!.trigger('click')
+    expect(writeClip).toHaveBeenCalledTimes(1)
+    expect(writeClip).toHaveBeenCalledWith(mvDDL)
+    ui.closeTableDdl()
+
+    const seqRow = sidebar.get('[data-testid="explorer-sequence-row"]')
+    expect(seqRow.attributes('title')).toContain(seqMeta)
+    const seqCopyBtn = seqRow.get('button[title="复制序列名"]')
+    expect(seqCopyBtn.classes()).not.toContain('hidden')
+    expect(seqCopyBtn.classes()).toContain('focus-visible:opacity-100')
+    writeClip.mockClear()
+    await seqCopyBtn.trigger('click')
+    expect(writeClip).toHaveBeenCalledTimes(1)
+    expect(writeClip).toHaveBeenCalledWith('HESPER_OWNER.SEQ_ORDER_NO')
+
+    // 2. DatabaseOverviewView Views tab: MatView opens query_text definition on dblclick / 查看声明, copy works, DROP disabled.
+    const overviewTab = (await ws.openDatabaseOverview(connectionId, database, 'HESPER_OWNER'))!
+    const overview = mount(DatabaseOverviewView, { props: { tab: overviewTab, active: true } })
+    await flushPromises()
+
+    await overview.get('[data-testid="overview-section-views"]').trigger('click')
+    await flushPromises()
+    const mvRow = overview.get('[data-object-name="MV_ORDER_SUMMARY"]')
+    expect(mvRow.attributes('data-object-kind')).toBe('matview')
+    expect(mvRow.text()).toContain('物化视图')
+    expect(mvRow.text()).not.toContain('浏览')
+
+    await mvRow.trigger('dblclick')
+    await flushPromises()
+    expect(viewDefSpy).toHaveBeenNthCalledWith(2, connectionId, database, 'HESPER_OWNER', 'MV_ORDER_SUMMARY')
+    expect(modal.text()).toContain('查询正文 (当前账号无法读取完整 DDL)')
+    expect(modal.get('pre').element.textContent).toBe(mvQueryBody)
+    writeClip.mockClear()
+    await modal.findAll('button').find((b) => b.text() === '复制查询正文')!.trigger('click')
+    expect(writeClip).toHaveBeenCalledTimes(1)
+    expect(writeClip).toHaveBeenCalledWith(mvQueryBody)
+    ui.closeTableDdl()
+
+    // Row overflow menu on MatView: 复制视图声明 works, 删除物化视图 disabled.
+    await overview.get('[data-testid="overview-row-menu-btn-MV_ORDER_SUMMARY"]').trigger('click')
+    const menu = overview.get('[data-testid="overview-row-menu"]')
+    const menuDrop = menu.get('[data-testid="overview-row-menu-drop"]')
+    expect(menuDrop.text()).toContain('删除物化视图')
+    expect((menuDrop.element as HTMLButtonElement).disabled).toBe(true)
+    writeClip.mockClear()
+    await menu.findAll('button').find((b) => b.text() === '复制视图声明')!.trigger('click')
+    await flushPromises()
+    expect(viewDefSpy).toHaveBeenNthCalledWith(3, connectionId, database, 'HESPER_OWNER', 'MV_ORDER_SUMMARY')
+    expect(writeClip).toHaveBeenCalledTimes(1)
+    expect(writeClip).toHaveBeenCalledWith(mvQueryBody)
+
+    // 3. DatabaseOverviewView Sequences tab: lists sequence metadata, copy works, row & batch DROP disabled, dblclick is no-op.
+    await overview.get('[data-testid="overview-section-sequences"]').trigger('click')
+    await flushPromises()
+    const overviewSeqRow = overview.get('[data-object-name="SEQ_ORDER_NO"]')
+    expect(overviewSeqRow.text()).toContain(seqMeta)
+    await overviewSeqRow.trigger('dblclick')
+    writeClip.mockClear()
+    await overview.get('[data-testid="overview-row-copy-seq-SEQ_ORDER_NO"]').trigger('click')
+    expect(writeClip).toHaveBeenCalledTimes(1)
+    expect(writeClip).toHaveBeenCalledWith('HESPER_OWNER.SEQ_ORDER_NO')
+
+    const rowDropSeq = overview.get('[data-testid="overview-row-drop-seq-SEQ_ORDER_NO"]')
+    expect((rowDropSeq.element as HTMLButtonElement).disabled).toBe(true)
+    await rowDropSeq.trigger('click')
+
+    await overview.get('[data-testid="overview-row-check-SEQ_ORDER_NO"]').trigger('change')
+    expect((overview.get('[data-testid="overview-batch-drop"]').element as HTMLButtonElement).disabled).toBe(true)
+    expect(overview.find('[data-testid="overview-batch-copy-ddl"]').exists()).toBe(false)
+    await overview.get('[data-testid="overview-batch-drop"]').trigger('click')
+
+    expect(browseSpy).not.toHaveBeenCalled()
+    expect(previewCleanupSpy).not.toHaveBeenCalled()
+    expect(dropSpy).not.toHaveBeenCalled()
+    expect(ui.cleanupModal).toBeNull()
   })
 })

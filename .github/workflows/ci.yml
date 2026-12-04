@@ -186,6 +186,47 @@ jobs:
                 | grep -Eq "^[[:space:]]*1[[:space:]]*$"
             '
 
+          docker exec -i \
+            -e NLS_LANG=AMERICAN_AMERICA.AL32UTF8 \
+            -e SYS_PW="${SYS_PW}" \
+            hesper-oracle-free bash -ceu 'sqlplus -s -L "sys/${SYS_PW}@//localhost:1521/FREEPDB1 as sysdba"' <<'SQL'
+          WHENEVER SQLERROR EXIT SQL.SQLCODE
+          SET DEFINE OFF
+          SET VERIFY OFF
+          SET ECHO OFF
+          CREATE TABLE HESPER_OWNER.ORDER_ITEMS (
+            ITEM_ID    NUMBER(18) NOT NULL,
+            ORDER_ID   NUMBER(18) NOT NULL,
+            SKU        VARCHAR2(32 CHAR) NOT NULL,
+            QTY        NUMBER(10) NOT NULL,
+            UNIT_PRICE NUMBER(12, 2) NOT NULL,
+            CONSTRAINT PK_ORDER_ITEMS PRIMARY KEY (ITEM_ID)
+          );
+          COMMENT ON TABLE HESPER_OWNER.ORDER_ITEMS IS 'Hesper test order items table for JOIN/CTE';
+          INSERT INTO HESPER_OWNER.ORDER_ITEMS VALUES (101, 1, 'SKU-A', 2, 25.00);
+          INSERT INTO HESPER_OWNER.ORDER_ITEMS VALUES (102, 2, 'SKU-A', 1, 100.00);
+          INSERT INTO HESPER_OWNER.ORDER_ITEMS VALUES (103, 3, 'SKU-B', 3, 50.00);
+          INSERT INTO HESPER_OWNER.ORDER_ITEMS VALUES (104, 4, 'SKU-A', 5, 50.10);
+          INSERT INTO HESPER_OWNER.ORDER_ITEMS VALUES (105, 5, 'SKU-C', 1, 999.99);
+          CREATE MATERIALIZED VIEW HESPER_OWNER.MV_ORDER_SUMMARY AS
+          SELECT STATE, COUNT(*) AS ORDER_CNT, SUM(TOTAL) AS TOTAL_SUM
+          FROM HESPER_OWNER.ORDERS
+          GROUP BY STATE;
+          COMMENT ON MATERIALIZED VIEW HESPER_OWNER.MV_ORDER_SUMMARY IS 'Order totals summary by state';
+          CREATE SEQUENCE HESPER_OWNER.SEQ_ORDER_NO
+            START WITH 100
+            INCREMENT BY 10
+            MINVALUE 1
+            MAXVALUE 999999
+            CACHE 20
+            NOCYCLE;
+          COMMIT;
+          GRANT READ ON HESPER_OWNER.ORDER_ITEMS TO HESPER_QA;
+          GRANT READ ON HESPER_OWNER.MV_ORDER_SUMMARY TO HESPER_QA;
+          GRANT SELECT ON HESPER_OWNER.SEQ_ORDER_NO TO HESPER_QA;
+          EXIT 0;
+          SQL
+
           {
             echo "ORACLE_HOST=127.0.0.1"
             echo "ORACLE_PORT=1521"

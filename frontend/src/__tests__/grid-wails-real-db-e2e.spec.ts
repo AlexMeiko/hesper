@@ -8,6 +8,7 @@ import {
   CleanupAction,
   EngineType,
   ErrorCode,
+  ObjectKind,
   SessionState,
   ValueKind,
   type CellValue,
@@ -17,6 +18,7 @@ import {
   type TLSConfig,
 } from '@/api/types'
 import ChangePlanModal from '@/components/ChangePlanModal.vue'
+import DatabaseOverviewView from '@/components/DatabaseOverviewView.vue'
 import ExplorerSidebar from '@/components/ExplorerSidebar.vue'
 import QueryTabView from '@/components/QueryTabView.vue'
 import TableBrowseView from '@/components/TableBrowseView.vue'
@@ -271,6 +273,8 @@ describe.runIf(nodeEnv.HESPER_E2E_ORACLE === '1')('Real Frontend -> Wails -> Ora
     expect(tested.capabilities.fixedDatabase).toBe(true)
     expect(tested.capabilities.viewsDefinitionOnly).toBe(true)
     expect(tested.capabilities.restrictedReadOnlyQuery).toBe(true)
+    expect(tested.capabilities.supportsMatViews).toBe(true)
+    expect(tested.capabilities.supportsSequences).toBe(true)
     expect(tested.capabilities.supportsCancel).toBe(false)
     expect(tested.serverPdb).toBeTruthy()
     expect(tested.serverService).toBeTruthy()
@@ -282,6 +286,7 @@ describe.runIf(nodeEnv.HESPER_E2E_ORACLE === '1')('Real Frontend -> Wails -> Ora
     const ui = useUiStore()
     const saved = await conns.saveConnection(req)
     let wrapper: ReturnType<typeof mount> | undefined
+    let overviewWrapper: ReturnType<typeof mount> | undefined
     let browseWrapper: ReturnType<typeof mount> | undefined
     let queryWrapper: ReturnType<typeof mount> | undefined
     try {
@@ -330,12 +335,72 @@ describe.runIf(nodeEnv.HESPER_E2E_ORACLE === '1')('Real Frontend -> Wails -> Ora
       ui.closeTableDdl()
 
       if (fixtureOwner) {
-        const ownerTables = schema.objectsMap[schema.objKey(saved.id, db, fixtureOwner)]?.tables.map((t) => t.name) ?? []
+        const ownerScope = schema.objectsMap[schema.objKey(saved.id, db, fixtureOwner)]
+        const ownerTables = ownerScope?.tables.map((t) => t.name) ?? []
         expect(ownerTables).toContain('ORDERS')
+        expect(ownerTables).toContain('ORDER_ITEMS')
         expect(ownerTables).toContain('Sales.Orders')
         expect(ownerTables).toContain('IOT_DOCS')
         expect(ownerTables).not.toContain('SECRET_UNGRANTED_TBL')
         expect(ownerTables).not.toContain('MV_ORDERS')
+        expect(ownerTables).not.toContain('MV_ORDER_SUMMARY')
+
+        // 1b. Materialized view catalog & read-only definition modal (MV_ORDER_SUMMARY visible, MV_ORDERS excluded).
+        const ownerViews = ownerScope?.views ?? []
+        const mvSummary = ownerViews.find((v) => v.name === 'MV_ORDER_SUMMARY')
+        expect(mvSummary?.kind).toBe('matview')
+        expect(ownerViews.some((v) => v.name === 'MV_ORDERS')).toBe(false)
+
+        const mvTreeRow = tree
+          .findAll('[title]')
+          .find((el) => el.attributes('title') === 'MV_ORDER_SUMMARY - 双击查看物化视图声明')
+        expect(mvTreeRow).toBeDefined()
+        await mvTreeRow!.trigger('dblclick')
+        await waitUntil(() => modal.find('pre').exists(), 'Oracle matview definition', 400)
+        const mvDef = await api.getViewDefinition(saved.id, db, fixtureOwner, 'MV_ORDER_SUMMARY')
+        expect(['ddl', 'query_text']).toContain(mvDef.kind)
+        expect(modal.text()).toContain('物化视图声明')
+        expect(modal.get('pre').element.textContent).toBe(mvDef.text)
+        expect(mvDef.text.toUpperCase()).toContain('ORDERS')
+        expect(mvDef.text.toUpperCase()).toContain('GROUP BY')
+        const mvCopyLabel = mvDef.kind === 'ddl' ? '复制 DDL' : '复制查询正文'
+        await modal.findAll('button').find((button) => button.text() === mvCopyLabel)!.trigger('click')
+        await flushPromises()
+        expect(await navigator.clipboard.readText()).toBe(mvDef.text)
+        ui.closeTableDdl()
+
+        // 1c. Read-only Sequence catalog in Explorer & Overview (SEQ_ORDER_NO visible, SEQ_TEST excluded, DROP disabled).
+        const ownerSequences = ownerScope?.sequences ?? []
+        const seqOrderNo = ownerSequences.find((s) => s.name === 'SEQ_ORDER_NO')
+        expect(seqOrderNo?.kind).toBe('sequence')
+        expect(seqOrderNo?.comment).toContain('min=1')
+        expect(seqOrderNo?.comment).toContain('max=999999')
+        expect(seqOrderNo?.comment).toContain('inc=10')
+        expect(seqOrderNo?.comment).toContain('cache=20')
+        expect(seqOrderNo?.comment).toContain('cycle=N')
+        expect(seqOrderNo?.comment).toContain('last=100')
+        expect(ownerSequences.some((s) => s.name === 'SEQ_TEST')).toBe(false)
+
+        const overviewTab = (await ws.openDatabaseOverview(saved.id, db, fixtureOwner))!
+        overviewWrapper = mount(DatabaseOverviewView, { props: { tab: overviewTab, active: true } })
+        await flushPromises()
+        await overviewWrapper.get('[data-testid="overview-section-views"]').trigger('click')
+        await flushPromises()
+        const mvOverviewRow = overviewWrapper.get('[data-object-name="MV_ORDER_SUMMARY"]')
+        expect(mvOverviewRow.attributes('data-object-kind')).toBe('matview')
+        expect(mvOverviewRow.text()).toContain('物化视图')
+        expect(mvOverviewRow.text()).not.toContain('浏览')
+
+        await overviewWrapper.get('[data-testid="overview-section-sequences"]').trigger('click')
+        await flushPromises()
+        const seqOverviewRow = overviewWrapper.get('[data-object-name="SEQ_ORDER_NO"]')
+        expect(seqOverviewRow.text()).toContain('min=1')
+        expect((overviewWrapper.get('[data-testid="overview-row-drop-seq-SEQ_ORDER_NO"]').element as HTMLButtonElement).disabled).toBe(true)
+        await overviewWrapper.get('[data-testid="overview-row-copy-seq-SEQ_ORDER_NO"]').trigger('click')
+        await flushPromises()
+        expect(await navigator.clipboard.readText()).toBe(`${fixtureOwner}.SEQ_ORDER_NO`)
+        overviewWrapper.unmount()
+        overviewWrapper = undefined
 
         // 2. TableDdlModal on ORDERS as reader renders Columns/Indexes even when GET_DDL returns ORA-31603.
         ui.openTableDdl({ connectionId: saved.id, database: db, schema: fixtureOwner, table: 'ORDERS' })
@@ -387,6 +452,38 @@ describe.runIf(nodeEnv.HESPER_E2E_ORACLE === '1')('Real Frontend -> Wails -> Ora
         expect(qTab.statements[0].error).toBeFalsy()
         expect(qTab.statements[0].rows?.[0]?.[1]?.text).toBe('12345678901234567890123456789012345678')
 
+        // 4b. Extended restricted SELECT: CTE + INNER JOIN + COUNT/SUM + GROUP BY/HAVING + OFFSET/FETCH.
+        ws.setQuerySql(
+          qTab.id,
+          `WITH "OPEN_ORDERS" AS (
+            SELECT "ORDER_ID", "STATE", "TOTAL"
+            FROM "ORDERS"
+            WHERE "STATE" = 'OPEN'
+          )
+          SELECT o."STATE", COUNT(*) AS "ITEM_CNT", SUM(i."QTY") AS "TOTAL_QTY"
+          FROM "OPEN_ORDERS" o
+          INNER JOIN "ORDER_ITEMS" i ON i."ORDER_ID" = o."ORDER_ID"
+          GROUP BY o."STATE"
+          HAVING COUNT(*) >= 1
+          ORDER BY o."STATE" ASC
+          OFFSET 0 ROWS FETCH NEXT 5 ROWS ONLY`,
+        )
+        await ws.executeQuery(qTab.id, { runMode: 'all', cursorOffset: 0 })
+        await waitUntil(() => !qTab.running && qTab.statements.length === 1, 'Oracle JOIN/CTE/aggregation query', 400)
+        expect(qTab.statements[0].error).toBeFalsy()
+        expect(qTab.statements[0].rows).toHaveLength(1)
+        expect(qTab.statements[0].rows?.[0]?.[0]?.text).toBe('OPEN')
+        expect(Number(qTab.statements[0].rows?.[0]?.[1]?.text)).toBeGreaterThanOrEqual(4)
+        expect(Number(qTab.statements[0].rows?.[0]?.[2]?.text)).toBeGreaterThan(0)
+
+        // Disallowed sequence NEXTVAL rejected upfront without advancing SEQ_ORDER_NO.
+        ws.setQuerySql(qTab.id, `SELECT "SEQ_ORDER_NO".NEXTVAL FROM DUAL`)
+        await ws.executeQuery(qTab.id, { runMode: 'all', cursorOffset: 0 })
+        await waitUntil(() => !qTab.running, 'Oracle blocked sequence NEXTVAL', 400)
+        expect(qTab.bannerError?.code).toBe(ErrorCode.ErrUnsupported)
+        const seqAfter = await api.listSequences(saved.id, db, fixtureOwner)
+        expect(seqAfter.find((s) => s.name === 'SEQ_ORDER_NO')?.comment).toContain('last=100')
+
         // Disallowed write statement rejected cleanly without leaking password or DSN.
         ws.setQuerySql(qTab.id, `DELETE FROM "ORDERS" WHERE "ORDER_ID" = 1`)
         await ws.executeQuery(qTab.id, { runMode: 'all', cursorOffset: 0 })
@@ -415,6 +512,18 @@ describe.runIf(nodeEnv.HESPER_E2E_ORACLE === '1')('Real Frontend -> Wails -> Ora
             tables: ['ORDERS'],
           }),
         ).rejects.toMatchObject({ code: ErrorCode.ErrReadOnlyDenied })
+        await expect(
+          api.previewCleanup({
+            action: CleanupAction.CleanupActionDrop,
+            connectionId: saved.id,
+            database: db,
+            schema: fixtureOwner,
+            objects: [
+              { kind: ObjectKind.ObjectMatView, name: 'MV_ORDER_SUMMARY' },
+              { kind: ObjectKind.ObjectSequence, name: 'SEQ_ORDER_NO' },
+            ],
+          }),
+        ).rejects.toMatchObject({ code: ErrorCode.ErrReadOnlyDenied })
 
         // Cross-owner SwitchTabSchema + query on second business owner.
         if (fixtureOwner2) {
@@ -441,6 +550,7 @@ describe.runIf(nodeEnv.HESPER_E2E_ORACLE === '1')('Real Frontend -> Wails -> Ora
     } finally {
       queryWrapper?.unmount()
       browseWrapper?.unmount()
+      overviewWrapper?.unmount()
       wrapper?.unmount()
       await ws.closeTabsByConnection(saved.id).catch(() => {})
       try {

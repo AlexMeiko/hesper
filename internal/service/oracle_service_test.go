@@ -104,6 +104,8 @@ func (c *fakeOracleConn) Capabilities(string) dto.Capabilities {
 		HasDatabases:            true,
 		HasSchemas:              true,
 		SupportsViews:           true,
+		SupportsMatViews:        true,
+		SupportsSequences:       true,
 	}
 }
 
@@ -154,7 +156,37 @@ func (c *fakeOracleConn) ListTables(_ context.Context, db, schema string) ([]dto
 }
 
 func (c *fakeOracleConn) ListViews(_ context.Context, db, schema string) ([]dto.ObjectSummary, error) {
-	return []dto.ObjectSummary{{Database: db, Schema: schema, Name: "V_ORDERS", Kind: "view"}}, nil
+	return []dto.ObjectSummary{
+		{Database: db, Schema: schema, Name: "V_ORDERS", OID: 201, Kind: string(dto.ObjectView), Comment: "Active orders view"},
+		{Database: db, Schema: schema, Name: "MV_ORDER_SUMMARY", OID: 202, Kind: string(dto.ObjectMatView), Comment: "Order totals summary by state"},
+	}, nil
+}
+
+func (c *fakeOracleConn) ListSequences(_ context.Context, db, schema string) ([]dto.ObjectSummary, error) {
+	return []dto.ObjectSummary{
+		{
+			Database: db,
+			Schema:   schema,
+			Name:     "SEQ_ORDER_NO",
+			OID:      301,
+			Kind:     string(dto.ObjectSequence),
+			Comment:  "min=1, max=999999, inc=10, cache=20, cycle=N, last=100",
+		},
+	}, nil
+}
+
+func (c *fakeOracleConn) GetViewDefinition(_ context.Context, db, owner, view string) (dto.ViewDefinition, error) {
+	if db != "" && db != c.route {
+		return dto.ViewDefinition{}, dto.NewAppError(dto.ErrInvalidArgument, "wrong service", "")
+	}
+	switch view {
+	case "V_ORDERS":
+		return dto.ViewDefinition{Kind: "query_text", Text: `SELECT ORDER_ID, TOTAL FROM "` + owner + `"."ORDERS"`}, nil
+	case "MV_ORDER_SUMMARY":
+		return dto.ViewDefinition{Kind: "query_text", Text: `SELECT STATE, COUNT(*) AS ORDER_CNT, SUM(TOTAL) AS TOTAL_SUM FROM "` + owner + `"."ORDERS" GROUP BY STATE`}, nil
+	default:
+		return dto.ViewDefinition{}, dto.NewAppError(dto.ErrNotFound, "视图或物化视图不存在", "")
+	}
 }
 
 func (c *fakeOracleConn) GetTableDetail(_ context.Context, db, schema, table string) (*dto.TableDetail, error) {
@@ -237,10 +269,10 @@ func (c *fakeOracleConn) Exec(context.Context, driver.BoundStatement) (driver.Ex
 }
 
 func (c *fakeOracleConn) Query(_ context.Context, stmt driver.BoundStatement) (driver.RowStream, error) {
+	c.queryCalls.Add(1)
 	if _, err := sqlsplit.ParseOracleRestrictedSelect(stmt.SQL); err != nil {
 		return nil, dto.NewAppError(dto.ErrUnsupported, err.Error(), "")
 	}
-	c.queryCalls.Add(1)
 	c.mu.Lock()
 	blockCh := c.blockNextCh
 	unblockCh := c.unblockCh
@@ -350,10 +382,22 @@ func TestOracleServiceReadOnlyQueryBrowseAndGuards(t *testing.T) {
 		t.Fatalf("InspectTargetSnapshot must reject cross-service override, got %v", err)
 	}
 
-	// SchemaService catalog calls succeed cleanly.
+	// SchemaService catalog calls succeed cleanly (including MatViews & read-only Sequences).
 	tables, err := schemaSvc.ListTables(ctx, saved.ID, "FREEPDB1", "SALES")
 	if err != nil || len(tables) != 1 || tables[0].Name != "ORDERS" {
 		t.Fatalf("ListTables: tables=%+v err=%v", tables, err)
+	}
+	views, err := schemaSvc.ListViews(ctx, saved.ID, "FREEPDB1", "SALES")
+	if err != nil || len(views) != 2 || views[0].Kind != "view" || views[1].Kind != "matview" || views[1].Name != "MV_ORDER_SUMMARY" {
+		t.Fatalf("ListViews must distinguish view and matview: views=%+v err=%v", views, err)
+	}
+	mvDef, err := schemaSvc.GetViewDefinition(ctx, saved.ID, "FREEPDB1", "SALES", "MV_ORDER_SUMMARY")
+	if err != nil || mvDef.Kind != "query_text" || !strings.Contains(mvDef.Text, "GROUP BY STATE") {
+		t.Fatalf("GetViewDefinition(matview): def=%+v err=%v", mvDef, err)
+	}
+	seqs, err := schemaSvc.ListSequences(ctx, saved.ID, "FREEPDB1", "SALES")
+	if err != nil || len(seqs) != 1 || seqs[0].Name != "SEQ_ORDER_NO" || seqs[0].Kind != "sequence" || !strings.Contains(seqs[0].Comment, "last=100") {
+		t.Fatalf("ListSequences: seqs=%+v err=%v", seqs, err)
 	}
 	detail, err := schemaSvc.GetTableDetail(ctx, saved.ID, "FREEPDB1", "SALES", "ORDERS")
 	if err != nil || detail.Editability.CanWrite {
@@ -377,6 +421,12 @@ func TestOracleServiceReadOnlyQueryBrowseAndGuards(t *testing.T) {
 		FilterWhere: `1 = 1 OR (SELECT 1 FROM DUAL) = 1`,
 	}); !errors.As(err, &ae) || ae.Code != dto.ErrUnsupported {
 		t.Fatalf("BrowseTable unsafe filter should fail with ErrUnsupported, got %v", err)
+	}
+	if _, err := querySvc.BrowseTable(ctx, dto.BrowseTableRequest{
+		ConnectionID: saved.ID, Database: "FREEPDB1", Schema: "SALES", Table: "ORDERS",
+		FilterWhere: `COUNT(*) > 1`,
+	}); !errors.As(err, &ae) || ae.Code != dto.ErrUnsupported {
+		t.Fatalf("BrowseTable aggregate filter should fail with ErrUnsupported, got %v", err)
 	}
 
 	// Open Oracle tab session and verify SwitchTabSchema + cross-service SwitchTabDatabase block + identity facts.
@@ -496,6 +546,35 @@ func TestOracleServiceReadOnlyQueryBrowseAndGuards(t *testing.T) {
 		t.Fatalf("RunMode=selection with 2 statements should fail with line 2 ErrUnsupported: resp=%+v err=%v", selResp, err)
 	}
 
+	// Extended Oracle read-only queries (JOIN, non-recursive CTE, aggregations, GROUP BY/HAVING, CASE, arithmetic, OFFSET/FETCH)
+	// pass through QueryService + TabSession cleanly!
+	extendedQueries := []struct {
+		name string
+		sql  string
+	}{
+		{
+			name: "join with alias and case",
+			sql:  `SELECT o."ORDER_ID", oi."QTY" * oi."UNIT_PRICE" AS amt, CASE WHEN o."TOTAL" >= 100 THEN 'H' ELSE 'L' END AS tier FROM "SALES"."ORDERS" AS o INNER JOIN "SALES"."ORDER_ITEMS" oi ON o."ORDER_ID" = oi."ORDER_ID" WHERE o."STATE" IN ('OPEN', 'CLOSED') ORDER BY amt DESC OFFSET 0 ROWS FETCH NEXT 10 ROWS ONLY`,
+		},
+		{
+			name: "non-recursive CTE with group by and having",
+			sql:  `WITH lines (oid, amt) AS (SELECT o."ORDER_ID", oi."QTY" * oi."UNIT_PRICE" FROM "SALES"."ORDERS" o LEFT OUTER JOIN "SALES"."ORDER_ITEMS" oi ON o."ORDER_ID" = oi."ORDER_ID") SELECT oid, COUNT(*) AS cnt, COUNT(DISTINCT amt) AS ucnt, SUM(amt) AS total_amt, AVG(amt) AS avg_amt, MIN(amt) AS min_amt, MAX(amt) AS max_amt FROM lines GROUP BY oid HAVING SUM(amt) > 0 ORDER BY total_amt DESC`,
+		},
+	}
+	for _, tc := range extendedQueries {
+		beforeQ := tabConn.queryCalls.Load()
+		extResp, err := querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+			TabID: "tab-1", ConnectionID: saved.ID, Database: "FREEPDB1", Schema: "APP_USER",
+			SQL: tc.sql, RunMode: "all",
+		})
+		if err != nil || extResp.Error != nil || len(extResp.Statements) != 1 || extResp.Statements[0].Error != nil || !extResp.Statements[0].IsResultSet {
+			t.Fatalf("extended Oracle query %s failed: resp=%+v err=%v", tc.name, extResp, err)
+		}
+		if tabConn.queryCalls.Load() != beforeQ+1 {
+			t.Fatalf("extended Oracle query %s expected 1 driver Query call", tc.name)
+		}
+	}
+
 	blockedScripts := []struct {
 		name string
 		sql  string
@@ -504,6 +583,12 @@ func TestOracleServiceReadOnlyQueryBrowseAndGuards(t *testing.T) {
 		{"multi-statement", "SELECT 1 FROM DUAL;\nSELECT 1 FROM DUAL;", "第 2 行"},
 		{"plsql block", "BEGIN\nDELETE FROM orders;\nCOMMIT;\nEND;", "PL/SQL"},
 		{"with function", "WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END; SELECT f() FROM DUAL;", "PL/SQL"},
+		{"with procedure", "WITH PROCEDURE p IS BEGIN NULL; END; SELECT 1 FROM DUAL;", "PL/SQL"},
+		{"recursive cte", "WITH c AS (SELECT id FROM c) SELECT id FROM c", "递归"},
+		{"cte for update", "WITH c AS (SELECT id FROM orders FOR UPDATE) SELECT id FROM c", "FOR UPDATE"},
+		{"user function", "SELECT pkg.evil_fn(id) FROM orders", "函数"},
+		{"sequence nextval", "SELECT seq_order_no.NEXTVAL FROM DUAL", "序列"},
+		{"dblink join", "SELECT a.id FROM orders a JOIN orders@remote_db b ON a.id = b.id", "数据库链接"},
 		{"delete", "\n\nDELETE FROM orders WHERE id = 1", "第 3 行"},
 		{"for update", "SELECT * FROM orders FOR UPDATE", "FOR UPDATE"},
 		{"set read write", "SET TRANSACTION READ WRITE", "事务控制"},
@@ -547,6 +632,16 @@ func TestOracleServiceReadOnlyQueryBrowseAndGuards(t *testing.T) {
 		Tables: []string{"ORDERS"},
 	}); !errors.As(err, &ae) || ae.Code != dto.ErrReadOnlyDenied {
 		t.Fatalf("PreviewCleanup must fail closed with ErrReadOnlyDenied on Oracle, got %v", err)
+	}
+	if _, err := schemaSvc.PreviewCleanup(ctx, dto.CleanupPreviewRequest{
+		Action:       dto.CleanupActionDrop,
+		ConnectionID: saved.ID, Database: "FREEPDB1", Schema: "SALES",
+		Objects: []dto.ObjectRef{
+			{Kind: dto.ObjectMatView, Name: "MV_ORDER_SUMMARY"},
+			{Kind: dto.ObjectSequence, Name: "SEQ_ORDER_NO"},
+		},
+	}); !errors.As(err, &ae) || ae.Code != dto.ErrReadOnlyDenied {
+		t.Fatalf("PreviewCleanup DROP matview/sequence must fail closed with ErrReadOnlyDenied on Oracle, got %v", err)
 	}
 
 	// ForceAbortSession isolates tab-1 without disturbing sibling tab-2.

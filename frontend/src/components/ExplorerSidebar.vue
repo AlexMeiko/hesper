@@ -4,6 +4,7 @@ import { useVirtualizer } from '@tanstack/vue-virtual'
 import {
   ChevronDown,
   ChevronRight,
+  Copy,
   Database,
   Edit3,
   Eye,
@@ -167,7 +168,7 @@ function pushObjectNodes(
       kind: 'empty',
       key: `empty::${key}`,
       depth,
-      label: viewDefinitionsOnly(connId) ? '暂无可见视图' : '暂无用户表或视图',
+      label: viewDefinitionsOnly(connId) ? '暂无可见视图' : '暂无用户表、视图或序列',
     })
   }
 }
@@ -687,6 +688,13 @@ async function copyTableName(schema: string, table: string) {
   closeContextMenu()
 }
 
+async function copySequenceName(schema: string, sequence: string) {
+  const full = schema ? `${schema}.${sequence}` : sequence
+  if (await copyToClipboard(full)) {
+    uiStore.notify('success', `已复制序列名 ${full}`)
+  }
+}
+
 const ctxMenuReadOnly = computed(() => {
   if (!ctxMenu.value) return false
   const conn = connStore.getConnection(ctxMenu.value.connId)
@@ -776,7 +784,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
           v-model="filterText"
           type="text"
           class="input-field input-field-sm w-full pl-8"
-          placeholder="过滤表 / 视图名称..."
+          placeholder="过滤表 / 视图 / 序列名称..."
         />
       </div>
     </div>
@@ -1085,25 +1093,41 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
             </button>
           </div>
 
-          <!-- 5. View Node -->
+          <!-- 5. View / Materialized View Node -->
           <div
             v-else-if="node.kind === 'view'"
             :data-selected="isActiveBrowseNode(node) ? 'true' : undefined"
+            :data-object-kind="node.view.kind === 'matview' ? 'matview' : 'view'"
             class="w-full h-full flex items-center gap-1.5 pr-2 rounded-md cursor-pointer transition-colors"
             :class="isActiveBrowseNode(node) ? 'bg-accent-soft text-accent-text font-medium' : 'hover:bg-subtle'"
             :style="{ paddingLeft: `${indentPx(node.depth)}px` }"
-            :title="viewsDefinitionOnly(node.connId) ? `${node.view.name} - 双击查看视图声明` : `${node.view.name} - 双击实时浏览视图`"
+            :title="
+              viewsDefinitionOnly(node.connId)
+                ? node.view.kind === 'matview'
+                  ? `${node.view.name} - 双击查看物化视图声明`
+                  : `${node.view.name} - 双击查看视图声明`
+                : node.view.kind === 'matview'
+                  ? `${node.view.name} - 双击实时浏览物化视图`
+                  : `${node.view.name} - 双击实时浏览视图`
+            "
             @dblclick="openView(node)"
           >
             <Eye class="w-3.5 h-3.5 shrink-0 text-accent-text" />
             <span class="truncate flex-1" :class="isActiveBrowseNode(node) ? 'text-accent-text' : 'text-ink-secondary'">
               {{ node.view.name }}
             </span>
+            <span
+              v-if="node.view.kind === 'matview'"
+              data-testid="explorer-matview-badge"
+              class="text-[10px] px-1 rounded bg-accent-soft text-accent-text shrink-0"
+            >
+              物化
+            </span>
             <button
               v-if="viewsDefinitionOnly(node.connId)"
               type="button"
               class="btn btn-ghost btn-icon-xs shrink-0"
-              title="查看视图声明"
+              :title="node.view.kind === 'matview' ? '查看物化视图声明' : '查看视图声明'"
               @click.stop="openView(node)"
             >
               <FileCode2 class="w-3 h-3" />
@@ -1113,12 +1137,26 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
           <!-- 6. Sequence Node -->
           <div
             v-else-if="node.kind === 'sequence'"
-            class="w-full h-full flex items-center gap-1.5 pr-2 rounded-md text-ink-muted"
+            data-testid="explorer-sequence-row"
+            :data-sequence-name="node.sequence.name"
+            class="group w-full h-full flex items-center gap-1.5 pr-2 rounded-md text-ink-muted hover:bg-subtle transition-colors"
             :style="{ paddingLeft: `${indentPx(node.depth)}px` }"
-            title="序列 (SEQUENCE)"
+            :title="
+              node.sequence.comment
+                ? `${node.sequence.name} · ${node.sequence.comment}`
+                : `${node.sequence.name} · 序列 (SEQUENCE)`
+            "
           >
             <Hash class="w-3.5 h-3.5 shrink-0" />
             <span class="text-xs truncate flex-1">{{ node.sequence.name }}</span>
+            <button
+              type="button"
+              class="inline-flex opacity-0 group-hover:opacity-100 focus:opacity-100 focus-visible:opacity-100 transition-opacity btn btn-ghost btn-icon-xs shrink-0"
+              title="复制序列名"
+              @click.stop="copySequenceName(node.schema, node.sequence.name)"
+            >
+              <Copy class="w-3 h-3" />
+            </button>
           </div>
 
           <!-- 7. Loading / Empty Placeholder Node -->

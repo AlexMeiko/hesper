@@ -88,7 +88,7 @@ const dialect = computed<EngineType>(
 )
 const editorPlaceholder = computed(() =>
   isRestrictedReadOnly.value
-    ? '-- Oracle 受限只读查询: 单条 SELECT (例如 SELECT * FROM "OWNER"."TABLE" FETCH FIRST 50 ROWS ONLY)，按 Ctrl+Enter 运行当前语句或选区...'
+    ? '-- Oracle 受限只读查询: 单条 SELECT (支持 JOIN / CTE / 聚合 / GROUP BY / OFFSET FETCH)，按 Ctrl+Enter 运行当前语句或选区...'
     : '-- 输入 SQL，按 Ctrl+Enter 运行光标所在语句或选中片段，Ctrl+Shift+Enter 运行全部...',
 )
 
@@ -396,7 +396,7 @@ function onGridCopied(notice: GridCopyNotice) {
           v-if="isRestrictedReadOnly"
           data-testid="query-restricted-ro-badge"
           class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-warning-soft text-warning"
-          title="受限查询，数据库权限由账号决定 (仅支持单条受限 SELECT，禁止写入/DDL/PLSQL)"
+          title="受限查询，数据库权限由账号决定 (支持单条受限 SELECT / JOIN / CTE / 聚合，禁止写入/DDL/PLSQL)"
         >
           <Shield class="w-3 h-3" />
           受限只读查询

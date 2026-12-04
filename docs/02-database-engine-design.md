@@ -314,21 +314,24 @@ type MigrationReport struct {
 
 ## 6. 配套基础能力 (SSH / TLS、SQL 拆分)
 
-- **SSH 隧道池 (`internal/tunnel`)**：支持密码、私钥 (含 Passphrase) 与系统 SSH Agent；通过 `sshClient.DialContext` 直接注入 `pgx` / `mysql` Dialer (不占本地监听端口)；每 30 秒心跳保活；Known Hosts 首次指纹确认持久化；隧道断线时同步将依赖它的活跃 `TabSession` 切入 `SessionLost`。
-- **SSL/TLS**：统一 `disable` / `prefer` / `require` / `verify-ca` / `verify-full` 与自定义 CA/Client 证书。
+- **SSH 隧道池 (`internal/tunnel`)**：支持密码、私钥 (含 Passphrase) 与系统 SSH Agent；通过 `sshClient.DialContext` 直接注入 `pgx` / `mysql` / `go-ora` Dialer (不占本地监听端口)；每 30 秒心跳保活；Known Hosts 首次指纹确认持久化；隧道断线时同步将依赖它的活跃 `TabSession` 切入 `SessionLost`。
+- **SSL/TLS**：MySQL / MariaDB / PostgreSQL 统一支持 `disable` / `prefer` / `require` / `verify-ca` / `verify-full` 与自定义 CA/Client 证书；Oracle 仅开放 `disable` (TCP) 与 `verify-full` (TCPS / 可选双向 mTLS)，严格拒绝 `prefer`/`require`/`verify-ca` 且绝不降级 TCP。
 - **多方言 SQL 拆分器 (`internal/sqlsplit`)**：状态机跳过引号、注释、PG `` `$$tag$$` `` 美元引号与 MySQL `DELIMITER`；输出每条语句的起止偏移、行号及粗分类 (识别 `COMMIT`、写语句、DDL 供会话保护与只读护栏使用)。
 
 ## Oracle 只读查询版
 
-Oracle 适配器使用纯 Go 驱动 `go-ora/v3 v3.0.1` (`CGO_ENABLED=0` 兼容)。每条物理连接独立协商登录 (`FAST LOGIN=FALSE`) 并通过普通账号可查的 `SYS_CONTEXT('USERENV', ...)` 与 `SYS.PRODUCT_COMPONENT_VERSION` 核验业务 PDB 身份，拒绝 `CDB$ROOT`、`PDB$SEED`、`SYS` 与特权连接。一个配置固定一个直连 TCP `service` (`FixedDatabase: true`)，拒绝监听重定向、未实现的 TLS/TCPS 模式与 SSH 隧道。
+Oracle 适配器使用纯 Go 驱动 `go-ora/v3 v3.0.1` (`CGO_ENABLED=0` 兼容)。每条物理连接独立协商登录 (`FAST LOGIN=FALSE`) 并通过普通账号可查的 `SYS_CONTEXT('USERENV', ...)` 与 `SYS.PRODUCT_COMPONENT_VERSION` 核验业务 PDB 身份，拒绝 `CDB$ROOT`、`PDB$SEED`、`SYS` 与特权连接。一个配置固定一个 `service` (`FixedDatabase: true`)，每连接 dialer 保持单次拨号与精确 `(host, port)` 目标校验，拒绝监听重定向与未授权二次拨号。
 
-- **能力声明与只读边界**: `HasDatabases=true`、`FixedDatabase=true`、`HasSchemas=true`、`SupportsViews=true`、`ViewsDefinitionOnly=true`、`RestrictedReadOnlyQuery=true`、`SupportsCancel=false`、`SwitchDBReconnects=false`。`Exec`、网格写预览/提交与对象清理在后端与 UI 双侧拒绝；表数据浏览与受限查询均运行在 `SET TRANSACTION READ ONLY` 事务内并在结束后统一回滚。
-- **目录与视图声明**: 全部目录查询仅访问 `SYS.ALL_*`，排除物化视图底层容器表、外部表、回收站表与 IOT 溢出/映射辅助表 (`IOT_OVERFLOW`/`IOT_MAPPING`)。普通表支持结构/索引查看 (含函数索引 `<expression>`)、`OFFSET :n ROWS FETCH NEXT :m ROWS ONLY` 实时分页浏览与受限 `FilterWhere` 绑定过滤；视图通过 `GetViewDefinition` 读取声明而不执行视图查询体:
+- **传输安全 (SSH 隧道与 TCPS `verify-full` / mTLS)**:
+  - TLS 模式仅开放 `disable` (TCP，默认端口 `1521`) 与 `verify-full` (TCPS，默认端口 `2484`，支持自定义 CA 根证书与可选成对客户端证书/私钥 mTLS)。`prefer`、`require` 与 `verify-ca` 在 Save / Test / Resolve / Open 全路径 (含历史配置记录) 统一返回 `ERR_UNSUPPORTED`；`disable` 下传入证书路径或仅填写半对 mTLS 证书/私钥返回 `ERR_INVALID_ARGUMENT`。每条连接克隆独立 `tls.Config`，`ServerName` 严格绑定配置的 Oracle 目标主机 (`params.Host`，经 SSH 隧道转发时绝不使用跳板机或 `127.0.0.1`)，TLS 握手或校验失败绝不降级为 TCP。
+  - SSH 隧道完整复用 `internal/tunnel` (`password` / `key` / `agent`、`HostKeyChallenge`、`SSHAuthPrompt`、运行时密钥与 `TunnelGen` 断线失效)。连接反馈与界面准确上报 6 种传输模式标签: `TCP`、`SSH+TCP`、`TCPS (verify-full)`、`TCPS (mTLS)`、`SSH+TCPS (verify-full)`、`SSH+TCPS (mTLS)`。
+- **能力声明与只读边界**: `HasDatabases=true`、`FixedDatabase=true`、`HasSchemas=true`、`SupportsViews=true`、`SupportsMatViews=true`、`SupportsSequences=true`、`ViewsDefinitionOnly=true`、`RestrictedReadOnlyQuery=true`、`SupportsCancel=false`、`SwitchDBReconnects=false`。`Exec`、网格写预览/提交、对象清理 (`TRUNCATE`/`DROP`) 与 SQL 文件导入导出在后端与 UI 双侧拒绝；表数据浏览与受限查询均运行在 `SET TRANSACTION READ ONLY` 事务内并在结束后统一回滚。
+- **目录、物化视图声明与只读序列**: 全部目录查询仅访问 `SYS.ALL_*`，表列表排除物化视图底层容器表、外部表、回收站表与 IOT 溢出/映射辅助表 (`IOT_OVERFLOW`/`IOT_MAPPING`)。普通表支持结构/索引查看 (含函数索引 `<expression>`)、`OFFSET :n ROWS FETCH NEXT :m ROWS ONLY` 实时分页浏览与受限 `FilterWhere` 绑定过滤。`ListViews` 返回并区分普通视图 (`view`, `SYS.ALL_VIEWS`) 与物化视图 (`matview`, `SYS.ALL_MVIEWS`)，两者均通过 `GetViewDefinition` 读取声明而不开放浏览编辑或 `DROP`。`ListSequences` 查询 `SYS.ALL_SEQUENCES` 返回只读元数据 (步长、上下界、循环、缓存与 `LAST_NUMBER`)，绝不执行 `NEXTVAL`。
 
 | 类别 | 数据来源与完整性 |
 | --- | --- |
-| `ddl` | `SYS.DBMS_METADATA.GET_DDL('VIEW', ...)`。同一条查询在服务器检查 CLOB 长度，上限为 1,048,576 个 Oracle CLOB 长度单位。客户端核对收到的长度，再提供完整声明。 |
-| `query_text` | 完整声明不可见时，从 `SYS.ALL_VIEWS.TEXT_VC` 读取查询正文，结合字典记录的长度、字符集和实际接收长度核实完整性。界面显示"查询正文"。 |
+| `ddl` | `SYS.DBMS_METADATA.GET_DDL('VIEW' / 'MATERIALIZED_VIEW', ...)`。同一条查询在服务器检查 CLOB 长度，上限为 1,048,576 个 Oracle CLOB 长度单位。客户端核对收到的长度，再提供完整声明。 |
+| `query_text` | 完整声明不可见 (如跨 owner 读者遇 `ORA-31603`) 时，分别回退读取 `SYS.ALL_VIEWS.TEXT_VC` 或 `SYS.ALL_MVIEWS.QUERY` 查询正文并核实完整性，界面显示"查询正文"。 |
 
-- **受限 SELECT 与类型保真**: `internal/sqlsplit/oracle.go` 提供完整词法扫描 (含 `q'...'`、双引号标识符、注释) 与递归下降解析器，在派发前拒绝多语句 (按光标 `current` 模式除外)、DML/DDL、PL/SQL、`WITH FUNCTION`、`FOR UPDATE`、子查询/JOIN/自定义函数/序列/DB Link。数值 `NUMBER`/`FLOAT` 按无损十进制文本与精确二进制编码往返；`DATE`/`TIMESTAMP`/`TZ`/`LTZ` 通过固定 `NLS_CALENDAR=GREGORIAN` 投影返回；LOB/LONG/XML/JSON/VECTOR/UDT/虚拟列在投影前明确拒绝。前端结果网格保留原文/TSV/CSV/大数保真 JSON 复制并禁用方言 `INSERT SQL` 生成。
+- **受限 SELECT 扩展与类型保真**: `internal/sqlsplit/oracle.go` 提供完整词法扫描 (含 `q'...'`、双引号标识符、注释) 与全 token 递归下降 AST 解析器 (绝不使用前缀匹配或黑名单)，支持表别名、`INNER / LEFT [OUTER] / RIGHT [OUTER] / FULL [OUTER] / CROSS JOIN`、非递归只读 `WITH` CTE、`SELECT DISTINCT`、安全聚合函数 (`COUNT`/`SUM`/`AVG`/`MIN`/`MAX`)、`GROUP BY`/`HAVING`、安全谓词与表达式 (`IN`/`NOT IN`/`BETWEEN`/`LIKE [ESCAPE]`/`CASE WHEN ... END`、四则运算与括号)、`ORDER BY` 以及 `FETCH FIRST` / `OFFSET ... ROWS FETCH NEXT ... ROWS ONLY`。执行前对 FROM、JOIN 与 CTE 中引用的每张表逐一核验为本地普通表且仅投影安全标量列；在派发前直接拒绝多语句 Run All、DML/DDL、PL/SQL、`WITH FUNCTION` / `WITH PROCEDURE`、`FOR UPDATE`、DB Link (`@`)、自定义/包函数、序列 (`NEXTVAL`/`CURRVAL`) 以及含子查询的 `FilterWhere`。数值 `NUMBER`/`FLOAT` 按无损十进制文本与精确二进制编码往返；`DATE`/`TIMESTAMP`/`TZ`/`LTZ` 通过固定 `NLS_CALENDAR=GREGORIAN` 投影返回；LOB/LONG/XML/JSON/VECTOR/UDT/虚拟列在投影前明确拒绝。前端结果网格保留原文/TSV/CSV/大数保真 JSON 复制并禁用方言 `INSERT SQL` 生成。
 - **中断与会话隔离**: 当前版本不宣称优雅取消 (`SupportsCancel=false`)；查询运行中执行"中断并断开该标签" (`CancelExecution` / `ForceAbortSession`) 会按 `execID` 与 `sessionEpoch` 原子切断物理 socket 并转入 `SessionLost`，需显式重连，且不影响元数据池与同连接的兄弟查询标签。

@@ -41,11 +41,45 @@ type OracleIdent struct {
 	Col    int
 }
 
-// OracleTableRef identifies one local Oracle table in a FROM clause.
+// OracleTableRef identifies one local Oracle table or CTE reference in a FROM or JOIN clause.
 type OracleTableRef struct {
 	Owner OracleIdent
 	Table OracleIdent
 	Alias OracleIdent
+}
+
+// EffectiveName returns the visible reference name (alias if present, otherwise table/CTE name).
+func (r OracleTableRef) EffectiveName() string {
+	if r.Alias.Name != "" {
+		return r.Alias.Name
+	}
+	return r.Table.Name
+}
+
+type OracleJoinType string
+
+const (
+	OracleJoinInner OracleJoinType = "INNER"
+	OracleJoinLeft  OracleJoinType = "LEFT"
+	OracleJoinRight OracleJoinType = "RIGHT"
+	OracleJoinFull  OracleJoinType = "FULL"
+	OracleJoinCross OracleJoinType = "CROSS"
+)
+
+type OracleJoin struct {
+	Type  OracleJoinType
+	Table OracleTableRef
+	On    OracleExpr // required for INNER/LEFT/RIGHT/FULL; nil for CROSS
+	Line  int
+	Col   int
+}
+
+type OracleCTE struct {
+	Name    OracleIdent
+	Columns []OracleIdent
+	Query   *OracleSelectCore
+	Line    int
+	Col     int
 }
 
 type OracleSelectItemKind uint8
@@ -55,6 +89,7 @@ const (
 	OracleSelectCountStar
 	OracleSelectColumn
 	OracleSelectLiteral
+	OracleSelectExpr
 )
 
 type OracleSelectItem struct {
@@ -62,6 +97,7 @@ type OracleSelectItem struct {
 	Qualifier OracleIdent
 	Column    OracleIdent
 	Literal   *OracleLiteral
+	Expr      OracleValueExpr
 	Alias     OracleIdent
 	Line      int
 	Col       int
@@ -93,7 +129,79 @@ type OracleColRef struct {
 	Col       int
 }
 
-// OracleExpr is a boolean predicate node in a restricted Oracle WHERE clause.
+// OracleValueExpr is a safe scalar or aggregate expression node.
+type OracleValueExpr interface {
+	oracleValueExprNode()
+	Pos() (line, col int)
+}
+
+type OracleColRefExpr struct {
+	Ref OracleColRef
+}
+
+func (*OracleColRefExpr) oracleValueExprNode() {}
+func (e *OracleColRefExpr) Pos() (int, int)    { return e.Ref.Line, e.Ref.Col }
+
+type OracleLiteralExpr struct {
+	Literal OracleLiteral
+}
+
+func (*OracleLiteralExpr) oracleValueExprNode() {}
+func (e *OracleLiteralExpr) Pos() (int, int)    { return e.Literal.Line, e.Literal.Col }
+
+type OracleUnaryExpr struct {
+	Op   string // "+" | "-"
+	Expr OracleValueExpr
+	Line int
+	Col  int
+}
+
+func (*OracleUnaryExpr) oracleValueExprNode() {}
+func (e *OracleUnaryExpr) Pos() (int, int)    { return e.Line, e.Col }
+
+type OracleBinaryExpr struct {
+	Op    string // "+" | "-" | "*" | "/"
+	Left  OracleValueExpr
+	Right OracleValueExpr
+	Line  int
+	Col   int
+}
+
+func (*OracleBinaryExpr) oracleValueExprNode() {}
+func (e *OracleBinaryExpr) Pos() (int, int)    { return e.Line, e.Col }
+
+type OracleAggExpr struct {
+	Func     string // "COUNT" | "SUM" | "AVG" | "MIN" | "MAX"
+	Star     bool
+	Distinct bool
+	Arg      OracleValueExpr // nil iff Star == true
+	Line     int
+	Col      int
+}
+
+func (*OracleAggExpr) oracleValueExprNode() {}
+func (e *OracleAggExpr) Pos() (int, int)    { return e.Line, e.Col }
+
+type OracleCaseWhen struct {
+	Cond  OracleExpr      // non-nil for searched CASE WHEN <cond> THEN <then>
+	Match OracleValueExpr // non-nil for simple CASE <operand> WHEN <match> THEN <then>
+	Then  OracleValueExpr
+	Line  int
+	Col   int
+}
+
+type OracleCaseExpr struct {
+	Operand OracleValueExpr // nil for searched CASE
+	Whens   []OracleCaseWhen
+	Else    OracleValueExpr // optional
+	Line    int
+	Col     int
+}
+
+func (*OracleCaseExpr) oracleValueExprNode() {}
+func (e *OracleCaseExpr) Pos() (int, int)    { return e.Line, e.Col }
+
+// OracleExpr is a boolean predicate node in a restricted Oracle WHERE / ON / HAVING / CASE WHEN clause.
 type OracleExpr interface {
 	oracleExprNode()
 }
@@ -113,50 +221,52 @@ type OracleNotExpr struct {
 func (*OracleNotExpr) oracleExprNode() {}
 
 type OracleIsNullExpr struct {
-	Column OracleColRef
-	Not    bool
+	Expr OracleValueExpr
+	Not  bool
 }
 
 func (*OracleIsNullExpr) oracleExprNode() {}
 
 type OracleCompareExpr struct {
-	Column  OracleColRef
-	Op      string // "=", "!=", "<>", "<", "<=", ">", ">="
-	Literal OracleLiteral
+	Left  OracleValueExpr
+	Op    string // "=", "!=", "<>", "<", "<=", ">", ">="
+	Right OracleValueExpr
 }
 
 func (*OracleCompareExpr) oracleExprNode() {}
 
 type OracleInExpr struct {
-	Column   OracleColRef
-	Not      bool
-	Literals []OracleLiteral
+	Expr  OracleValueExpr
+	Not   bool
+	Items []OracleValueExpr
 }
 
 func (*OracleInExpr) oracleExprNode() {}
 
 type OracleBetweenExpr struct {
-	Column OracleColRef
-	Not    bool
-	Low    OracleLiteral
-	High   OracleLiteral
+	Expr OracleValueExpr
+	Not  bool
+	Low  OracleValueExpr
+	High OracleValueExpr
 }
 
 func (*OracleBetweenExpr) oracleExprNode() {}
 
 type OracleLikeExpr struct {
-	Column  OracleColRef
+	Expr    OracleValueExpr
 	Not     bool
-	Pattern OracleLiteral
+	Pattern OracleValueExpr
 	Escape  *OracleLiteral
 }
 
 func (*OracleLikeExpr) oracleExprNode() {}
 
 type OracleOrderItem struct {
-	Column OracleColRef
-	Desc   bool
-	Nulls  string // "" | "FIRST" | "LAST"
+	Expr  OracleValueExpr
+	Desc  bool
+	Nulls string // "" | "FIRST" | "LAST"
+	Line  int
+	Col   int
 }
 
 type OracleRowLimit struct {
@@ -166,15 +276,25 @@ type OracleRowLimit struct {
 	Fetch     int64
 }
 
-// OracleRestrictedSelect is the fully parsed AST for one restricted read-only Oracle SELECT.
-type OracleRestrictedSelect struct {
+// OracleSelectCore represents one SELECT ... FROM ... [JOIN ...] [WHERE ...] [GROUP BY ...] [HAVING ...] [ORDER BY ...] [OFFSET/FETCH] block.
+type OracleSelectCore struct {
 	IsDual   bool
 	Distinct bool
 	Items    []OracleSelectItem
 	Table    *OracleTableRef
+	Joins    []OracleJoin
 	Where    OracleExpr
+	GroupBy  []OracleValueExpr
+	Having   OracleExpr
 	OrderBy  []OracleOrderItem
 	Limit    OracleRowLimit
+}
+
+// OracleRestrictedSelect is the fully parsed AST for one restricted read-only Oracle SELECT
+// (with optional non-recursive read-only CTEs).
+type OracleRestrictedSelect struct {
+	CTEs []OracleCTE
+	OracleSelectCore
 }
 
 func (t *compoundTracker) onOracleWord(upper string) {
@@ -250,9 +370,9 @@ func oracleAltQuoteClose(open rune) rune {
 	}
 }
 
-// oracleAltQuotePrefixLen checks whether s[start:] starts with Oracle string prefix
+// oracleStringPrefix checks whether s[start:] starts with Oracle string prefix
 // q', Q', nq', nQ', Nq', NQ', n', N', or '.
-// Returns (quoteIdx, isAlt, isNational, ok) where quoteIdx is the byte index of '\”.
+// Returns (quoteIdx, isAlt, isNational, ok) where quoteIdx is the byte index of '\''.
 func oracleStringPrefix(s string, start int, prevWasIdent bool) (quoteIdx int, isAlt bool, isNational bool, ok bool) {
 	n := len(s)
 	if start >= n {
@@ -373,10 +493,14 @@ type oraToken struct {
 
 const (
 	maxOracleExprDepth   = 64
-	maxOracleExprNodes   = 512
+	maxOracleExprNodes   = 1024
 	maxOracleInItems     = 256
 	maxOracleSelectItems = 512
+	maxOracleGroupItems  = 64
 	maxOracleOrderItems  = 64
+	maxOracleJoins       = 16
+	maxOracleCTEs        = 16
+	maxOracleCaseWhens   = 64
 	maxOracleNumLen      = 64
 )
 
@@ -614,20 +738,16 @@ func lexOracle(src string) ([]oraToken, error) {
 
 		// Numeric literal (unsigned; leading +/- are separate unary tokens)
 		if (ch >= '0' && ch <= '9') || (ch == '.' && i+1 < n && src[i+1] >= '0' && src[i+1] <= '9') {
-			hasDot := false
-			hasExp := false
 			for i < n && src[i] >= '0' && src[i] <= '9' {
 				advanceByte()
 			}
 			if i < n && src[i] == '.' {
-				hasDot = true
 				advanceByte()
 				for i < n && src[i] >= '0' && src[i] <= '9' {
 					advanceByte()
 				}
 			}
 			if i < n && (src[i] == 'e' || src[i] == 'E') {
-				hasExp = true
 				advanceByte()
 				if i < n && (src[i] == '+' || src[i] == '-') {
 					advanceByte()
@@ -641,8 +761,6 @@ func lexOracle(src string) ([]oraToken, error) {
 					return nil, &OracleParseError{Line: startLine, Col: startCol, Message: "数字字面量指数部分不完整"}
 				}
 			}
-			_ = hasDot
-			_ = hasExp
 			// Reject trailing letters/dots/underscores/Oracle float suffixes like 1.2f / 1.2d / 1.2.3
 			if i < n {
 				nr, _ := utf8.DecodeRuneInString(src[i:])
@@ -794,6 +912,12 @@ type oracleParser struct {
 	exprNodes int
 }
 
+type oraExprOpts struct {
+	allowAgg  bool
+	inAgg     bool
+	allowNull bool
+}
+
 func (p *oracleParser) peek() oraToken {
 	if p.pos >= len(p.tokens) {
 		return p.tokens[len(p.tokens)-1]
@@ -822,6 +946,11 @@ func (p *oracleParser) isKeyword(kw string) bool {
 	return tok.kind == oraTokIdent && !tok.quoted && tok.text == kw
 }
 
+func (p *oracleParser) isKeywordAt(offset int, kw string) bool {
+	tok := p.peekAt(offset)
+	return tok.kind == oraTokIdent && !tok.quoted && tok.text == kw
+}
+
 func (p *oracleParser) matchKeyword(kw string) bool {
 	if p.isKeyword(kw) {
 		p.next()
@@ -847,6 +976,15 @@ var oracleClauseKeywords = map[string]bool{
 	"START": true, "CONNECT": true, "PIVOT": true, "UNPIVOT": true, "SAMPLE": true,
 	"MODEL": true, "MATCH_RECOGNIZE": true, "DISTINCT": true, "ALL": true,
 	"CASE": true, "WHEN": true, "THEN": true, "ELSE": true, "END": true,
+	"UNIQUE": true,
+}
+
+var oracleSafeAggFuncs = map[string]bool{
+	"COUNT": true,
+	"SUM":   true,
+	"AVG":   true,
+	"MIN":   true,
+	"MAX":   true,
 }
 
 var oracleDisallowedUnquotedPseudoCols = map[string]bool{
@@ -867,9 +1005,11 @@ var oracleDisallowedUnquotedPseudoCols = map[string]bool{
 	"ORA_ROWSCN":        true,
 }
 
-// ParseOracleRestrictedSelect parses one complete restricted read-only Oracle SELECT statement.
-// Rejects all DML, DDL, PL/SQL, SQL*Plus directives, multi-statement input, subqueries, joins,
-// CTE/WITH, FOR UPDATE, functions, DB links, and unsupported expressions before database dispatch.
+// ParseOracleRestrictedSelect parses one complete restricted read-only Oracle SELECT statement
+// (including optional non-recursive CTEs, JOINs, safe aggregations, GROUP BY/HAVING, DISTINCT,
+// IN/BETWEEN/LIKE/CASE, arithmetic expressions, ORDER BY, and OFFSET/FETCH).
+// Rejects all DML, DDL, PL/SQL, WITH FUNCTION/PROCEDURE, SQL*Plus directives, multi-statement input,
+// subqueries, FOR UPDATE, arbitrary/package/user functions, sequences, DB links, and unsupported clauses.
 func ParseOracleRestrictedSelect(src string) (*OracleRestrictedSelect, error) {
 	tokens, err := lexOracle(src)
 	if err != nil {
@@ -886,27 +1026,185 @@ func ParseOracleRestrictedSelect(src string) (*OracleRestrictedSelect, error) {
 	if first.kind == oraTokSlash {
 		return nil, p.errAt(first, "Oracle 受限只读模式不支持 SQL*Plus 独立斜杠 (/) 命令")
 	}
-	if !p.matchKeyword("SELECT") {
-		if first.kind == oraTokIdent && !first.quoted {
-			switch first.text {
-			case "WITH":
-				return nil, p.errAt(first, "Oracle 受限只读模式暂不支持 WITH (CTE 或本地函数)，请执行单表 SELECT 查询")
-			case "BEGIN", "DECLARE":
-				return nil, p.errAt(first, "Oracle 受限只读模式不支持 PL/SQL 块")
-			case "INSERT", "UPDATE", "DELETE", "MERGE", "CREATE", "ALTER", "DROP", "TRUNCATE", "GRANT", "REVOKE", "RENAME", "COMMENT", "PURGE", "FLASHBACK", "LOCK":
-				return nil, p.errAt(first, fmt.Sprintf("Oracle 受限只读模式已拒绝 %s 语句", first.text))
-			case "COMMIT", "ROLLBACK", "SAVEPOINT", "SET":
-				return nil, p.errAt(first, fmt.Sprintf("Oracle 受限只读模式不支持会话或事务控制语句 (%s)", first.text))
-			case "EXPLAIN":
-				return nil, p.errAt(first, "Oracle 受限只读模式不支持 EXPLAIN PLAN (可能写入 PLAN_TABLE)")
-			case "CALL", "EXEC", "EXECUTE":
-				return nil, p.errAt(first, "Oracle 受限只读模式不支持过程调用 (CALL/EXEC)")
-			}
-		}
-		return nil, p.errAt(first, "Oracle 受限只读模式仅支持单条标准 SELECT 查询")
-	}
 
 	res := &OracleRestrictedSelect{}
+
+	// Optional non-recursive CTE clause: WITH cte [(cols)] AS (SELECT ...) [, ...]
+	var visibleCTEs map[string]bool
+	if p.matchKeyword("WITH") {
+		if p.isKeyword("FUNCTION") || p.isKeyword("PROCEDURE") {
+			return nil, p.errAt(p.peek(), "Oracle 受限只读模式不支持 WITH FUNCTION / WITH PROCEDURE PL/SQL 声明")
+		}
+		if p.isKeyword("RECURSIVE") {
+			return nil, p.errAt(p.peek(), "Oracle 受限只读模式不支持递归 CTE (RECURSIVE)")
+		}
+		ctes, cteNames, err := p.parseCTEList()
+		if err != nil {
+			return nil, err
+		}
+		res.CTEs = ctes
+		visibleCTEs = cteNames
+	}
+
+	// Main SELECT
+	if !p.isKeyword("SELECT") {
+		tok := p.peek()
+		if tok.kind == oraTokIdent && !tok.quoted {
+			switch tok.text {
+			case "BEGIN", "DECLARE":
+				return nil, p.errAt(tok, "Oracle 受限只读模式不支持 PL/SQL 块")
+			case "INSERT", "UPDATE", "DELETE", "MERGE", "CREATE", "ALTER", "DROP", "TRUNCATE", "GRANT", "REVOKE", "RENAME", "COMMENT", "PURGE", "FLASHBACK", "LOCK":
+				return nil, p.errAt(tok, fmt.Sprintf("Oracle 受限只读模式已拒绝 %s 语句", tok.text))
+			case "COMMIT", "ROLLBACK", "SAVEPOINT", "SET":
+				return nil, p.errAt(tok, fmt.Sprintf("Oracle 受限只读模式不支持会话或事务控制语句 (%s)", tok.text))
+			case "EXPLAIN":
+				return nil, p.errAt(tok, "Oracle 受限只读模式不支持 EXPLAIN PLAN (可能写入 PLAN_TABLE)")
+			case "CALL", "EXEC", "EXECUTE":
+				return nil, p.errAt(tok, "Oracle 受限只读模式不支持过程调用 (CALL/EXEC)")
+			}
+		}
+		return nil, p.errAt(tok, "Oracle 受限只读模式仅支持单条标准 SELECT 或非递归 WITH ... SELECT 查询")
+	}
+
+	core, err := p.parseSelectCore(visibleCTEs)
+	if err != nil {
+		return nil, err
+	}
+	res.OracleSelectCore = *core
+
+	// Optional single trailing semicolon
+	if p.peek().kind == oraTokSemi {
+		p.next()
+	}
+
+	if p.peek().kind != oraTokEOF {
+		tok := p.peek()
+		if tok.kind == oraTokSlash {
+			return nil, p.errAt(tok, "Oracle 受限只读模式不支持 SQL*Plus 斜杠 (/) 终结符")
+		}
+		return nil, p.errAt(tok, fmt.Sprintf("存在多余或不受支持的语法成分 %q (每次仅允许一条完整受限 SELECT)", tok.raw))
+	}
+
+	// Validate CTE acyclicity / non-recursion and per-SELECT semantic rules.
+	if err := validateCTEs(res.CTEs); err != nil {
+		return nil, err
+	}
+	for i := range res.CTEs {
+		if err := validateSelectCore(res.CTEs[i].Query, true, len(res.CTEs[i].Columns) > 0); err != nil {
+			return nil, err
+		}
+	}
+	if err := validateSelectCore(&res.OracleSelectCore, false, false); err != nil {
+		return nil, err
+	}
+
+	return res, nil
+}
+
+func (p *oracleParser) parseCTEList() ([]OracleCTE, map[string]bool, error) {
+	var ctes []OracleCTE
+	seen := make(map[string]bool)
+	visible := make(map[string]bool)
+	for {
+		if len(ctes) >= maxOracleCTEs {
+			return nil, nil, p.errAt(p.peek(), "WITH CTE 数量超过受限解析上限")
+		}
+		nameTok := p.peek()
+		if nameTok.kind == oraTokIdent && !nameTok.quoted && (nameTok.text == "FUNCTION" || nameTok.text == "PROCEDURE") {
+			return nil, nil, p.errAt(nameTok, "Oracle 受限只读模式不支持 WITH FUNCTION / WITH PROCEDURE PL/SQL 声明")
+		}
+		if nameTok.kind != oraTokIdent || (!nameTok.quoted && oracleClauseKeywords[nameTok.text]) {
+			return nil, nil, p.errAt(nameTok, "WITH 子句缺少合法的 CTE 名称")
+		}
+		cteName := OracleIdent{Name: nameTok.text, Quoted: nameTok.quoted, Line: nameTok.line, Col: nameTok.col}
+		if seen[cteName.Name] {
+			return nil, nil, p.errAt(nameTok, fmt.Sprintf("WITH 子句中存在重复的 CTE 名称 %q", cteName.Name))
+		}
+		seen[cteName.Name] = true
+		p.next()
+
+		// Optional explicit column list: (col1, col2, ...)
+		var cols []OracleIdent
+		if p.peek().kind == oraTokLParen {
+			p.next()
+			seenCols := make(map[string]bool)
+			for {
+				if len(cols) >= maxOracleSelectItems {
+					return nil, nil, p.errAt(p.peek(), "CTE 列名数量超过上限")
+				}
+				cTok := p.peek()
+				if cTok.kind != oraTokIdent || (!cTok.quoted && oracleClauseKeywords[cTok.text]) {
+					return nil, nil, p.errAt(cTok, "CTE 列名列表包含非法标识符")
+				}
+				if seenCols[cTok.text] {
+					return nil, nil, p.errAt(cTok, fmt.Sprintf("CTE %q 的列名列表中存在重复列 %q", cteName.Name, cTok.text))
+				}
+				seenCols[cTok.text] = true
+				cols = append(cols, OracleIdent{Name: cTok.text, Quoted: cTok.quoted, Line: cTok.line, Col: cTok.col})
+				p.next()
+				if p.peek().kind != oraTokComma {
+					break
+				}
+				p.next()
+			}
+			if p.peek().kind != oraTokRParen {
+				return nil, nil, p.errAt(p.peek(), "CTE 列名列表缺少闭合右括号")
+			}
+			p.next()
+		}
+
+		if !p.matchKeyword("AS") {
+			return nil, nil, p.errAt(p.peek(), "CTE 定义缺少 AS 关键字")
+		}
+		if p.isKeyword("MATERIALIZED") || (p.isKeyword("NOT") && p.isKeywordAt(1, "MATERIALIZED")) {
+			return nil, nil, p.errAt(p.peek(), "Oracle 受限只读模式不支持 MATERIALIZED CTE 修饰符")
+		}
+		if p.peek().kind != oraTokLParen {
+			return nil, nil, p.errAt(p.peek(), "CTE AS 后缺少 '('")
+		}
+		p.next()
+		if p.isKeyword("WITH") {
+			return nil, nil, p.errAt(p.peek(), "Oracle 受限只读模式不支持在 CTE 内部嵌套 WITH 子句")
+		}
+		if !p.isKeyword("SELECT") {
+			return nil, nil, p.errAt(p.peek(), "CTE 内部仅支持只读 SELECT 查询")
+		}
+		body, err := p.parseSelectCore(visible)
+		if err != nil {
+			return nil, nil, err
+		}
+		if p.peek().kind != oraTokRParen {
+			return nil, nil, p.errAt(p.peek(), "CTE 查询体缺少闭合右括号 ')'")
+		}
+		p.next()
+
+		if p.isKeyword("SEARCH") || p.isKeyword("CYCLE") {
+			return nil, nil, p.errAt(p.peek(), "Oracle 受限只读模式不支持递归 CTE 的 SEARCH / CYCLE 子句")
+		}
+
+		ctes = append(ctes, OracleCTE{
+			Name:    cteName,
+			Columns: cols,
+			Query:   body,
+			Line:    nameTok.line,
+			Col:     nameTok.col,
+		})
+		visible[cteName.Name] = true
+		if p.peek().kind != oraTokComma {
+			break
+		}
+		p.next()
+	}
+	return ctes, visible, nil
+}
+
+func (p *oracleParser) parseSelectCore(visibleCTEs map[string]bool) (*OracleSelectCore, error) {
+	selTok := p.peek()
+	if !p.matchKeyword("SELECT") {
+		return nil, p.errAt(selTok, "缺少 SELECT 关键字")
+	}
+
+	res := &OracleSelectCore{}
 	if p.matchKeyword("DISTINCT") {
 		res.Distinct = true
 	} else if p.matchKeyword("UNIQUE") {
@@ -930,64 +1228,52 @@ func ParseOracleRestrictedSelect(src string) (*OracleRestrictedSelect, error) {
 		return nil, p.errAt(p.peek(), "Oracle 受限只读 SELECT 缺少 FROM 子句")
 	}
 
-	// Parse single local table target (or SYS.DUAL / DUAL)
+	// Parse base FROM table or DUAL
 	tableRef, err := p.parseTableRef()
 	if err != nil {
 		return nil, err
 	}
 
-	// Reject joins, comma joins, DB links, flashback, pivot, sample
+	// Reject comma joins, flashback, pivot, sample, apply
 	if p.peek().kind == oraTokAt {
 		return nil, p.errAt(p.peek(), "Oracle 受限只读模式不支持数据库链接 (@dblink)")
 	}
 	if p.peek().kind == oraTokComma {
-		return nil, p.errAt(p.peek(), "Oracle 受限只读模式不支持多表连接 (JOIN / 逗号连接)")
+		return nil, p.errAt(p.peek(), "Oracle 受限只读模式不支持隐式逗号连接，请改用显式 JOIN ... ON")
 	}
-	if p.isKeyword("JOIN") || p.isKeyword("LEFT") || p.isKeyword("RIGHT") || p.isKeyword("INNER") ||
-		p.isKeyword("OUTER") || p.isKeyword("FULL") || p.isKeyword("CROSS") || p.isKeyword("NATURAL") {
-		return nil, p.errAt(p.peek(), "Oracle 受限只读模式暂不支持 JOIN，请执行单表 SELECT 查询")
-	}
-	if p.isKeyword("AS") || p.isKeyword("VERSIONS") || p.isKeyword("SAMPLE") || p.isKeyword("PIVOT") || p.isKeyword("UNPIVOT") {
+	if p.isKeyword("VERSIONS") || p.isKeyword("SAMPLE") || p.isKeyword("PIVOT") || p.isKeyword("UNPIVOT") || p.isKeyword("MODEL") || p.isKeyword("MATCH_RECOGNIZE") {
 		return nil, p.errAt(p.peek(), fmt.Sprintf("Oracle 受限只读模式不支持 FROM 子句中的 %s", p.peek().text))
 	}
 
-	isDualTarget := tableRef.Table.Name == "DUAL" && !tableRef.Table.Quoted &&
-		(tableRef.Owner.Name == "" || (tableRef.Owner.Name == "SYS" && !tableRef.Owner.Quoted))
+	isDualTarget := isOracleDualRef(tableRef, visibleCTEs)
 
-	hasLiteralItems := false
-	hasTableItems := false
-	hasCountStar := false
-	for _, it := range res.Items {
-		switch it.Kind {
-		case OracleSelectLiteral:
-			hasLiteralItems = true
-		case OracleSelectCountStar:
-			hasCountStar = true
-			hasTableItems = true
-		default:
-			hasTableItems = true
+	// Parse optional explicit JOIN clauses
+	for p.isJoinStart() {
+		if isDualTarget {
+			return nil, p.errAt(p.peek(), "FROM DUAL 常量探测不支持 JOIN")
+		}
+		if len(res.Joins) >= maxOracleJoins {
+			return nil, p.errAt(p.peek(), "JOIN 表数量超过受限解析上限")
+		}
+		j, err := p.parseJoinClause(visibleCTEs)
+		if err != nil {
+			return nil, err
+		}
+		res.Joins = append(res.Joins, j)
+		if p.peek().kind == oraTokComma {
+			return nil, p.errAt(p.peek(), "Oracle 受限只读模式不支持隐式逗号连接，请改用显式 JOIN ... ON")
 		}
 	}
 
-	if hasCountStar && len(res.Items) > 1 {
-		return nil, p.errAt(res.Items[0].tokenRef(), "COUNT(*) 不能与普通列或其它投影混用")
-	}
-	if hasCountStar && res.Distinct {
-		return nil, p.errAt(res.Items[0].tokenRef(), "受限只读模式不支持 DISTINCT 与 COUNT(*) 组合")
-	}
-
-	if isDualTarget && hasLiteralItems && !hasTableItems {
+	if isDualTarget {
 		if res.Distinct {
-			return nil, p.errAt(first, "FROM DUAL 常量探测不支持 DISTINCT")
+			return nil, p.errAt(selTok, "FROM DUAL 常量探测不支持 DISTINCT")
 		}
 		if tableRef.Alias.Name != "" {
-			return nil, p.errAt(p.peek(), "FROM DUAL 常量探测不支持表别名")
+			return nil, p.errAt(oraToken{line: tableRef.Alias.Line, col: tableRef.Alias.Col}, "FROM DUAL 常量探测不支持表别名")
 		}
 		res.IsDual = true
 	} else {
-		if hasLiteralItems {
-			return nil, p.errAt(res.Items[0].tokenRef(), "普通表受限 SELECT 投影仅支持列名、* 或 COUNT(*)，常量探测请使用 SELECT 1 FROM DUAL")
-		}
 		res.Table = tableRef
 	}
 
@@ -996,17 +1282,46 @@ func ParseOracleRestrictedSelect(src string) (*OracleRestrictedSelect, error) {
 		if res.IsDual {
 			return nil, p.errAt(p.peekAt(-1), "FROM DUAL 常量探测不支持 WHERE 子句")
 		}
-		expr, err := p.parseOrExpr(0)
+		expr, err := p.parseOrExpr(0, oraExprOpts{allowAgg: false, allowNull: false})
 		if err != nil {
 			return nil, err
 		}
 		res.Where = expr
 	}
 
-	// Reject GROUP BY, HAVING, CONNECT BY, START WITH, set operations
-	if p.isKeyword("GROUP") || p.isKeyword("HAVING") || p.isKeyword("CONNECT") || p.isKeyword("START") {
+	// Reject hierarchical queries
+	if p.isKeyword("CONNECT") || p.isKeyword("START") {
 		return nil, p.errAt(p.peek(), fmt.Sprintf("Oracle 受限只读模式暂不支持 %s 子句", p.peek().text))
 	}
+
+	// Optional GROUP BY
+	if p.matchKeyword("GROUP") {
+		if res.IsDual {
+			return nil, p.errAt(p.peekAt(-1), "FROM DUAL 常量探测不支持 GROUP BY")
+		}
+		if !p.matchKeyword("BY") {
+			return nil, p.errAt(p.peek(), "GROUP 后缺少 BY")
+		}
+		groupItems, err := p.parseGroupBy()
+		if err != nil {
+			return nil, err
+		}
+		res.GroupBy = groupItems
+	}
+
+	// Optional HAVING
+	if p.matchKeyword("HAVING") {
+		if res.IsDual {
+			return nil, p.errAt(p.peekAt(-1), "FROM DUAL 常量探测不支持 HAVING")
+		}
+		havingExpr, err := p.parseOrExpr(0, oraExprOpts{allowAgg: true, allowNull: false})
+		if err != nil {
+			return nil, err
+		}
+		res.Having = havingExpr
+	}
+
+	// Reject set operations (UNION / INTERSECT / MINUS)
 	if p.isKeyword("UNION") || p.isKeyword("INTERSECT") || p.isKeyword("MINUS") {
 		return nil, p.errAt(p.peek(), fmt.Sprintf("Oracle 受限只读模式暂不支持集合运算 (%s)", p.peek().text))
 	}
@@ -1015,9 +1330,6 @@ func ParseOracleRestrictedSelect(src string) (*OracleRestrictedSelect, error) {
 	if p.matchKeyword("ORDER") {
 		if res.IsDual {
 			return nil, p.errAt(p.peekAt(-1), "FROM DUAL 常量探测不支持 ORDER BY")
-		}
-		if hasCountStar {
-			return nil, p.errAt(p.peekAt(-1), "COUNT(*) 查询不支持 ORDER BY")
 		}
 		if !p.matchKeyword("BY") {
 			return nil, p.errAt(p.peek(), "ORDER 后缺少 BY")
@@ -1043,27 +1355,107 @@ func ParseOracleRestrictedSelect(src string) (*OracleRestrictedSelect, error) {
 		return nil, p.errAt(p.peek(), "Oracle 受限只读模式禁止 FOR UPDATE 行锁子句")
 	}
 
-	// Optional single trailing semicolon
-	if p.peek().kind == oraTokSemi {
-		p.next()
-	}
-
-	if p.peek().kind != oraTokEOF {
-		tok := p.peek()
-		if tok.kind == oraTokSlash {
-			return nil, p.errAt(tok, "Oracle 受限只读模式不支持 SQL*Plus 斜杠 (/) 终结符")
-		}
-		return nil, p.errAt(tok, fmt.Sprintf("存在多余或不受支持的语法成分 %q (每次仅允许一条完整受限 SELECT)", tok.raw))
-	}
-
-	// Verify table/alias qualifiers across SELECT, WHERE, and ORDER BY when querying a table
-	if res.Table != nil {
-		if err := validateTableQualifiers(res); err != nil {
-			return nil, err
-		}
-	}
-
 	return res, nil
+}
+
+func isOracleDualRef(ref *OracleTableRef, visibleCTEs map[string]bool) bool {
+	if ref == nil {
+		return false
+	}
+	if ref.Owner.Name == "" && visibleCTEs[ref.Table.Name] {
+		return false
+	}
+	return ref.Table.Name == "DUAL" && !ref.Table.Quoted &&
+		(ref.Owner.Name == "" || (ref.Owner.Name == "SYS" && !ref.Owner.Quoted))
+}
+
+func (p *oracleParser) isJoinStart() bool {
+	return p.isKeyword("JOIN") || p.isKeyword("INNER") || p.isKeyword("LEFT") ||
+		p.isKeyword("RIGHT") || p.isKeyword("FULL") || p.isKeyword("CROSS") ||
+		p.isKeyword("NATURAL") || p.isKeyword("OUTER")
+}
+
+func (p *oracleParser) parseJoinClause(visibleCTEs map[string]bool) (OracleJoin, error) {
+	startTok := p.peek()
+	var joinType OracleJoinType
+
+	switch {
+	case p.matchKeyword("NATURAL"):
+		return OracleJoin{}, p.errAt(startTok, "Oracle 受限只读模式不支持 NATURAL JOIN，请显式指定 ON 条件")
+	case p.matchKeyword("OUTER"):
+		return OracleJoin{}, p.errAt(startTok, "Oracle 受限只读模式不支持 OUTER APPLY 或裸 OUTER JOIN，请使用 LEFT/RIGHT/FULL OUTER JOIN")
+	case p.matchKeyword("CROSS"):
+		if p.isKeyword("APPLY") {
+			return OracleJoin{}, p.errAt(p.peek(), "Oracle 受限只读模式不支持 CROSS APPLY")
+		}
+		if !p.matchKeyword("JOIN") {
+			return OracleJoin{}, p.errAt(p.peek(), "CROSS 后缺少 JOIN")
+		}
+		joinType = OracleJoinCross
+	case p.matchKeyword("INNER"):
+		if !p.matchKeyword("JOIN") {
+			return OracleJoin{}, p.errAt(p.peek(), "INNER 后缺少 JOIN")
+		}
+		joinType = OracleJoinInner
+	case p.matchKeyword("LEFT"):
+		_ = p.matchKeyword("OUTER")
+		if !p.matchKeyword("JOIN") {
+			return OracleJoin{}, p.errAt(p.peek(), "LEFT [OUTER] 后缺少 JOIN")
+		}
+		joinType = OracleJoinLeft
+	case p.matchKeyword("RIGHT"):
+		_ = p.matchKeyword("OUTER")
+		if !p.matchKeyword("JOIN") {
+			return OracleJoin{}, p.errAt(p.peek(), "RIGHT [OUTER] 后缺少 JOIN")
+		}
+		joinType = OracleJoinRight
+	case p.matchKeyword("FULL"):
+		_ = p.matchKeyword("OUTER")
+		if !p.matchKeyword("JOIN") {
+			return OracleJoin{}, p.errAt(p.peek(), "FULL [OUTER] 后缺少 JOIN")
+		}
+		joinType = OracleJoinFull
+	case p.matchKeyword("JOIN"):
+		joinType = OracleJoinInner
+	default:
+		return OracleJoin{}, p.errAt(startTok, "无法识别的 JOIN 类型")
+	}
+
+	tblRef, err := p.parseTableRef()
+	if err != nil {
+		return OracleJoin{}, err
+	}
+	if isOracleDualRef(tblRef, visibleCTEs) {
+		return OracleJoin{}, p.errAt(oraToken{line: tblRef.Table.Line, col: tblRef.Table.Col}, "JOIN 目标不支持 DUAL，请指定本地普通表或已定义的 CTE")
+	}
+
+	if p.isKeyword("USING") {
+		return OracleJoin{}, p.errAt(p.peek(), "Oracle 受限只读模式不支持 JOIN USING，请显式指定 ON 条件")
+	}
+
+	var onExpr OracleExpr
+	if joinType == OracleJoinCross {
+		if p.isKeyword("ON") {
+			return OracleJoin{}, p.errAt(p.peek(), "CROSS JOIN 不支持 ON 子句")
+		}
+	} else {
+		if !p.matchKeyword("ON") {
+			return OracleJoin{}, p.errAt(p.peek(), fmt.Sprintf("%s JOIN 缺少 ON 连接条件", joinType))
+		}
+		expr, err := p.parseOrExpr(0, oraExprOpts{allowAgg: false, allowNull: false})
+		if err != nil {
+			return OracleJoin{}, err
+		}
+		onExpr = expr
+	}
+
+	return OracleJoin{
+		Type:  joinType,
+		Table: *tblRef,
+		On:    onExpr,
+		Line:  startTok.line,
+		Col:   startTok.col,
+	}, nil
 }
 
 func (it OracleSelectItem) tokenRef() oraToken {
@@ -1072,6 +1464,7 @@ func (it OracleSelectItem) tokenRef() oraToken {
 
 // ParseOracleRestrictedWhere parses a standalone WHERE predicate (without leading "WHERE" keyword),
 // used to validate and parameterize BrowseTableRequest.FilterWhere safely.
+// Subqueries, aggregates, functions, sequences, and constant-only tautologies (e.g. 1 = 1) are rejected.
 func ParseOracleRestrictedWhere(src string) (OracleExpr, error) {
 	tokens, err := lexOracle(src)
 	if err != nil {
@@ -1081,13 +1474,16 @@ func ParseOracleRestrictedWhere(src string) (OracleExpr, error) {
 	if p.peek().kind == oraTokEOF {
 		return nil, p.errAt(p.peek(), "过滤条件不能为空")
 	}
-	expr, err := p.parseOrExpr(0)
+	expr, err := p.parseOrExpr(0, oraExprOpts{allowAgg: false, allowNull: false})
 	if err != nil {
 		return nil, err
 	}
 	if p.peek().kind != oraTokEOF {
 		tok := p.peek()
 		return nil, p.errAt(tok, fmt.Sprintf("过滤条件包含多余或不受支持的成分 %q", tok.raw))
+	}
+	if hasConstantOnlyPredicate(expr) {
+		return nil, p.errAt(tokens[0], "过滤条件中每个比较条件均须引用表列，不支持纯常量条件 (如 1 = 1)")
 	}
 	return expr, nil
 }
@@ -1114,130 +1510,63 @@ func (p *oracleParser) parseSelectList() ([]OracleSelectItem, error) {
 func (p *oracleParser) parseSelectItem() (OracleSelectItem, error) {
 	tok := p.peek()
 
-	// Wildcard *
+	// Unqualified wildcard *
 	if tok.kind == oraTokStar {
 		p.next()
 		return OracleSelectItem{Kind: OracleSelectStar, Line: tok.line, Col: tok.col}, nil
 	}
 
-	// Literal item (accepted only for FROM DUAL; validated once FROM is parsed)
-	if tok.kind == oraTokNumber || tok.kind == oraTokString || tok.kind == oraTokPlus || tok.kind == oraTokMinus ||
-		(tok.kind == oraTokIdent && !tok.quoted && (tok.text == "NULL" || tok.text == "TRUE" || tok.text == "FALSE")) {
-		lit, err := p.parseLiteral(true)
-		if err != nil {
-			return OracleSelectItem{}, err
-		}
-		alias, err := p.parseOptionalSelectAlias()
-		if err != nil {
-			return OracleSelectItem{}, err
-		}
-		return OracleSelectItem{
-			Kind:    OracleSelectLiteral,
-			Literal: &lit,
-			Alias:   alias,
-			Line:    tok.line,
-			Col:     tok.col,
-		}, nil
-	}
-
-	// COUNT(*)
-	if tok.kind == oraTokIdent && !tok.quoted && tok.text == "COUNT" && p.peekAt(1).kind == oraTokLParen {
-		p.next() // COUNT
-		p.next() // (
-		if p.peek().kind != oraTokStar {
-			return OracleSelectItem{}, p.errAt(p.peek(), "Oracle 受限只读模式仅支持 COUNT(*)，不支持其它聚合参数或函数")
-		}
-		p.next() // *
-		if p.peek().kind != oraTokRParen {
-			return OracleSelectItem{}, p.errAt(p.peek(), "COUNT(*) 缺少闭合右括号")
-		}
-		p.next() // )
-		alias, err := p.parseOptionalSelectAlias()
-		if err != nil {
-			return OracleSelectItem{}, err
-		}
-		return OracleSelectItem{
-			Kind:  OracleSelectCountStar,
-			Alias: alias,
-			Line:  tok.line,
-			Col:   tok.col,
-		}, nil
-	}
-
-	if tok.kind != oraTokIdent {
-		return OracleSelectItem{}, p.errAt(tok, fmt.Sprintf("SELECT 投影不支持表达式或符号 %q", tok.raw))
-	}
-
-	// Reject arbitrary function calls like fn(...) or schema.fn(...)
-	if p.peekAt(1).kind == oraTokLParen {
-		return OracleSelectItem{}, p.errAt(tok, fmt.Sprintf("Oracle 受限只读模式禁止调用函数 %s(...)", tok.raw))
-	}
-
-	// Reject reserved keywords or disallowed pseudo-columns when unquoted
-	if !tok.quoted {
-		if oracleClauseKeywords[tok.text] {
+	// Qualified wildcard qual.*
+	if tok.kind == oraTokIdent && p.peekAt(1).kind == oraTokDot && p.peekAt(2).kind == oraTokStar {
+		if !tok.quoted && oracleClauseKeywords[tok.text] {
 			return OracleSelectItem{}, p.errAt(tok, fmt.Sprintf("SELECT 投影中出现意外关键字 %s", tok.raw))
 		}
-		if oracleDisallowedUnquotedPseudoCols[tok.text] {
-			return OracleSelectItem{}, p.errAt(tok, fmt.Sprintf("Oracle 受限只读模式不支持伪列或环境函数 %s", tok.raw))
-		}
-	}
-
-	firstIdent := OracleIdent{Name: tok.text, Quoted: tok.quoted, Line: tok.line, Col: tok.col}
-	p.next()
-
-	// Check for qualifier: qual.* or qual.col (reject qual.fn(...) or a.b.c)
-	if p.peek().kind == oraTokDot {
-		p.next()
-		if p.peek().kind == oraTokStar {
-			p.next()
-			return OracleSelectItem{
-				Kind:      OracleSelectStar,
-				Qualifier: firstIdent,
-				Line:      tok.line,
-				Col:       tok.col,
-			}, nil
-		}
-		colTok := p.peek()
-		if colTok.kind != oraTokIdent {
-			return OracleSelectItem{}, p.errAt(colTok, "限定符 '.' 后缺少有效列名")
-		}
-		if p.peekAt(1).kind == oraTokLParen {
-			return OracleSelectItem{}, p.errAt(colTok, fmt.Sprintf("Oracle 受限只读模式禁止调用包或函数 %s.%s(...)", firstIdent.Name, colTok.raw))
-		}
-		if p.peekAt(1).kind == oraTokDot {
-			return OracleSelectItem{}, p.errAt(p.peekAt(1), "Oracle 受限只读模式不支持三段式列引用或对象属性访问")
-		}
-		if !colTok.quoted && oracleDisallowedUnquotedPseudoCols[colTok.text] {
-			return OracleSelectItem{}, p.errAt(colTok, fmt.Sprintf("Oracle 受限只读模式不支持序列或伪列 %s", colTok.raw))
-		}
-		p.next()
-		colIdent := OracleIdent{Name: colTok.text, Quoted: colTok.quoted, Line: colTok.line, Col: colTok.col}
-		alias, err := p.parseOptionalSelectAlias()
-		if err != nil {
-			return OracleSelectItem{}, err
-		}
+		qual := OracleIdent{Name: tok.text, Quoted: tok.quoted, Line: tok.line, Col: tok.col}
+		p.next() // qual
+		p.next() // .
+		p.next() // *
 		return OracleSelectItem{
-			Kind:      OracleSelectColumn,
-			Qualifier: firstIdent,
-			Column:    colIdent,
-			Alias:     alias,
+			Kind:      OracleSelectStar,
+			Qualifier: qual,
 			Line:      tok.line,
 			Col:       tok.col,
 		}, nil
 	}
 
+	expr, err := p.parseValueExpr(0, oraExprOpts{allowAgg: true, allowNull: true})
+	if err != nil {
+		return OracleSelectItem{}, err
+	}
 	alias, err := p.parseOptionalSelectAlias()
 	if err != nil {
 		return OracleSelectItem{}, err
 	}
-	return OracleSelectItem{
-		Kind:   OracleSelectColumn,
-		Column: firstIdent,
-		Alias:  alias,
-		Line:   tok.line,
-		Col:    tok.col,
-	}, nil
+
+	item := OracleSelectItem{
+		Expr:  expr,
+		Alias: alias,
+		Line:  tok.line,
+		Col:   tok.col,
+	}
+	switch e := expr.(type) {
+	case *OracleColRefExpr:
+		item.Kind = OracleSelectColumn
+		item.Qualifier = e.Ref.Qualifier
+		item.Column = e.Ref.Column
+	case *OracleLiteralExpr:
+		item.Kind = OracleSelectLiteral
+		litCopy := e.Literal
+		item.Literal = &litCopy
+	case *OracleAggExpr:
+		if e.Func == "COUNT" && e.Star {
+			item.Kind = OracleSelectCountStar
+		} else {
+			item.Kind = OracleSelectExpr
+		}
+	default:
+		item.Kind = OracleSelectExpr
+	}
+	return item, nil
 }
 
 func (p *oracleParser) parseOptionalSelectAlias() (OracleIdent, error) {
@@ -1262,8 +1591,11 @@ func (p *oracleParser) parseTableRef() (*OracleTableRef, error) {
 	if tok.kind == oraTokLParen {
 		return nil, p.errAt(tok, "Oracle 受限只读模式不支持子查询 (FROM (...))")
 	}
+	if tok.kind == oraTokIdent && !tok.quoted && tok.text == "LATERAL" {
+		return nil, p.errAt(tok, "Oracle 受限只读模式不支持 LATERAL 子查询")
+	}
 	if tok.kind != oraTokIdent || (!tok.quoted && oracleClauseKeywords[tok.text]) {
-		return nil, p.errAt(tok, "FROM 后缺少合法的表名")
+		return nil, p.errAt(tok, "FROM / JOIN 后缺少合法的表名")
 	}
 	if p.peekAt(1).kind == oraTokLParen {
 		return nil, p.errAt(tok, fmt.Sprintf("Oracle 受限只读模式不支持表函数 %s(...)", tok.raw))
@@ -1295,12 +1627,25 @@ func (p *oracleParser) parseTableRef() (*OracleTableRef, error) {
 		return nil, p.errAt(p.peek(), "Oracle 受限只读模式不支持数据库链接 (@dblink)")
 	}
 
-	// Optional table alias (Oracle does not allow AS before table alias)
-	aliasTok := p.peek()
-	if aliasTok.kind == oraTokIdent && (aliasTok.quoted || !oracleClauseKeywords[aliasTok.text]) {
-		if aliasTok.quoted || (aliasTok.text != "VERSIONS" && aliasTok.text != "FLASHBACK") {
-			p.next()
-			ref.Alias = OracleIdent{Name: aliasTok.text, Quoted: aliasTok.quoted, Line: aliasTok.line, Col: aliasTok.col}
+	// Optional table alias: [AS] alias (reject Oracle flashback AS OF).
+	// The compiler always emits Oracle-native alias syntax without AS.
+	if p.matchKeyword("AS") {
+		aliasTok := p.peek()
+		if aliasTok.kind == oraTokIdent && !aliasTok.quoted && aliasTok.text == "OF" {
+			return nil, p.errAt(aliasTok, "Oracle 受限只读模式不支持闪回查询 (AS OF)")
+		}
+		if aliasTok.kind != oraTokIdent || (!aliasTok.quoted && (oracleClauseKeywords[aliasTok.text] || aliasTok.text == "VERSIONS" || aliasTok.text == "FLASHBACK")) {
+			return nil, p.errAt(aliasTok, "AS 后缺少合法的表别名")
+		}
+		p.next()
+		ref.Alias = OracleIdent{Name: aliasTok.text, Quoted: aliasTok.quoted, Line: aliasTok.line, Col: aliasTok.col}
+	} else {
+		aliasTok := p.peek()
+		if aliasTok.kind == oraTokIdent && (aliasTok.quoted || !oracleClauseKeywords[aliasTok.text]) {
+			if aliasTok.quoted || (aliasTok.text != "VERSIONS" && aliasTok.text != "FLASHBACK" && aliasTok.text != "APPLY") {
+				p.next()
+				ref.Alias = OracleIdent{Name: aliasTok.text, Quoted: aliasTok.quoted, Line: aliasTok.line, Col: aliasTok.col}
+			}
 		}
 	}
 
@@ -1310,16 +1655,317 @@ func (p *oracleParser) parseTableRef() (*OracleTableRef, error) {
 func (p *oracleParser) countExprNode(tok oraToken) error {
 	p.exprNodes++
 	if p.exprNodes > maxOracleExprNodes {
-		return p.errAt(tok, "WHERE 过滤条件过于复杂，超出受限解析上限")
+		return p.errAt(tok, "SQL 表达式过于复杂，超出受限解析上限")
 	}
 	return nil
 }
 
-func (p *oracleParser) parseOrExpr(depth int) (OracleExpr, error) {
+// --- Value Expression Recursive-Descent Parser ---
+
+func (p *oracleParser) parseValueExpr(depth int, opts oraExprOpts) (OracleValueExpr, error) {
 	if depth > maxOracleExprDepth {
-		return nil, p.errAt(p.peek(), "WHERE 括号或逻辑嵌套过深")
+		return nil, p.errAt(p.peek(), "表达式括号或嵌套过深")
 	}
-	left, err := p.parseAndExpr(depth)
+	return p.parseAddExpr(depth, opts)
+}
+
+func (p *oracleParser) parseAddExpr(depth int, opts oraExprOpts) (OracleValueExpr, error) {
+	left, err := p.parseMulExpr(depth, opts)
+	if err != nil {
+		return nil, err
+	}
+	for p.peek().kind == oraTokPlus || p.peek().kind == oraTokMinus {
+		opTok := p.next()
+		if err := p.countExprNode(opTok); err != nil {
+			return nil, err
+		}
+		right, err := p.parseMulExpr(depth, opts)
+		if err != nil {
+			return nil, err
+		}
+		left = &OracleBinaryExpr{
+			Op:    opTok.text,
+			Left:  left,
+			Right: right,
+			Line:  opTok.line,
+			Col:   opTok.col,
+		}
+	}
+	return left, nil
+}
+
+func (p *oracleParser) parseMulExpr(depth int, opts oraExprOpts) (OracleValueExpr, error) {
+	left, err := p.parseUnaryExpr(depth, opts)
+	if err != nil {
+		return nil, err
+	}
+	for p.peek().kind == oraTokStar || p.peek().kind == oraTokSlash {
+		opTok := p.next()
+		if err := p.countExprNode(opTok); err != nil {
+			return nil, err
+		}
+		right, err := p.parseUnaryExpr(depth, opts)
+		if err != nil {
+			return nil, err
+		}
+		left = &OracleBinaryExpr{
+			Op:    opTok.text,
+			Left:  left,
+			Right: right,
+			Line:  opTok.line,
+			Col:   opTok.col,
+		}
+	}
+	return left, nil
+}
+
+func (p *oracleParser) parseUnaryExpr(depth int, opts oraExprOpts) (OracleValueExpr, error) {
+	if depth > maxOracleExprDepth {
+		return nil, p.errAt(p.peek(), "表达式括号或嵌套过深")
+	}
+	tok := p.peek()
+	if tok.kind == oraTokPlus || tok.kind == oraTokMinus {
+		// Fold signed numeric literal directly into OracleLiteral for exact NUMBER bind encoding.
+		if p.peekAt(1).kind == oraTokNumber {
+			p.next()
+			numTok := p.next()
+			if err := p.countExprNode(tok); err != nil {
+				return nil, err
+			}
+			text := numTok.text
+			if tok.kind == oraTokMinus {
+				text = "-" + text
+			}
+			return &OracleLiteralExpr{
+				Literal: OracleLiteral{Kind: OracleLitNumber, Text: text, Line: tok.line, Col: tok.col},
+			}, nil
+		}
+		p.next()
+		if err := p.countExprNode(tok); err != nil {
+			return nil, err
+		}
+		inner, err := p.parseUnaryExpr(depth+1, opts)
+		if err != nil {
+			return nil, err
+		}
+		return &OracleUnaryExpr{Op: tok.text, Expr: inner, Line: tok.line, Col: tok.col}, nil
+	}
+	return p.parsePrimaryValue(depth, opts)
+}
+
+func (p *oracleParser) parsePrimaryValue(depth int, opts oraExprOpts) (OracleValueExpr, error) {
+	tok := p.peek()
+	if err := p.countExprNode(tok); err != nil {
+		return nil, err
+	}
+
+	// Parenthesized scalar expression (strictly rejecting subqueries)
+	if tok.kind == oraTokLParen {
+		p.next()
+		if p.isKeyword("SELECT") || p.isKeyword("WITH") {
+			return nil, p.errAt(p.peek(), "Oracle 受限只读模式不支持子查询")
+		}
+		inner, err := p.parseValueExpr(depth+1, opts)
+		if err != nil {
+			return nil, err
+		}
+		if p.peek().kind != oraTokRParen {
+			return nil, p.errAt(p.peek(), "表达式缺少闭合右括号 ')'")
+		}
+		p.next()
+		return inner, nil
+	}
+
+	// CASE expression
+	if p.isKeyword("CASE") {
+		return p.parseCaseExpr(depth+1, opts)
+	}
+
+	// Safe aggregate function calls: COUNT/SUM/AVG/MIN/MAX(...)
+	if tok.kind == oraTokIdent && !tok.quoted && oracleSafeAggFuncs[tok.text] && p.peekAt(1).kind == oraTokLParen {
+		return p.parseAggExpr(depth+1, opts)
+	}
+
+	// Literals: string, number, DATE '...', TIMESTAMP '...', TRUE, FALSE, NULL
+	if tok.kind == oraTokString || tok.kind == oraTokNumber {
+		lit, err := p.parseLiteral(opts.allowNull)
+		if err != nil {
+			return nil, err
+		}
+		return &OracleLiteralExpr{Literal: lit}, nil
+	}
+	if tok.kind == oraTokIdent && !tok.quoted {
+		switch tok.text {
+		case "TRUE", "FALSE", "NULL":
+			lit, err := p.parseLiteral(opts.allowNull)
+			if err != nil {
+				return nil, err
+			}
+			return &OracleLiteralExpr{Literal: lit}, nil
+		case "DATE", "TIMESTAMP":
+			if p.peekAt(1).kind == oraTokString {
+				lit, err := p.parseLiteral(opts.allowNull)
+				if err != nil {
+					return nil, err
+				}
+				return &OracleLiteralExpr{Literal: lit}, nil
+			}
+		}
+	}
+
+	if tok.kind == oraTokColon {
+		return nil, p.errAt(tok, "Oracle 受限只读模式不支持未绑定宿主变量 (:var)")
+	}
+
+	// Column reference (rejects arbitrary functions, package functions, sequences, pseudo-cols)
+	col, err := p.parseColRef()
+	if err != nil {
+		return nil, err
+	}
+	return &OracleColRefExpr{Ref: col}, nil
+}
+
+func (p *oracleParser) parseAggExpr(depth int, opts oraExprOpts) (OracleValueExpr, error) {
+	fnTok := p.next() // COUNT | SUM | AVG | MIN | MAX
+	if !opts.allowAgg {
+		return nil, p.errAt(fnTok, fmt.Sprintf("聚合函数 %s(...) 不能出现在 WHERE / ON / GROUP BY 子句中", fnTok.text))
+	}
+	if opts.inAgg {
+		return nil, p.errAt(fnTok, fmt.Sprintf("Oracle 受限只读模式不支持嵌套聚合函数 %s(...)", fnTok.text))
+	}
+	p.next() // '('
+
+	agg := &OracleAggExpr{
+		Func: fnTok.text,
+		Line: fnTok.line,
+		Col:  fnTok.col,
+	}
+
+	if p.peek().kind == oraTokStar {
+		if fnTok.text != "COUNT" {
+			return nil, p.errAt(p.peek(), fmt.Sprintf("聚合函数 %s 不支持 '*' 参数", fnTok.text))
+		}
+		p.next() // '*'
+		agg.Star = true
+	} else {
+		if p.matchKeyword("DISTINCT") {
+			agg.Distinct = true
+			if p.peek().kind == oraTokStar {
+				return nil, p.errAt(p.peek(), "COUNT(DISTINCT *) 语法无效，请指定列名或表达式")
+			}
+		} else if p.matchKeyword("ALL") {
+			// explicit ALL is default
+		}
+		if p.peek().kind == oraTokRParen {
+			return nil, p.errAt(p.peek(), fmt.Sprintf("聚合函数 %s() 缺少参数", fnTok.text))
+		}
+		argOpts := oraExprOpts{allowAgg: false, inAgg: true, allowNull: false}
+		arg, err := p.parseValueExpr(depth, argOpts)
+		if err != nil {
+			return nil, err
+		}
+		agg.Arg = arg
+	}
+
+	if p.peek().kind == oraTokComma {
+		return nil, p.errAt(p.peek(), fmt.Sprintf("聚合函数 %s(...) 仅接受单个参数", fnTok.text))
+	}
+	if p.peek().kind != oraTokRParen {
+		return nil, p.errAt(p.peek(), fmt.Sprintf("聚合函数 %s(...) 缺少闭合右括号 ')'", fnTok.text))
+	}
+	p.next() // ')'
+
+	// Reject analytic/window functions and Oracle aggregate modifiers fail-closed.
+	if p.isKeyword("OVER") {
+		return nil, p.errAt(p.peek(), "Oracle 受限只读模式暂不支持窗口函数 (OVER)")
+	}
+	if p.isKeyword("FILTER") || p.isKeyword("KEEP") || p.isKeyword("WITHIN") {
+		return nil, p.errAt(p.peek(), fmt.Sprintf("Oracle 受限只读模式不支持聚合修饰子句 %s", p.peek().text))
+	}
+	return agg, nil
+}
+
+func (p *oracleParser) parseCaseExpr(depth int, opts oraExprOpts) (OracleValueExpr, error) {
+	caseTok := p.next() // CASE
+	res := &OracleCaseExpr{Line: caseTok.line, Col: caseTok.col}
+
+	searched := p.isKeyword("WHEN")
+	if !searched {
+		opOpts := opts
+		opOpts.allowNull = false
+		operand, err := p.parseValueExpr(depth, opOpts)
+		if err != nil {
+			return nil, err
+		}
+		res.Operand = operand
+	}
+
+	for p.matchKeyword("WHEN") {
+		whenTok := p.peekAt(-1)
+		if len(res.Whens) >= maxOracleCaseWhens {
+			return nil, p.errAt(whenTok, "CASE WHEN 分支数超过受限解析上限")
+		}
+		if err := p.countExprNode(whenTok); err != nil {
+			return nil, err
+		}
+		w := OracleCaseWhen{Line: whenTok.line, Col: whenTok.col}
+		if searched {
+			condOpts := opts
+			condOpts.allowNull = false
+			cond, err := p.parseOrExpr(depth, condOpts)
+			if err != nil {
+				return nil, err
+			}
+			w.Cond = cond
+		} else {
+			matchOpts := opts
+			matchOpts.allowNull = false
+			matchExpr, err := p.parseValueExpr(depth, matchOpts)
+			if err != nil {
+				return nil, err
+			}
+			w.Match = matchExpr
+		}
+		if !p.matchKeyword("THEN") {
+			return nil, p.errAt(p.peek(), "CASE WHEN 缺少 THEN")
+		}
+		thenOpts := opts
+		thenOpts.allowNull = true
+		thenExpr, err := p.parseValueExpr(depth, thenOpts)
+		if err != nil {
+			return nil, err
+		}
+		w.Then = thenExpr
+		res.Whens = append(res.Whens, w)
+	}
+
+	if len(res.Whens) == 0 {
+		return nil, p.errAt(p.peek(), "CASE 表达式至少需要一个 WHEN ... THEN 分支")
+	}
+
+	if p.matchKeyword("ELSE") {
+		elseOpts := opts
+		elseOpts.allowNull = true
+		elseExpr, err := p.parseValueExpr(depth, elseOpts)
+		if err != nil {
+			return nil, err
+		}
+		res.Else = elseExpr
+	}
+
+	if !p.matchKeyword("END") {
+		return nil, p.errAt(p.peek(), "CASE 表达式缺少 END")
+	}
+	return res, nil
+}
+
+// --- Boolean Predicate Recursive-Descent Parser ---
+
+func (p *oracleParser) parseOrExpr(depth int, opts oraExprOpts) (OracleExpr, error) {
+	if depth > maxOracleExprDepth {
+		return nil, p.errAt(p.peek(), "条件括号或逻辑嵌套过深")
+	}
+	left, err := p.parseAndExpr(depth, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -1328,7 +1974,7 @@ func (p *oracleParser) parseOrExpr(depth int) (OracleExpr, error) {
 		if err := p.countExprNode(opTok); err != nil {
 			return nil, err
 		}
-		right, err := p.parseAndExpr(depth)
+		right, err := p.parseAndExpr(depth, opts)
 		if err != nil {
 			return nil, err
 		}
@@ -1337,8 +1983,8 @@ func (p *oracleParser) parseOrExpr(depth int) (OracleExpr, error) {
 	return left, nil
 }
 
-func (p *oracleParser) parseAndExpr(depth int) (OracleExpr, error) {
-	left, err := p.parseNotExpr(depth)
+func (p *oracleParser) parseAndExpr(depth int, opts oraExprOpts) (OracleExpr, error) {
+	left, err := p.parseNotExpr(depth, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -1347,7 +1993,7 @@ func (p *oracleParser) parseAndExpr(depth int) (OracleExpr, error) {
 		if err := p.countExprNode(opTok); err != nil {
 			return nil, err
 		}
-		right, err := p.parseNotExpr(depth)
+		right, err := p.parseNotExpr(depth, opts)
 		if err != nil {
 			return nil, err
 		}
@@ -1356,71 +2002,87 @@ func (p *oracleParser) parseAndExpr(depth int) (OracleExpr, error) {
 	return left, nil
 }
 
-func (p *oracleParser) parseNotExpr(depth int) (OracleExpr, error) {
+func (p *oracleParser) parseNotExpr(depth int, opts oraExprOpts) (OracleExpr, error) {
 	if depth > maxOracleExprDepth {
-		return nil, p.errAt(p.peek(), "WHERE 括号或逻辑嵌套过深")
+		return nil, p.errAt(p.peek(), "条件括号或逻辑嵌套过深")
 	}
 	if p.matchKeyword("NOT") {
 		tok := p.peekAt(-1)
 		if err := p.countExprNode(tok); err != nil {
 			return nil, err
 		}
-		inner, err := p.parseNotExpr(depth + 1)
+		inner, err := p.parseNotExpr(depth+1, opts)
 		if err != nil {
 			return nil, err
 		}
 		return &OracleNotExpr{Expr: inner}, nil
 	}
-	return p.parsePrimaryExpr(depth)
+	return p.parsePrimaryExpr(depth, opts)
 }
 
-func (p *oracleParser) parsePrimaryExpr(depth int) (OracleExpr, error) {
+func (p *oracleParser) startsValueOrPredicateOp() bool {
+	tok := p.peek()
+	switch tok.kind {
+	case oraTokPlus, oraTokMinus, oraTokStar, oraTokSlash,
+		oraTokEq, oraTokNeq, oraTokLt, oraTokLte, oraTokGt, oraTokGte:
+		return true
+	case oraTokIdent:
+		if tok.quoted {
+			return false
+		}
+		switch tok.text {
+		case "IS", "IN", "BETWEEN", "LIKE":
+			return true
+		case "NOT":
+			return p.isKeywordAt(1, "IN") || p.isKeywordAt(1, "BETWEEN") || p.isKeywordAt(1, "LIKE")
+		}
+	}
+	return false
+}
+
+func (p *oracleParser) parsePrimaryExpr(depth int, opts oraExprOpts) (OracleExpr, error) {
 	tok := p.peek()
 	if err := p.countExprNode(tok); err != nil {
 		return nil, err
-	}
-	if tok.kind == oraTokLParen {
-		p.next()
-		if p.isKeyword("SELECT") || p.isKeyword("WITH") {
-			return nil, p.errAt(p.peek(), "Oracle 受限只读模式不支持子查询")
-		}
-		inner, err := p.parseOrExpr(depth + 1)
-		if err != nil {
-			return nil, err
-		}
-		if p.peek().kind != oraTokRParen {
-			return nil, p.errAt(p.peek(), "WHERE 条件缺少闭合右括号")
-		}
-		p.next()
-		return inner, nil
 	}
 
 	if p.isKeyword("EXISTS") {
 		return nil, p.errAt(tok, "Oracle 受限只读模式不支持 EXISTS 子查询")
 	}
 
-	// Support literal <op> col as well as col <op> literal
-	if p.isLiteralStart() {
-		lit, err := p.parseLiteral(false)
-		if err != nil {
-			return nil, err
+	// Disambiguate parenthesized boolean predicate "(a = 1 OR b = 2)" vs
+	// parenthesized scalar expression LHS "(a + b) > 10" while rejecting subqueries "(SELECT ...)".
+	if tok.kind == oraTokLParen {
+		// Look past nested '(' to reject subqueries immediately.
+		look := 1
+		for p.peekAt(look).kind == oraTokLParen {
+			look++
 		}
-		op, ok := p.parseCompareOp()
-		if !ok {
-			return nil, p.errAt(p.peek(), "WHERE 常量字面量后缺少受支持的比较运算符 (=, !=, <>, <, <=, >, >=)")
+		if p.isKeywordAt(look, "SELECT") || p.isKeywordAt(look, "WITH") {
+			return nil, p.errAt(p.peekAt(look), "Oracle 受限只读模式不支持子查询")
 		}
-		col, err := p.parseColRef()
-		if err != nil {
-			return nil, err
+
+		savedPos := p.pos
+		p.next() // '('
+		inner, innerErr := p.parseOrExpr(depth+1, opts)
+		if innerErr == nil {
+			if p.peek().kind != oraTokRParen {
+				return nil, p.errAt(p.peek(), "条件缺少闭合右括号 ')'")
+			}
+			p.next() // ')'
+			if !p.startsValueOrPredicateOp() {
+				return inner, nil
+			}
+		} else if p.exprNodes > maxOracleExprNodes {
+			return nil, innerErr
 		}
-		return &OracleCompareExpr{
-			Column:  col,
-			Op:      flipCompareOp(op),
-			Literal: lit,
-		}, nil
+		// Backtrack without refunding p.exprNodes so deeply nested parens cannot trigger exponential work.
+		p.pos = savedPos
 	}
 
-	col, err := p.parseColRef()
+	valOpts := opts
+	valOpts.allowNull = false
+	lhs, err := p.parseValueExpr(depth, valOpts)
 	if err != nil {
 		return nil, err
 	}
@@ -1431,7 +2093,7 @@ func (p *oracleParser) parsePrimaryExpr(depth int) (OracleExpr, error) {
 		if !p.matchKeyword("NULL") {
 			return nil, p.errAt(p.peek(), "IS [NOT] 后仅支持 NULL")
 		}
-		return &OracleIsNullExpr{Column: col, Not: neg}, nil
+		return &OracleIsNullExpr{Expr: lhs, Not: neg}, nil
 	}
 
 	// Optional NOT before IN / BETWEEN / LIKE
@@ -1445,50 +2107,50 @@ func (p *oracleParser) parsePrimaryExpr(depth int) (OracleExpr, error) {
 		if p.isKeyword("SELECT") || p.isKeyword("WITH") {
 			return nil, p.errAt(p.peek(), "Oracle 受限只读模式不支持 IN 子查询")
 		}
-		var lits []OracleLiteral
+		var items []OracleValueExpr
 		for {
-			if len(lits) >= maxOracleInItems {
+			if len(items) >= maxOracleInItems {
 				return nil, p.errAt(p.peek(), "IN 列表项数超过上限")
 			}
-			lit, err := p.parseLiteral(false)
+			item, err := p.parseValueExpr(depth+1, valOpts)
 			if err != nil {
 				return nil, err
 			}
-			lits = append(lits, lit)
+			items = append(items, item)
 			if p.peek().kind != oraTokComma {
 				break
 			}
 			p.next()
 		}
 		if p.peek().kind != oraTokRParen {
-			return nil, p.errAt(p.peek(), "IN 列表缺少闭合右括号")
+			return nil, p.errAt(p.peek(), "IN 列表缺少闭合右括号 ')'")
 		}
 		p.next()
-		return &OracleInExpr{Column: col, Not: neg, Literals: lits}, nil
+		return &OracleInExpr{Expr: lhs, Not: neg, Items: items}, nil
 	}
 
 	if p.matchKeyword("BETWEEN") {
-		low, err := p.parseLiteral(false)
+		low, err := p.parseValueExpr(depth+1, valOpts)
 		if err != nil {
 			return nil, err
 		}
 		if !p.matchKeyword("AND") {
 			return nil, p.errAt(p.peek(), "BETWEEN 缺少 AND")
 		}
-		high, err := p.parseLiteral(false)
+		high, err := p.parseValueExpr(depth+1, valOpts)
 		if err != nil {
 			return nil, err
 		}
-		return &OracleBetweenExpr{Column: col, Not: neg, Low: low, High: high}, nil
+		return &OracleBetweenExpr{Expr: lhs, Not: neg, Low: low, High: high}, nil
 	}
 
 	if p.matchKeyword("LIKE") {
-		pat, err := p.parseLiteral(false)
+		pat, err := p.parseValueExpr(depth+1, valOpts)
 		if err != nil {
 			return nil, err
 		}
-		if pat.Kind != OracleLitString {
-			return nil, p.errAt(oraToken{line: pat.Line, col: pat.Col}, "LIKE 模式必须为字符串字面量")
+		if litExpr, ok := pat.(*OracleLiteralExpr); ok && litExpr.Literal.Kind != OracleLitString {
+			return nil, p.errAt(oraToken{line: litExpr.Literal.Line, col: litExpr.Literal.Col}, "LIKE 模式必须为字符串表达式或字面量")
 		}
 		var esc *OracleLiteral
 		if p.matchKeyword("ESCAPE") {
@@ -1501,38 +2163,38 @@ func (p *oracleParser) parsePrimaryExpr(depth int) (OracleExpr, error) {
 			}
 			esc = &eLit
 		}
-		return &OracleLikeExpr{Column: col, Not: neg, Pattern: pat, Escape: esc}, nil
+		return &OracleLikeExpr{Expr: lhs, Not: neg, Pattern: pat, Escape: esc}, nil
 	}
 
 	if neg {
-		return nil, p.errAt(p.peek(), "列名后的 NOT 仅支持 NOT IN / NOT BETWEEN / NOT LIKE")
+		return nil, p.errAt(p.peek(), "表达式后的 NOT 仅支持 NOT IN / NOT BETWEEN / NOT LIKE")
 	}
 
 	op, ok := p.parseCompareOp()
 	if !ok {
-		return nil, p.errAt(p.peek(), "WHERE 条件中列名后缺少受支持的比较运算符 (=, !=, <>, <, <=, >, >=, IS NULL, IN, BETWEEN, LIKE)")
+		return nil, p.errAt(p.peek(), "条件中缺少受支持的比较运算符 (=, !=, <>, <, <=, >, >=, IS NULL, IN, BETWEEN, LIKE)")
 	}
-	if p.peek().kind == oraTokLParen {
-		return nil, p.errAt(p.peek(), "Oracle 受限只读模式不支持比较右侧使用子查询或括号表达式")
+	if p.isKeyword("ANY") || p.isKeyword("ALL") || p.isKeyword("SOME") {
+		return nil, p.errAt(p.peek(), fmt.Sprintf("Oracle 受限只读模式不支持 %s 子查询比较", p.peek().text))
 	}
-	lit, err := p.parseLiteral(false)
+	rhs, err := p.parseValueExpr(depth+1, valOpts)
 	if err != nil {
 		return nil, err
 	}
-	return &OracleCompareExpr{Column: col, Op: op, Literal: lit}, nil
+	return &OracleCompareExpr{Left: lhs, Op: op, Right: rhs}, nil
 }
 
 func (p *oracleParser) parseColRef() (OracleColRef, error) {
 	tok := p.peek()
 	if tok.kind != oraTokIdent {
-		return OracleColRef{}, p.errAt(tok, fmt.Sprintf("此处需要列名，不支持 %q", tok.raw))
+		return OracleColRef{}, p.errAt(tok, fmt.Sprintf("此处需要列名或受控表达式，不支持 %q", tok.raw))
 	}
 	if p.peekAt(1).kind == oraTokLParen {
 		return OracleColRef{}, p.errAt(tok, fmt.Sprintf("Oracle 受限只读模式禁止调用函数 %s(...)", tok.raw))
 	}
 	if !tok.quoted {
 		if oracleClauseKeywords[tok.text] {
-			return OracleColRef{}, p.errAt(tok, fmt.Sprintf("此处需要列名，出现意外关键字 %s", tok.raw))
+			return OracleColRef{}, p.errAt(tok, fmt.Sprintf("此处需要列名或表达式，出现意外关键字 %s", tok.raw))
 		}
 		if oracleDisallowedUnquotedPseudoCols[tok.text] {
 			return OracleColRef{}, p.errAt(tok, fmt.Sprintf("Oracle 受限只读模式不支持伪列或环境函数 %s", tok.raw))
@@ -1547,10 +2209,10 @@ func (p *oracleParser) parseColRef() (OracleColRef, error) {
 			return OracleColRef{}, p.errAt(colTok, "限定符 '.' 后缺少有效列名")
 		}
 		if p.peekAt(1).kind == oraTokLParen {
-			return OracleColRef{}, p.errAt(colTok, fmt.Sprintf("Oracle 受限只读模式禁止调用函数 %s.%s(...)", first.Name, colTok.raw))
+			return OracleColRef{}, p.errAt(colTok, fmt.Sprintf("Oracle 受限只读模式禁止调用包或函数 %s.%s(...)", first.Name, colTok.raw))
 		}
 		if p.peekAt(1).kind == oraTokDot {
-			return OracleColRef{}, p.errAt(p.peekAt(1), "Oracle 受限只读模式不支持三段式列引用")
+			return OracleColRef{}, p.errAt(p.peekAt(1), "Oracle 受限只读模式不支持三段式列引用或对象属性访问")
 		}
 		if !colTok.quoted && oracleDisallowedUnquotedPseudoCols[colTok.text] {
 			return OracleColRef{}, p.errAt(colTok, fmt.Sprintf("Oracle 受限只读模式不支持序列或伪列 %s", colTok.raw))
@@ -1564,25 +2226,6 @@ func (p *oracleParser) parseColRef() (OracleColRef, error) {
 		}, nil
 	}
 	return OracleColRef{Column: first, Line: tok.line, Col: tok.col}, nil
-}
-
-func (p *oracleParser) isLiteralStart() bool {
-	tok := p.peek()
-	switch tok.kind {
-	case oraTokString, oraTokNumber, oraTokPlus, oraTokMinus:
-		return true
-	case oraTokIdent:
-		if tok.quoted {
-			return false
-		}
-		if tok.text == "TRUE" || tok.text == "FALSE" {
-			return true
-		}
-		if (tok.text == "DATE" || tok.text == "TIMESTAMP") && p.peekAt(1).kind == oraTokString {
-			return true
-		}
-	}
-	return false
 }
 
 func (p *oracleParser) parseLiteral(allowNull bool) (OracleLiteral, error) {
@@ -1713,19 +2356,27 @@ func (p *oracleParser) parseCompareOp() (string, bool) {
 	}
 }
 
-func flipCompareOp(op string) string {
-	switch op {
-	case "<":
-		return ">"
-	case "<=":
-		return ">="
-	case ">":
-		return "<"
-	case ">=":
-		return "<="
-	default:
-		return op
+func (p *oracleParser) parseGroupBy() ([]OracleValueExpr, error) {
+	var items []OracleValueExpr
+	for {
+		if len(items) >= maxOracleGroupItems {
+			return nil, p.errAt(p.peek(), "GROUP BY 分组项数超过上限")
+		}
+		tok := p.peek()
+		if tok.kind == oraTokNumber {
+			return nil, p.errAt(tok, "Oracle 受限只读模式不支持位置序号 GROUP BY，请指定列名或表达式")
+		}
+		expr, err := p.parseValueExpr(0, oraExprOpts{allowAgg: false, allowNull: false})
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, expr)
+		if p.peek().kind != oraTokComma {
+			break
+		}
+		p.next()
 	}
+	return items, nil
 }
 
 func (p *oracleParser) parseOrderBy() ([]OracleOrderItem, error) {
@@ -1734,14 +2385,15 @@ func (p *oracleParser) parseOrderBy() ([]OracleOrderItem, error) {
 		if len(items) >= maxOracleOrderItems {
 			return nil, p.errAt(p.peek(), "ORDER BY 排序项数超过上限")
 		}
-		if p.peek().kind == oraTokNumber {
-			return nil, p.errAt(p.peek(), "Oracle 受限只读模式不支持位置序号 ORDER BY，请指定列名")
+		tok := p.peek()
+		if tok.kind == oraTokNumber {
+			return nil, p.errAt(tok, "Oracle 受限只读模式不支持位置序号 ORDER BY，请指定列名或表达式")
 		}
-		col, err := p.parseColRef()
+		expr, err := p.parseValueExpr(0, oraExprOpts{allowAgg: true, allowNull: false})
 		if err != nil {
 			return nil, err
 		}
-		item := OracleOrderItem{Column: col}
+		item := OracleOrderItem{Expr: expr, Line: tok.line, Col: tok.col}
 		if p.matchKeyword("ASC") {
 			item.Desc = false
 		} else if p.matchKeyword("DESC") {
@@ -1820,63 +2472,457 @@ func (p *oracleParser) parseRowLimit() (OracleRowLimit, error) {
 	return lim, nil
 }
 
-func validateTableQualifiers(sel *OracleRestrictedSelect) error {
-	expected := sel.Table.Table.Name
-	if sel.Table.Alias.Name != "" {
-		expected = sel.Table.Alias.Name
-	}
-	checkQual := func(q OracleIdent) error {
-		if q.Name == "" {
+// --- Post-parse AST semantic validators ---
+
+func validateCTEs(ctes []OracleCTE) error {
+	for i := range ctes {
+		disallowed := make(map[string]bool, len(ctes)-i)
+		for j := i; j < len(ctes); j++ {
+			disallowed[ctes[j].Name.Name] = true
+		}
+		checkRef := func(ref OracleTableRef) error {
+			if ref.Owner.Name == "" && disallowed[ref.Table.Name] {
+				return &OracleParseError{
+					Line:    ref.Table.Line,
+					Col:     ref.Table.Col,
+					Message: fmt.Sprintf("Oracle 受限只读模式不支持递归或前向引用的 CTE %q", ref.Table.Name),
+				}
+			}
 			return nil
 		}
-		if q.Name != expected {
-			return &OracleParseError{
-				Line:    q.Line,
-				Col:     q.Col,
-				Message: fmt.Sprintf("列限定符 %q 与 FROM 目标 %q 不匹配", q.Name, expected),
+		q := ctes[i].Query
+		if q.Table != nil {
+			if err := checkRef(*q.Table); err != nil {
+				return err
 			}
 		}
-		return nil
-	}
-	for _, it := range sel.Items {
-		if err := checkQual(it.Qualifier); err != nil {
-			return err
-		}
-	}
-	if err := validateExprQualifiers(sel.Where, checkQual); err != nil {
-		return err
-	}
-	for _, ord := range sel.OrderBy {
-		if err := checkQual(ord.Column.Qualifier); err != nil {
-			return err
+		for _, j := range q.Joins {
+			if err := checkRef(j.Table); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
 }
 
-func validateExprQualifiers(expr OracleExpr, checkQual func(OracleIdent) error) error {
+func validateSelectCore(sel *OracleSelectCore, isCTE bool, hasExplicitCTECols bool) error {
+	if sel.IsDual {
+		for _, it := range sel.Items {
+			if it.Kind == OracleSelectStar {
+				return &OracleParseError{Line: it.Line, Col: it.Col, Message: "FROM DUAL 常量探测不支持通配符 '*'"}
+			}
+			if valueExprHasColRef(it.Expr) {
+				return &OracleParseError{Line: it.Line, Col: it.Col, Message: "FROM DUAL 常量探测不支持引用列名"}
+			}
+			if isCTE && !hasExplicitCTECols && it.Alias.Name == "" {
+				return &OracleParseError{Line: it.Line, Col: it.Col, Message: "CTE 中未指定列名列表时，表达式必须声明列别名"}
+			}
+		}
+		return nil
+	}
+
+	if sel.Table == nil {
+		return &OracleParseError{Line: 1, Col: 1, Message: "SELECT 缺少 FROM 表目标"}
+	}
+
+	// Track visible table/alias names incrementally so ON clauses cannot forward-reference later joins
+	// and duplicate table aliases are rejected upfront.
+	visible := map[string]bool{
+		sel.Table.EffectiveName(): true,
+	}
+
+	checkQualIn := func(scope map[string]bool) func(OracleIdent) error {
+		return func(q OracleIdent) error {
+			if q.Name == "" {
+				return nil
+			}
+			if !scope[q.Name] {
+				return &OracleParseError{
+					Line:    q.Line,
+					Col:     q.Col,
+					Message: fmt.Sprintf("列限定符 %q 未在 FROM 或 JOIN 子句中定义", q.Name),
+				}
+			}
+			return nil
+		}
+	}
+
+	for _, j := range sel.Joins {
+		eff := j.Table.EffectiveName()
+		if visible[eff] {
+			line, col := j.Table.Table.Line, j.Table.Table.Col
+			if j.Table.Alias.Name != "" {
+				line, col = j.Table.Alias.Line, j.Table.Alias.Col
+			}
+			return &OracleParseError{
+				Line:    line,
+				Col:     col,
+				Message: fmt.Sprintf("FROM / JOIN 中存在重复的表名或别名 %q，请为每张表指定唯一别名", eff),
+			}
+		}
+		visible[eff] = true
+		if j.On != nil {
+			if err := validatePredQualifiers(j.On, checkQualIn(visible)); err != nil {
+				return err
+			}
+		}
+	}
+
+	checkAll := checkQualIn(visible)
+	for _, it := range sel.Items {
+		if it.Kind == OracleSelectStar {
+			if err := checkAll(it.Qualifier); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := validateValueExprQualifiers(it.Expr, checkAll); err != nil {
+			return err
+		}
+		if isCTE && !hasExplicitCTECols && it.Alias.Name == "" && it.Kind != OracleSelectColumn {
+			return &OracleParseError{
+				Line:    it.Line,
+				Col:     it.Col,
+				Message: "CTE 中未指定列名列表时，聚合或计算表达式必须声明列别名",
+			}
+		}
+	}
+	if err := validatePredQualifiers(sel.Where, checkAll); err != nil {
+		return err
+	}
+	for _, g := range sel.GroupBy {
+		if err := validateValueExprQualifiers(g, checkAll); err != nil {
+			return err
+		}
+	}
+	if err := validatePredQualifiers(sel.Having, checkAll); err != nil {
+		return err
+	}
+	for _, ord := range sel.OrderBy {
+		if err := validateValueExprQualifiers(ord.Expr, checkAll); err != nil {
+			return err
+		}
+	}
+
+	// Enforce single-group aggregate consistency when GROUP BY is absent.
+	if len(sel.GroupBy) == 0 {
+		hasAgg := predHasAgg(sel.Having)
+		for _, it := range sel.Items {
+			if it.Kind != OracleSelectStar && valueExprHasAgg(it.Expr) {
+				hasAgg = true
+				break
+			}
+		}
+		if hasAgg {
+			aggAliases := make(map[string]bool)
+			for _, it := range sel.Items {
+				if it.Kind == OracleSelectStar {
+					return &OracleParseError{Line: it.Line, Col: it.Col, Message: "无 GROUP BY 时，通配符 '*' 不能与聚合函数混用"}
+				}
+				if valueExprHasUnaggregatedCol(it.Expr) {
+					return &OracleParseError{Line: it.Line, Col: it.Col, Message: "无 GROUP BY 时，普通列不能与聚合函数混用，请添加 GROUP BY 子句"}
+				}
+				if it.Alias.Name != "" {
+					aggAliases[it.Alias.Name] = true
+				}
+			}
+			for _, ord := range sel.OrderBy {
+				if colRef, ok := ord.Expr.(*OracleColRefExpr); ok && colRef.Ref.Qualifier.Name == "" && aggAliases[colRef.Ref.Column.Name] {
+					continue
+				}
+				if valueExprHasUnaggregatedCol(ord.Expr) {
+					return &OracleParseError{Line: ord.Line, Col: ord.Col, Message: "无 GROUP BY 的聚合查询不支持按未聚合列排序"}
+				}
+			}
+		}
+	}
+
+	return nil
+}
+
+func validateValueExprQualifiers(expr OracleValueExpr, checkQual func(OracleIdent) error) error {
+	if expr == nil {
+		return nil
+	}
+	switch e := expr.(type) {
+	case *OracleColRefExpr:
+		return checkQual(e.Ref.Qualifier)
+	case *OracleLiteralExpr:
+		return nil
+	case *OracleUnaryExpr:
+		return validateValueExprQualifiers(e.Expr, checkQual)
+	case *OracleBinaryExpr:
+		if err := validateValueExprQualifiers(e.Left, checkQual); err != nil {
+			return err
+		}
+		return validateValueExprQualifiers(e.Right, checkQual)
+	case *OracleAggExpr:
+		if e.Star {
+			return nil
+		}
+		return validateValueExprQualifiers(e.Arg, checkQual)
+	case *OracleCaseExpr:
+		if err := validateValueExprQualifiers(e.Operand, checkQual); err != nil {
+			return err
+		}
+		for _, w := range e.Whens {
+			if w.Cond != nil {
+				if err := validatePredQualifiers(w.Cond, checkQual); err != nil {
+					return err
+				}
+			}
+			if w.Match != nil {
+				if err := validateValueExprQualifiers(w.Match, checkQual); err != nil {
+					return err
+				}
+			}
+			if err := validateValueExprQualifiers(w.Then, checkQual); err != nil {
+				return err
+			}
+		}
+		return validateValueExprQualifiers(e.Else, checkQual)
+	default:
+		return nil
+	}
+}
+
+func validatePredQualifiers(expr OracleExpr, checkQual func(OracleIdent) error) error {
 	if expr == nil {
 		return nil
 	}
 	switch e := expr.(type) {
 	case *OracleLogicalExpr:
-		if err := validateExprQualifiers(e.Left, checkQual); err != nil {
+		if err := validatePredQualifiers(e.Left, checkQual); err != nil {
 			return err
 		}
-		return validateExprQualifiers(e.Right, checkQual)
+		return validatePredQualifiers(e.Right, checkQual)
 	case *OracleNotExpr:
-		return validateExprQualifiers(e.Expr, checkQual)
+		return validatePredQualifiers(e.Expr, checkQual)
 	case *OracleIsNullExpr:
-		return checkQual(e.Column.Qualifier)
+		return validateValueExprQualifiers(e.Expr, checkQual)
 	case *OracleCompareExpr:
-		return checkQual(e.Column.Qualifier)
+		if err := validateValueExprQualifiers(e.Left, checkQual); err != nil {
+			return err
+		}
+		return validateValueExprQualifiers(e.Right, checkQual)
 	case *OracleInExpr:
-		return checkQual(e.Column.Qualifier)
+		if err := validateValueExprQualifiers(e.Expr, checkQual); err != nil {
+			return err
+		}
+		for _, it := range e.Items {
+			if err := validateValueExprQualifiers(it, checkQual); err != nil {
+				return err
+			}
+		}
+		return nil
 	case *OracleBetweenExpr:
-		return checkQual(e.Column.Qualifier)
+		if err := validateValueExprQualifiers(e.Expr, checkQual); err != nil {
+			return err
+		}
+		if err := validateValueExprQualifiers(e.Low, checkQual); err != nil {
+			return err
+		}
+		return validateValueExprQualifiers(e.High, checkQual)
 	case *OracleLikeExpr:
-		return checkQual(e.Column.Qualifier)
+		if err := validateValueExprQualifiers(e.Expr, checkQual); err != nil {
+			return err
+		}
+		return validateValueExprQualifiers(e.Pattern, checkQual)
 	default:
 		return nil
+	}
+}
+
+func valueExprHasColRef(expr OracleValueExpr) bool {
+	if expr == nil {
+		return false
+	}
+	switch e := expr.(type) {
+	case *OracleColRefExpr:
+		return true
+	case *OracleLiteralExpr:
+		return false
+	case *OracleUnaryExpr:
+		return valueExprHasColRef(e.Expr)
+	case *OracleBinaryExpr:
+		return valueExprHasColRef(e.Left) || valueExprHasColRef(e.Right)
+	case *OracleAggExpr:
+		return !e.Star && valueExprHasColRef(e.Arg)
+	case *OracleCaseExpr:
+		if valueExprHasColRef(e.Operand) || valueExprHasColRef(e.Else) {
+			return true
+		}
+		for _, w := range e.Whens {
+			if predHasColRef(w.Cond) || valueExprHasColRef(w.Match) || valueExprHasColRef(w.Then) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func predHasColRef(expr OracleExpr) bool {
+	if expr == nil {
+		return false
+	}
+	switch e := expr.(type) {
+	case *OracleLogicalExpr:
+		return predHasColRef(e.Left) || predHasColRef(e.Right)
+	case *OracleNotExpr:
+		return predHasColRef(e.Expr)
+	case *OracleIsNullExpr:
+		return valueExprHasColRef(e.Expr)
+	case *OracleCompareExpr:
+		return valueExprHasColRef(e.Left) || valueExprHasColRef(e.Right)
+	case *OracleInExpr:
+		if valueExprHasColRef(e.Expr) {
+			return true
+		}
+		for _, it := range e.Items {
+			if valueExprHasColRef(it) {
+				return true
+			}
+		}
+		return false
+	case *OracleBetweenExpr:
+		return valueExprHasColRef(e.Expr) || valueExprHasColRef(e.Low) || valueExprHasColRef(e.High)
+	case *OracleLikeExpr:
+		return valueExprHasColRef(e.Expr) || valueExprHasColRef(e.Pattern)
+	default:
+		return false
+	}
+}
+
+func hasConstantOnlyPredicate(expr OracleExpr) bool {
+	if expr == nil {
+		return false
+	}
+	switch e := expr.(type) {
+	case *OracleLogicalExpr:
+		return hasConstantOnlyPredicate(e.Left) || hasConstantOnlyPredicate(e.Right)
+	case *OracleNotExpr:
+		return hasConstantOnlyPredicate(e.Expr)
+	default:
+		return !predHasColRef(expr)
+	}
+}
+
+func valueExprHasAgg(expr OracleValueExpr) bool {
+	if expr == nil {
+		return false
+	}
+	switch e := expr.(type) {
+	case *OracleAggExpr:
+		return true
+	case *OracleUnaryExpr:
+		return valueExprHasAgg(e.Expr)
+	case *OracleBinaryExpr:
+		return valueExprHasAgg(e.Left) || valueExprHasAgg(e.Right)
+	case *OracleCaseExpr:
+		if valueExprHasAgg(e.Operand) || valueExprHasAgg(e.Else) {
+			return true
+		}
+		for _, w := range e.Whens {
+			if predHasAgg(w.Cond) || valueExprHasAgg(w.Match) || valueExprHasAgg(w.Then) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func predHasAgg(expr OracleExpr) bool {
+	if expr == nil {
+		return false
+	}
+	switch e := expr.(type) {
+	case *OracleLogicalExpr:
+		return predHasAgg(e.Left) || predHasAgg(e.Right)
+	case *OracleNotExpr:
+		return predHasAgg(e.Expr)
+	case *OracleIsNullExpr:
+		return valueExprHasAgg(e.Expr)
+	case *OracleCompareExpr:
+		return valueExprHasAgg(e.Left) || valueExprHasAgg(e.Right)
+	case *OracleInExpr:
+		if valueExprHasAgg(e.Expr) {
+			return true
+		}
+		for _, it := range e.Items {
+			if valueExprHasAgg(it) {
+				return true
+			}
+		}
+		return false
+	case *OracleBetweenExpr:
+		return valueExprHasAgg(e.Expr) || valueExprHasAgg(e.Low) || valueExprHasAgg(e.High)
+	case *OracleLikeExpr:
+		return valueExprHasAgg(e.Expr) || valueExprHasAgg(e.Pattern)
+	default:
+		return false
+	}
+}
+
+func valueExprHasUnaggregatedCol(expr OracleValueExpr) bool {
+	if expr == nil {
+		return false
+	}
+	switch e := expr.(type) {
+	case *OracleColRefExpr:
+		return true
+	case *OracleAggExpr:
+		return false
+	case *OracleUnaryExpr:
+		return valueExprHasUnaggregatedCol(e.Expr)
+	case *OracleBinaryExpr:
+		return valueExprHasUnaggregatedCol(e.Left) || valueExprHasUnaggregatedCol(e.Right)
+	case *OracleCaseExpr:
+		if valueExprHasUnaggregatedCol(e.Operand) || valueExprHasUnaggregatedCol(e.Else) {
+			return true
+		}
+		for _, w := range e.Whens {
+			if predHasUnaggregatedCol(w.Cond) || valueExprHasUnaggregatedCol(w.Match) || valueExprHasUnaggregatedCol(w.Then) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func predHasUnaggregatedCol(expr OracleExpr) bool {
+	if expr == nil {
+		return false
+	}
+	switch e := expr.(type) {
+	case *OracleLogicalExpr:
+		return predHasUnaggregatedCol(e.Left) || predHasUnaggregatedCol(e.Right)
+	case *OracleNotExpr:
+		return predHasUnaggregatedCol(e.Expr)
+	case *OracleIsNullExpr:
+		return valueExprHasUnaggregatedCol(e.Expr)
+	case *OracleCompareExpr:
+		return valueExprHasUnaggregatedCol(e.Left) || valueExprHasUnaggregatedCol(e.Right)
+	case *OracleInExpr:
+		if valueExprHasUnaggregatedCol(e.Expr) {
+			return true
+		}
+		for _, it := range e.Items {
+			if valueExprHasUnaggregatedCol(it) {
+				return true
+			}
+		}
+		return false
+	case *OracleBetweenExpr:
+		return valueExprHasUnaggregatedCol(e.Expr) || valueExprHasUnaggregatedCol(e.Low) || valueExprHasUnaggregatedCol(e.High)
+	case *OracleLikeExpr:
+		return valueExprHasUnaggregatedCol(e.Expr) || valueExprHasUnaggregatedCol(e.Pattern)
+	default:
+		return false
 	}
 }

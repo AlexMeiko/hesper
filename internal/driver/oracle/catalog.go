@@ -53,6 +53,14 @@ func (c *Conn) ListSchemas(ctx context.Context, db string) ([]string, error) {
 		JOIN SYS.ALL_USERS u ON u.username = v.owner
 		WHERE u.oracle_maintained = 'N'
 		UNION
+		SELECT DISTINCT mv.owner FROM SYS.ALL_MVIEWS mv
+		JOIN SYS.ALL_USERS u ON u.username = mv.owner
+		WHERE u.oracle_maintained = 'N'
+		UNION
+		SELECT DISTINCT s.sequence_owner AS owner FROM SYS.ALL_SEQUENCES s
+		JOIN SYS.ALL_USERS u ON u.username = s.sequence_owner
+		WHERE u.oracle_maintained = 'N'
+		UNION
 		SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM SYS.DUAL
 	)
 	ORDER BY CASE WHEN owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') THEN 0 ELSE 1 END, owner`
@@ -164,6 +172,8 @@ func oracleTableEngineLabel(temporary, iotType, partitioned string) string {
 	return "Heap"
 }
 
+// ListViews returns both ordinary views (SYS.ALL_VIEWS, kind="view") and read-only
+// materialized views (SYS.ALL_MVIEWS, kind="matview"), accurately distinguished.
 func (c *Conn) ListViews(ctx context.Context, db, owner string) ([]dto.ObjectSummary, error) {
 	if err := c.checkRoute(db); err != nil {
 		return nil, err
@@ -171,24 +181,161 @@ func (c *Conn) ListViews(ctx context.Context, db, owner string) ([]dto.ObjectSum
 	if owner == "" {
 		owner = c.currentSchema()
 	}
+	const query = `SELECT name, kind, object_id, comments FROM (
+		SELECT v.view_name AS name,
+		       'view' AS kind,
+		       o.object_id AS object_id,
+		       tc.comments AS comments
+		FROM SYS.ALL_VIEWS v
+		LEFT JOIN SYS.ALL_OBJECTS o
+		  ON o.owner = v.owner
+		 AND o.object_name = v.view_name
+		 AND o.object_type = 'VIEW'
+		 AND o.subobject_name IS NULL
+		LEFT JOIN SYS.ALL_TAB_COMMENTS tc
+		  ON tc.owner = v.owner
+		 AND tc.table_name = v.view_name
+		 AND tc.table_type = 'VIEW'
+		WHERE v.owner = :1
+		UNION ALL
+		SELECT mv.mview_name AS name,
+		       'matview' AS kind,
+		       o.object_id AS object_id,
+		       mc.comments AS comments
+		FROM SYS.ALL_MVIEWS mv
+		LEFT JOIN SYS.ALL_OBJECTS o
+		  ON o.owner = mv.owner
+		 AND o.object_name = mv.mview_name
+		 AND o.object_type = 'MATERIALIZED VIEW'
+		 AND o.subobject_name IS NULL
+		LEFT JOIN SYS.ALL_MVIEW_COMMENTS mc
+		  ON mc.owner = mv.owner
+		 AND mc.mview_name = mv.mview_name
+		WHERE mv.owner = :2
+	)
+	ORDER BY name, kind`
 	var views []dto.ObjectSummary
 	err := c.use(ctx, func(ctx context.Context) error {
-		rows, err := c.session.QueryContext(ctx,
-			"SELECT view_name FROM SYS.ALL_VIEWS WHERE owner = :1 ORDER BY view_name", owner)
+		rows, err := c.session.QueryContext(ctx, query, owner, owner)
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
 		for rows.Next() {
-			view := dto.ObjectSummary{Database: c.route, Schema: owner, Kind: "view"}
-			if err := rows.Scan(&view.Name); err != nil {
+			var (
+				name    string
+				kind    string
+				objID   sql.NullInt64
+				comment sql.NullString
+			)
+			if err := rows.Scan(&name, &kind, &objID, &comment); err != nil {
 				return err
 			}
-			views = append(views, view)
+			var oid uint32
+			if objID.Valid && objID.Int64 > 0 && objID.Int64 <= math.MaxUint32 {
+				oid = uint32(objID.Int64)
+			}
+			objKind := string(dto.ObjectView)
+			if kind == string(dto.ObjectMatView) {
+				objKind = string(dto.ObjectMatView)
+			}
+			views = append(views, dto.ObjectSummary{
+				Database: c.route,
+				Schema:   owner,
+				Name:     name,
+				OID:      oid,
+				Kind:     objKind,
+				Comment:  comment.String,
+			})
 		}
 		return rows.Err()
 	})
 	return views, err
+}
+
+// ListSequences implements driver.SequenceInspector by inspecting SYS.ALL_SEQUENCES
+// read-only metadata without ever executing NEXTVAL or CURRVAL.
+func (c *Conn) ListSequences(ctx context.Context, db, owner string) ([]dto.ObjectSummary, error) {
+	if err := c.checkRoute(db); err != nil {
+		return nil, err
+	}
+	if owner == "" {
+		owner = c.currentSchema()
+	}
+	const query = `SELECT s.sequence_name, o.object_id,
+			TO_CHAR(s.min_value), TO_CHAR(s.max_value), TO_CHAR(s.increment_by),
+			s.cycle_flag, TO_CHAR(s.cache_size), TO_CHAR(s.last_number)
+		FROM SYS.ALL_SEQUENCES s
+		LEFT JOIN SYS.ALL_OBJECTS o
+		  ON o.owner = s.sequence_owner
+		 AND o.object_name = s.sequence_name
+		 AND o.object_type = 'SEQUENCE'
+		 AND o.subobject_name IS NULL
+		WHERE s.sequence_owner = :1
+		ORDER BY s.sequence_name`
+	var seqs []dto.ObjectSummary
+	err := c.use(ctx, func(ctx context.Context) error {
+		rows, err := c.session.QueryContext(ctx, query, owner)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var (
+				name      string
+				objID     sql.NullInt64
+				minVal    sql.NullString
+				maxVal    sql.NullString
+				incBy     sql.NullString
+				cycleFlag sql.NullString
+				cacheSize sql.NullString
+				lastNum   sql.NullString
+			)
+			if err := rows.Scan(&name, &objID, &minVal, &maxVal, &incBy, &cycleFlag, &cacheSize, &lastNum); err != nil {
+				return err
+			}
+			var oid uint32
+			if objID.Valid && objID.Int64 > 0 && objID.Int64 <= math.MaxUint32 {
+				oid = uint32(objID.Int64)
+			}
+			seqs = append(seqs, dto.ObjectSummary{
+				Database: c.route,
+				Schema:   owner,
+				Name:     name,
+				OID:      oid,
+				Kind:     string(dto.ObjectSequence),
+				Comment: formatOracleSequenceComment(
+					minVal.String, maxVal.String, incBy.String,
+					cycleFlag.String, cacheSize.String, lastNum.String,
+				),
+			})
+		}
+		return rows.Err()
+	})
+	return seqs, err
+}
+
+func formatOracleSequenceComment(minVal, maxVal, incBy, cycleFlag, cacheSize, lastNum string) string {
+	var parts []string
+	if v := strings.TrimSpace(minVal); v != "" {
+		parts = append(parts, "min="+v)
+	}
+	if v := strings.TrimSpace(maxVal); v != "" {
+		parts = append(parts, "max="+v)
+	}
+	if v := strings.TrimSpace(incBy); v != "" {
+		parts = append(parts, "inc="+v)
+	}
+	if v := strings.TrimSpace(cacheSize); v != "" {
+		parts = append(parts, "cache="+v)
+	}
+	if v := strings.TrimSpace(cycleFlag); v != "" {
+		parts = append(parts, "cycle="+strings.ToUpper(v))
+	}
+	if v := strings.TrimSpace(lastNum); v != "" {
+		parts = append(parts, "last="+v)
+	}
+	return strings.Join(parts, ", ")
 }
 
 type oracleTableMeta struct {
@@ -764,6 +911,10 @@ func (c *Conn) readViewDDL(ctx context.Context, owner, view string, limit int) (
 	return c.readObjectDDL(ctx, "VIEW", owner, view, limit)
 }
 
+func (c *Conn) readMViewDDL(ctx context.Context, owner, mview string, limit int) (string, error) {
+	return c.readObjectDDL(ctx, "MATERIALIZED_VIEW", owner, mview, limit)
+}
+
 func (c *Conn) readViewBody(ctx context.Context, owner, view string) (string, error) {
 	const query = `SELECT text_length, text_vc, LENGTH(text_vc), LENGTHB(text_vc),
 		SYS_CONTEXT('USERENV', 'LANGUAGE')
@@ -793,6 +944,83 @@ func (c *Conn) readViewBody(ctx context.Context, owner, view string) (string, er
 	return value.String, nil
 }
 
+// readMViewBody reads SYS.ALL_MVIEWS.QUERY safely for readers hitting ORA-31603/ORA-01031 on GET_DDL.
+// It checks QUERY_LEN against limit before transferring the LONG column, enforces the same bound inside
+// the transfer query against concurrent oversized replacements, and verifies byte/rune completeness.
+func (c *Conn) readMViewBody(ctx context.Context, owner, mview string, limit int) (string, error) {
+	checkQueryLen := func() error {
+		var curLen sql.NullInt64
+		err := c.session.QueryRowContext(ctx,
+			`SELECT query_len FROM SYS.ALL_MVIEWS WHERE owner = :1 AND mview_name = :2`,
+			owner, mview).Scan(&curLen)
+		if errors.Is(err, sql.ErrNoRows) {
+			return dto.NewAppError(dto.ErrNotFound, "物化视图不存在或当前账号无权查看", "")
+		}
+		if err != nil {
+			return err
+		}
+		if !curLen.Valid || curLen.Int64 < 1 {
+			return dto.NewAppError(dto.ErrUnsupported, "当前账号无法读取物化视图查询正文", "")
+		}
+		if curLen.Int64 > int64(limit) {
+			return dto.NewAppError(dto.ErrUnsupported, "对象声明超过显示上限", "ORA-20001")
+		}
+		return nil
+	}
+
+	if err := checkQueryLen(); err != nil {
+		return "", err
+	}
+
+	var qLen sql.NullInt64
+	var qText sql.NullString
+	err := c.session.QueryRowContext(ctx,
+		`SELECT query_len, query FROM SYS.ALL_MVIEWS WHERE owner = :1 AND mview_name = :2 AND query_len >= 1 AND query_len <= :3`,
+		owner, mview, limit).Scan(&qLen, &qText)
+	if errors.Is(err, sql.ErrNoRows) {
+		if reErr := checkQueryLen(); reErr != nil {
+			return "", reErr
+		}
+		return "", dto.NewAppError(dto.ErrNotFound, "物化视图不存在或当前账号无权查看", "")
+	}
+	if err != nil {
+		return "", err
+	}
+	if !qLen.Valid || qLen.Int64 < 1 || qLen.Int64 > int64(limit) || !qText.Valid || !utf8.ValidString(qText.String) {
+		return "", dto.NewAppError(dto.ErrUnsupported, "当前账号无法读取完整物化视图声明，也无法核实查询正文完整性", "")
+	}
+	text := qText.String
+	byteLen := int64(len(text))
+	runeLen := int64(utf8.RuneCountInString(text))
+	if byteLen != qLen.Int64 && runeLen != qLen.Int64 {
+		return "", dto.NewAppError(dto.ErrUnsupported, "物化视图查询正文长度核对失败，无法确认完整性", "")
+	}
+	return text, nil
+}
+
+func (c *Conn) detectViewOrMatView(ctx context.Context, owner, name string) (ddlType string, isMatView bool, err error) {
+	var found int
+	mvErr := c.session.QueryRowContext(ctx,
+		`SELECT 1 FROM SYS.ALL_MVIEWS WHERE owner = :1 AND mview_name = :2 FETCH FIRST 1 ROW ONLY`,
+		owner, name).Scan(&found)
+	if mvErr == nil {
+		return "MATERIALIZED_VIEW", true, nil
+	}
+	if !errors.Is(mvErr, sql.ErrNoRows) {
+		return "", false, mvErr
+	}
+	vErr := c.session.QueryRowContext(ctx,
+		`SELECT 1 FROM SYS.ALL_VIEWS WHERE owner = :1 AND view_name = :2 FETCH FIRST 1 ROW ONLY`,
+		owner, name).Scan(&found)
+	if vErr == nil {
+		return "VIEW", false, nil
+	}
+	if errors.Is(vErr, sql.ErrNoRows) {
+		return "", false, dto.NewAppError(dto.ErrNotFound, "视图或物化视图不存在或当前账号无权查看", "")
+	}
+	return "", false, vErr
+}
+
 func (c *Conn) viewDefinition(ctx context.Context, db, owner, view string, allowBody bool) (dto.ViewDefinition, error) {
 	if err := c.checkRoute(db); err != nil {
 		return dto.ViewDefinition{}, err
@@ -802,7 +1030,11 @@ func (c *Conn) viewDefinition(ctx context.Context, db, owner, view string, allow
 	}
 	var result dto.ViewDefinition
 	err := c.use(ctx, func(ctx context.Context) error {
-		text, err := c.readViewDDL(ctx, owner, view, maxViewDDL)
+		ddlType, isMatView, detErr := c.detectViewOrMatView(ctx, owner, view)
+		if detErr != nil {
+			return detErr
+		}
+		text, err := c.readObjectDDL(ctx, ddlType, owner, view, maxViewDDL)
 		if err == nil {
 			result = dto.ViewDefinition{Kind: "ddl", Text: text}
 			return nil
@@ -811,7 +1043,11 @@ func (c *Conn) viewDefinition(ctx context.Context, db, owner, view string, allow
 		if !allowBody || !errors.As(err, &oraErr) || (oraErr.ErrCode != 31603 && oraErr.ErrCode != 1031) {
 			return err
 		}
-		text, err = c.readViewBody(ctx, owner, view)
+		if isMatView {
+			text, err = c.readMViewBody(ctx, owner, view, maxViewDDL)
+		} else {
+			text, err = c.readViewBody(ctx, owner, view)
+		}
 		if err == nil {
 			result = dto.ViewDefinition{Kind: "query_text", Text: text}
 		}
@@ -839,19 +1075,28 @@ func (c *Conn) GetTableDDL(ctx context.Context, db, owner, name string) (string,
 	}
 	var ddl string
 	err := c.use(ctx, func(ctx context.Context) error {
-		// Determine whether the visible object is an ordinary table or a view so
-		// DBMS_METADATA.GET_DDL requests the exact object type while preserving ORA-31603.
+		// Check MATERIALIZED_VIEW first because an MV also owns a same-named container row in ALL_OBJECTS(TABLE).
 		objType := "VIEW"
-		var detected string
-		detErr := c.session.QueryRowContext(ctx,
-			`SELECT object_type FROM SYS.ALL_OBJECTS
-			 WHERE owner = :1 AND object_name = :2 AND subobject_name IS NULL
-			   AND object_type IN ('TABLE', 'VIEW')
-			 FETCH FIRST 1 ROW ONLY`, owner, name).Scan(&detected)
-		if detErr == nil && detected == "TABLE" {
-			objType = "TABLE"
-		} else if detErr != nil && !errors.Is(detErr, sql.ErrNoRows) {
-			return detErr
+		var mvFound int
+		mvErr := c.session.QueryRowContext(ctx,
+			`SELECT 1 FROM SYS.ALL_MVIEWS WHERE owner = :1 AND mview_name = :2 FETCH FIRST 1 ROW ONLY`,
+			owner, name).Scan(&mvFound)
+		if mvErr == nil {
+			objType = "MATERIALIZED_VIEW"
+		} else if !errors.Is(mvErr, sql.ErrNoRows) {
+			return mvErr
+		} else {
+			var detected string
+			detErr := c.session.QueryRowContext(ctx,
+				`SELECT object_type FROM SYS.ALL_OBJECTS
+				 WHERE owner = :1 AND object_name = :2 AND subobject_name IS NULL
+				   AND object_type IN ('TABLE', 'VIEW')
+				 FETCH FIRST 1 ROW ONLY`, owner, name).Scan(&detected)
+			if detErr == nil && detected == "TABLE" {
+				objType = "TABLE"
+			} else if detErr != nil && !errors.Is(detErr, sql.ErrNoRows) {
+				return detErr
+			}
 		}
 		text, err := c.readObjectDDL(ctx, objType, owner, name, maxViewDDL)
 		if err != nil {

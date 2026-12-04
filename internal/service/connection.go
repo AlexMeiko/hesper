@@ -108,6 +108,28 @@ func (s *ConnectionService) ResolveConfig(ctx context.Context, connID string, ov
 		// credentials or calling resolveSSHTunnel so stale plans never access secrets or dial an edited host.
 		return driver.ResolvedConfig{}, dto.NewAppError(dto.ErrPlanInvalidated, "连接配置已变更，当前变更计划已失效，请重新预览", "")
 	}
+	var params dto.ConnectionParams
+	if err := json.Unmarshal([]byte(ent.ConfigJSON), &params); err != nil {
+		s.cfgMu.RUnlock()
+		return driver.ResolvedConfig{}, dto.NewAppError(dto.ErrInternal, "连接参数解析失败", err.Error())
+	}
+	if dto.EngineType(ent.Driver) == dto.EngineOracle {
+		if err := driver.NormalizeOracleParams(&params); err != nil {
+			s.cfgMu.RUnlock()
+			return driver.ResolvedConfig{}, err
+		}
+		normalizedSSH, sshErr := validateAndNormalizeSSH(dto.EngineOracle, params.SSH)
+		if sshErr != nil {
+			s.cfgMu.RUnlock()
+			return driver.ResolvedConfig{}, sshErr
+		}
+		params.SSH = normalizedSSH
+		if overrideDB != "" && overrideDB != params.DefaultDatabase {
+			s.cfgMu.RUnlock()
+			return driver.ResolvedConfig{}, dto.NewAppError(dto.ErrInvalidArgument, "此连接仅可访问已配置的 Oracle service", "")
+		}
+		ent.ReadOnly = true
+	}
 	var password string
 	if ent.SecretRef != "" && s.secrets != nil {
 		pw, serr := s.secrets.Get(ent.SecretRef)
@@ -118,20 +140,6 @@ func (s *ConnectionService) ResolveConfig(ctx context.Context, connID string, ov
 		password = pw
 	}
 	s.cfgMu.RUnlock()
-
-	var params dto.ConnectionParams
-	if err := json.Unmarshal([]byte(ent.ConfigJSON), &params); err != nil {
-		return driver.ResolvedConfig{}, dto.NewAppError(dto.ErrInternal, "连接参数解析失败", err.Error())
-	}
-	if dto.EngineType(ent.Driver) == dto.EngineOracle {
-		if err := driver.NormalizeOracleParams(&params); err != nil {
-			return driver.ResolvedConfig{}, err
-		}
-		if overrideDB != "" && overrideDB != params.DefaultDatabase {
-			return driver.ResolvedConfig{}, dto.NewAppError(dto.ErrInvalidArgument, "此连接仅可访问已配置的 Oracle service", "")
-		}
-		ent.ReadOnly = true
-	}
 
 	var dialCtx func(ctx context.Context, network, addr string) (net.Conn, error)
 	var tunnelGen uint64
@@ -218,6 +226,11 @@ func (s *ConnectionService) InspectTargetSnapshot(
 		if err := driver.NormalizeOracleParams(&params); err != nil {
 			return TargetSnapshotInfo{}, err
 		}
+		normalizedSSH, sshErr := validateAndNormalizeSSH(dto.EngineOracle, params.SSH)
+		if sshErr != nil {
+			return TargetSnapshotInfo{}, sshErr
+		}
+		params.SSH = normalizedSSH
 		if overrideDB != "" && overrideDB != params.DefaultDatabase {
 			return TargetSnapshotInfo{}, dto.NewAppError(dto.ErrInvalidArgument, "此连接仅可访问已配置的 Oracle service", "")
 		}
