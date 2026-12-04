@@ -16,6 +16,7 @@ import {
 } from 'lucide-vue-next'
 import { api, parseAppError } from '@/api/client'
 import {
+  EngineType,
   ErrorCode,
   TransferKind,
   TransferStatus,
@@ -39,6 +40,10 @@ const transferStore = useTransferStore()
 
 const req = computed(() => uiStore.sqlImportModal)
 const conn = computed(() => (req.value ? connStore.getConnection(req.value.connectionId) : undefined))
+const isOracle = computed(() => {
+  const active = req.value ? connStore.getActive(req.value.connectionId) : undefined
+  return (active?.detectedType || conn.value?.driver) === EngineType.EngineOracle
+})
 const isProduction = computed(() => conn.value?.envColor === 'red')
 
 const cancelBtnRef = ref<HTMLButtonElement | null>(null)
@@ -442,6 +447,18 @@ function handleClose() {
           执行作用域说明：脚本内的显式限定对象名将按原名直接执行，不做 Schema 重映射；脚本中的
           <code class="font-mono-tabular">USE</code> / <code class="font-mono-tabular">SET search_path</code>
           等语句也可能作用到其他数据库或 Schema。
+        </span>
+      </div>
+
+      <!-- Oracle Import Rules Notice -->
+      <div
+        v-if="isOracle"
+        data-testid="import-oracle-notice"
+        class="rounded-lg border border-border bg-subtle text-ink-secondary px-3 py-2 flex items-start gap-2 leading-relaxed"
+      >
+        <AlertTriangle class="w-4 h-4 shrink-0 mt-0.5 text-accent" />
+        <span>
+          Oracle 流式导入说明：支持标准 Oracle SQL 与含独立 <code class="font-mono-tabular">/</code> 终结符的 PL/SQL 块 (触发器/过程/匿名块)；派发前直接拒绝 SQL*Plus 客户端指令 (<code class="font-mono-tabular">SET DEFINE</code> / <code class="font-mono-tabular">SPOOL</code> / <code class="font-mono-tabular">@script</code> / <code class="font-mono-tabular">&amp;var</code> 等)，并在活跃未提交事务内拒绝隐式提交 DDL；自由 SQL 编辑器仍保持受限只读查询。
         </span>
       </div>
 

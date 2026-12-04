@@ -40,6 +40,6 @@ GitHub Actions 工作流 `Build Desktop Clients` (`.github/workflows/go.yml`) �
 | **PostgreSQL** | 12+ | 流式 SQL 导出当前仅支持普通基表 (分区表 `relkind='p'`、表继承、自定义域/枚举/复合类型、排他约束与依赖外部函数的触发器在导出预览前明确阻断)；流式导入拒绝 `COPY ... FROM stdin` 与 `psql` 元命令。 |
 | **MariaDB** | 10.5+ / 11.x | MyISAM 等非事务存储引擎的表不支持网格整批提交，流式 SQL 导出含 MyISAM 时提示非事务快照边界。 |
 | **SQLite** | 内嵌 `modernc.org/sqlite v1.63.0` (SQLite 3.54.1) | 只使用内嵌的这一个版本，不使用系统 SQLite；没有 Schema 与序列层级。 |
-| **Oracle** | 23ai / 26ai Free (19c 待后续实库认证) | 单固定 `service` 业务 PDB，自由 SQL 编辑器仅支持受限只读 `SELECT` (`SupportsCancel=false`)；新建连接默认只读，显式取消只读后开放参数化事务网格编辑与对象清理；SQL 文件流式导入导出与自由 PL/SQL 留待后续版本开放。 |
+| **Oracle** | 23ai / 26ai Free (19c 待后续实库认证) | 单固定 `service` 业务 PDB，自由 SQL 编辑器仅支持受限只读 `SELECT` (`SupportsCancel=false`)；新建连接默认只读 (支持浏览、受限查询与流式 `.sql` 导出)，显式取消只读后开放参数化事务网格编辑、对象清理与流式 `.sql` 导入 (支持独立 `/` 终结的 PL/SQL 块，拒绝 SQL*Plus 指令与活跃事务内隐式提交 DDL；非普通表及 `BFILE`/`LONG`/`XMLTYPE`/`UDT`/`VECTOR` 在导出预览阻断)；自由 SQL 编辑器写入/DDL/PL/SQL 留待后续版本开放。 |
 
 各数据库在分页、可编辑性、事务、对象清理与流式 SQL 导入导出上的行为边界以 [02](./02-database-engine-design.md) 为准。

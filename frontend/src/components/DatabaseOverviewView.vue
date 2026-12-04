@@ -24,7 +24,6 @@ import {
 import { api, parseAppError } from '@/api/client'
 import {
   CleanupAction,
-  EngineType,
   ObjectKind,
   type DatabaseInfo,
   type ObjectRef,
@@ -64,27 +63,22 @@ const conn = computed(() => connStore.getConnection(props.tab.connectionId))
 const activeConn = computed(() => connStore.getActive(props.tab.connectionId))
 const caps = computed(() => activeConn.value?.capabilities)
 const dialect = computed(() => activeConn.value?.detectedType || conn.value?.driver)
-const isOracle = computed(() => dialect.value === EngineType.EngineOracle)
 const isReadOnly = computed(() => Boolean(conn.value?.readOnly))
 const isRestrictedReadOnly = computed(() => Boolean(caps.value?.restrictedReadOnlyQuery))
 const cleanupDisabled = computed(() => isReadOnly.value || Boolean(caps.value?.viewDefinitionsOnly))
-const sqlTransferDisabled = computed(() => isOracle.value || !isSchemaConfirmed.value)
-const sqlImportDisabled = computed(() => isOracle.value || isReadOnly.value || !isSchemaConfirmed.value)
+const sqlTransferDisabled = computed(() => !isSchemaConfirmed.value)
+const sqlImportDisabled = computed(() => isReadOnly.value || !isSchemaConfirmed.value)
 const sqlExportDisabledTitle = computed(() =>
-  isOracle.value
-    ? 'Oracle 暂不支持 SQL 文件流式导出，将在后续版本单独开放'
-    : !isSchemaConfirmed.value
-      ? '请先确认当前 Schema 后再导出'
-      : '导出所选表为同方言 .sql 文件',
+  !isSchemaConfirmed.value
+    ? '请先确认当前 Schema 后再导出'
+    : '导出所选表为同方言 .sql 文件',
 )
 const sqlImportDisabledTitle = computed(() =>
-  isOracle.value
-    ? 'Oracle 暂不支持 SQL 文件流式导入，将在后续版本单独开放'
-    : isReadOnly.value
-      ? '当前连接处于只读模式，已禁用 SQL 文件导入'
-      : !isSchemaConfirmed.value
-        ? '请先确认当前 Schema 后再导入'
-        : '流式导入本地 .sql 文件',
+  isReadOnly.value
+    ? '当前连接处于只读模式，已禁用 SQL 文件导入'
+    : !isSchemaConfirmed.value
+      ? '请先确认当前 Schema 后再导入'
+      : '流式导入本地 .sql 文件',
 )
 const viewsDefinitionOnly = computed(() => Boolean(caps.value?.viewDefinitionsOnly || caps.value?.viewsDefinitionOnly))
 const isMultiDb = computed(() => caps.value?.hasDatabases !== false)

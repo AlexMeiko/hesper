@@ -496,7 +496,7 @@ describe('Phase 3.2 Streaming SQL Export & Import UI (Gate 3)', () => {
     ui.closeSqlImportModal()
   })
 
-  it('wires Overview & Explorer SQL export/import entry points for 4 engines while disabling them on Oracle with clear tooltips', async () => {
+  it('wires Overview & Explorer SQL export/import entry points for all 5 engines including Oracle RW/RO export unlock and RO import guard', async () => {
     const conns = useConnectionsStore()
     const schemaStore = useSchemaStore()
     const ws = useWorkspaceStore()
@@ -583,20 +583,33 @@ describe('Phase 3.2 Streaming SQL Export & Import UI (Gate 3)', () => {
     ui.closeSqlImportModal()
     mysqlOverview.unmount()
 
-    // Oracle Overview: Export / Import / Batch Export disabled with explicit Oracle tooltip
+    // Oracle RW Overview: Export & Import enabled; Oracle RO Overview: Export still enabled while Import is disabled with RO tooltip
     const oraTab = (await ws.openDatabaseOverview(oraId, 'FREEPDB1', 'HESPER_OWNER'))!
     const oraOverview = mount(DatabaseOverviewView, { props: { tab: oraTab, active: true } })
     await flushPromises()
 
     const oraExportBtn = oraOverview.get('[data-testid="overview-export-sql-btn"]')
     const oraImportBtn = oraOverview.get('[data-testid="overview-import-sql-btn"]')
-    expect((oraExportBtn.element as HTMLButtonElement).disabled).toBe(true)
+    expect((oraExportBtn.element as HTMLButtonElement).disabled).toBe(false)
+    expect((oraImportBtn.element as HTMLButtonElement).disabled).toBe(false)
+
+    await oraExportBtn.trigger('click')
+    expect(ui.sqlExportModal).toEqual({ connectionId: oraId, database: 'FREEPDB1', schema: 'HESPER_OWNER', tables: ['ORDERS'] })
+    ui.closeSqlExportModal()
+
+    await oraImportBtn.trigger('click')
+    expect(ui.sqlImportModal).toEqual({ connectionId: oraId, database: 'FREEPDB1', schema: 'HESPER_OWNER' })
+    ui.closeSqlImportModal()
+
+    // Flip Oracle connection to read-only -> Export remains enabled, Import becomes disabled with RO tooltip!
+    conns.connections[1].readOnly = true
+    await nextTick()
+    expect((oraExportBtn.element as HTMLButtonElement).disabled).toBe(false)
     expect((oraImportBtn.element as HTMLButtonElement).disabled).toBe(true)
-    expect(oraExportBtn.attributes('title')).toContain('Oracle 暂不支持 SQL 文件流式导出')
-    expect(oraImportBtn.attributes('title')).toContain('Oracle 暂不支持 SQL 文件流式导入')
+    expect(oraImportBtn.attributes('title')).toContain('只读模式')
     oraOverview.unmount()
 
-    // ExplorerSidebar table context menu: MySQL enabled -> opens export modal; Oracle disabled with tooltip
+    // ExplorerSidebar table context menu: MySQL and Oracle (even RO) both enable 导出 SQL 文件
     const sidebar = mount(ExplorerSidebar)
     const connChevrons = sidebar.findAll('[data-testid="explorer-conn-chevron"]')
     await connChevrons[0].trigger('click')
@@ -631,8 +644,10 @@ describe('Phase 3.2 Streaming SQL Export & Import UI (Gate 3)', () => {
     await oraTableRow.trigger('contextmenu')
     await nextTick()
     const oraCtxExport = sidebar.get('[data-testid="explorer-ctx-export-sql"]')
-    expect((oraCtxExport.element as HTMLButtonElement).disabled).toBe(true)
-    expect(oraCtxExport.attributes('title')).toContain('Oracle 暂不支持 SQL 文件流式导出')
+    expect((oraCtxExport.element as HTMLButtonElement).disabled).toBe(false)
+    await oraCtxExport.trigger('click')
+    expect(ui.sqlExportModal).toEqual({ connectionId: oraId, database: 'FREEPDB1', schema: 'HESPER_OWNER', tables: ['ORDERS'] })
+    ui.closeSqlExportModal()
     sidebar.unmount()
   })
 
@@ -833,5 +848,183 @@ describe('Phase 3.2 Streaming SQL Export & Import UI (Gate 3)', () => {
     expect(await transferStore.cancelTransfer('cancel-retry-1')).toBe(true)
     expect(transferStore.getTask('cancel-retry-1')?.cancelRequested).toBe(true)
     expect(cancelRetrySpy).toHaveBeenCalledTimes(3)
+  })
+
+  it('supports Oracle streaming SQL export/import notices, snapshot warnings, unsupported object blocking, SQL*Plus/implicit-commit error display, and read-only import blocking', async () => {
+    const conns = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const ui = useUiStore()
+    const oraConnId = 'ora-transfer-1'
+
+    conns.connections = [
+      makeConn({
+        id: oraConnId,
+        name: 'Oracle Free 23ai',
+        driver: EngineType.EngineOracle,
+        envColor: 'amber',
+        readOnly: true,
+        params: { host: '127.0.0.1', port: 1521, username: 'HESPER_OWNER', defaultDatabase: 'FREEPDB1', tls: { mode: 'disable' } },
+      }),
+    ]
+    conns.activeMap[oraConnId] = makeConnectResult({
+      connectionId: oraConnId,
+      detectedType: EngineType.EngineOracle,
+      currentDb: 'FREEPDB1',
+      currentSchema: 'HESPER_OWNER',
+      capabilities: {
+        ...makeConnectResult().capabilities,
+        hasDatabases: true,
+        fixedDatabase: true,
+        hasSchemas: true,
+        supportsViews: true,
+        supportsMatViews: true,
+        supportsSequences: true,
+        viewsDefinitionOnly: true,
+        restrictedReadOnlyQuery: true,
+      },
+    })
+    schemaStore.objectsMap[schemaStore.objKey(oraConnId, 'FREEPDB1', 'HESPER_OWNER')] = {
+      tables: [
+        { database: 'FREEPDB1', schema: 'HESPER_OWNER', name: 'ORDERS', oid: 5001, engine: 'Heap', estimatedRows: 3 },
+        { database: 'FREEPDB1', schema: 'HESPER_OWNER', name: 'BAD_XML_TBL', oid: 5002, engine: 'Heap', estimatedRows: 1 },
+      ],
+      views: [],
+      sequences: [],
+      loaded: true,
+      loading: false,
+    }
+
+    const oraSnap: OperationTargetSnapshot = {
+      connectionId: oraConnId,
+      configVersion: 1,
+      lifecycleEpoch: 1,
+      engine: EngineType.EngineOracle,
+      host: '127.0.0.1',
+      port: 1521,
+      database: 'FREEPDB1',
+      schema: 'HESPER_OWNER',
+      readOnly: true,
+    }
+    const expPreviewSpy = vi
+      .spyOn(api, 'previewExportSQL')
+      .mockResolvedValueOnce({
+        targetSnapshot: oraSnap,
+        unsupportedObjects: [{ table: 'BAD_XML_TBL', reasons: ['不支持导出的列类型: XMLTYPE'] }],
+        snapshotWarnings: ['Oracle 序列 ALL_SEQUENCES.LAST_NUMBER 受缓存影响；IDENTITY 列将按 START WITH LIMIT VALUE 恢复而不消耗源 NEXTVAL'],
+        canExport: false,
+      })
+      .mockResolvedValueOnce({
+        targetSnapshot: oraSnap,
+        unsupportedObjects: [],
+        snapshotWarnings: ['Oracle 序列 ALL_SEQUENCES.LAST_NUMBER 受缓存影响；IDENTITY 列将按 START WITH LIMIT VALUE 恢复而不消耗源 NEXTVAL'],
+        canExport: true,
+      })
+    vi.spyOn(api, 'pickExportSQLPath').mockResolvedValueOnce('/tmp/oracle_orders.sql')
+    const expExecSpy = vi.spyOn(api, 'exportTablesSQL').mockResolvedValueOnce({
+      taskId: 'ora-exp-1',
+      kind: TransferKind.TransferKindExportSQL,
+      status: TransferStatus.TransferStatusSucceeded,
+      filePath: '/tmp/oracle_orders.sql',
+      durationMs: 120,
+      tablesExported: 1,
+      rowsExported: 3,
+      bytesWritten: 2048,
+    })
+
+    // 1. Oracle RO connection CAN export; shows Oracle notice, snapshot warning, and blocks unsupported XMLTYPE table.
+    const expModal = mount(SqlExportModal, { global: { stubs: { teleport: true } } })
+    ui.openSqlExportModal({
+      connectionId: oraConnId,
+      database: 'FREEPDB1',
+      schema: 'HESPER_OWNER',
+      tables: ['ORDERS', 'BAD_XML_TBL'],
+    })
+    await flushPromises()
+
+    expect(expPreviewSpy).toHaveBeenCalledTimes(1)
+    expect(expModal.get('[data-testid="export-oracle-notice"]').text()).toContain('SET TRANSACTION READ ONLY')
+    expect(expModal.get('[data-testid="export-oracle-notice"]').text()).toContain('START WITH LIMIT VALUE')
+    expect(expModal.find('[data-testid="export-batch-rows"]').exists()).toBe(false)
+    expect(expModal.get('[data-testid="export-unsupported-banner"]').text()).toContain('XMLTYPE')
+    expect(expModal.get('[data-testid="export-snapshot-warnings"]').text()).toContain('ALL_SEQUENCES.LAST_NUMBER')
+    expect((expModal.get('[data-testid="export-submit-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    // Uncheck BAD_XML_TBL -> preview becomes exportable -> export succeeds on Oracle RO connection!
+    await expModal.get('[data-testid="export-table-check-BAD_XML_TBL"]').trigger('change')
+    await flushPromises()
+    expect(expPreviewSpy).toHaveBeenCalledTimes(2)
+    await expModal.get('[data-testid="export-pick-path-btn"]').trigger('click')
+    await flushPromises()
+    await expModal.get('[data-testid="export-submit-btn"]').trigger('click')
+    await flushPromises()
+    expect(expExecSpy).toHaveBeenCalledTimes(1)
+    expect(expModal.get('[data-testid="export-result-panel"]').text()).toContain('导出完成')
+    ui.closeSqlExportModal()
+    expModal.unmount()
+
+    // 2. Oracle Import: RO connection blocked; RW connection displays Oracle notice & SQL*Plus / implicit-commit errors cleanly.
+    const impModal = mount(SqlImportModal, { global: { stubs: { teleport: true } } })
+    ui.openSqlImportModal({ connectionId: oraConnId, database: 'FREEPDB1', schema: 'HESPER_OWNER' })
+    await flushPromises()
+
+    expect(impModal.get('[data-testid="import-oracle-notice"]').text()).toContain('SQL*Plus')
+    expect(impModal.get('[data-testid="import-oracle-notice"]').text()).toContain('PL/SQL')
+    expect(impModal.get('[data-testid="import-readonly-banner"]').text()).toContain('只读连接已拦截 SQL 导入')
+    expect((impModal.get('[data-testid="import-submit-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    // Flip to writable Oracle -> pick file -> preview -> import reports SQL*Plus & implicit-commit DDL rejections cleanly
+    conns.connections[0].readOnly = false
+    await nextTick()
+    vi.spyOn(api, 'pickImportSQLFile').mockResolvedValueOnce('/tmp/oracle_bad.sql')
+    vi.spyOn(api, 'previewImportSQL').mockResolvedValueOnce({
+      targetSnapshot: { ...oraSnap, readOnly: false },
+      filePath: '/tmp/oracle_bad.sql',
+      fileSizeBytes: 512,
+      fileModTimeNs: 1_733_400_000_000_000_000,
+      fileHeadSha256: 'cafebabe1234',
+      startingDb: 'FREEPDB1',
+      startingSchema: 'HESPER_OWNER',
+      previewText: 'SET DEFINE OFF;\nINSERT INTO "HESPER_OWNER"."ORDERS" VALUES (1);\n',
+      previewTruncated: false,
+      confirmTarget: 'FREEPDB1',
+    })
+    vi.spyOn(api, 'importSQLFile').mockResolvedValueOnce({
+      taskId: 'ora-imp-1',
+      kind: TransferKind.TransferKindImportSQL,
+      status: TransferStatus.TransferStatusFailed,
+      filePath: '/tmp/oracle_bad.sql',
+      durationMs: 45,
+      executedStmts: 2,
+      executedSucceededStmts: 1,
+      failedStmts: 1,
+      txRolledBackOnError: true,
+      errors: [
+        {
+          index: 2,
+          line: 4,
+          sqlPreview: 'CREATE TABLE "HESPER_OWNER"."IMPLICIT_COMMIT_T" (ID NUMBER)',
+          errorCode: ErrorCode.ErrUnsupported,
+          message: '活跃事务中禁止执行会触发隐式提交的 DDL 语句',
+          outcome: StepOutcome.StepFailed,
+        },
+      ],
+    })
+    vi.spyOn(schemaStore, 'loadDatabases').mockResolvedValue([])
+    vi.spyOn(schemaStore, 'loadSchemas').mockResolvedValue(['HESPER_OWNER'])
+    vi.spyOn(schemaStore, 'loadObjects').mockResolvedValue(null)
+
+    await impModal.get('[data-testid="import-pick-file-btn"]').trigger('click')
+    await flushPromises()
+    expect((impModal.get('[data-testid="import-submit-btn"]').element as HTMLButtonElement).disabled).toBe(false)
+    await impModal.get('[data-testid="import-submit-btn"]').trigger('click')
+    await flushPromises()
+
+    const impResText = impModal.get('[data-testid="import-result-panel"]').text()
+    expect(impResText).toContain('执行成功语句数: 1')
+    expect(impResText).not.toContain('已提交数')
+    expect(impModal.get('[data-testid="import-tx-rolled-back-notice"]').text()).toContain('事务性改动已回滚')
+    expect(impModal.get('[data-testid="import-errors-list"]').text()).toContain('隐式提交')
+    ui.closeSqlImportModal()
+    impModal.unmount()
   })
 })
