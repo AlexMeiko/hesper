@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestOracleSplitLexicalRules(t *testing.T) {
@@ -462,5 +463,68 @@ func TestParseOracleRestrictedWhere(t *testing.T) {
 		if expr, err := ParseOracleRestrictedWhere(f); err == nil {
 			t.Errorf("unsafe FilterWhere %q unexpectedly parsed: %+v", f, expr)
 		}
+	}
+}
+
+func TestParseOracleNestedParenthesesBoundedBacktracking(t *testing.T) {
+	// Finding #4: nested parenthesized CASE predicates (which double-visit at each level
+	// if exprNodes were refunded on backtrack) and deeply nested parenthesized LHS expressions
+	// must fail rapidly under monotonic exprNodes accounting instead of backtracking exponentially.
+	nestedCase := "a = 1"
+	for i := 0; i < 25; i++ {
+		nestedCase = "(CASE WHEN " + nestedCase + " THEN 1 ELSE 0 END) = 1"
+	}
+	for _, sqlIn := range []string{
+		"SELECT 1 FROM orders WHERE " + nestedCase,
+		"SELECT 1 FROM orders WHERE " + strings.Repeat("(", 60) + "a + 1" + strings.Repeat(")", 60) + " > 0",
+	} {
+		start := time.Now()
+		_, err := ParseOracleRestrictedSelect(sqlIn)
+		elapsed := time.Since(start)
+		if err == nil {
+			t.Fatalf("expected deeply nested parenthesized predicate to exceed expression budget: %s", sqlIn)
+		}
+		var pe *OracleParseError
+		if !errors.As(err, &pe) {
+			t.Fatalf("expected *OracleParseError, got %T: %v", err, err)
+		}
+		if elapsed > 200*time.Millisecond {
+			t.Fatalf("parser took too long (%v) on deeply nested parentheses; monotonic node budget broken", elapsed)
+		}
+	}
+
+	// Normal parenthesized value expressions and predicates must continue to parse.
+	if _, err := ParseOracleRestrictedSelect(`SELECT (a + 1) FROM orders WHERE ((a + 1) > 10 AND (b = 2))`); err != nil {
+		t.Fatalf("valid parenthesized expression/predicate failed: %v", err)
+	}
+}
+
+func TestParseOracleDualShadowedByCTE(t *testing.T) {
+	// Finding #9: CTE named DUAL shadows unqualified FROM/JOIN DUAL while SYS.DUAL stays DUAL probe.
+	ast1, err := ParseOracleRestrictedSelect(`WITH "DUAL" (n) AS (SELECT 7 FROM SYS.DUAL) SELECT n FROM dual`)
+	if err != nil {
+		t.Fatalf("CTE named DUAL failed to parse: %v", err)
+	}
+	if len(ast1.CTEs) != 1 || !ast1.CTEs[0].Query.IsDual {
+		t.Fatalf("expected CTE body to remain SYS.DUAL probe: %+v", ast1.CTEs)
+	}
+	if ast1.IsDual || ast1.Table == nil || ast1.Table.Table.Name != "DUAL" {
+		t.Fatalf("expected main SELECT FROM dual to target CTE DUAL, got IsDual=%v Table=%+v", ast1.IsDual, ast1.Table)
+	}
+
+	ast2, err := ParseOracleRestrictedSelect(`WITH "DUAL" (n) AS (SELECT 7 FROM SYS.DUAL) SELECT o.order_id, d.n FROM orders o CROSS JOIN dual d`)
+	if err != nil {
+		t.Fatalf("JOIN to CTE named DUAL failed to parse: %v", err)
+	}
+	if len(ast2.Joins) != 1 || ast2.Joins[0].Table.Table.Name != "DUAL" {
+		t.Fatalf("expected CROSS JOIN dual to reference CTE DUAL, got %+v", ast2.Joins)
+	}
+
+	ast3, err := ParseOracleRestrictedSelect(`WITH "DUAL" (n) AS (SELECT 7 FROM SYS.DUAL) SELECT 1 FROM SYS.DUAL`)
+	if err != nil {
+		t.Fatalf("explicit SYS.DUAL with CTE named DUAL failed to parse: %v", err)
+	}
+	if !ast3.IsDual {
+		t.Fatalf("explicit SYS.DUAL must remain DUAL probe even when CTE named DUAL exists")
 	}
 }

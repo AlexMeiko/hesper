@@ -1164,12 +1164,17 @@ describe('Oracle Read-Only Query Edition UI', () => {
     await hostInput.setValue('oracle-db.internal')
     await serviceInput.setValue(database)
 
-    // Switching TCP -> TCPS verify-full auto-switches default port 1521 -> 2484 and back; custom ports stay intact.
+    // Switching TCP -> TCPS verify-full auto-switches default port 1521 -> 2484 and back;
+    // explicit user input (even 1521 or custom 12484) is preserved across TLS mode changes.
     await tlsSelect.setValue('verify-full')
     expect((portInput.element as HTMLInputElement).value).toBe('2484')
     await tlsSelect.setValue('disable')
     expect((portInput.element as HTMLInputElement).value).toBe('1521')
+    await portInput.setValue('1521')
+    await tlsSelect.setValue('verify-full')
+    expect((portInput.element as HTMLInputElement).value).toBe('1521')
     await portInput.setValue('12484')
+    await tlsSelect.setValue('disable')
     await tlsSelect.setValue('verify-full')
     expect((portInput.element as HTMLInputElement).value).toBe('12484')
 
@@ -1402,6 +1407,67 @@ describe('Oracle Read-Only Query Edition UI', () => {
       expect(saveSpy).not.toHaveBeenCalled()
       ui.closeConnectionModal()
     }
+
+    // 4. Editing a saved Oracle profile with whitespace/uppercase ' VERIFY-FULL ' normalizes to 'verify-full',
+    //    defaults stored port 0 -> 2484 (while preserving explicit nonzero port 1521), and allows testing.
+    ui.openEditConnectionModal(
+      makeConn({
+        id: 'oracle-edit-normalized-zero-port',
+        name: 'Oracle VerifyFull Zero Port',
+        driver: EngineType.EngineOracle,
+        readOnly: true,
+        params: {
+          host: 'oracle-db.internal',
+          port: 0,
+          username: 'HESPER_QA',
+          defaultDatabase: database,
+          tls: { mode: ' VERIFY-FULL ', caCertPath: '/etc/oracle/ca.pem' },
+        },
+      }),
+    )
+    await nextTick()
+    expect((modal.get('[data-testid="tls-mode-select"]').element as HTMLSelectElement).value).toBe('verify-full')
+    expect((modal.get('[data-testid="connection-port-input"]').element as HTMLInputElement).value).toBe('2484')
+    expect(modal.find('[data-testid="tls-cert-section"]').exists()).toBe(true)
+    expect(modal.get('[data-testid="oracle-tls-helper"]').text()).not.toContain('不受 Oracle 支持')
+    testSpy.mockResolvedValueOnce({
+      success: true,
+      detectedType: EngineType.EngineOracle,
+      serverVersion: '23.26.4.0.0',
+      currentSchema: 'HESPER_QA',
+      serverService: 'freepdb1',
+      serverPdb: 'FREEPDB1',
+      transportMode: 'TCPS (verify-full)',
+      latencyMs: 7,
+      capabilities: oracleReadOnlyConnection().capabilities,
+    })
+    await modal.get('[data-testid="test-connection-btn"]').trigger('click')
+    await flushPromises()
+    expect(testSpy).toHaveBeenCalledTimes(1)
+    expect(testSpy.mock.calls[0][0].params).toMatchObject({
+      port: 2484,
+      tls: { mode: 'verify-full', caCertPath: '/etc/oracle/ca.pem' },
+    })
+    ui.closeConnectionModal()
+
+    ui.openEditConnectionModal(
+      makeConn({
+        id: 'oracle-edit-explicit-1521',
+        name: 'Oracle VerifyFull Port 1521',
+        driver: EngineType.EngineOracle,
+        readOnly: true,
+        params: {
+          host: 'oracle-db.internal',
+          port: 1521,
+          username: 'HESPER_QA',
+          defaultDatabase: database,
+          tls: { mode: 'verify-full' },
+        },
+      }),
+    )
+    await nextTick()
+    expect((modal.get('[data-testid="connection-port-input"]').element as HTMLInputElement).value).toBe('1521')
+    ui.closeConnectionModal()
   })
 
   it('lists Oracle Materialized Views (read-only definition & copy, never browse/DROP) and Sequences (read-only metadata & copy, DROP disabled)', async () => {
@@ -1458,13 +1524,20 @@ describe('Oracle Read-Only Query Edition UI', () => {
     expect(viewDefSpy).toHaveBeenNthCalledWith(1, connectionId, database, 'HESPER_OWNER', 'MV_ORDER_SUMMARY')
     expect(modal.text()).toContain('物化视图声明')
     expect(modal.get('pre').element.textContent).toBe(mvDDL)
+    writeClip.mockClear()
     await modal.findAll('button').find((b) => b.text() === '复制 DDL')!.trigger('click')
+    expect(writeClip).toHaveBeenCalledTimes(1)
     expect(writeClip).toHaveBeenCalledWith(mvDDL)
     ui.closeTableDdl()
 
     const seqRow = sidebar.get('[data-testid="explorer-sequence-row"]')
     expect(seqRow.attributes('title')).toContain(seqMeta)
-    await seqRow.get('button[title="复制序列名"]').trigger('click')
+    const seqCopyBtn = seqRow.get('button[title="复制序列名"]')
+    expect(seqCopyBtn.classes()).not.toContain('hidden')
+    expect(seqCopyBtn.classes()).toContain('focus-visible:opacity-100')
+    writeClip.mockClear()
+    await seqCopyBtn.trigger('click')
+    expect(writeClip).toHaveBeenCalledTimes(1)
     expect(writeClip).toHaveBeenCalledWith('HESPER_OWNER.SEQ_ORDER_NO')
 
     // 2. DatabaseOverviewView Views tab: MatView opens query_text definition on dblclick / 查看声明, copy works, DROP disabled.
@@ -1484,7 +1557,9 @@ describe('Oracle Read-Only Query Edition UI', () => {
     expect(viewDefSpy).toHaveBeenNthCalledWith(2, connectionId, database, 'HESPER_OWNER', 'MV_ORDER_SUMMARY')
     expect(modal.text()).toContain('查询正文 (当前账号无法读取完整 DDL)')
     expect(modal.get('pre').element.textContent).toBe(mvQueryBody)
+    writeClip.mockClear()
     await modal.findAll('button').find((b) => b.text() === '复制查询正文')!.trigger('click')
+    expect(writeClip).toHaveBeenCalledTimes(1)
     expect(writeClip).toHaveBeenCalledWith(mvQueryBody)
     ui.closeTableDdl()
 
@@ -1494,9 +1569,11 @@ describe('Oracle Read-Only Query Edition UI', () => {
     const menuDrop = menu.get('[data-testid="overview-row-menu-drop"]')
     expect(menuDrop.text()).toContain('删除物化视图')
     expect((menuDrop.element as HTMLButtonElement).disabled).toBe(true)
+    writeClip.mockClear()
     await menu.findAll('button').find((b) => b.text() === '复制视图声明')!.trigger('click')
     await flushPromises()
     expect(viewDefSpy).toHaveBeenNthCalledWith(3, connectionId, database, 'HESPER_OWNER', 'MV_ORDER_SUMMARY')
+    expect(writeClip).toHaveBeenCalledTimes(1)
     expect(writeClip).toHaveBeenCalledWith(mvQueryBody)
 
     // 3. DatabaseOverviewView Sequences tab: lists sequence metadata, copy works, row & batch DROP disabled, dblclick is no-op.
@@ -1505,7 +1582,9 @@ describe('Oracle Read-Only Query Edition UI', () => {
     const overviewSeqRow = overview.get('[data-object-name="SEQ_ORDER_NO"]')
     expect(overviewSeqRow.text()).toContain(seqMeta)
     await overviewSeqRow.trigger('dblclick')
+    writeClip.mockClear()
     await overview.get('[data-testid="overview-row-copy-seq-SEQ_ORDER_NO"]').trigger('click')
+    expect(writeClip).toHaveBeenCalledTimes(1)
     expect(writeClip).toHaveBeenCalledWith('HESPER_OWNER.SEQ_ORDER_NO')
 
     const rowDropSeq = overview.get('[data-testid="overview-row-drop-seq-SEQ_ORDER_NO"]')

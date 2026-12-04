@@ -1030,6 +1030,7 @@ func ParseOracleRestrictedSelect(src string) (*OracleRestrictedSelect, error) {
 	res := &OracleRestrictedSelect{}
 
 	// Optional non-recursive CTE clause: WITH cte [(cols)] AS (SELECT ...) [, ...]
+	var visibleCTEs map[string]bool
 	if p.matchKeyword("WITH") {
 		if p.isKeyword("FUNCTION") || p.isKeyword("PROCEDURE") {
 			return nil, p.errAt(p.peek(), "Oracle 受限只读模式不支持 WITH FUNCTION / WITH PROCEDURE PL/SQL 声明")
@@ -1037,11 +1038,12 @@ func ParseOracleRestrictedSelect(src string) (*OracleRestrictedSelect, error) {
 		if p.isKeyword("RECURSIVE") {
 			return nil, p.errAt(p.peek(), "Oracle 受限只读模式不支持递归 CTE (RECURSIVE)")
 		}
-		ctes, err := p.parseCTEList()
+		ctes, cteNames, err := p.parseCTEList()
 		if err != nil {
 			return nil, err
 		}
 		res.CTEs = ctes
+		visibleCTEs = cteNames
 	}
 
 	// Main SELECT
@@ -1064,7 +1066,7 @@ func ParseOracleRestrictedSelect(src string) (*OracleRestrictedSelect, error) {
 		return nil, p.errAt(tok, "Oracle 受限只读模式仅支持单条标准 SELECT 或非递归 WITH ... SELECT 查询")
 	}
 
-	core, err := p.parseSelectCore()
+	core, err := p.parseSelectCore(visibleCTEs)
 	if err != nil {
 		return nil, err
 	}
@@ -1099,23 +1101,24 @@ func ParseOracleRestrictedSelect(src string) (*OracleRestrictedSelect, error) {
 	return res, nil
 }
 
-func (p *oracleParser) parseCTEList() ([]OracleCTE, error) {
+func (p *oracleParser) parseCTEList() ([]OracleCTE, map[string]bool, error) {
 	var ctes []OracleCTE
 	seen := make(map[string]bool)
+	visible := make(map[string]bool)
 	for {
 		if len(ctes) >= maxOracleCTEs {
-			return nil, p.errAt(p.peek(), "WITH CTE 数量超过受限解析上限")
+			return nil, nil, p.errAt(p.peek(), "WITH CTE 数量超过受限解析上限")
 		}
 		nameTok := p.peek()
 		if nameTok.kind == oraTokIdent && !nameTok.quoted && (nameTok.text == "FUNCTION" || nameTok.text == "PROCEDURE") {
-			return nil, p.errAt(nameTok, "Oracle 受限只读模式不支持 WITH FUNCTION / WITH PROCEDURE PL/SQL 声明")
+			return nil, nil, p.errAt(nameTok, "Oracle 受限只读模式不支持 WITH FUNCTION / WITH PROCEDURE PL/SQL 声明")
 		}
 		if nameTok.kind != oraTokIdent || (!nameTok.quoted && oracleClauseKeywords[nameTok.text]) {
-			return nil, p.errAt(nameTok, "WITH 子句缺少合法的 CTE 名称")
+			return nil, nil, p.errAt(nameTok, "WITH 子句缺少合法的 CTE 名称")
 		}
 		cteName := OracleIdent{Name: nameTok.text, Quoted: nameTok.quoted, Line: nameTok.line, Col: nameTok.col}
 		if seen[cteName.Name] {
-			return nil, p.errAt(nameTok, fmt.Sprintf("WITH 子句中存在重复的 CTE 名称 %q", cteName.Name))
+			return nil, nil, p.errAt(nameTok, fmt.Sprintf("WITH 子句中存在重复的 CTE 名称 %q", cteName.Name))
 		}
 		seen[cteName.Name] = true
 		p.next()
@@ -1127,14 +1130,14 @@ func (p *oracleParser) parseCTEList() ([]OracleCTE, error) {
 			seenCols := make(map[string]bool)
 			for {
 				if len(cols) >= maxOracleSelectItems {
-					return nil, p.errAt(p.peek(), "CTE 列名数量超过上限")
+					return nil, nil, p.errAt(p.peek(), "CTE 列名数量超过上限")
 				}
 				cTok := p.peek()
 				if cTok.kind != oraTokIdent || (!cTok.quoted && oracleClauseKeywords[cTok.text]) {
-					return nil, p.errAt(cTok, "CTE 列名列表包含非法标识符")
+					return nil, nil, p.errAt(cTok, "CTE 列名列表包含非法标识符")
 				}
 				if seenCols[cTok.text] {
-					return nil, p.errAt(cTok, fmt.Sprintf("CTE %q 的列名列表中存在重复列 %q", cteName.Name, cTok.text))
+					return nil, nil, p.errAt(cTok, fmt.Sprintf("CTE %q 的列名列表中存在重复列 %q", cteName.Name, cTok.text))
 				}
 				seenCols[cTok.text] = true
 				cols = append(cols, OracleIdent{Name: cTok.text, Quoted: cTok.quoted, Line: cTok.line, Col: cTok.col})
@@ -1145,38 +1148,38 @@ func (p *oracleParser) parseCTEList() ([]OracleCTE, error) {
 				p.next()
 			}
 			if p.peek().kind != oraTokRParen {
-				return nil, p.errAt(p.peek(), "CTE 列名列表缺少闭合右括号")
+				return nil, nil, p.errAt(p.peek(), "CTE 列名列表缺少闭合右括号")
 			}
 			p.next()
 		}
 
 		if !p.matchKeyword("AS") {
-			return nil, p.errAt(p.peek(), "CTE 定义缺少 AS 关键字")
+			return nil, nil, p.errAt(p.peek(), "CTE 定义缺少 AS 关键字")
 		}
 		if p.isKeyword("MATERIALIZED") || (p.isKeyword("NOT") && p.isKeywordAt(1, "MATERIALIZED")) {
-			return nil, p.errAt(p.peek(), "Oracle 受限只读模式不支持 MATERIALIZED CTE 修饰符")
+			return nil, nil, p.errAt(p.peek(), "Oracle 受限只读模式不支持 MATERIALIZED CTE 修饰符")
 		}
 		if p.peek().kind != oraTokLParen {
-			return nil, p.errAt(p.peek(), "CTE AS 后缺少 '('")
+			return nil, nil, p.errAt(p.peek(), "CTE AS 后缺少 '('")
 		}
 		p.next()
 		if p.isKeyword("WITH") {
-			return nil, p.errAt(p.peek(), "Oracle 受限只读模式不支持在 CTE 内部嵌套 WITH 子句")
+			return nil, nil, p.errAt(p.peek(), "Oracle 受限只读模式不支持在 CTE 内部嵌套 WITH 子句")
 		}
 		if !p.isKeyword("SELECT") {
-			return nil, p.errAt(p.peek(), "CTE 内部仅支持只读 SELECT 查询")
+			return nil, nil, p.errAt(p.peek(), "CTE 内部仅支持只读 SELECT 查询")
 		}
-		body, err := p.parseSelectCore()
+		body, err := p.parseSelectCore(visible)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if p.peek().kind != oraTokRParen {
-			return nil, p.errAt(p.peek(), "CTE 查询体缺少闭合右括号 ')'")
+			return nil, nil, p.errAt(p.peek(), "CTE 查询体缺少闭合右括号 ')'")
 		}
 		p.next()
 
 		if p.isKeyword("SEARCH") || p.isKeyword("CYCLE") {
-			return nil, p.errAt(p.peek(), "Oracle 受限只读模式不支持递归 CTE 的 SEARCH / CYCLE 子句")
+			return nil, nil, p.errAt(p.peek(), "Oracle 受限只读模式不支持递归 CTE 的 SEARCH / CYCLE 子句")
 		}
 
 		ctes = append(ctes, OracleCTE{
@@ -1186,15 +1189,16 @@ func (p *oracleParser) parseCTEList() ([]OracleCTE, error) {
 			Line:    nameTok.line,
 			Col:     nameTok.col,
 		})
+		visible[cteName.Name] = true
 		if p.peek().kind != oraTokComma {
 			break
 		}
 		p.next()
 	}
-	return ctes, nil
+	return ctes, visible, nil
 }
 
-func (p *oracleParser) parseSelectCore() (*OracleSelectCore, error) {
+func (p *oracleParser) parseSelectCore(visibleCTEs map[string]bool) (*OracleSelectCore, error) {
 	selTok := p.peek()
 	if !p.matchKeyword("SELECT") {
 		return nil, p.errAt(selTok, "缺少 SELECT 关键字")
@@ -1241,7 +1245,7 @@ func (p *oracleParser) parseSelectCore() (*OracleSelectCore, error) {
 		return nil, p.errAt(p.peek(), fmt.Sprintf("Oracle 受限只读模式不支持 FROM 子句中的 %s", p.peek().text))
 	}
 
-	isDualTarget := isOracleDualRef(tableRef)
+	isDualTarget := isOracleDualRef(tableRef, visibleCTEs)
 
 	// Parse optional explicit JOIN clauses
 	for p.isJoinStart() {
@@ -1251,7 +1255,7 @@ func (p *oracleParser) parseSelectCore() (*OracleSelectCore, error) {
 		if len(res.Joins) >= maxOracleJoins {
 			return nil, p.errAt(p.peek(), "JOIN 表数量超过受限解析上限")
 		}
-		j, err := p.parseJoinClause()
+		j, err := p.parseJoinClause(visibleCTEs)
 		if err != nil {
 			return nil, err
 		}
@@ -1354,8 +1358,11 @@ func (p *oracleParser) parseSelectCore() (*OracleSelectCore, error) {
 	return res, nil
 }
 
-func isOracleDualRef(ref *OracleTableRef) bool {
+func isOracleDualRef(ref *OracleTableRef, visibleCTEs map[string]bool) bool {
 	if ref == nil {
+		return false
+	}
+	if ref.Owner.Name == "" && visibleCTEs[ref.Table.Name] {
 		return false
 	}
 	return ref.Table.Name == "DUAL" && !ref.Table.Quoted &&
@@ -1368,7 +1375,7 @@ func (p *oracleParser) isJoinStart() bool {
 		p.isKeyword("NATURAL") || p.isKeyword("OUTER")
 }
 
-func (p *oracleParser) parseJoinClause() (OracleJoin, error) {
+func (p *oracleParser) parseJoinClause(visibleCTEs map[string]bool) (OracleJoin, error) {
 	startTok := p.peek()
 	var joinType OracleJoinType
 
@@ -1418,7 +1425,7 @@ func (p *oracleParser) parseJoinClause() (OracleJoin, error) {
 	if err != nil {
 		return OracleJoin{}, err
 	}
-	if isOracleDualRef(tblRef) {
+	if isOracleDualRef(tblRef, visibleCTEs) {
 		return OracleJoin{}, p.errAt(oraToken{line: tblRef.Table.Line, col: tblRef.Table.Col}, "JOIN 目标不支持 DUAL，请指定本地普通表或已定义的 CTE")
 	}
 
@@ -2056,7 +2063,6 @@ func (p *oracleParser) parsePrimaryExpr(depth int, opts oraExprOpts) (OracleExpr
 		}
 
 		savedPos := p.pos
-		savedNodes := p.exprNodes
 		p.next() // '('
 		inner, innerErr := p.parseOrExpr(depth+1, opts)
 		if innerErr == nil {
@@ -2067,10 +2073,11 @@ func (p *oracleParser) parsePrimaryExpr(depth int, opts oraExprOpts) (OracleExpr
 			if !p.startsValueOrPredicateOp() {
 				return inner, nil
 			}
+		} else if p.exprNodes > maxOracleExprNodes {
+			return nil, innerErr
 		}
-		// Backtrack and parse as parenthesized scalar value expression predicate, e.g. (a + b) > 10.
+		// Backtrack without refunding p.exprNodes so deeply nested parens cannot trigger exponential work.
 		p.pos = savedPos
-		p.exprNodes = savedNodes
 	}
 
 	valOpts := opts

@@ -43,15 +43,15 @@ func connectURL(cfg driver.ResolvedConfig) (url.URL, time.Duration, error) {
 	if cfg.Engine != "" && cfg.Engine != engine {
 		return url.URL{}, 0, dto.NewAppError(dto.ErrInvalidArgument, "连接配置与 Oracle 驱动不匹配", "")
 	}
+	p := dto.ConnectionParams{Host: cfg.Host, Port: cfg.Port, DefaultDatabase: cfg.Database, Username: cfg.Username, TLS: cfg.TLS, ConnectTimeoutS: cfg.TimeoutSec}
+	if err := driver.NormalizeOracleParams(&p); err != nil {
+		return url.URL{}, 0, err
+	}
 	if cfg.Password == "" {
 		return url.URL{}, 0, dto.NewAppError(dto.ErrInvalidArgument, "Oracle 普通密码认证需要密码", "")
 	}
 	if cfg.TunnelGen != 0 && cfg.DialContext == nil {
 		return url.URL{}, 0, dto.NewAppError(dto.ErrInvalidArgument, "SSH 隧道配置缺少隧道拨号器", "")
-	}
-	p := dto.ConnectionParams{Host: cfg.Host, Port: cfg.Port, DefaultDatabase: cfg.Database, Username: cfg.Username, TLS: cfg.TLS, ConnectTimeoutS: cfg.TimeoutSec}
-	if err := driver.NormalizeOracleParams(&p); err != nil {
-		return url.URL{}, 0, err
 	}
 	timeout := time.Duration(cfg.TimeoutSec) * time.Second
 	if timeout == 0 {
@@ -165,6 +165,21 @@ func (f dialFunc) DialContext(ctx context.Context, network, address string) (net
 	return f(ctx, network, address)
 }
 
+func attachClientCertObserver(tlsCfg *tls.Config, clientCertSent *atomic.Bool) {
+	if tlsCfg == nil || len(tlsCfg.Certificates) == 0 {
+		return
+	}
+	clientCert := tlsCfg.Certificates[0]
+	tlsCfg.Certificates = nil
+	tlsCfg.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+		if clientCertSent != nil {
+			clientCertSent.Store(true)
+		}
+		certCopy := clientCert
+		return &certCopy, nil
+	}
+}
+
 func (o *Opener) Open(ctx context.Context, cfg driver.ResolvedConfig) (driver.Conn, error) {
 	u, timeout, err := connectURL(cfg)
 	if err != nil {
@@ -178,15 +193,16 @@ func (o *Opener) Open(ctx context.Context, cfg driver.ResolvedConfig) (driver.Co
 	if err != nil {
 		return nil, classify(err, true)
 	}
+	tlsMode := driver.NormalizeTLSMode(cfg.TLS.Mode)
 	viaSSH := cfg.DialContext != nil || cfg.TunnelGen != 0
-	isMTLS := tlsCfg != nil && len(tlsCfg.Certificates) > 0
-	transportMode := oracleTransportMode(driver.NormalizeTLSMode(cfg.TLS.Mode), isMTLS, viaSSH)
+	var clientCertSent atomic.Bool
+	attachClientCertObserver(tlsCfg, &clientCertSent)
 
 	openCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	c := &Conn{
 		route:         cfg.Database,
-		transportMode: transportMode,
+		transportMode: oracleTransportMode(tlsMode, false, viaSSH),
 		active:        make(chan struct{}, 1),
 	}
 	connector := go_ora.NewConnector(u.String()).(*go_ora.OracleConnector)
@@ -238,6 +254,7 @@ func (o *Opener) Open(ctx context.Context, cfg driver.ResolvedConfig) (driver.Co
 		_ = c.Close()
 		return nil, classify(err, true)
 	}
+	c.transportMode = oracleTransportMode(tlsMode, clientCertSent.Load(), viaSSH)
 	c.ResetWireTracker()
 	return c, nil
 }
@@ -503,15 +520,16 @@ func classify(err error, opening bool) *dto.AppError {
 		if errors.As(err, &recErr) {
 			return dto.NewAppError(dto.ErrConnectionFailed, "Oracle TCPS TLS 握手失败，目标端口可能未启用 TCPS (拒绝降级为明文 TCP)", "tls: non-tls server response")
 		}
-		var alertErr tls.AlertError
-		if errors.As(err, &alertErr) {
+		if alertErr, ok := extractRemoteTLSAlert(err); ok {
 			alertMsg := "Oracle TCPS TLS 握手失败"
-			// RFC 5246 / RFC 8446 certificate-related TLS alert codes.
+			// RFC 5246 / RFC 8446 certificate- and handshake-rejection TLS alert codes
+			// (TLS 1.2 sends handshake_failure (40) when a required client cert is omitted).
 			switch uint8(alertErr) {
-			case 42, 43, 44, 45, 46, 48, 116:
+			case 40, 42, 43, 44, 45, 46, 48, 116:
 				alertMsg = "Oracle TCPS TLS 握手被服务端拒绝 (请检查客户端证书/私钥或服务端信任链)"
 			}
-			return dto.NewAppError(dto.ErrConnectionFailed, alertMsg, "tls: remote alert: "+alertErr.Error()).WithCause(alertErr)
+			alertDetail := strings.TrimPrefix(alertErr.Error(), "tls: ")
+			return dto.NewAppError(dto.ErrConnectionFailed, alertMsg, "tls: remote alert: "+alertDetail).WithCause(alertErr)
 		}
 		code, msg = dto.ErrConnectionFailed, "无法连接或识别 Oracle 数据库"
 	} else {
@@ -558,4 +576,65 @@ func classify(err error, opening bool) *dto.AppError {
 		}
 	}
 	return dto.NewAppError(code, msg, "")
+}
+
+// stdTLSAlertByText maps Go stdlib crypto/tls unexported alert.Error() strings
+// back to typed RFC 5246/8446 tls.AlertError codes without ever reflecting
+// arbitrary untrusted error text.
+var stdTLSAlertByText = map[string]tls.AlertError{
+	"tls: close notify":                    0,
+	"tls: unexpected message":              10,
+	"tls: bad record MAC":                  20,
+	"tls: decryption failed":               21,
+	"tls: record overflow":                 22,
+	"tls: decompression failure":           30,
+	"tls: handshake failure":               40,
+	"tls: bad certificate":                 42,
+	"tls: unsupported certificate":         43,
+	"tls: revoked certificate":             44,
+	"tls: expired certificate":             45,
+	"tls: unknown certificate":             46,
+	"tls: illegal parameter":               47,
+	"tls: unknown certificate authority":   48,
+	"tls: access denied":                   49,
+	"tls: error decoding message":          50,
+	"tls: error decrypting message":        51,
+	"tls: export restriction":              60,
+	"tls: protocol version not supported":  70,
+	"tls: insufficient security level":     71,
+	"tls: internal error":                  80,
+	"tls: inappropriate fallback":          86,
+	"tls: user canceled":                   90,
+	"tls: no renegotiation":                100,
+	"tls: missing extension":               109,
+	"tls: unsupported extension":           110,
+	"tls: certificate unobtainable":        111,
+	"tls: unrecognized name":               112,
+	"tls: bad certificate status response": 113,
+	"tls: bad certificate hash value":      114,
+	"tls: unknown PSK identity":            115,
+	"tls: certificate required":            116,
+	"tls: no application protocol":         120,
+	"tls: encrypted client hello required": 121,
+}
+
+func extractRemoteTLSAlert(err error) (tls.AlertError, bool) {
+	var alertErr tls.AlertError
+	if errors.As(err, &alertErr) {
+		return alertErr, true
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "remote error" && opErr.Err != nil {
+		text := opErr.Err.Error()
+		if code, ok := stdTLSAlertByText[text]; ok {
+			return code, true
+		}
+		if strings.HasPrefix(text, "tls: alert(") && strings.HasSuffix(text, ")") {
+			rawNum := text[len("tls: alert(") : len(text)-1]
+			if v, parseErr := strconv.ParseUint(rawNum, 10, 8); parseErr == nil {
+				return tls.AlertError(v), true
+			}
+		}
+	}
+	return 0, false
 }

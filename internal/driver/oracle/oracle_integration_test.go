@@ -858,7 +858,17 @@ func TestOracleRealRestrictedQueryAndIsolation(t *testing.T) {
 
 func TestOracleRealSSHAndTCPSProxy(t *testing.T) {
 	baseCfg := realConfig(t)
-	upstreamAddr := net.JoinHostPort(baseCfg.Host, strconv.Itoa(baseCfg.Port))
+	normParams := dto.ConnectionParams{
+		Host:            baseCfg.Host,
+		Port:            baseCfg.Port,
+		Username:        baseCfg.Username,
+		DefaultDatabase: baseCfg.Database,
+		ConnectTimeoutS: baseCfg.TimeoutSec,
+	}
+	if err := driver.NormalizeOracleParams(&normParams); err != nil {
+		t.Fatalf("normalize Oracle fixture endpoint: %v", err)
+	}
+	upstreamAddr := net.JoinHostPort(normParams.Host, strconv.Itoa(normParams.Port))
 	pkiA := generateOracleTestPKI(t, "Oracle Real Proxy CA A")
 	pkiB := generateOracleTestPKI(t, "Oracle Real Proxy CA B")
 
@@ -934,6 +944,13 @@ func TestOracleRealSSHAndTCPSProxy(t *testing.T) {
 		if handshakes.Load() < 1 {
 			t.Fatal("expected at least 1 completed TLS handshake at TCPS proxy")
 		}
+
+		// Even when client cert+key are configured, a NoClientCert server must report TCPS (verify-full), not mTLS.
+		cfgWithCert := cfg
+		cfgWithCert.TLS.CertPath = pkiA.clientCert
+		cfgWithCert.TLS.KeyPath = pkiA.clientKey
+		c2 := openReal(t, NewOpener(), cfgWithCert)
+		verifyDual(t, c2, "TCPS (verify-full)")
 	})
 
 	t.Run("TCPS mTLS and missing client cert rejection against real Oracle proxy", func(t *testing.T) {

@@ -945,31 +945,42 @@ func (c *Conn) readViewBody(ctx context.Context, owner, view string) (string, er
 }
 
 // readMViewBody reads SYS.ALL_MVIEWS.QUERY safely for readers hitting ORA-31603/ORA-01031 on GET_DDL.
-// It checks QUERY_LEN against maxViewDDL before transferring the LONG column and verifies completeness.
+// It checks QUERY_LEN against limit before transferring the LONG column, enforces the same bound inside
+// the transfer query against concurrent oversized replacements, and verifies byte/rune completeness.
 func (c *Conn) readMViewBody(ctx context.Context, owner, mview string, limit int) (string, error) {
-	var preLen sql.NullInt64
-	err := c.session.QueryRowContext(ctx,
-		`SELECT query_len FROM SYS.ALL_MVIEWS WHERE owner = :1 AND mview_name = :2`,
-		owner, mview).Scan(&preLen)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", dto.NewAppError(dto.ErrNotFound, "物化视图不存在或当前账号无权查看", "")
+	checkQueryLen := func() error {
+		var curLen sql.NullInt64
+		err := c.session.QueryRowContext(ctx,
+			`SELECT query_len FROM SYS.ALL_MVIEWS WHERE owner = :1 AND mview_name = :2`,
+			owner, mview).Scan(&curLen)
+		if errors.Is(err, sql.ErrNoRows) {
+			return dto.NewAppError(dto.ErrNotFound, "物化视图不存在或当前账号无权查看", "")
+		}
+		if err != nil {
+			return err
+		}
+		if !curLen.Valid || curLen.Int64 < 1 {
+			return dto.NewAppError(dto.ErrUnsupported, "当前账号无法读取物化视图查询正文", "")
+		}
+		if curLen.Int64 > int64(limit) {
+			return dto.NewAppError(dto.ErrUnsupported, "对象声明超过显示上限", "ORA-20001")
+		}
+		return nil
 	}
-	if err != nil {
+
+	if err := checkQueryLen(); err != nil {
 		return "", err
-	}
-	if !preLen.Valid || preLen.Int64 < 1 {
-		return "", dto.NewAppError(dto.ErrUnsupported, "当前账号无法读取物化视图查询正文", "")
-	}
-	if preLen.Int64 > int64(limit) {
-		return "", dto.NewAppError(dto.ErrUnsupported, "对象声明超过显示上限", "ORA-20001")
 	}
 
 	var qLen sql.NullInt64
 	var qText sql.NullString
-	err = c.session.QueryRowContext(ctx,
-		`SELECT query_len, query FROM SYS.ALL_MVIEWS WHERE owner = :1 AND mview_name = :2`,
-		owner, mview).Scan(&qLen, &qText)
+	err := c.session.QueryRowContext(ctx,
+		`SELECT query_len, query FROM SYS.ALL_MVIEWS WHERE owner = :1 AND mview_name = :2 AND query_len >= 1 AND query_len <= :3`,
+		owner, mview, limit).Scan(&qLen, &qText)
 	if errors.Is(err, sql.ErrNoRows) {
+		if reErr := checkQueryLen(); reErr != nil {
+			return "", reErr
+		}
 		return "", dto.NewAppError(dto.ErrNotFound, "物化视图不存在或当前账号无权查看", "")
 	}
 	if err != nil {

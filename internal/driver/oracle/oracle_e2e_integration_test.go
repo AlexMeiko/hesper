@@ -333,10 +333,17 @@ func TestOracleRealQueryExtensionsAndCatalogE2E(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second ListSequences: %v", err)
 	}
+	foundSeq2 := false
 	for _, s := range seqs2 {
-		if s.Name == "SEQ_ORDER_NO" && s.Comment != seqSummary.Comment {
-			t.Fatalf("ListSequences mutated sequence state: before=%q after=%q", seqSummary.Comment, s.Comment)
+		if s.Name == "SEQ_ORDER_NO" {
+			foundSeq2 = true
+			if s.Comment != seqSummary.Comment {
+				t.Fatalf("ListSequences mutated sequence state: before=%q after=%q", seqSummary.Comment, s.Comment)
+			}
 		}
+	}
+	if !foundSeq2 {
+		t.Fatalf("SEQ_ORDER_NO missing from second ListSequences result: %+v", seqs2)
 	}
 
 	// 4. DROP on MatView and Sequence stays blocked on read-only Oracle.
@@ -446,6 +453,74 @@ ORDER BY sum_amt DESC
 	if err != nil || emptyLitResp.Error != nil || len(emptyLitResp.Statements) != 1 || emptyLitResp.Statements[0].Error != nil ||
 		len(emptyLitResp.Statements[0].Rows) != 1 {
 		t.Fatalf("SELECT '' FROM ORDERS failed: resp=%+v err=%v", emptyLitResp, err)
+	}
+
+	// 7b. Regression suite on real Oracle DB: DATE literal on DUAL, JOIN + SELECT bind order,
+	// literal-bearing GROUP BY lifting, colliding output aliases under FETCH, TIMESTAMP subtraction
+	// returning INTERVAL DAY TO SECOND, and CTE named DUAL shadowing SYS.DUAL.
+	dateDualResp, err := querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		TabID: "oracle-ext-tab", ConnectionID: saved.ID, Database: svc, Schema: owner,
+		SQL:     `SELECT DATE '2026-01-15' FROM DUAL`,
+		RunMode: "all",
+	})
+	if err != nil || dateDualResp.Error != nil || len(dateDualResp.Statements) != 1 || dateDualResp.Statements[0].Error != nil ||
+		len(dateDualResp.Statements[0].Rows) != 1 || dateDualResp.Statements[0].Rows[0][0].Text != "2026-01-15 00:00:00" {
+		t.Fatalf("SELECT DATE literal FROM DUAL failed: resp=%+v err=%v", dateDualResp, err)
+	}
+
+	joinBindResp, err := querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		TabID: "oracle-ext-tab", ConnectionID: saved.ID, Database: svc, Schema: owner,
+		SQL: `SELECT o."ORDER_ID" + 10 AS "SHIFTED" FROM "` + owner + `"."ORDERS" o INNER JOIN "` + owner + `"."ORDER_ITEMS" i ON o."ORDER_ID" = i."ORDER_ID" + 0 WHERE o."STATE" = 'OPEN' ORDER BY o."ORDER_ID" ASC FETCH FIRST 1 ROW ONLY`,
+		RunMode: "all",
+	})
+	if err != nil || joinBindResp.Error != nil || len(joinBindResp.Statements) != 1 || joinBindResp.Statements[0].Error != nil ||
+		len(joinBindResp.Statements[0].Rows) != 1 || joinBindResp.Statements[0].Rows[0][0].Text != "11" {
+		t.Fatalf("JOIN + SELECT bind ordering query failed: resp=%+v err=%v", joinBindResp, err)
+	}
+
+	groupLiftResp, err := querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		TabID: "oracle-ext-tab", ConnectionID: saved.ID, Database: svc, Schema: owner,
+		SQL:     `SELECT "TOTAL" + 1 AS "BUCKET", COUNT(*) AS "CNT" FROM "` + owner + `"."ORDERS" GROUP BY "TOTAL" + 1 ORDER BY "BUCKET" ASC FETCH FIRST 1 ROW ONLY`,
+		RunMode: "all",
+	})
+	if err != nil || groupLiftResp.Error != nil || len(groupLiftResp.Statements) != 1 || groupLiftResp.Statements[0].Error != nil ||
+		len(groupLiftResp.Statements[0].Rows) != 1 || groupLiftResp.Statements[0].Rows[0][0].Text != "51" || groupLiftResp.Statements[0].Rows[0][1].Text != "1" {
+		t.Fatalf("GROUP BY literal expression lifting failed: resp=%+v err=%v", groupLiftResp, err)
+	}
+
+	dupAliasFetchResp, err := querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		TabID: "oracle-ext-tab", ConnectionID: saved.ID, Database: svc, Schema: owner,
+		SQL:     `SELECT o."ORDER_ID", i."ORDER_ID" FROM "` + owner + `"."ORDERS" o INNER JOIN "` + owner + `"."ORDER_ITEMS" i ON o."ORDER_ID" = i."ORDER_ID" ORDER BY o."ORDER_ID" ASC FETCH FIRST 1 ROW ONLY`,
+		RunMode: "all",
+	})
+	if err != nil || dupAliasFetchResp.Error != nil || len(dupAliasFetchResp.Statements) != 1 || dupAliasFetchResp.Statements[0].Error != nil ||
+		len(dupAliasFetchResp.Statements[0].Columns) != 2 ||
+		dupAliasFetchResp.Statements[0].Columns[0].Name != "ORDER_ID" ||
+		dupAliasFetchResp.Statements[0].Columns[1].Name != "ORDER_ID" ||
+		len(dupAliasFetchResp.Statements[0].Rows) != 1 ||
+		dupAliasFetchResp.Statements[0].Rows[0][0].Text != "1" ||
+		dupAliasFetchResp.Statements[0].Rows[0][1].Text != "1" {
+		t.Fatalf("duplicate projected alias under FETCH failed: resp=%+v err=%v", dupAliasFetchResp, err)
+	}
+
+	tsDiffResp, err := querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		TabID: "oracle-ext-tab", ConnectionID: saved.ID, Database: svc, Schema: owner,
+		SQL:     `SELECT "TS9_COL" - "TS0_COL" AS "DIFF" FROM "` + owner + `"."TYPE_MATRIX" WHERE "ID" = 1`,
+		RunMode: "all",
+	})
+	if err != nil || tsDiffResp.Error != nil || len(tsDiffResp.Statements) != 1 || tsDiffResp.Statements[0].Error != nil ||
+		len(tsDiffResp.Statements[0].Rows) != 1 || !strings.Contains(tsDiffResp.Statements[0].Rows[0][0].Text, "00:00:00.123456789") {
+		t.Fatalf("TIMESTAMP subtraction interval projection failed: resp=%+v err=%v", tsDiffResp, err)
+	}
+
+	dualCTEResp, err := querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		TabID: "oracle-ext-tab", ConnectionID: saved.ID, Database: svc, Schema: owner,
+		SQL:     `WITH "DUAL" (n) AS (SELECT 7 FROM SYS.DUAL) SELECT n FROM dual`,
+		RunMode: "all",
+	})
+	if err != nil || dualCTEResp.Error != nil || len(dualCTEResp.Statements) != 1 || dualCTEResp.Statements[0].Error != nil ||
+		len(dualCTEResp.Statements[0].Rows) != 1 || dualCTEResp.Statements[0].Rows[0][0].Text != "7" {
+		t.Fatalf("CTE named DUAL failed: resp=%+v err=%v", dualCTEResp, err)
 	}
 
 	// 8. Fail-closed verification on real DB: views, matviews, LOB/virtual columns in JOIN & CTE must be rejected.

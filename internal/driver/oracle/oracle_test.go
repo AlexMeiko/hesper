@@ -121,6 +121,9 @@ func TestInvalidProfilesNeverDial(t *testing.T) {
 		{"prefer TLS", func(c *driver.ResolvedConfig) { c.TLS.Mode = "prefer" }, dto.ErrUnsupported},
 		{"require TLS", func(c *driver.ResolvedConfig) { c.TLS.Mode = "require" }, dto.ErrUnsupported},
 		{"verify-ca TLS", func(c *driver.ResolvedConfig) { c.TLS.Mode = "verify-ca" }, dto.ErrUnsupported},
+		{"prefer TLS without password", func(c *driver.ResolvedConfig) { c.TLS.Mode = "prefer"; c.Password = "" }, dto.ErrUnsupported},
+		{"require TLS without password", func(c *driver.ResolvedConfig) { c.TLS.Mode = "require"; c.Password = "" }, dto.ErrUnsupported},
+		{"verify-ca TLS without password", func(c *driver.ResolvedConfig) { c.TLS.Mode = "verify-ca"; c.Password = "" }, dto.ErrUnsupported},
 		{"unknown TLS mode", func(c *driver.ResolvedConfig) { c.TLS.Mode = "strict" }, dto.ErrInvalidArgument},
 		{"ignored CA under disable", func(c *driver.ResolvedConfig) { c.TLS.CACertPath = "/unused" }, dto.ErrInvalidArgument},
 		{"client cert under disable", func(c *driver.ResolvedConfig) { c.TLS.CertPath = "/c.pem"; c.TLS.KeyPath = "/c.key" }, dto.ErrInvalidArgument},
@@ -159,6 +162,7 @@ func TestErrorsDoNotExposeCredentials(t *testing.T) {
 		{x509.UnknownAuthorityError{Cert: fakeCert}, dto.ErrConnectionFailed},
 		{tls.RecordHeaderError{Msg: secret}, dto.ErrConnectionFailed},
 		{tls.AlertError(42), dto.ErrConnectionFailed},
+		{&net.OpError{Op: "remote error", Err: errors.New(secret)}, dto.ErrConnectionFailed},
 	} {
 		appErr := requireCode(t, classify(tc.err, true), tc.code)
 		body, err := json.Marshal(appErr)

@@ -404,11 +404,22 @@ type tlsTNSObservation struct {
 	decryptedBytes  int
 }
 
+func awaitTLSTNSObservation(t *testing.T, obsCh <-chan tlsTNSObservation) tlsTNSObservation {
+	t.Helper()
+	select {
+	case obs := <-obsCh:
+		return obs
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for TLS TNS server observation")
+		return tlsTNSObservation{}
+	}
+}
+
 func startTLSTNSServer(t *testing.T, srvTLS *tls.Config, reply func(payload string) []byte) (addr string, port int, obsCh <-chan tlsTNSObservation) {
 	t.Helper()
-	ln, err := tls.Listen("tcp", "127.0.0.1:0", srvTLS)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Fatalf("tls listen: %v", err)
+		t.Fatalf("tcp listen: %v", err)
 	}
 	t.Cleanup(func() { _ = ln.Close() })
 	_, pStr, _ := net.SplitHostPort(ln.Addr().String())
@@ -417,18 +428,24 @@ func startTLSTNSServer(t *testing.T, srvTLS *tls.Config, reply func(payload stri
 
 	go func() {
 		for {
-			c, aerr := ln.Accept()
+			raw, aerr := ln.Accept()
 			if aerr != nil {
 				return
 			}
-			go func(conn net.Conn) {
-				defer conn.Close()
-				tc := conn.(*tls.Conn)
+			go func(rawConn net.Conn) {
+				defer rawConn.Close()
+				tc := tls.Server(rawConn, srvTLS)
 				_ = tc.SetDeadline(time.Now().Add(3 * time.Second))
 				obs := tlsTNSObservation{}
 				if herr := tc.Handshake(); herr != nil {
 					obs.handshakeErr = herr
 					ch <- obs
+					// Send a clean TCP FIN after the TLS alert and drain client bytes
+					// so Windows TCP does not race with an immediate RST before the client reads the alert.
+					if tcpConn, ok := rawConn.(*net.TCPConn); ok {
+						_ = tcpConn.CloseWrite()
+					}
+					_, _ = io.Copy(io.Discard, rawConn)
 					return
 				}
 				obs.state = tc.ConnectionState()
@@ -443,7 +460,7 @@ func startTLSTNSServer(t *testing.T, srvTLS *tls.Config, reply func(payload stri
 					}
 				}
 				ch <- obs
-			}(c)
+			}(raw)
 		}
 	}()
 	return ln.Addr().String(), port, ch
@@ -561,6 +578,85 @@ func TestOracleTLSConfigClonedAndServerNamePinned(t *testing.T) {
 	}
 }
 
+func TestOracleClientCertObserverDistinguishesOneWayVsMTLS(t *testing.T) {
+	pki := generateOracleTestPKI(t, "Oracle Observer CA")
+	dbCert := pki.issueServerCert(t, "oracle-db.internal", []string{"oracle-db.internal"}, nil)
+	tlsDTO := dto.TLSConfig{
+		Mode:       "verify-full",
+		CACertPath: pki.caPath,
+		CertPath:   pki.clientCert,
+		KeyPath:    pki.clientKey,
+	}
+
+	runHandshake := func(t *testing.T, clientAuth tls.ClientAuthType) (bool, tls.ConnectionState) {
+		t.Helper()
+		clientCfg, err := buildOracleTLSConfig(tlsDTO, "oracle-db.internal")
+		if err != nil {
+			t.Fatalf("buildOracleTLSConfig: %v", err)
+		}
+		var clientCertSent atomic.Bool
+		attachClientCertObserver(clientCfg, &clientCertSent)
+		if len(clientCfg.Certificates) != 0 || clientCfg.GetClientCertificate == nil {
+			t.Fatal("attachClientCertObserver must clear static Certificates and install GetClientCertificate")
+		}
+
+		cConn, sConn := net.Pipe()
+		t.Cleanup(func() {
+			_ = cConn.Close()
+			_ = sConn.Close()
+		})
+
+		srvErrCh := make(chan error, 1)
+		srvStateCh := make(chan tls.ConnectionState, 1)
+		go func() {
+			srvTLS := tls.Server(sConn, &tls.Config{
+				MinVersion:   tls.VersionTLS12,
+				Certificates: []tls.Certificate{dbCert},
+				ClientAuth:   clientAuth,
+				ClientCAs:    pki.caPool,
+			})
+			err := srvTLS.Handshake()
+			srvStateCh <- srvTLS.ConnectionState()
+			srvErrCh <- err
+		}()
+
+		cliTLS := tls.Client(cConn, clientCfg.Clone())
+		if err := cliTLS.Handshake(); err != nil {
+			t.Fatalf("client TLS handshake: %v", err)
+		}
+		if err := <-srvErrCh; err != nil {
+			t.Fatalf("server TLS handshake: %v", err)
+		}
+		return clientCertSent.Load(), <-srvStateCh
+	}
+
+	t.Run("one-way server NoClientCert reports TCPS (verify-full) even when client keypair configured", func(t *testing.T) {
+		sent, state := runHandshake(t, tls.NoClientCert)
+		if sent || len(state.PeerCertificates) != 0 {
+			t.Fatalf("expected no client cert sent to NoClientCert server: sent=%v peers=%d", sent, len(state.PeerCertificates))
+		}
+		if got := oracleTransportMode("verify-full", sent, false); got != "TCPS (verify-full)" {
+			t.Fatalf("direct mode = %q, want TCPS (verify-full)", got)
+		}
+		if got := oracleTransportMode("verify-full", sent, true); got != "SSH+TCPS (verify-full)" {
+			t.Fatalf("ssh mode = %q, want SSH+TCPS (verify-full)", got)
+		}
+	})
+
+	t.Run("mTLS server RequireAndVerifyClientCert reports TCPS (mTLS)", func(t *testing.T) {
+		sent, state := runHandshake(t, tls.RequireAndVerifyClientCert)
+		if !sent || len(state.PeerCertificates) != 1 || state.PeerCertificates[0].Subject.CommonName != "oracle-mtls-client" {
+			t.Fatalf("expected client cert sent to mTLS server: sent=%v peers=%d", sent, len(state.PeerCertificates))
+		}
+		if got := oracleTransportMode("verify-full", sent, false); got != "TCPS (mTLS)" {
+			t.Fatalf("direct mode = %q, want TCPS (mTLS)", got)
+		}
+		if got := oracleTransportMode("verify-full", sent, true); got != "SSH+TCPS (mTLS)" {
+			t.Fatalf("ssh mode = %q, want SSH+TCPS (mTLS)", got)
+		}
+	})
+}
+
 func TestOracleTCPSVerifyFullAndMTLSHandshake(t *testing.T) {
 	pkiA := generateOracleTestPKI(t, "Oracle Test CA A")
 	pkiB := generateOracleTestPKI(t, "Oracle Test CA B")
@@ -595,7 +691,7 @@ func TestOracleTCPSVerifyFullAndMTLSHandshake(t *testing.T) {
 		if dialCount.Load() != 1 || dialedAddr != net.JoinHostPort("oracle-db.internal", strconv.Itoa(srvPort)) {
 			t.Fatalf("unexpected dial behavior: count=%d addr=%q", dialCount.Load(), dialedAddr)
 		}
-		obs := <-obsCh
+		obs := awaitTLSTNSObservation(t, obsCh)
 		if obs.handshakeErr != nil || !obs.state.HandshakeComplete || obs.state.ServerName != "oracle-db.internal" {
 			t.Fatalf("server TLS observation failed: %+v", obs)
 		}
@@ -635,7 +731,7 @@ func TestOracleTCPSVerifyFullAndMTLSHandshake(t *testing.T) {
 		if dialCount.Load() != 1 {
 			t.Fatalf("expected single dial, got %d", dialCount.Load())
 		}
-		obs := <-obsCh
+		obs := awaitTLSTNSObservation(t, obsCh)
 		if obs.handshakeErr != nil || !obs.state.HandshakeComplete || len(obs.state.PeerCertificates) != 1 ||
 			obs.state.PeerCertificates[0].Subject.CommonName != "oracle-mtls-client" {
 			t.Fatalf("server did not verify expected mTLS client cert: %+v", obs)
@@ -666,7 +762,7 @@ func TestOracleTCPSVerifyFullAndMTLSHandshake(t *testing.T) {
 		if dialCount.Load() != 1 {
 			t.Fatalf("TCPS failure must never retry or fall back to TCP, dialCount=%d", dialCount.Load())
 		}
-		obs := <-obsCh
+		obs := awaitTLSTNSObservation(t, obsCh)
 		if obs.decryptedBytes != 0 {
 			t.Fatalf("client sent %d TNS bytes despite untrusted CA", obs.decryptedBytes)
 		}
@@ -696,18 +792,19 @@ func TestOracleTCPSVerifyFullAndMTLSHandshake(t *testing.T) {
 		if dialCount.Load() != 1 {
 			t.Fatalf("hostname mismatch must never retry or fall back to TCP, dialCount=%d", dialCount.Load())
 		}
-		obs := <-obsCh
+		obs := awaitTLSTNSObservation(t, obsCh)
 		if obs.decryptedBytes != 0 {
 			t.Fatalf("client sent %d TNS bytes despite SAN mismatch", obs.decryptedBytes)
 		}
 	})
 
 	for _, ver := range []struct {
-		name string
-		max  uint16
+		name       string
+		max        uint16
+		wantDetail string
 	}{
-		{"TLS1.2", tls.VersionTLS12},
-		{"TLS1.3", tls.VersionTLS13},
+		{"TLS1.2", tls.VersionTLS12, "tls: remote alert: handshake failure"},
+		{"TLS1.3", tls.VersionTLS13, "tls: remote alert: certificate required"},
 	} {
 		t.Run("missing client cert rejected by mTLS server ("+ver.name+") with zero TCP fallback", func(t *testing.T) {
 			srvAddr, srvPort, obsCh := startTLSTNSServer(t, &tls.Config{
@@ -730,13 +827,15 @@ func TestOracleTCPSVerifyFullAndMTLSHandshake(t *testing.T) {
 
 			_, err := o.Open(t.Context(), cfg)
 			ae := requireCode(t, err, dto.ErrConnectionFailed)
-			if ae.Detail == "ORA-12514" {
-				t.Fatalf("mTLS server must not accept client without certificate: %+v", ae)
+			const wantMsg = "Oracle TCPS TLS 握手被服务端拒绝 (请检查客户端证书/私钥或服务端信任链)"
+			if ae.Message != wantMsg || ae.Detail != ver.wantDetail {
+				t.Fatalf("expected client-cert alert diagnostic msg=%q detail=%q, got msg=%q detail=%q",
+					wantMsg, ver.wantDetail, ae.Message, ae.Detail)
 			}
 			if dialCount.Load() != 1 {
 				t.Fatalf("missing client cert must never fall back to TCP, dialCount=%d", dialCount.Load())
 			}
-			obs := <-obsCh
+			obs := awaitTLSTNSObservation(t, obsCh)
 			if obs.handshakeErr == nil || obs.decryptedBytes != 0 {
 				t.Fatalf("expected server handshake failure and 0 decrypted TNS bytes, got %+v", obs)
 			}
@@ -888,7 +987,7 @@ func TestOracleSSHDirectTCPIPAndTCPSHostnamePinning(t *testing.T) {
 		if len(targets) != 1 || targets[0] != expectedTarget {
 			t.Fatalf("SSH direct-tcpip targets=%v, want [%s]", targets, expectedTarget)
 		}
-		obs := <-obsCh
+		obs := awaitTLSTNSObservation(t, obsCh)
 		if obs.handshakeErr != nil || !obs.state.HandshakeComplete || obs.state.ServerName != "oracle-db.internal" {
 			t.Fatalf("SSH+TCPS TLS observation failed: %+v", obs)
 		}
@@ -928,7 +1027,7 @@ func TestOracleSSHDirectTCPIPAndTCPSHostnamePinning(t *testing.T) {
 		if ae.Detail != "ORA-12514" {
 			t.Fatalf("expected ORA-12514 over SSH+TCPS mTLS, got %+v", ae)
 		}
-		obs := <-obsCh
+		obs := awaitTLSTNSObservation(t, obsCh)
 		if obs.handshakeErr != nil || len(obs.state.PeerCertificates) != 1 ||
 			obs.state.PeerCertificates[0].Subject.CommonName != "oracle-mtls-client" ||
 			obs.state.ServerName != "oracle-db.internal" {
@@ -966,7 +1065,7 @@ func TestOracleSSHDirectTCPIPAndTCPSHostnamePinning(t *testing.T) {
 		if sshSrv.channelCount.Load() != 1 {
 			t.Fatalf("expected exactly 1 SSH direct-tcpip dial (zero TCP fallback), got %d", sshSrv.channelCount.Load())
 		}
-		obs := <-obsCh
+		obs := awaitTLSTNSObservation(t, obsCh)
 		if obs.decryptedBytes != 0 {
 			t.Fatalf("client sent %d TNS bytes despite hostname mismatch over SSH", obs.decryptedBytes)
 		}

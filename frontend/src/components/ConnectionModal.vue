@@ -56,16 +56,34 @@ const saving = ref(false)
 const pickingFile = ref('')
 const testResult = ref<TestConnectionResult | null>(null)
 const formError = ref('')
+const portFollowsDefault = ref(true)
+
+function normalizeTlsMode(raw?: string): string {
+  const mode = (raw || '').trim().toLowerCase()
+  return mode || 'disable'
+}
+
+function defaultPortForDriverAndTls(driver: EngineType, tlsMode: string): number {
+  if (driver === EngineType.EngineOracle && normalizeTlsMode(tlsMode) === 'verify-full') {
+    return 2484
+  }
+  return defaultPortForEngine(driver)
+}
 
 const isSQLite = computed(() => form.driver === EngineType.EngineSQLite)
 const isOracle = computed(() => form.driver === EngineType.EngineOracle)
+const normalizedTlsMode = computed(() => normalizeTlsMode(form.tlsMode))
 const isOracleUnsupportedTls = computed(
-  () => isOracle.value && form.tlsMode !== 'disable' && form.tlsMode !== 'verify-full',
+  () => isOracle.value && normalizedTlsMode.value !== 'disable' && normalizedTlsMode.value !== 'verify-full',
 )
 const showTLSCa = computed(() =>
-  isOracle.value ? form.tlsMode === 'verify-full' : form.tlsMode === 'verify-ca' || form.tlsMode === 'verify-full',
+  isOracle.value
+    ? normalizedTlsMode.value === 'verify-full'
+    : normalizedTlsMode.value === 'verify-ca' || normalizedTlsMode.value === 'verify-full',
 )
-const showTLSMtls = computed(() => (isOracle.value ? form.tlsMode === 'verify-full' : form.tlsMode !== 'disable'))
+const showTLSMtls = computed(() =>
+  isOracle.value ? normalizedTlsMode.value === 'verify-full' : normalizedTlsMode.value !== 'disable',
+)
 
 const driverOptions: { value: EngineType; label: string }[] = [
   { value: EngineType.EngineMySQL, label: 'MySQL' },
@@ -123,19 +141,21 @@ watch(
     testResult.value = null
     formError.value = ''
     if (editing) {
+      const loadedTlsMode = normalizeTlsMode(editing.params.tls?.mode)
+      portFollowsDefault.value = false
       form.id = editing.id
       form.name = editing.name
       form.driver = editing.driver
       form.envColor = editing.envColor || 'default'
       form.readOnly = editing.driver === EngineType.EngineOracle || editing.readOnly
       form.host = editing.params.host || '127.0.0.1'
-      form.port = editing.params.port || defaultPortForEngine(editing.driver) || 3306
+      form.tlsMode = loadedTlsMode
+      form.port = editing.params.port || defaultPortForDriverAndTls(editing.driver, loadedTlsMode) || 3306
       form.username = editing.params.username || ''
       form.password = ''
       form.updatePassword = false
       form.defaultDatabase = editing.params.defaultDatabase || ''
       form.filePath = editing.params.filePath || ''
-      form.tlsMode = editing.params.tls?.mode || 'disable'
       form.tlsCaCertPath = editing.params.tls?.caCertPath || ''
       form.tlsCertPath = editing.params.tls?.certPath || ''
       form.tlsKeyPath = editing.params.tls?.keyPath || ''
@@ -158,6 +178,7 @@ watch(
       form.connectTimeoutS = editing.params.connectTimeoutS || 10
       form.errorCharset = editing.params.errorCharset || ''
     } else {
+      portFollowsDefault.value = true
       form.id = ''
       form.name = ''
       form.driver = EngineType.EngineMySQL
@@ -199,20 +220,18 @@ watch(
 watch(
   () => form.tlsMode,
   (nextMode) => {
-    if (form.id || !isOracle.value) return
-    if (nextMode === 'verify-full' && form.port === 1521) {
+    if (form.id || !isOracle.value || !portFollowsDefault.value) return
+    const normalized = normalizeTlsMode(nextMode)
+    if (normalized === 'verify-full' && form.port === 1521) {
       form.port = 2484
-    } else if (nextMode === 'disable' && form.port === 2484) {
+    } else if (normalized === 'disable' && form.port === 2484) {
       form.port = 1521
     }
   },
 )
 
 function onDriverChange(drv: EngineType) {
-  const prevDefaultPort =
-    form.driver === EngineType.EngineOracle && form.tlsMode === 'verify-full'
-      ? 2484
-      : defaultPortForEngine(form.driver)
+  const prevDefaultPort = defaultPortForDriverAndTls(form.driver, form.tlsMode)
   form.driver = drv
   testResult.value = null
   formError.value = ''
@@ -221,16 +240,19 @@ function onDriverChange(drv: EngineType) {
   }
   if (drv === EngineType.EngineOracle) {
     form.readOnly = true
-    if (form.tlsMode !== 'disable' && form.tlsMode !== 'verify-full') {
+    const mode = normalizeTlsMode(form.tlsMode)
+    if (mode !== 'disable' && mode !== 'verify-full') {
       form.tlsMode = 'disable'
+    } else {
+      form.tlsMode = mode
     }
     if (!form.id && (form.username === 'root' || form.username === 'postgres')) form.username = ''
   }
   if (!form.id) {
-    const nextDefaultPort =
-      drv === EngineType.EngineOracle && form.tlsMode === 'verify-full' ? 2484 : defaultPortForEngine(drv)
-    if (nextDefaultPort > 0 && (form.port === prevDefaultPort || form.port === 0)) {
+    const nextDefaultPort = defaultPortForDriverAndTls(drv, form.tlsMode)
+    if (nextDefaultPort > 0 && ((portFollowsDefault.value && form.port === prevDefaultPort) || form.port === 0)) {
       form.port = nextDefaultPort
+      portFollowsDefault.value = true
     }
     if (drv === EngineType.EnginePostgres && form.username === 'root') {
       form.username = 'postgres'
@@ -340,10 +362,7 @@ function buildRequest(runtimeOverride?: { sshSecret?: string }): SaveConnectionR
       ? runtimeOverride.sshSecret
       : form.sshPassphrase
 
-  const defaultPort =
-    form.driver === EngineType.EngineOracle && form.tlsMode === 'verify-full'
-      ? 2484
-      : defaultPortForEngine(form.driver)
+  const defaultPort = defaultPortForDriverAndTls(form.driver, form.tlsMode)
 
   return {
     id: form.id || undefined,
@@ -586,7 +605,14 @@ const envColors = ['default', 'green', 'amber', 'red'] as const
           </label>
           <label class="col-span-4 flex flex-col gap-1 text-xs">
             <span class="text-ink-secondary">端口 (Port)</span>
-            <input v-model.number="form.port" type="number" class="input-field font-mono-tabular" required />
+            <input
+              v-model.number="form.port"
+              type="number"
+              data-testid="connection-port-input"
+              class="input-field font-mono-tabular"
+              required
+              @input="portFollowsDefault = false"
+            />
           </label>
         </div>
 

@@ -269,10 +269,10 @@ func (c *fakeOracleConn) Exec(context.Context, driver.BoundStatement) (driver.Ex
 }
 
 func (c *fakeOracleConn) Query(_ context.Context, stmt driver.BoundStatement) (driver.RowStream, error) {
+	c.queryCalls.Add(1)
 	if _, err := sqlsplit.ParseOracleRestrictedSelect(stmt.SQL); err != nil {
 		return nil, dto.NewAppError(dto.ErrUnsupported, err.Error(), "")
 	}
-	c.queryCalls.Add(1)
 	c.mu.Lock()
 	blockCh := c.blockNextCh
 	unblockCh := c.unblockCh

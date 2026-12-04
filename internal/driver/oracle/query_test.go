@@ -1,13 +1,80 @@
 package oracle
 
 import (
+	"context"
 	"database/sql"
+	sqlDriver "database/sql/driver"
+	"io"
+	"strconv"
 	"strings"
 	"testing"
+
+	oraTypes "github.com/sijms/go-ora/v3/types"
 
 	"hesper/internal/dto"
 	"hesper/internal/sqlsplit"
 )
+
+// assertSequentialPositionalBinds verifies that every :N bind placeholder outside
+// quoted literals/identifiers appears strictly in left-to-right 1..len(args) order.
+func assertSequentialPositionalBinds(t *testing.T, sqlText string, args []any) {
+	t.Helper()
+	var placeholders []int
+	inSingle := false
+	inDouble := false
+	for i := 0; i < len(sqlText); i++ {
+		ch := sqlText[i]
+		if inSingle {
+			if ch == '\'' {
+				if i+1 < len(sqlText) && sqlText[i+1] == '\'' {
+					i++
+					continue
+				}
+				inSingle = false
+			}
+			continue
+		}
+		if inDouble {
+			if ch == '"' {
+				if i+1 < len(sqlText) && sqlText[i+1] == '"' {
+					i++
+					continue
+				}
+				inDouble = false
+			}
+			continue
+		}
+		if ch == '\'' {
+			inSingle = true
+			continue
+		}
+		if ch == '"' {
+			inDouble = true
+			continue
+		}
+		if ch == ':' && i+1 < len(sqlText) && sqlText[i+1] >= '0' && sqlText[i+1] <= '9' {
+			j := i + 1
+			for j < len(sqlText) && sqlText[j] >= '0' && sqlText[j] <= '9' {
+				j++
+			}
+			n, err := strconv.Atoi(sqlText[i+1 : j])
+			if err != nil {
+				t.Fatalf("bad placeholder %q in %s: %v", sqlText[i:j], sqlText, err)
+			}
+			placeholders = append(placeholders, n)
+			i = j - 1
+		}
+	}
+	if len(placeholders) != len(args) {
+		t.Fatalf("placeholder count %d (%v) != len(args) %d in SQL:\n%s", len(placeholders), placeholders, len(args), sqlText)
+	}
+	for i, n := range placeholders {
+		if n != i+1 {
+			t.Fatalf("non-sequential positional placeholder at index %d: got :%d want :%d (all=%v) in SQL:\n%s",
+				i, n, i+1, placeholders, sqlText)
+		}
+	}
+}
 
 func makeTestOracleMeta(owner, name string, cols ...oracleColumnSpec) *oracleTableMeta {
 	byName := make(map[string]int, len(cols))
@@ -192,4 +259,392 @@ func TestFormatOracleSequenceComment(t *testing.T) {
 	if got != want {
 		t.Fatalf("formatOracleSequenceComment = %q, want %q", got, want)
 	}
+}
+
+func TestCompileRestrictedSelectCodeRabbitRegressions(t *testing.T) {
+	ordersMeta := makeTestOracleMeta("SALES", "ORDERS",
+		oracleColumnSpec{Detail: dto.ColumnDetail{Name: "ORDER_ID", ColumnType: "NUMBER(18)", IsPrimaryKey: true}, BaseType: "NUMBER", Precision: sql.NullInt64{Int64: 18, Valid: true}, Scale: sql.NullInt64{Int64: 0, Valid: true}},
+		oracleColumnSpec{Detail: dto.ColumnDetail{Name: "STATE", ColumnType: "VARCHAR2(32 CHAR)"}, BaseType: "VARCHAR2"},
+		oracleColumnSpec{Detail: dto.ColumnDetail{Name: "TOTAL", ColumnType: "NUMBER(20,2)"}, BaseType: "NUMBER", Precision: sql.NullInt64{Int64: 20, Valid: true}, Scale: sql.NullInt64{Int64: 2, Valid: true}},
+	)
+	itemsMeta := makeTestOracleMeta("SALES", "ORDER_ITEMS",
+		oracleColumnSpec{Detail: dto.ColumnDetail{Name: "ITEM_ID", ColumnType: "NUMBER(18)", IsPrimaryKey: true}, BaseType: "NUMBER", Precision: sql.NullInt64{Int64: 18, Valid: true}, Scale: sql.NullInt64{Int64: 0, Valid: true}},
+		oracleColumnSpec{Detail: dto.ColumnDetail{Name: "ORDER_ID", ColumnType: "NUMBER(18)"}, BaseType: "NUMBER", Precision: sql.NullInt64{Int64: 18, Valid: true}, Scale: sql.NullInt64{Int64: 0, Valid: true}},
+		oracleColumnSpec{Detail: dto.ColumnDetail{Name: "QTY", ColumnType: "NUMBER(10)"}, BaseType: "NUMBER", Precision: sql.NullInt64{Int64: 10, Valid: true}, Scale: sql.NullInt64{Int64: 0, Valid: true}},
+	)
+	temporalMeta := makeTestOracleMeta("SALES", "TEMPORAL",
+		oracleColumnSpec{Detail: dto.ColumnDetail{Name: "ID", ColumnType: "NUMBER(10)", IsPrimaryKey: true}, BaseType: "NUMBER", Precision: sql.NullInt64{Int64: 10, Valid: true}, Scale: sql.NullInt64{Int64: 0, Valid: true}},
+		oracleColumnSpec{Detail: dto.ColumnDetail{Name: "STATE", ColumnType: "VARCHAR2(16 CHAR)"}, BaseType: "VARCHAR2"},
+		oracleColumnSpec{Detail: dto.ColumnDetail{Name: "DT_COL", ColumnType: "DATE"}, BaseType: "DATE"},
+		oracleColumnSpec{Detail: dto.ColumnDetail{Name: "TS0_COL", ColumnType: "TIMESTAMP(0)"}, BaseType: "TIMESTAMP(0)", Scale: sql.NullInt64{Int64: 0, Valid: true}},
+		oracleColumnSpec{Detail: dto.ColumnDetail{Name: "TS9_COL", ColumnType: "TIMESTAMP(9)"}, BaseType: "TIMESTAMP(9)", Scale: sql.NullInt64{Int64: 9, Valid: true}},
+		oracleColumnSpec{Detail: dto.ColumnDetail{Name: "TSTZ_COL", ColumnType: "TIMESTAMP(6) WITH TIME ZONE"}, BaseType: "TIMESTAMP(6) WITH TIME ZONE", Scale: sql.NullInt64{Int64: 6, Valid: true}},
+		oracleColumnSpec{Detail: dto.ColumnDetail{Name: "TSLTZ_COL", ColumnType: "TIMESTAMP(3) WITH LOCAL TIME ZONE"}, BaseType: "TIMESTAMP(3) WITH LOCAL TIME ZONE", Scale: sql.NullInt64{Int64: 3, Valid: true}},
+	)
+	metas := map[oracleTableKey]*oracleTableMeta{
+		{Owner: "SALES", Name: "ORDERS"}:      ordersMeta,
+		{Owner: "SALES", Name: "ORDER_ITEMS"}: itemsMeta,
+		{Owner: "SALES", Name: "TEMPORAL"}:    temporalMeta,
+	}
+
+	mustNumStr := func(t *testing.T, v any) string {
+		t.Helper()
+		num, ok := v.(oraTypes.Number)
+		if !ok {
+			t.Fatalf("expected oraTypes.Number, got %T (%#v)", v, v)
+		}
+		s, err := num.String()
+		if err != nil {
+			t.Fatalf("num.String: %v", err)
+		}
+		return s
+	}
+
+	t.Run("positional binds stay strictly sequential across SELECT, JOIN ON, WHERE, ORDER BY, OFFSET, FETCH", func(t *testing.T) {
+		sqlIn := `SELECT o."ORDER_ID" + 10 AS "SHIFTED"
+			FROM "SALES"."ORDERS" o
+			INNER JOIN "SALES"."ORDER_ITEMS" i ON o."ORDER_ID" = i."ORDER_ID" + 2
+			WHERE o."STATE" = 'OPEN'
+			ORDER BY o."ORDER_ID" + 3 ASC
+			OFFSET 0 ROWS FETCH NEXT 5 ROWS ONLY`
+		ast, err := sqlsplit.ParseOracleRestrictedSelect(sqlIn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		compiled, err := compileRestrictedSelectWithCatalog(ast, "SALES", metas)
+		if err != nil {
+			t.Fatalf("compile failed: %v", err)
+		}
+		assertSequentialPositionalBinds(t, compiled.SQL, compiled.Args)
+		if len(compiled.Args) != 6 {
+			t.Fatalf("expected 6 args, got %d: %#v", len(compiled.Args), compiled.Args)
+		}
+		if mustNumStr(t, compiled.Args[0]) != "10" ||
+			mustNumStr(t, compiled.Args[1]) != "2" ||
+			compiled.Args[2] != "OPEN" ||
+			mustNumStr(t, compiled.Args[3]) != "3" ||
+			compiled.Args[4] != int64(0) ||
+			compiled.Args[5] != int64(5) {
+			t.Fatalf("unexpected positional bind order: %#v\nSQL: %s", compiled.Args, compiled.SQL)
+		}
+	})
+
+	t.Run("projected DATE, TIMESTAMP, TSLTZ, and TSTZ expressions with binds never duplicate placeholders", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			sql      string
+			wantArgs int
+			contains string
+		}{
+			{
+				name:     "DUAL DATE literal",
+				sql:      `SELECT DATE '2026-01-15' FROM DUAL`,
+				wantArgs: 1,
+				contains: `LTRIM(TO_CHAR(TO_DATE(:1, 'YYYY-MM-DD', 'NLS_CALENDAR=GREGORIAN'), 'SYYYY-MM-DD HH24:MI:SS', 'NLS_CALENDAR=GREGORIAN'))`,
+			},
+			{
+				name:     "DUAL TIMESTAMP literal",
+				sql:      `SELECT TIMESTAMP '2026-06-15 08:09:10.123' FROM DUAL`,
+				wantArgs: 1,
+				contains: `LTRIM(TO_CHAR(TO_TIMESTAMP(:1, 'YYYY-MM-DD HH24:MI:SS.FF9', 'NLS_CALENDAR=GREGORIAN'), 'SYYYY-MM-DD HH24:MI:SS.FF3', 'NLS_CALENDAR=GREGORIAN'))`,
+			},
+			{
+				name:     "DATE plus numeric literal",
+				sql:      `SELECT "DT_COL" + 1 FROM "SALES"."TEMPORAL"`,
+				wantArgs: 1,
+				contains: `LTRIM(TO_CHAR((t_hesper."DT_COL" + :1), 'SYYYY-MM-DD HH24:MI:SS', 'NLS_CALENDAR=GREGORIAN'))`,
+			},
+			{
+				name:     "CASE returning TSLTZ with bound condition",
+				sql:      `SELECT CASE WHEN "STATE" = 'OPEN' THEN "TSLTZ_COL" ELSE NULL END FROM "SALES"."TEMPORAL"`,
+				wantArgs: 2,
+				contains: `SESSIONTIMEZONE`,
+			},
+			{
+				name:     "CASE returning TSTZ with bound condition",
+				sql:      `SELECT CASE WHEN "STATE" = 'OPEN' THEN "TSTZ_COL" ELSE NULL END FROM "SALES"."TEMPORAL"`,
+				wantArgs: 4,
+				contains: `TZH:TZM TZR`,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				ast, err := sqlsplit.ParseOracleRestrictedSelect(tc.sql)
+				if err != nil {
+					t.Fatalf("parse failed: %v", err)
+				}
+				compiled, err := compileRestrictedSelectWithCatalog(ast, "SALES", metas)
+				if err != nil {
+					t.Fatalf("compile failed: %v", err)
+				}
+				assertSequentialPositionalBinds(t, compiled.SQL, compiled.Args)
+				if len(compiled.Args) != tc.wantArgs {
+					t.Fatalf("want %d args, got %d (%#v)\nSQL: %s", tc.wantArgs, len(compiled.Args), compiled.Args, compiled.SQL)
+				}
+				if !strings.Contains(compiled.SQL, tc.contains) {
+					t.Fatalf("SQL missing %q:\n%s", tc.contains, compiled.SQL)
+				}
+			})
+		}
+	})
+
+	t.Run("literal-bearing GROUP BY expressions lift into inner derived view preventing ORA-00979", func(t *testing.T) {
+		sql1 := `SELECT "TOTAL" + 1 AS "BUCKET", COUNT(*) AS "CNT" FROM "SALES"."ORDERS" GROUP BY "TOTAL" + 1 ORDER BY "TOTAL" + 1 ASC`
+		ast1, err := sqlsplit.ParseOracleRestrictedSelect(sql1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		comp1, err := compileRestrictedSelectWithCatalog(ast1, "SALES", metas)
+		if err != nil {
+			t.Fatalf("compile failed: %v", err)
+		}
+		assertSequentialPositionalBinds(t, comp1.SQL, comp1.Args)
+		if len(comp1.Args) != 1 {
+			t.Fatalf("lifted GROUP BY should bind literal once, got %d args: %s", len(comp1.Args), comp1.SQL)
+		}
+		if !strings.Contains(comp1.SQL, `FROM (SELECT (t_hesper."TOTAL" + :1) AS "g0" FROM "SALES"."ORDERS" t_hesper) t_g0 GROUP BY t_g0."g0" ORDER BY t_g0."g0" ASC`) {
+			t.Fatalf("unexpected lifted GROUP BY SQL:\n%s", comp1.SQL)
+		}
+
+		sql2 := `SELECT COUNT(*) + 10 AS "C", "ORDERS"."TOTAL" + 1 AS "B", SUM("ORDER_ITEMS"."QTY") AS "Q"
+			FROM "SALES"."ORDERS"
+			INNER JOIN "SALES"."ORDER_ITEMS" ON "ORDERS"."ORDER_ID" = "ORDER_ITEMS"."ORDER_ID" + 0
+			WHERE "ORDERS"."STATE" = 'OPEN'
+			GROUP BY "TOTAL" + 1
+			HAVING SUM("ORDER_ITEMS"."QTY") > 1
+			ORDER BY "TOTAL" + 1 DESC
+			FETCH FIRST 5 ROWS ONLY`
+		ast2, err := sqlsplit.ParseOracleRestrictedSelect(sql2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		comp2, err := compileRestrictedSelectWithCatalog(ast2, "SALES", metas)
+		if err != nil {
+			t.Fatalf("complex lifted GROUP BY compile failed: %v", err)
+		}
+		assertSequentialPositionalBinds(t, comp2.SQL, comp2.Args)
+		if len(comp2.Args) != 6 {
+			t.Fatalf("expected 6 sequential binds, got %d: %#v\nSQL: %s", len(comp2.Args), comp2.Args, comp2.SQL)
+		}
+		if !strings.Contains(comp2.SQL, `GROUP BY t_g0."g0" HAVING SUM(t_g0."u0") > :5 ORDER BY t_g0."g0" DESC FETCH NEXT :6 ROWS ONLY`) {
+			t.Fatalf("unexpected complex lifted SQL:\n%s", comp2.SQL)
+		}
+	})
+
+	t.Run("TIMESTAMP subtraction infers INTERVAL DAY TO SECOND while DATE-DATE and TIMESTAMP-NUMBER stay numeric/DATE", func(t *testing.T) {
+		for _, tc := range []struct {
+			sql      string
+			wantType string
+			wantKind dto.ValueKind
+			wantFrag string
+		}{
+			{`SELECT "TS9_COL" - "TS0_COL" FROM "SALES"."TEMPORAL"`, "INTERVAL DAY TO SECOND", dto.KindString, `TO_CHAR((t_hesper."TS9_COL" - t_hesper."TS0_COL"))`},
+			{`SELECT "TS9_COL" - "DT_COL" FROM "SALES"."TEMPORAL"`, "INTERVAL DAY TO SECOND", dto.KindString, `TO_CHAR((t_hesper."TS9_COL" - t_hesper."DT_COL"))`},
+			{`SELECT "TS9_COL" - 1 FROM "SALES"."TEMPORAL"`, "DATE", dto.KindDateTime, `LTRIM(TO_CHAR((t_hesper."TS9_COL" - :1)`},
+			{`SELECT "DT_COL" - "DT_COL" FROM "SALES"."TEMPORAL"`, "NUMBER", dto.KindDecimal, `(t_hesper."DT_COL" - t_hesper."DT_COL")`},
+		} {
+			ast, err := sqlsplit.ParseOracleRestrictedSelect(tc.sql)
+			if err != nil {
+				t.Fatalf("parse %s: %v", tc.sql, err)
+			}
+			compiled, err := compileRestrictedSelectWithCatalog(ast, "SALES", metas)
+			if err != nil {
+				t.Fatalf("compile %s: %v", tc.sql, err)
+			}
+			assertSequentialPositionalBinds(t, compiled.SQL, compiled.Args)
+			if len(compiled.Columns) != 1 || compiled.Columns[0].DatabaseType != tc.wantType || compiled.Columns[0].Kind != tc.wantKind {
+				t.Fatalf("for %s got col=%+v, want type=%s kind=%s", tc.sql, compiled.Columns, tc.wantType, tc.wantKind)
+			}
+			if !strings.Contains(compiled.SQL, tc.wantFrag) {
+				t.Fatalf("for %s SQL missing %q:\n%s", tc.sql, tc.wantFrag, compiled.SQL)
+			}
+		}
+	})
+
+	t.Run("colliding projected output aliases deduplicate SQL AS identifiers while preserving ColumnMeta.Name", func(t *testing.T) {
+		for _, sqlIn := range []string{
+			`SELECT o."ORDER_ID", i."ORDER_ID" FROM "SALES"."ORDERS" o INNER JOIN "SALES"."ORDER_ITEMS" i ON o."ORDER_ID" = i."ORDER_ID" ORDER BY o."ORDER_ID" ASC FETCH FIRST 1 ROW ONLY`,
+			`SELECT * FROM "SALES"."ORDERS" o INNER JOIN "SALES"."ORDER_ITEMS" i ON o."ORDER_ID" = i."ORDER_ID" FETCH FIRST 1 ROW ONLY`,
+		} {
+			ast, err := sqlsplit.ParseOracleRestrictedSelect(sqlIn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			compiled, err := compileRestrictedSelectWithCatalog(ast, "SALES", metas)
+			if err != nil {
+				t.Fatalf("compile failed for %s: %v", sqlIn, err)
+			}
+			assertSequentialPositionalBinds(t, compiled.SQL, compiled.Args)
+			if strings.Count(compiled.SQL, `AS "ORDER_ID"`) != 1 {
+				t.Fatalf("SQL must emit AS \"ORDER_ID\" only once to avoid ORA-00918 under FETCH:\n%s", compiled.SQL)
+			}
+			orderIDCount := 0
+			for _, col := range compiled.Columns {
+				if col.Name == "ORDER_ID" {
+					orderIDCount++
+				}
+			}
+			if orderIDCount != 2 {
+				t.Fatalf("ColumnMeta must preserve both ORDER_ID names, got %+v", compiled.Columns)
+			}
+		}
+
+		dualAST, err := sqlsplit.ParseOracleRestrictedSelect(`SELECT 1 AS "X", 2 AS "X" FROM DUAL FETCH FIRST 1 ROW ONLY`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dualComp, err := compileRestrictedSelectWithCatalog(dualAST, "SALES", metas)
+		if err != nil {
+			t.Fatalf("DUAL duplicate alias compile failed: %v", err)
+		}
+		assertSequentialPositionalBinds(t, dualComp.SQL, dualComp.Args)
+		if strings.Count(dualComp.SQL, `AS "X"`) != 1 {
+			t.Fatalf("DUAL SQL must deduplicate colliding AS \"X\" alias:\n%s", dualComp.SQL)
+		}
+		if len(dualComp.Columns) != 2 || dualComp.Columns[0].Name != "X" || dualComp.Columns[1].Name != "X" {
+			t.Fatalf("unexpected DUAL columns: %+v", dualComp.Columns)
+		}
+	})
+
+	t.Run("DISTINCT ORDER BY canonicalization normalizes qualified vs unqualified same-entry columns and distinguishes join sides", func(t *testing.T) {
+		okAST, err := sqlsplit.ParseOracleRestrictedSelect(
+			`SELECT DISTINCT "ORDER_ID" + 1 AS x FROM "SALES"."ORDERS" ORDER BY "ORDERS"."ORDER_ID" + 1`,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		okComp, err := compileRestrictedSelectWithCatalog(okAST, "SALES", metas)
+		if err != nil {
+			t.Fatalf("same-column qualified DISTINCT ORDER BY should compile: %v", err)
+		}
+		assertSequentialPositionalBinds(t, okComp.SQL, okComp.Args)
+		if len(okComp.Args) != 1 || !strings.Contains(okComp.SQL, `ORDER BY "X" ASC`) {
+			t.Fatalf("expected alias reuse with single bind, got SQL=%s args=%#v", okComp.SQL, okComp.Args)
+		}
+
+		badAST, err := sqlsplit.ParseOracleRestrictedSelect(
+			`SELECT DISTINCT o."ORDER_ID" + 1 AS x FROM "SALES"."ORDERS" o INNER JOIN "SALES"."ORDER_ITEMS" i ON o."ORDER_ID" = i."ORDER_ID" ORDER BY i."ORDER_ID" + 1`,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := compileRestrictedSelectWithCatalog(badAST, "SALES", metas); err == nil {
+			t.Fatal("different join side in DISTINCT ORDER BY must fail")
+		} else {
+			requireCode(t, err, dto.ErrInvalidArgument)
+		}
+	})
+
+	t.Run("CTE named DUAL resolves to CTE while explicit SYS.DUAL stays DUAL probe", func(t *testing.T) {
+		ast, err := sqlsplit.ParseOracleRestrictedSelect(`WITH "DUAL" (n) AS (SELECT 7 FROM SYS.DUAL) SELECT n FROM dual`)
+		if err != nil {
+			t.Fatalf("parse failed: %v", err)
+		}
+		compiled, err := compileRestrictedSelectWithCatalog(ast, "SALES", metas)
+		if err != nil {
+			t.Fatalf("compile failed: %v", err)
+		}
+		assertSequentialPositionalBinds(t, compiled.SQL, compiled.Args)
+		if !strings.Contains(compiled.SQL, `WITH cte_h0 ("N") AS (SELECT :1 AS "c0" FROM SYS.DUAL) SELECT t_h0."N" AS "N" FROM cte_h0 t_h0`) {
+			t.Fatalf("unexpected DUAL CTE SQL:\n%s", compiled.SQL)
+		}
+	})
+}
+
+type scriptedOracleQueryStep struct {
+	wantSubstr string
+	wantArgs   int
+	cols       []string
+	rows       [][]sqlDriver.Value
+}
+
+type scriptedOracleConnector struct {
+	t     *testing.T
+	steps []scriptedOracleQueryStep
+	idx   int
+}
+
+func (c *scriptedOracleConnector) Connect(context.Context) (sqlDriver.Conn, error) { return c, nil }
+func (c *scriptedOracleConnector) Driver() sqlDriver.Driver                       { return nil }
+func (c *scriptedOracleConnector) Prepare(string) (sqlDriver.Stmt, error)         { return nil, io.EOF }
+func (c *scriptedOracleConnector) Close() error                                   { return nil }
+func (c *scriptedOracleConnector) Begin() (sqlDriver.Tx, error)                   { return nil, io.EOF }
+
+func (c *scriptedOracleConnector) QueryContext(_ context.Context, query string, args []sqlDriver.NamedValue) (sqlDriver.Rows, error) {
+	if c.idx >= len(c.steps) {
+		c.t.Fatalf("unexpected extra query %d: %s", c.idx, query)
+	}
+	step := c.steps[c.idx]
+	c.idx++
+	if step.wantSubstr != "" && !strings.Contains(query, step.wantSubstr) {
+		c.t.Fatalf("step %d query %q missing %q", c.idx-1, query, step.wantSubstr)
+	}
+	if step.wantArgs >= 0 && len(args) != step.wantArgs {
+		c.t.Fatalf("step %d got %d args, want %d", c.idx-1, len(args), step.wantArgs)
+	}
+	return &scriptedOracleRows{cols: step.cols, rows: step.rows}, nil
+}
+
+type scriptedOracleRows struct {
+	cols []string
+	rows [][]sqlDriver.Value
+	pos  int
+}
+
+func (r *scriptedOracleRows) Columns() []string { return r.cols }
+func (r *scriptedOracleRows) Close() error      { return nil }
+func (r *scriptedOracleRows) Next(dest []sqlDriver.Value) error {
+	if r.pos >= len(r.rows) {
+		return io.EOF
+	}
+	copy(dest, r.rows[r.pos])
+	r.pos++
+	return nil
+}
+
+func TestReadMViewBodyConcurrentOversizeAndDelete(t *testing.T) {
+	t.Run("concurrent oversized replacement preserves ORA-20001 without transferring LONG", func(t *testing.T) {
+		sc := &scriptedOracleConnector{
+			t: t,
+			steps: []scriptedOracleQueryStep{
+				{wantSubstr: "SELECT query_len FROM SYS.ALL_MVIEWS", wantArgs: 2, cols: []string{"QUERY_LEN"}, rows: [][]sqlDriver.Value{{int64(50)}}},
+				{wantSubstr: "AND query_len >= 1 AND query_len <= :3", wantArgs: 3, cols: []string{"QUERY_LEN", "QUERY"}, rows: nil},
+				{wantSubstr: "SELECT query_len FROM SYS.ALL_MVIEWS", wantArgs: 2, cols: []string{"QUERY_LEN"}, rows: [][]sqlDriver.Value{{int64(500000)}}},
+			},
+		}
+		db := sql.OpenDB(sc)
+		defer db.Close()
+		sqlConn, err := db.Conn(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sqlConn.Close()
+		c := &Conn{session: sqlConn}
+		_, err = c.readMViewBody(t.Context(), "SALES", "MV_BIG", 1024)
+		ae := requireCode(t, err, dto.ErrUnsupported)
+		if ae.Detail != "ORA-20001" {
+			t.Fatalf("want ORA-20001 detail on concurrent oversize, got %+v", ae)
+		}
+	})
+
+	t.Run("concurrently dropped mview returns ErrNotFound", func(t *testing.T) {
+		sc := &scriptedOracleConnector{
+			t: t,
+			steps: []scriptedOracleQueryStep{
+				{wantSubstr: "SELECT query_len FROM SYS.ALL_MVIEWS", wantArgs: 2, cols: []string{"QUERY_LEN"}, rows: [][]sqlDriver.Value{{int64(50)}}},
+				{wantSubstr: "AND query_len >= 1 AND query_len <= :3", wantArgs: 3, cols: []string{"QUERY_LEN", "QUERY"}, rows: nil},
+				{wantSubstr: "SELECT query_len FROM SYS.ALL_MVIEWS", wantArgs: 2, cols: []string{"QUERY_LEN"}, rows: nil},
+			},
+		}
+		db := sql.OpenDB(sc)
+		defer db.Close()
+		sqlConn, err := db.Conn(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sqlConn.Close()
+		c := &Conn{session: sqlConn}
+		_, err = c.readMViewBody(t.Context(), "SALES", "MV_GONE", 1024)
+		requireCode(t, err, dto.ErrNotFound)
+	})
 }

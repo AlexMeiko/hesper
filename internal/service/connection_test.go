@@ -464,4 +464,28 @@ func TestOracleSSHAndTCPSServiceFlowAndLegacyRejection(t *testing.T) {
 			t.Fatalf("InspectTargetSnapshot legacy mode %q: got %v, want ErrUnsupported", badMode, err)
 		}
 	}
+
+	// 8. Even when the credential store fails, ResolveConfig must validate Oracle TLS/SSH params FIRST
+	//    and return ErrUnsupported without touching secrets.Get on legacy unsupported Oracle rows.
+	failingSecrets := &failingSecretStore{err: errors.New("keyring unavailable")}
+	svcFailSecret := service.NewConnectionService(repo, failingSecrets, nil, nil)
+	ae = nil
+	if _, err := svcFailSecret.ResolveConfig(ctx, saved.ID, "FREEPDB1"); !errors.As(err, &ae) || ae.Code != dto.ErrUnsupported {
+		t.Fatalf("ResolveConfig with unreadable secret store on legacy TLS row: got %v, want ErrUnsupported", err)
+	}
+	if failingSecrets.getCalls != 0 {
+		t.Fatalf("ResolveConfig touched secrets.Get %d times before rejecting legacy unsupported Oracle TLS row", failingSecrets.getCalls)
+	}
 }
+
+type failingSecretStore struct {
+	err      error
+	getCalls int
+}
+
+func (f *failingSecretStore) Get(string) (string, error) {
+	f.getCalls++
+	return "", f.err
+}
+func (f *failingSecretStore) Set(string, string) error { return f.err }
+func (f *failingSecretStore) Delete(string) error      { return f.err }

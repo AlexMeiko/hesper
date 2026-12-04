@@ -1151,7 +1151,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
             <span class="text-xs truncate flex-1">{{ node.sequence.name }}</span>
             <button
               type="button"
-              class="hidden group-hover:inline-flex btn btn-ghost btn-icon-xs shrink-0"
+              class="inline-flex opacity-0 group-hover:opacity-100 focus:opacity-100 focus-visible:opacity-100 transition-opacity btn btn-ghost btn-icon-xs shrink-0"
               title="复制序列名"
               @click.stop="copySequenceName(node.schema, node.sequence.name)"
             >
