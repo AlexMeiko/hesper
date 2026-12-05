@@ -7,6 +7,8 @@ import {
   Database,
   History,
   Layers,
+  ListTree,
+  Loader2,
   Play,
   PlayCircle,
   RefreshCw,
@@ -24,6 +26,7 @@ import { useUiStore } from '@/stores/ui'
 import { useWorkspaceStore, type QueryTab } from '@/stores/workspace'
 import { formatDuration } from '@/utils/format'
 import DataGrid, { type GridCopyNotice } from './DataGrid.vue'
+import ExplainPlanTree from './ExplainPlanTree.vue'
 import PaginationBar from './PaginationBar.vue'
 import SessionBanner from './SessionBanner.vue'
 import SqlEditor from './SqlEditor.vue'
@@ -80,6 +83,24 @@ const capabilities = computed(() => activeConn.value?.capabilities)
 const isFixedDatabase = computed(() => Boolean(capabilities.value?.fixedDatabase))
 const isRestrictedReadOnly = computed(() => Boolean(capabilities.value?.restrictedReadOnlyQuery))
 const supportsGracefulCancel = computed(() => capabilities.value?.supportsCancel !== false)
+const supportsExplain = computed(() => {
+  if (capabilities.value) {
+    return Boolean(capabilities.value.supportsExplain)
+  }
+  return dialect.value !== EngineType.EngineOracle
+})
+const explainDisabledTitle = computed(() => {
+  if (!supportsExplain.value) {
+    return 'Oracle EXPLAIN PLAN 可能写入 PLAN_TABLE，受限查询模式已禁用'
+  }
+  if (!props.tab.sql.trim()) {
+    return '请输入单条 SELECT 查询语句以分析执行计划'
+  }
+  return '分析当前语句或选中片段的执行计划 (仅估算计划，不实际执行写入)'
+})
+const hasExplainPane = computed(
+  () => Boolean(props.tab.explainLoading || props.tab.explainResult || props.tab.explainError),
+)
 const serverPdb = computed(() => props.tab.serverPdb || activeConn.value?.serverPdb || '')
 const serverService = computed(() => props.tab.serverService || activeConn.value?.serverService || '')
 const transportMode = computed(() => props.tab.transportMode || activeConn.value?.transportMode || '')
@@ -152,6 +173,14 @@ function runCurrentFromEditor(payload: { sqlOverride?: string; runMode: 'current
 function runAll() {
   if (!queryReady.value) return
   void wsStore.executeQuery(props.tab.id, { runMode: 'all', cursorOffset: 0 })
+}
+
+function runExplainFromButton() {
+  if (!supportsExplain.value || props.tab.explainLoading || !props.tab.sql.trim() || Boolean(props.tab.pendingOp)) {
+    return
+  }
+  const ctx = editorRef.value?.getExecutionContext?.() ?? { runMode: 'current' as const, cursorOffset: 0 }
+  void wsStore.explainQuery(props.tab.id, ctx)
 }
 
 function runRollback() {
@@ -234,6 +263,21 @@ function onGridCopied(notice: GridCopyNotice) {
         >
           <PlayCircle class="w-3.5 h-3.5" />
           全部运行
+        </button>
+
+        <button
+          v-if="!tab.running"
+          type="button"
+          data-testid="query-explain-btn"
+          class="btn"
+          :class="tab.activeResultIdx === -2 && hasExplainPane ? 'btn-active' : ''"
+          :disabled="!supportsExplain || Boolean(tab.explainLoading) || !tab.sql.trim() || Boolean(tab.pendingOp)"
+          :title="explainDisabledTitle"
+          @click="runExplainFromButton"
+        >
+          <Loader2 v-if="tab.explainLoading" class="w-3.5 h-3.5 animate-spin" />
+          <ListTree v-else class="w-3.5 h-3.5" />
+          执行计划 (EXPLAIN)
         </button>
 
         <template v-else>
@@ -507,7 +551,7 @@ function onGridCopied(notice: GridCopyNotice) {
 
         <!-- Result Sub-tabs + Execute-Once Snapshot Pagination Bar -->
         <div
-          v-if="tab.statements.length > 0"
+          v-if="tab.statements.length > 0 || hasExplainPane"
           class="px-3 py-1.5 border-b border-border bg-surface flex flex-wrap items-center justify-between gap-2 shrink-0"
         >
           <!-- Statement Result Tabs -->
@@ -526,12 +570,33 @@ function onGridCopied(notice: GridCopyNotice) {
             </button>
 
             <button
+              v-if="tab.statements.length > 0"
               type="button"
               class="btn btn-xs"
               :class="tab.activeResultIdx === -1 ? 'btn-active' : 'btn-ghost'"
               @click="wsStore.setQueryActiveResult(tab.id, -1)"
             >
               执行明细 ({{ tab.statements.length }})
+            </button>
+
+            <button
+              v-if="hasExplainPane"
+              type="button"
+              data-testid="query-result-tab-explain"
+              class="btn btn-xs"
+              :class="tab.activeResultIdx === -2 ? 'btn-active' : 'btn-ghost'"
+              @click="wsStore.setQueryActiveResult(tab.id, -2)"
+            >
+              <Loader2 v-if="tab.explainLoading" class="w-3 h-3 animate-spin text-accent" />
+              <AlertTriangle v-else-if="tab.explainError" class="w-3 h-3 text-danger" />
+              <ListTree v-else class="w-3 h-3 text-accent" />
+              <span>执行计划</span>
+              <span
+                v-if="tab.explainResult?.warnings && tab.explainResult.warnings.length > 0"
+                class="px-1 rounded-full text-[10px] bg-warning-soft text-warning font-mono-tabular"
+              >
+                {{ tab.explainResult.warnings.length }}
+              </span>
             </button>
           </div>
 
@@ -575,8 +640,30 @@ function onGridCopied(notice: GridCopyNotice) {
           }}</span>
         </div>
 
-        <!-- Result Grid OR Non-ResultSet Summary OR Execution Log -->
-        <template v-if="tab.activeResultIdx === -1">
+        <!-- Result Grid OR Explain Plan Tree OR Non-ResultSet Summary OR Execution Log -->
+        <template v-if="tab.activeResultIdx === -2 && hasExplainPane">
+          <div v-if="tab.explainLoading" class="flex-1 flex items-center justify-center gap-2 text-xs text-ink-muted">
+            <Loader2 class="w-4 h-4 animate-spin text-accent" />
+            <span>正在生成执行计划 (仅估算计划，不执行查询)...</span>
+          </div>
+          <div
+            v-else-if="tab.explainError"
+            data-testid="query-explain-error"
+            class="p-4"
+          >
+            <div class="rounded-lg border border-danger bg-danger-soft text-danger p-3 text-xs space-y-1">
+              <div class="font-semibold flex items-center gap-1.5">
+                <AlertTriangle class="w-4 h-4 shrink-0" />
+                <span>获取执行计划失败 ({{ tab.explainError.code }})</span>
+              </div>
+              <div>{{ tab.explainError.message }}</div>
+              <div v-if="tab.explainError.detail" class="font-mono-tabular opacity-85">{{ tab.explainError.detail }}</div>
+            </div>
+          </div>
+          <ExplainPlanTree v-else-if="tab.explainResult" :result="tab.explainResult" />
+        </template>
+
+        <template v-else-if="tab.activeResultIdx === -1">
           <div class="flex-1 min-h-0 overflow-auto p-3 space-y-2">
             <div
               v-for="st in tab.statements"

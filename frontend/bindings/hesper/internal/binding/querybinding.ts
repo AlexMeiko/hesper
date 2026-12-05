@@ -31,6 +31,10 @@ export function ExecuteSQL(req: dto$0.ExecuteSQLRequest): $CancellablePromise<dt
     return $Call.ByID(3967418630, req);
 }
 
+export function ExplainSQL(req: dto$0.ExplainSQLRequest): $CancellablePromise<dto$0.ExplainResult | null> {
+    return $Call.ByID(2837682218, req);
+}
+
 export function FetchResultPage(req: dto$0.FetchResultPageRequest): $CancellablePromise<dto$0.FetchResultPageResponse | null> {
     return $Call.ByID(2049974811, req);
 }

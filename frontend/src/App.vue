@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted } from 'vue'
-import { Database, FilePlus2, Loader2, Plus, Table2, TerminalSquare, Wrench, X } from 'lucide-vue-next'
+import { Database, FilePlus2, GitCompareArrows, Loader2, Plus, Table2, TerminalSquare, Wrench, X } from 'lucide-vue-next'
 import { api } from '@/api/client'
 import { useDragResize } from '@/composables/useDragResize'
 import { useShortcuts } from '@/composables/useShortcuts'
@@ -22,6 +22,7 @@ import DataImportModal from './components/DataImportModal.vue'
 import DDLReportModal from './components/DDLReportModal.vue'
 import ExplorerSidebar from './components/ExplorerSidebar.vue'
 import QueryTabView from './components/QueryTabView.vue'
+import SchemaDiffView from './components/SchemaDiffView.vue'
 import SettingsModal from './components/SettingsModal.vue'
 import SqlExportModal from './components/SqlExportModal.vue'
 import SqlImportModal from './components/SqlImportModal.vue'
@@ -77,6 +78,9 @@ function tabTooltip(tab: WorkspaceTab): string {
       active?.capabilities.hasDatabases !== false,
     )
     return `${tab.mode === 'create' ? '新建表' : '表设计器'} · ${target}`
+  }
+  if (tab.kind === 'schema_diff') {
+    return `只读结构对比 · ${tab.title}`
   }
   return tab.title
 }
@@ -162,6 +166,7 @@ onUnmounted(() => {
               <Table2 v-else-if="tab.kind === 'browse'" class="w-3.5 h-3.5 shrink-0 text-success" />
               <Database v-else-if="tab.kind === 'overview'" class="w-3.5 h-3.5 shrink-0 text-accent" />
               <Wrench v-else-if="tab.kind === 'designer'" class="w-3.5 h-3.5 shrink-0 text-warning" />
+              <GitCompareArrows v-else-if="tab.kind === 'schema_diff'" class="w-3.5 h-3.5 shrink-0 text-accent" />
               <TerminalSquare v-else class="w-3.5 h-3.5 shrink-0 text-accent" />
 
               <span class="truncate font-medium">{{ tab.title }}</span>
@@ -208,6 +213,7 @@ onUnmounted(() => {
                 <TableBrowseView v-if="tab.kind === 'browse'" :tab="tab" :active="wsStore.activeTabId === tab.id" />
                 <DatabaseOverviewView v-else-if="tab.kind === 'overview'" :tab="tab" :active="wsStore.activeTabId === tab.id" />
                 <TableDesignerView v-else-if="tab.kind === 'designer'" :tab="tab" :active="wsStore.activeTabId === tab.id" />
+                <SchemaDiffView v-else-if="tab.kind === 'schema_diff'" :tab="tab" :active="wsStore.activeTabId === tab.id" />
                 <QueryTabView v-else :tab="tab" :active="wsStore.activeTabId === tab.id" />
               </div>
             </template>

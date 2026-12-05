@@ -6,6 +6,7 @@ import * as ConnectionBinding from "./connectionbinding.js";
 import * as DesignerBinding from "./designerbinding.js";
 import * as QueryBinding from "./querybinding.js";
 import * as SchemaBinding from "./schemabinding.js";
+import * as SchemaDiffBinding from "./schemadiffbinding.js";
 import * as TransferBinding from "./transferbinding.js";
 export {
     ChangeBinding,
@@ -13,5 +14,6 @@ export {
     DesignerBinding,
     QueryBinding,
     SchemaBinding,
+    SchemaDiffBinding,
     TransferBinding
 };

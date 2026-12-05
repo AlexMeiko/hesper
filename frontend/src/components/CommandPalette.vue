@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { FilePlus2, Moon, Plug, Plus, Search, Settings, Sun, Table2 } from 'lucide-vue-next'
+import { FilePlus2, GitCompareArrows, Moon, Plug, Plus, Search, Settings, Sun, Table2 } from 'lucide-vue-next'
 import { useConnectionsStore } from '@/stores/connections'
 import { useSchemaStore } from '@/stores/schema'
 import { useSettingsStore } from '@/stores/settings'
@@ -34,6 +34,33 @@ const entries = computed<PaletteEntry[]>(() => {
       label: '新建数据库连接',
       sub: '配置 MySQL、PostgreSQL、MariaDB、SQLite 或 Oracle 连接',
       run: () => uiStore.openNewConnectionModal(),
+    },
+    {
+      id: 'act-schema-diff',
+      kind: 'action',
+      label: '结构对比 (Schema Diff)',
+      sub: '只读对比两库或两 Schema 的表结构差异并预览同方言同步 DDL',
+      run: () => {
+        const tab = wsStore.activeTab
+        if (
+          tab &&
+          (tab.kind === 'overview' || tab.kind === 'browse' || tab.kind === 'query' || tab.kind === 'designer')
+        ) {
+          wsStore.openSchemaDiff({
+            sourceConnectionId: tab.connectionId,
+            sourceDatabase: tab.database,
+            sourceSchema: tab.schema,
+          })
+        } else if (tab && tab.kind === 'schema_diff') {
+          wsStore.openSchemaDiff({
+            sourceConnectionId: tab.sourceConnectionId,
+            sourceDatabase: tab.sourceDatabase,
+            sourceSchema: tab.sourceSchema,
+          })
+        } else {
+          wsStore.openSchemaDiff()
+        }
+      },
     },
     {
       id: 'act-settings',
@@ -166,6 +193,7 @@ function onKeydown(ev: KeyboardEvent) {
           <Table2 v-if="item.kind === 'table'" class="w-4 h-4 shrink-0 opacity-80" />
           <Plug v-else-if="item.kind === 'connection'" class="w-4 h-4 shrink-0 opacity-80" />
           <Plus v-else-if="item.id === 'act-new-conn'" class="w-4 h-4 shrink-0 opacity-80" />
+          <GitCompareArrows v-else-if="item.id === 'act-schema-diff'" class="w-4 h-4 shrink-0 opacity-80" />
           <Settings v-else-if="item.id === 'act-settings'" class="w-4 h-4 shrink-0 opacity-80" />
           <Sun v-else-if="settings.theme === 'dark'" class="w-4 h-4 shrink-0 opacity-80" />
           <Moon v-else class="w-4 h-4 shrink-0 opacity-80" />

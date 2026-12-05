@@ -52,6 +52,17 @@
 - **完整结构设计与引擎语义**：依次提供 **`列`** (新增/删除/重排、方言类型预设与自由输入、可空/主键/复合主键序、自增与 Identity 选择器、默认值、注释及只读生成列标识)、**`索引`** (`UNIQUE`/有序多列选择/方法/部分索引 `WHERE`)、**`外键`** (本表列/引用表列、`ON UPDATE`/`ON DELETE`，Oracle 自动禁用 `ON UPDATE`)、**`检查约束`** (命名 `CHECK` 表达式)、**`选项`** (表名与重命名、MySQL/MariaDB 引擎与字符集/排序规则、表注释、以及只读展示的表触发器与依赖视图/SQLite `INSTEAD OF` 触发器面板) 与 **`SQL 预览`** (与后端执行严格同源)。
 - **SQLite 12 步安全表重建与五态安全执行**：SQLite 超出原生 `ALTER TABLE` 能力的变更自动生成 12 步安全表重建计划 (`PRAGMA foreign_keys = OFF` 外部开关与必然恢复、`BEGIN IMMEDIATE` 单事务、映射重命名列拷贝、按拓扑序原样删除并重建依赖视图及全部视图 `INSTEAD OF` 触发器、`PRAGMA foreign_key_check` 校验失败整体回滚)，并在 SQL 预览醒目展示 `RequiresTableRebuild` 横幅及受影响视图/触发器清单。全引擎在 `OperationLease` 内复核 `OriginalFingerprint` (并发 DDL 触发 `ERR_SCHEMA_CHANGED`) 与 `OperationTargetSnapshot` (`ERR_PLAN_INVALIDATED`)，生产红标强制逐字输入 `confirmTarget` 且默认聚焦取消；执行结果统一经共享五态 `DDLReportModal` (`applied` / `rolled_back` / `failed` / `not_run` / `outcome_unknown` + `WriteSent()` 断线护栏) 呈现，并自动刷新目录缓存与关联 `BrowseTab`。
 
+### 执行计划可视化分析 (EXPLAIN Tree)
+
+- **四引擎只读计划树 (`MySQL 8.4` / `MariaDB 11.4` / `PostgreSQL 16` / `SQLite 3.54.1`)**：严格执行只读估算 `EXPLAIN` (绝不运行 `EXPLAIN ANALYZE` 且派发前拦截非 `SELECT` / 多语句 / 写语句)，经 Track A 元数据连接执行，绝不干扰当前查询标签页 Track B 的活跃事务或临时表；Oracle 遵循受限只读边界保持 `SupportsExplain=false` (禁用按钮并提示 `EXPLAIN PLAN` 可能写入 `PLAN_TABLE`)。
+- **交互式执行计划树 (`ExplainPlanTree`)**：内置可折叠递归树展示节点类型 (`nodeType`)、表/别名、命中索引徽标、访问类型 (`accessType`)、估算代价 (`cost`)、行数 (`planRows`)、过滤/连接条件及性能警示胶囊 (`全表扫描` / `Using filesort` / `Using temporary` / `TEMP B-TREE`)，支持全部展开/折叠、`树形视图` 与 `原始计划` 切换及一键复制原始 JSON/文本计划。
+
+### 五引擎表结构对比 (Schema Diff)
+
+- **100% 只读全引擎结构对比**：完整覆盖 MySQL / MariaDB / PostgreSQL / SQLite / Oracle 五引擎 (只读与可写连接均可对比，绝不修改源库或目标库)。支持从库管理总览、对象浏览器库/Schema 右键菜单及 `Ctrl+K` 命令面板一键打开 `SchemaDiffTab`。
+- **五态分类与细粒度并排差异**：自动将表归类为 `仅源库` / `仅目标库` / `有差异` / `一致` / `不支持`，提供顶部统计卡片与状态过滤，并排展示列定义、索引、外键、检查约束与表选项的具体字段变更。
+- **同方言同步 DDL 预览与安全护栏**：同引擎 (及 MySQL/MariaDB 同系) 目标复用透明表设计器规划引擎按外键拓扑序生成预览同步脚本 (SQLite 超出原生 `ALTER` 范围时自动生成 12 步安全重建计划)，对仅存在于目标端的表仅输出注释态 `-- DROP TABLE ...;` 提示、绝不自动删表；支持一键复制同步 SQL 或在非 Oracle 引擎中直接打开至目标查询标签审阅；Oracle 目标与跨引擎对比明确给出受限只读 / 同方言边界说明。
+
 ### 流式 CSV / JSON 数据导出与导入
 
 - **五引擎统一流式数据导出 (`CSV` / `JSON Array` / `NDJSON`)**：覆盖 MySQL / MariaDB / PostgreSQL / SQLite / Oracle 五引擎 (只读与可写连接均可导出)。支持自定义列子集、CSV 分隔符 (`,` / `;` / `Tab`)、首行列名、UTF-8 BOM、`NULL` 标记、LF/CRLF 换行符及 JSON 缩进美化；采用单连接一致性读快照、超过 `2^53` 的大整数与 38 位小数无损序列化 (绝不经过 `float64`)、按行完整抓回 BLOB/长文本 (截断无流引用 fail-closed)，先写目标目录唯一临时文件并 `Sync` 后原子替换原文件，支持实时行/字节进度与运行中取消。
@@ -150,6 +161,7 @@ hesper/
 │   ├── service/            # 连接、查询、元数据与网格变更编排
 │   ├── changeset/          # 事务变更计划、结构指纹复核与单持有者状态机
 │   ├── designer/           # 五引擎透明表设计器规划、SQLite 12 步安全表重建与五态执行引擎
+│   ├── schemadiff/         # 五引擎只读表结构对比与同方言预览同步 DDL 生成引擎
 │   ├── transfer/           # 纯 Go 流式 SQL 与 CSV/JSON 导入导出引擎 (同方言保真、PG CopyFrom、拓扑排序与事务护栏)
 │   ├── tunnel/             # SSH 隧道池、通道适配、Known Hosts 与 Agent
 │   ├── session/            # 会话管理、取消栅栏与状态同步
