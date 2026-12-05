@@ -1771,20 +1771,23 @@ func TestERService_BypassControlConnReservedWhenAllMetaSlotsBusy(t *testing.T) {
 		t.Fatalf("expected 4th WithMetaConn to block while all 3 p.sem slots are held, got: %v", satErr)
 	}
 
-	// Despite all 3 p.sem slots being held (2 ER + 1 WithMetaConn), AcquireBypassControlConn
-	// MUST succeed immediately via metaPool's dedicated ctrlSem permit!
+	// Despite all 3 p.sem slots being held (2 ER + 1 WithMetaConn), multiple concurrent
+	// AcquireBypassControlConn calls MUST succeed simultaneously via metaPool's dedicated ctrlSem!
 	ctrlCtx, cancelCtrl := context.WithTimeout(ctx, 1*time.Second)
 	defer cancelCtrl()
-	ctrlConn, releaseCtrl, ctrlErr := st.sessMgr.AcquireBypassControlConn(ctrlCtx, conn.ID, "app")
-	if ctrlErr != nil {
+	ctrlConn1, releaseCtrl1, ctrlErr1 := st.sessMgr.AcquireBypassControlConn(ctrlCtx, conn.ID, "app")
+	if ctrlErr1 != nil || ctrlConn1 == nil {
 		close(releaseAll)
-		t.Fatalf("AcquireBypassControlConn must succeed via dedicated ctrlSem even when all 3 p.sem slots are held: %v", ctrlErr)
+		t.Fatalf("first AcquireBypassControlConn must succeed via dedicated ctrlSem when all 3 p.sem slots are held: conn=%v err=%v", ctrlConn1, ctrlErr1)
 	}
-	if ctrlConn == nil {
+	ctrlConn2, releaseCtrl2, ctrlErr2 := st.sessMgr.AcquireBypassControlConn(ctrlCtx, conn.ID, "app")
+	if ctrlErr2 != nil || ctrlConn2 == nil {
+		releaseCtrl1(false)
 		close(releaseAll)
-		t.Fatalf("expected non-nil bypass control connection")
+		t.Fatalf("second concurrent AcquireBypassControlConn must also succeed via dedicated ctrlSem: conn=%v err=%v", ctrlConn2, ctrlErr2)
 	}
-	releaseCtrl(false)
+	releaseCtrl2(false)
+	releaseCtrl1(false)
 
 	close(releaseAll)
 	if rerr := <-erDone; rerr != nil {
