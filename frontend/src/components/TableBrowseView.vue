@@ -5,7 +5,9 @@ import {
   AlertTriangle,
   Code2,
   Database,
+  Download,
   FileCode2,
+  FileUp,
   Filter,
   Info,
   MapPin,
@@ -55,6 +57,7 @@ const isDrawerOpen = computed(() => gridEdit.isDrawerOpen(props.tab.id))
 
 const conn = computed(() => connStore.getConnection(props.tab.connectionId))
 const activeConn = computed(() => connStore.getActive(props.tab.connectionId))
+const isReadOnly = computed(() => Boolean(conn.value?.readOnly))
 const isRestrictedReadOnly = computed(() => Boolean(activeConn.value?.capabilities.restrictedReadOnlyQuery))
 const dialect = computed<EngineType>(
   () => activeConn.value?.detectedType ?? conn.value?.driver ?? EngineType.EngineMySQL,
@@ -69,6 +72,17 @@ const isSubmitting = computed(() => gridEdit.isSubmitting(props.tab.id))
 const unknownCtx = computed(() => draft.value?.commitUnknown ?? null)
 const postCommitRefreshError = computed(() => draft.value?.postCommitRefreshError ?? null)
 const isTabStale = computed(() => wsStore.isBrowseTabStale(props.tab))
+const isDataImportDisabled = computed(
+  () => isReadOnly.value || Boolean(props.tab.droppedNotice) || isTabStale.value,
+)
+const dataImportDisabledTitle = computed(() => {
+  if (isReadOnly.value) return '当前连接处于只读模式，已禁用 CSV/JSON 数据导入'
+  if (props.tab.droppedNotice) return props.tab.droppedNotice
+  if (isTabStale.value) {
+    return props.tab.staleConnectionNotice || '连接配置或目标表状态已变化，请先重新读取表数据后再导入'
+  }
+  return '从本地 CSV / JSON / NDJSON 文件流式导入数据到当前表'
+})
 const isSavingConn = computed(() => connStore.isSavingConnection(props.tab.connectionId))
 
 const isUnknownConnChanged = computed(() => {
@@ -296,6 +310,25 @@ function openNewQueryFromTable() {
   )
 }
 
+function openDataExport() {
+  uiStore.openDataExportModal({
+    connectionId: props.tab.connectionId,
+    database: props.tab.database,
+    schema: props.tab.schema,
+    table: props.tab.table,
+  })
+}
+
+function openDataImport() {
+  if (isDataImportDisabled.value) return
+  uiStore.openDataImportModal({
+    connectionId: props.tab.connectionId,
+    database: props.tab.database,
+    schema: props.tab.schema,
+    table: props.tab.table,
+  })
+}
+
 function onGridCopied(notice: GridCopyNotice) {
   uiStore.notify(notice.kind, notice.message, notice.detail, notice.detail ? 5500 : 3800)
 }
@@ -416,6 +449,29 @@ function onGridCopied(notice: GridCopyNotice) {
         >
           <Code2 class="w-3.5 h-3.5" />
           SQL
+        </button>
+
+        <button
+          type="button"
+          data-testid="browse-export-data-btn"
+          class="btn"
+          title="导出当前表数据为 CSV / JSON / NDJSON"
+          @click="openDataExport"
+        >
+          <Download class="w-3.5 h-3.5" />
+          导出 CSV/JSON
+        </button>
+
+        <button
+          type="button"
+          data-testid="browse-import-data-btn"
+          class="btn"
+          :disabled="isDataImportDisabled"
+          :title="dataImportDisabledTitle"
+          @click="openDataImport"
+        >
+          <FileUp class="w-3.5 h-3.5" />
+          导入 CSV/JSON
         </button>
 
         <button type="button" class="btn" title="查看列定义、索引与 DDL" @click="openDdl">

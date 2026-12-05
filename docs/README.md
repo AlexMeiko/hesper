@@ -27,7 +27,7 @@
 
 ### Oracle 引擎支持与边界
 
-Oracle 连接使用普通密码账号访问单个固定 `service` 的业务 PDB，支持直连 TCP、SSH 隧道 (复用密码/私钥/SSH Agent、指纹确认与隧道代次失效) 与 TCPS `verify-full` / mTLS (严格校验目标数据库主机名且绝不降级 TCP，不支持 `prefer`/`require`/`verify-ca`)；支持按 `owner` 浏览可见普通表、视图、物化视图与序列，查看表结构/索引与视图/物化视图声明 (只读查看与复制)，查看 `ALL_SEQUENCES` 只读序列元数据 (不调用 `NEXTVAL`)，带受限 `WHERE` 与稳定键排序的表分页浏览，以及独立查询标签中的受限单条 `SELECT` 查询 (支持表别名、`INNER`/`LEFT`/`RIGHT`/`FULL`/`CROSS JOIN`、非递归 `WITH` CTE、`DISTINCT`、安全聚合、`GROUP BY`/`HAVING`、`IN`/`BETWEEN`/`LIKE`/`CASE`、`OFFSET ... FETCH ...`、`Execute-Once` 快照翻页、owner 切换、自动补全、无损 38 位 `NUMBER`/日期时间/RAW 展示与显式"中断并断开该标签")。新建 Oracle 配置默认只读 (`readOnly=true`，允许只读浏览、查询与流式 `.sql` 导出，同时前后端拦截网格写入、对象清理与 `.sql` 导入)；用户显式关闭只读后开放参数化 (`:1`/`:2`) 事务网格编辑 (`INSERT`/`UPDATE`/`DELETE`，含表锁、物理对象身份与结构指纹复核、乐观并发冲突检测)、对象清理 (`TRUNCATE TABLE` / `DROP TABLE|VIEW|MATERIALIZED VIEW|SEQUENCE`、五态报告与 `VerifyCleanupTargets`/`VerifyDropTargets` 事后核对) 以及流式 `.sql` 导出与导入 (分离表/索引/触发器/自增身份列，支持有界完整 `CLOB`/`NCLOB`/`BLOB`/`RAW` 与独立 `/` 终结的 PL/SQL 块，派发前拒绝 SQL*Plus 指令并在活跃事务内拒绝隐式提交 DDL)，而自由 SQL 查询工作台始终保持受限只读查询。自由 SQL 编辑器写入/DDL/PL/SQL、优雅取消 (`SupportsCancel=false`) 与 19c 实库兼容认证留待后续增量开放。
+Oracle 连接使用普通密码账号访问单个固定 `service` 的业务 PDB，支持直连 TCP、SSH 隧道 (复用密码/私钥/SSH Agent、指纹确认与隧道代次失效) 与 TCPS `verify-full` / mTLS (严格校验目标数据库主机名且绝不降级 TCP，不支持 `prefer`/`require`/`verify-ca`)；支持按 `owner` 浏览可见普通表、视图、物化视图与序列，查看表结构/索引与视图/物化视图声明 (只读查看与复制)，查看 `ALL_SEQUENCES` 只读序列元数据 (不调用 `NEXTVAL`)，带受限 `WHERE` 与稳定键排序的表分页浏览，以及独立查询标签中的受限单条 `SELECT` 查询 (支持表别名、`INNER`/`LEFT`/`RIGHT`/`FULL`/`CROSS JOIN`、非递归 `WITH` CTE、`DISTINCT`、安全聚合、`GROUP BY`/`HAVING`、`IN`/`BETWEEN`/`LIKE`/`CASE`、`OFFSET ... FETCH ...`、`Execute-Once` 快照翻页、owner 切换、自动补全、无损 38 位 `NUMBER`/日期时间/RAW 展示与显式"中断并断开该标签")。新建 Oracle 配置默认只读 (`readOnly=true`，允许只读浏览、查询与流式 `.sql` / CSV / JSON 导出，同时前后端拦截网格写入、对象清理、`.sql` 导入与 CSV/JSON 导入)；用户显式关闭只读后开放参数化 (`:1`/`:2`) 事务网格编辑 (`INSERT`/`UPDATE`/`DELETE`，含表锁、物理对象身份与结构指纹复核、乐观并发冲突检测)、对象清理 (`TRUNCATE TABLE` / `DROP TABLE|VIEW|MATERIALIZED VIEW|SEQUENCE`、五态报告与 `VerifyCleanupTargets`/`VerifyDropTargets` 事后核对)、流式 `.sql` 导出与导入 (分离表/索引/触发器/自增身份列，支持有界完整 `CLOB`/`NCLOB`/`BLOB`/`RAW` 与独立 `/` 终结的 PL/SQL 块，派发前拒绝 SQL*Plus 指令并在活跃事务内拒绝隐式提交 DDL) 以及流式 CSV / JSON 数据导出与导入 (事务内 `LOCK TABLE ... IN ROW SHARE MODE NOWAIT` 与 `:1`/`:2` 参数化无损 `NUMBER` 批量写入)，而自由 SQL 查询工作台始终保持受限只读查询。自由 SQL 编辑器写入/DDL/PL/SQL、优雅取消 (`SupportsCancel=false`) 与 19c 实库兼容认证留待后续增量开放。
 
 | 实测数据库 | 账号与场景 | 验证结果 |
 | --- | --- | --- |
@@ -45,6 +45,6 @@ Oracle 连接使用普通密码账号访问单个固定 `service` 的业务 PDB�
 | :--- | :--- |
 | [**README.md**](./README.md) | 四库产品范围、共同体验基线与文档导航 |
 | [**01-system-architecture.md**](./01-system-architecture.md) | 技术栈清单、模块分层与依赖方向、小接口由谁消费、状态由谁持有、跨界通信通道与本地安全存储 |
-| [**02-database-engine-design.md**](./02-database-engine-design.md) | 驱动接口与能力模型、取消与断线状态机、只读与翻页语义、网格写入与并发冲突规则、对象清理的执行与结果报告、流式 SQL 导入导出契约的**唯一权威定义** |
+| [**02-database-engine-design.md**](./02-database-engine-design.md) | 驱动接口与能力模型、取消与断线状态机、只读与翻页语义、网格写入与并发冲突规则、对象清理的执行与结果报告、流式 SQL 与 CSV/JSON 导入导出契约的**唯一权威定义** |
 | [**03-ui-ux-and-frontend.md**](./03-ui-ux-and-frontend.md) | 高频短路径交互流程、异常提示落点与用户决策引导、前端状态归属与快捷键规范 |
 | [**04-build-packaging-roadmap.md**](./04-build-packaging-roadmap.md) | 跨平台构建、打包与 Linux 桌面兼容，支持的数据库版本与已知限制 |

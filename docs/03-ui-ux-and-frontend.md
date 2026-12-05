@@ -64,7 +64,7 @@
 | `useUiStore` | 全局 Toast 通知与全部浮窗状态（连接/设置/DDL/值预览/快速跳转/二次确认框），统一管理 `Esc` 关闭层级栈 |
 | `useSettingsStore` | 外观主题 (跟随系统/亮色/暗色)、字号缩放与统一行高指标 (`densityMetrics`)、侧栏宽度、默认页大小、不可见空白符显示开关、单元格编辑方式 (`gridEditSurface`: 默认贴附气泡 / 可切右侧常驻可关闭面板) 及面板宽度、草稿新增行位置 (`draftInsertPosition`: 默认置顶 / 可切置底) |
 | `useGridEditStore` | 按 `tabId` 绑定读取页连接代次的未提交草稿 (增/改/删单元格)、Undo/Redo 栈、单飞行提交门禁、`unknown` 冻结摘要与原目标核对状态、分标签右侧编辑面板开关状态、以及气泡 / 右侧面板 / `ValueInspector` 三端共享编辑缓冲 |
-| `useTransferStore` | 订阅 `transfer:progress` 后台进度事件、跟踪在途 SQL 导出/导入任务与取消请求，并在断开连接、删除连接或关闭库总览标签页时提供活跃传输二次确认门禁 |
+| `useTransferStore` | 订阅 `transfer:progress` 后台进度事件、跟踪在途 SQL 与 CSV/JSON 导出/导入任务与取消请求，并在断开连接、删除连接或关闭库总览标签页时提供活跃传输二次确认门禁 |
 
 > `frontend/bindings/` 由 `wails3 generate bindings` 自动生成，禁止手改；`frontend/src/api/types.ts` 仅导出纯 DTO 类型/枚举与无状态 URL 工具，与 `frontend/src/api/client.ts`（懒加载 Wails RPC 绑定与统一 `AppError` 归一化）解耦。
 
@@ -123,6 +123,11 @@
 ### 4.4 流式 SQL 文件导出与导入 (`SqlExportModal` / `SqlImportModal`)
 - **导出弹窗 (`SqlExportModal.vue`)**：五引擎统一开放 (只读与可写连接均可导出)。打开或变更所选表 / 导出选项时调用轻量 `PreviewExportSQL`，展示阻断导出的不支持对象原因 (`unsupportedObjects`)、同库/同 Schema 缺失外键父表 (`externalFkParents`，提供一键 `[补选缺失父表]` 按钮) 与跨 Schema 前提 (`crossSchemaFkParents`)、以及快照一致性警示 (`snapshotWarnings`，含 MyISAM、PG 序列 MVCC 与 Oracle `ALL_SEQUENCES.LAST_NUMBER` 缓存边界)；Oracle 连接另在弹窗内提示 `SET TRANSACTION READ ONLY` 快照、分离建表/独立索引/装载后 `/` 触发器、`START WITH LIMIT VALUE` 与有界 LOB 语义；仅勾选「包含表结构」时允许勾选 `DROP TABLE IF EXISTS` (取消包含结构时自动清除并禁用)；携带 `targetSnapshot` 执行并展示实时表/行/字节进度与 `[取消导出]` 按钮；目标变化返回 `ERR_PLAN_INVALIDATED` 时提示重新预览。
 - **导入弹窗 (`SqlImportModal.vue`)**：五引擎统一开放。选文件后调用 `PreviewImportSQL` 展示文件路径、大小、起始库/Schema 与有限前段预览 (绝不整文件载入内存)，并明确警示显式限定对象名按原名执行不做 Schema 重映射且脚本内 `USE`/`SET search_path` 可能作用其他库或 Schema (Oracle 连接另提示支持含独立 `/` 终结符的 PL/SQL 块、派发前拒绝 SQL*Plus 指令与活跃事务内拒绝隐式提交 DDL)；手动修改文件路径自动清除旧预览直至重新加载预览；只读连接顶部红框明确阻断并禁用提交；生产色标 (`red`) 下强制输入 `confirmTarget` 解锁 (缺 `confirmTarget` 时 fail-closed) 且默认聚焦 `[取消]`；运行中支持实时进度与 `[取消导入]`，并阻止按 `Esc` 误关弹窗；进度与结果严格标示「执行成功语句数」(绝不标「已提交数」)，显式事务出错回滚限定标示「事务性改动已回滚」，出现 `outcome_unknown` 时置顶红条标出精确语句号与行号、锁定再次导入直至用户显式勾选人工核对确认并提供一键复制错误明细，导入完成后自动刷新 `schemaStore` 目录缓存。
+
+### 4.5 流式 CSV / JSON 数据导出与导入 (`DataExportModal` / `DataImportModal`)
+- **统一入口**：在实时表浏览工具栏 (`TableBrowseView.vue`)、库管理表行溢出菜单 (`DatabaseOverviewView.vue`) 与对象树表右键菜单 (`ExplorerSidebar.vue`) 同步提供 `[导出 CSV/JSON]` (五引擎只读与可写均开放) 与 `[导入 CSV/JSON]` (五引擎可写连接开放，只读连接禁用并附明确只读提示)。
+- **数据导出弹窗 (`DataExportModal.vue`)**：支持 `CSV` / `JSON Array` / `NDJSON` 格式切换，按格式展示 CSV 分隔符 (`,`/`;`/`\t`)、首行列名、UTF-8 BOM、`NULL` 标记、LF/CRLF 换行符与 JSON 美化开关；打开时调用 `PreviewExportData` 展示列勾选清单 (支持全选/清空/自定义子集)、阻断原因 (`unsupportedReasons`) 与快照边界提示 (`snapshotWarnings`)；携带 `targetSnapshot` 流式导出并实时显示已处理行数、已写入字节与 `[取消]` 按钮 (运行期间拦截 `Esc` 误关)，收到 `ERR_PLAN_INVALIDATED` 时清空旧预览并引导点击 `[重新预览]`。
+- **数据导入弹窗 (`DataImportModal.vue`)**：选文件后调用离线 `PreviewImportData` 展示前段有界采样表 (<= 20 行 / 64 KiB) 与**交互式列映射表** (源列 → 目标表列下拉选择 + 跳过复选框，自动标示并禁用 `VIRTUAL`/`STORED` 生成列与 `GENERATED ALWAYS` 身份列，校验重复映射与空映射)；`continueOnError` 明确区分单事务原子回滚 (PostgreSQL 下自动启用 `pgx.CopyFrom` 高速通道并显示提示) 与非原子逐行容错继续；只读连接顶部红框明确阻断，生产色标 (`red`) 连接强制逐字输入 `confirmTarget` 解锁且默认聚焦 `[取消]`；运行中展示实时字节/行进度与 `[取消导入]`；结果面板呈现已导入行数、失败行数、PostgreSQL `pgx.CopyFrom` 徽标、1-based `rowErrors` 行级错误明细表 (含一键复制错误明细) 及 `outcome_unknown` 高危红条 (需勾选人工核对后方可重试)，并在导入完成后自动刷新目标表对应的干净 `BrowseTab` (含草稿的标签仅标为待刷新以防覆盖本地草稿) 与 `schemaStore` 对象列表。
 
 ---
 

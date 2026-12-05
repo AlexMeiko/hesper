@@ -730,6 +730,68 @@ type SQLImportExecutor interface {
 	RollbackImportTx(ctx context.Context) error
 }
 
+// --- Streaming Structured Data (CSV / JSON) Import Support Interfaces ---
+
+// BulkCopyImporter is an optional fast-path interface implemented by drivers (such as PostgreSQL
+// via pgx.CopyFrom) that support protocol-level bulk row streaming inside the connection's active
+// transaction.
+//
+// Cell values in rows may be nil (SQL NULL), string, json.Number, signed/unsigned integers,
+// float32/float64, bool, []byte, time.Time, driver.OracleNumberParam, or native driver types
+// (such as pgtype.Numeric). Implementations normalize lossless numeric values without float64
+// rounding, call ResetWireTracker() immediately before writing to the wire, and preserve
+// WriteSent() on any transport or protocol error.
+type BulkCopyImporter interface {
+	CopyFromRows(ctx context.Context, schema, table string, columns []string, rows [][]any) (int64, error)
+}
+
+// OracleDataImportColumn describes one target column for Oracle parameterized data import.
+// DataType is optional Oracle native type metadata (e.g. "NUMBER", "DATE", "TIMESTAMP(6)",
+// "TIMESTAMP(6) WITH TIME ZONE", "TIMESTAMP(6) WITH LOCAL TIME ZONE", "RAW", "BLOB", "CLOB",
+// "NCLOB", "BOOLEAN", "VARCHAR2"); when omitted, plain ":N" binding is used with automatic
+// OracleNumberParam -> oraTypes.Number conversion.
+type OracleDataImportColumn struct {
+	Name     string
+	DataType string
+}
+
+// OracleDataImportTarget identifies the Oracle table and ordered target columns for safe
+// parameterized CSV/JSON data import.
+type OracleDataImportTarget struct {
+	Database string
+	Schema   string
+	Table    string
+	Columns  []OracleDataImportColumn
+}
+
+// OracleDataImportTx represents a locked, parameterized Oracle data import transaction opened via
+// OracleDataImporter.BeginDataImport.
+//
+// Implementations fail closed on read-only connections before touching the wire, acquire
+// LOCK TABLE "OWNER"."TABLE" IN ROW SHARE MODE NOWAIT before any DML, execute sequential
+// parameterized INSERT INTO "OWNER"."TABLE" (...) VALUES (:1, :2, ...) statements using lossless
+// OracleNumberParam / oraTypes.Number encoding, reset the wire tracker before each write/commit,
+// and never clear WriteSent() on error.
+type OracleDataImportTx interface {
+	// InsertRow inserts a single row inside the active Oracle transaction.
+	// Oracle statement-level errors do not abort the enclosing transaction, enabling ContinueOnError.
+	InsertRow(ctx context.Context, values []any) error
+	// InsertRows inserts rows sequentially inside the active Oracle transaction, stopping on the
+	// first error and returning (rowsInsertedBeforeError, failedRowIndex, err).
+	// When err == nil, failedRowIndex is -1 and inserted == int64(len(rows)).
+	InsertRows(ctx context.Context, rows [][]any) (inserted int64, failedIndex int, err error)
+	// Commit commits the active Oracle import transaction with strict tri-state outcome reporting.
+	Commit(ctx context.Context) CommitResult
+	// Rollback rolls back the active Oracle import transaction and releases the physical conn slot.
+	Rollback(ctx context.Context) error
+}
+
+// OracleDataImporter is an optional interface implemented by the Oracle driver strictly for
+// OperationLease streaming CSV/JSON data imports, leaving Conn.Exec fail-closed.
+type OracleDataImporter interface {
+	BeginDataImport(ctx context.Context, target OracleDataImportTarget, clientReadOnly bool) (OracleDataImportTx, error)
+}
+
 // ConnTxState is the driver-observed transaction state on a physical connection.
 type ConnTxState string
 

@@ -205,6 +205,36 @@ func Run(paths config.Paths, assets fs.FS) error {
 			PromptForSingleSelection()
 	})
 
+	binding.AttachExportDataPathPicker(transferBinding, func(defaultFilename, format string) (string, error) {
+		dlg := app.Dialog.SaveFile().
+			AttachToWindow(mainWin).
+			SetMessage("选择导出数据文件保存位置")
+		switch strings.ToLower(strings.TrimSpace(format)) {
+		case string(dto.DataFormatJSONArray):
+			dlg.AddFilter("JSON 数组文件 (*.json)", "*.json")
+		case string(dto.DataFormatNDJSON):
+			dlg.AddFilter("NDJSON 文件 (*.ndjson, *.jsonl)", "*.ndjson;*.jsonl")
+		default:
+			dlg.AddFilter("CSV 表格文件 (*.csv)", "*.csv")
+		}
+		dlg.AddFilter("所有文件 (*.*)", "*")
+		if strings.TrimSpace(defaultFilename) != "" {
+			dlg.SetFilename(defaultFilename)
+		}
+		return dlg.PromptForSingleSelection()
+	})
+
+	binding.AttachImportDataFilePicker(transferBinding, func() (string, error) {
+		return app.Dialog.OpenFile().
+			AttachToWindow(mainWin).
+			SetTitle("选择要导入的 CSV / JSON 数据文件").
+			AddFilter("数据文件 (*.csv, *.tsv, *.json, *.ndjson, *.jsonl)", "*.csv;*.tsv;*.json;*.ndjson;*.jsonl").
+			AddFilter("CSV / TSV 文件 (*.csv, *.tsv)", "*.csv;*.tsv").
+			AddFilter("JSON / NDJSON 文件 (*.json, *.ndjson, *.jsonl)", "*.json;*.ndjson;*.jsonl").
+			AddFilter("所有文件 (*.*)", "*").
+			PromptForSingleSelection()
+	})
+
 	return app.Run()
 }
 

@@ -80,6 +80,18 @@ const sqlImportDisabledTitle = computed(() =>
       ? '请先确认当前 Schema 后再导入'
       : '流式导入本地 .sql 文件',
 )
+const dataExportDisabledTitle = computed(() =>
+  !isSchemaConfirmed.value
+    ? '请先确认当前 Schema 后再导出'
+    : '导出该表数据为 CSV / JSON / NDJSON',
+)
+const dataImportDisabledTitle = computed(() =>
+  isReadOnly.value
+    ? '当前连接处于只读模式，已禁用 CSV/JSON 数据导入'
+    : !isSchemaConfirmed.value
+      ? '请先确认当前 Schema 后再导入'
+      : '从本地 CSV / JSON / NDJSON 文件导入数据到该表',
+)
 const viewsDefinitionOnly = computed(() => Boolean(caps.value?.viewDefinitionsOnly || caps.value?.viewsDefinitionOnly))
 const isMultiDb = computed(() => caps.value?.hasDatabases !== false)
 const hasSchemas = computed(() => Boolean(caps.value?.hasSchemas))
@@ -353,6 +365,26 @@ function openSqlImport() {
   })
 }
 
+function openDataExport(table: string) {
+  if (sqlTransferDisabled.value || !table) return
+  uiStore.openDataExportModal({
+    connectionId: props.tab.connectionId,
+    database: props.tab.database,
+    schema: props.tab.schema,
+    table,
+  })
+}
+
+function openDataImport(table: string) {
+  if (sqlImportDisabled.value || !table) return
+  uiStore.openDataImportModal({
+    connectionId: props.tab.connectionId,
+    database: props.tab.database,
+    schema: props.tab.schema,
+    table,
+  })
+}
+
 async function copyNames(names: string[]) {
   if (!isSchemaConfirmed.value || names.length === 0) return
   const formatted = names.map((n) => (props.tab.schema ? `${props.tab.schema}.${n}` : n)).join('\n')
@@ -449,8 +481,8 @@ function openRowMenu(ev: MouseEvent, row: OverviewRow) {
   ev.stopPropagation()
   const rect = (ev.currentTarget as HTMLElement).getBoundingClientRect()
   rowMenu.value = {
-    x: Math.min(rect.right - 160, window.innerWidth - 176),
-    y: Math.min(rect.bottom + 4, window.innerHeight - 180),
+    x: Math.max(8, Math.min(rect.right - 176, window.innerWidth - 188)),
+    y: Math.max(8, Math.min(rect.bottom + 4, window.innerHeight - 260)),
     kind: row.kind,
     name: row.name,
     isTable: row.section === 'tables',
@@ -1012,7 +1044,7 @@ onBeforeUnmount(() => {
     <div
       v-if="rowMenu"
       data-testid="overview-row-menu"
-      class="fixed z-50 w-40 rounded-lg border border-border-strong bg-elevated py-1 shadow-xl"
+      class="fixed z-50 w-44 rounded-lg border border-border-strong bg-elevated py-1 shadow-xl"
       :style="{ left: `${rowMenu.x}px`, top: `${rowMenu.y}px` }"
       @click.stop
     >
@@ -1041,6 +1073,30 @@ onBeforeUnmount(() => {
         @click="!sqlTransferDisabled && (openSqlExport([rowMenu.name]), closeRowMenu())"
       >
         导出 SQL 文件
+      </button>
+      <button
+        v-if="rowMenu.isTable"
+        type="button"
+        data-testid="overview-row-menu-export-data"
+        class="w-full text-left px-3 py-1.5 text-xs border-0 bg-transparent"
+        :class="sqlTransferDisabled ? 'text-ink-faint cursor-not-allowed' : 'text-ink hover:bg-subtle cursor-pointer'"
+        :disabled="sqlTransferDisabled"
+        :title="dataExportDisabledTitle"
+        @click="!sqlTransferDisabled && (openDataExport(rowMenu.name), closeRowMenu())"
+      >
+        导出 CSV/JSON
+      </button>
+      <button
+        v-if="rowMenu.isTable"
+        type="button"
+        data-testid="overview-row-menu-import-data"
+        class="w-full text-left px-3 py-1.5 text-xs border-0 bg-transparent"
+        :class="sqlImportDisabled ? 'text-ink-faint cursor-not-allowed' : 'text-ink hover:bg-subtle cursor-pointer'"
+        :disabled="sqlImportDisabled"
+        :title="dataImportDisabledTitle"
+        @click="!sqlImportDisabled && (openDataImport(rowMenu.name), closeRowMenu())"
+      >
+        导入 CSV/JSON
       </button>
       <div class="my-1 border-t border-border" />
       <button

@@ -301,13 +301,7 @@ func (s *TransferService) PreviewImportSQL(ctx context.Context, req dto.ImportSQ
 		return dto.ImportSQLPreview{}, asAppError(err, dto.ErrInternal, "读取 SQL 文件预览失败")
 	}
 
-	confirmTarget := info.Snapshot.Database
-	if info.EffectiveDialect == dto.EngineSQLite && strings.TrimSpace(info.ConnectionName) != "" {
-		confirmTarget = strings.TrimSpace(info.ConnectionName)
-	}
-	if confirmTarget == "" {
-		confirmTarget = strings.TrimSpace(info.ConnectionName)
-	}
+	confirmTarget := deriveImportConfirmTarget(info)
 
 	warnings := []string{
 		"脚本中显式限定的库名或 Schema 对象名将按原名执行，不做 Schema 重映射；脚本内的 USE / SET search_path 可能作用于其他库或 Schema",
@@ -683,6 +677,704 @@ func (s *TransferService) importSQLFileInternal(
 	})
 	if err != nil {
 		appErr := asAppError(err, dto.ErrInternal, "流式 SQL 导入失败")
+		attachSaveOutcomeToError(appErr, carrier)
+		return dto.TransferResult{}, appErr
+	}
+	if carrier != nil {
+		res.CredentialSaved = carrier.credentialSaved.Load()
+		res.SaveWarning = carrier.getSaveWarning()
+	}
+	return res, nil
+}
+
+// --- Streaming Structured Data (CSV / JSON Array / NDJSON) Export & Import ---
+
+// PreviewExportData inspects a single table's columns, exportability, and snapshot warnings
+// without creating any temporary file.
+func (s *TransferService) PreviewExportData(ctx context.Context, req dto.ExportDataPreviewRequest) (dto.ExportDataPreview, error) {
+	return s.previewExportDataInternal(ctx, req, nil)
+}
+
+// PreviewExportDataWithSSHSecret runs PreviewExportData supplying a runtime SSH password or passphrase.
+func (s *TransferService) PreviewExportDataWithSSHSecret(
+	ctx context.Context,
+	req dto.ExportDataPreviewRequest,
+	sshSecret string,
+	saveSecret bool,
+) (dto.ExportDataPreview, error) {
+	reqCtx, carrier := withRuntimeSSHSecret(ctx, sshSecret, saveSecret)
+	return s.previewExportDataInternal(reqCtx, req, carrier)
+}
+
+func (s *TransferService) previewExportDataInternal(
+	ctx context.Context,
+	req dto.ExportDataPreviewRequest,
+	carrier *runtimeSSHSecret,
+) (dto.ExportDataPreview, error) {
+	if s.inspectSnapshot == nil {
+		return dto.ExportDataPreview{}, dto.NewAppError(dto.ErrInternal, "目标快照服务未初始化", "")
+	}
+	if strings.TrimSpace(req.Table) == "" {
+		appErr := dto.NewAppError(dto.ErrInvalidArgument, "导出表名不能为空", "")
+		attachSaveOutcomeToError(appErr, carrier)
+		return dto.ExportDataPreview{}, appErr
+	}
+	info, err := s.inspectSnapshot(ctx, req.ConnectionID, req.Database, req.Schema)
+	if err != nil {
+		appErr := asAppError(err, dto.ErrInternal, "读取连接目标快照失败")
+		attachSaveOutcomeToError(appErr, carrier)
+		return dto.ExportDataPreview{}, appErr
+	}
+	if info.Snapshot.Engine == dto.EngineOracle || info.EffectiveDialect == dto.EngineOracle {
+		if strings.TrimSpace(info.Snapshot.Schema) == "" {
+			appErr := dto.NewAppError(dto.ErrInvalidArgument, "Oracle 导出必须指定目标 Schema (Owner)", "")
+			attachSaveOutcomeToError(appErr, carrier)
+			return dto.ExportDataPreview{}, appErr
+		}
+	}
+	if info.Snapshot.Engine == dto.EngineSQLite || info.EffectiveDialect == dto.EngineSQLite {
+		if dbErr := validateSQLiteCleanupDB(req.Database); dbErr != nil {
+			attachSaveOutcomeToError(dbErr, carrier)
+			return dto.ExportDataPreview{}, dbErr
+		}
+	}
+
+	expected := driver.SourceRef{
+		ConnectionID:   info.Snapshot.ConnectionID,
+		ConfigVersion:  info.Snapshot.ConfigVersion,
+		LifecycleEpoch: info.Snapshot.LifecycleEpoch,
+		Target: driver.ResolvedTarget{
+			Engine:   info.Snapshot.Engine,
+			Host:     info.Snapshot.Host,
+			Port:     info.Snapshot.Port,
+			FilePath: info.Snapshot.FilePath,
+			Database: info.Snapshot.Database,
+			Schema:   info.Snapshot.Schema,
+			ReadOnly: info.Snapshot.ReadOnly,
+		},
+	}
+
+	ctx = withExpectedConfigVersion(ctx, expected.ConfigVersion)
+	if carrier != nil {
+		carrier.expectedCfgVer = expected.ConfigVersion
+	}
+	if s.prepareSSHSecret != nil {
+		s.prepareSSHSecret(ctx, req.ConnectionID, carrier)
+	}
+
+	lease, err := s.sessMgr.AcquireOperation(ctx, req.ConnectionID, info.Snapshot.Database, &expected)
+	if err != nil {
+		appErr := asAppError(err, dto.ErrConnectionFailed, "建立数据导出预览连接失败")
+		attachSaveOutcomeToError(appErr, carrier)
+		return dto.ExportDataPreview{}, appErr
+	}
+	defer lease.Release()
+
+	dialect := lease.Conn().Dialect()
+	plan, err := transfer.InspectExportDataPlan(
+		lease.Context(),
+		lease.Conn(),
+		dialect,
+		info.Snapshot.Database,
+		info.Snapshot.Schema,
+		req.Table,
+	)
+	if err != nil {
+		appErr := asAppError(err, dto.ErrInternal, "检查数据导出表结构失败")
+		attachSaveOutcomeToError(appErr, carrier)
+		return dto.ExportDataPreview{}, appErr
+	}
+
+	preview := dto.ExportDataPreview{
+		TargetSnapshot:     info.Snapshot,
+		Columns:            plan.Columns,
+		UnsupportedReasons: plan.UnsupportedReasons,
+		SnapshotWarnings:   plan.SnapshotWarnings,
+		CanExport:          plan.CanExport,
+	}
+	if carrier != nil {
+		preview.CredentialSaved = carrier.credentialSaved.Load()
+		preview.SaveWarning = carrier.getSaveWarning()
+	}
+	return preview, nil
+}
+
+// ExportTableData streams a single table into CSV, JSON Array, or NDJSON after verifying TargetSnapshot.
+func (s *TransferService) ExportTableData(ctx context.Context, req dto.ExportDataRequest) (dto.TransferResult, error) {
+	return s.exportTableDataInternal(ctx, req, nil)
+}
+
+// ExportTableDataWithSSHSecret runs ExportTableData supplying a runtime SSH password or passphrase.
+func (s *TransferService) ExportTableDataWithSSHSecret(
+	ctx context.Context,
+	req dto.ExportDataRequest,
+	sshSecret string,
+	saveSecret bool,
+) (dto.TransferResult, error) {
+	reqCtx, carrier := withRuntimeSSHSecret(ctx, sshSecret, saveSecret)
+	return s.exportTableDataInternal(reqCtx, req, carrier)
+}
+
+func (s *TransferService) exportTableDataInternal(
+	ctx context.Context,
+	req dto.ExportDataRequest,
+	carrier *runtimeSSHSecret,
+) (dto.TransferResult, error) {
+	expected, snapErr := validateTargetSnapshot(req.ConnectionID, req.Database, req.Schema, req.TargetSnapshot)
+	if snapErr != nil {
+		attachSaveOutcomeToError(snapErr, carrier)
+		return dto.TransferResult{}, snapErr
+	}
+	if req.TargetSnapshot.Engine == dto.EngineOracle {
+		if strings.TrimSpace(req.Schema) == "" && strings.TrimSpace(req.TargetSnapshot.Schema) == "" {
+			appErr := dto.NewAppError(dto.ErrInvalidArgument, "Oracle 导出必须指定目标 Schema (Owner)", "")
+			attachSaveOutcomeToError(appErr, carrier)
+			return dto.TransferResult{}, appErr
+		}
+	}
+	if req.TargetSnapshot.Engine == dto.EngineSQLite {
+		if dbErr := validateSQLiteCleanupDB(req.Database); dbErr != nil {
+			attachSaveOutcomeToError(dbErr, carrier)
+			return dto.TransferResult{}, dbErr
+		}
+		if dbErr := validateSQLiteCleanupDB(req.TargetSnapshot.Database); dbErr != nil {
+			attachSaveOutcomeToError(dbErr, carrier)
+			return dto.TransferResult{}, dbErr
+		}
+	}
+	if strings.TrimSpace(req.FilePath) == "" {
+		appErr := dto.NewAppError(dto.ErrInvalidArgument, "导出目标文件路径不能为空", "")
+		attachSaveOutcomeToError(appErr, carrier)
+		return dto.TransferResult{}, appErr
+	}
+
+	if s.inspectSnapshot != nil {
+		liveInfo, err := s.inspectSnapshot(ctx, req.ConnectionID, req.Database, req.Schema)
+		if err != nil {
+			appErr := asAppError(err, dto.ErrInternal, "读取连接配置失败")
+			attachSaveOutcomeToError(appErr, carrier)
+			return dto.TransferResult{}, appErr
+		}
+		if liveInfo.Snapshot.ConfigVersion != expected.ConfigVersion {
+			appErr := dto.NewAppError(dto.ErrPlanInvalidated, "连接配置在预览后已被修改，为确保目标安全已拒绝导出，请重新预览", "")
+			attachSaveOutcomeToError(appErr, carrier)
+			return dto.TransferResult{}, appErr
+		}
+	}
+
+	if _, _, _, argErr := transfer.ValidateExportDataArgs(
+		req.TargetSnapshot.Engine, req.Table, req.Format, req.Columns, req.Delimiter, req.LineEnding,
+	); argErr != nil {
+		attachSaveOutcomeToError(argErr, carrier)
+		return dto.TransferResult{}, argErr
+	}
+
+	taskID := strings.TrimSpace(req.TaskID)
+	if taskID == "" {
+		taskID = uuid.NewString()
+	}
+	effectiveDB := req.Database
+	if effectiveDB == "" {
+		effectiveDB = expected.Target.Database
+	}
+	effectiveSchema := req.Schema
+	if effectiveSchema == "" {
+		effectiveSchema = expected.Target.Schema
+	}
+
+	taskCtx, cancelTask := context.WithCancel(ctx)
+	task, earlyCanceled, regErr := s.registerTask(taskID, req.ConnectionID, effectiveDB, expected, cancelTask)
+	if regErr != nil {
+		cancelTask()
+		attachSaveOutcomeToError(regErr, carrier)
+		return dto.TransferResult{}, regErr
+	}
+	if earlyCanceled {
+		cancelTask()
+		return dto.TransferResult{
+			TaskID:   taskID,
+			Kind:     dto.TransferKindExportData,
+			Status:   dto.TransferStatusCanceled,
+			FilePath: req.FilePath,
+			Format:   req.Format,
+		}, nil
+	}
+	defer func() {
+		task.finish()
+		s.unregisterTask(taskID)
+		cancelTask()
+	}()
+
+	acquireCtx := withExpectedConfigVersion(taskCtx, expected.ConfigVersion)
+	if carrier != nil {
+		carrier.expectedCfgVer = expected.ConfigVersion
+	}
+	if s.prepareSSHSecret != nil {
+		s.prepareSSHSecret(acquireCtx, req.ConnectionID, carrier)
+	}
+
+	lease, err := s.sessMgr.AcquireOperation(acquireCtx, req.ConnectionID, effectiveDB, &expected)
+	if err != nil {
+		if task.cancelRequested.Load() {
+			return dto.TransferResult{
+				TaskID:   taskID,
+				Kind:     dto.TransferKindExportData,
+				Status:   dto.TransferStatusCanceled,
+				FilePath: req.FilePath,
+				Format:   req.Format,
+			}, nil
+		}
+		appErr := asAppError(err, dto.ErrConnectionFailed, "建立数据导出专用连接失败")
+		attachSaveOutcomeToError(appErr, carrier)
+		return dto.TransferResult{}, appErr
+	}
+	defer func() {
+		// Detach conn and signal done BEFORE releasing lease so CancelTransfer's escalation
+		// goroutine can never race AbortInFlight() against lease.Release().
+		task.finish()
+		lease.Release()
+	}()
+	task.setConn(lease.Conn())
+	if task.cancelRequested.Load() {
+		return dto.TransferResult{
+			TaskID:   taskID,
+			Kind:     dto.TransferKindExportData,
+			Status:   dto.TransferStatusCanceled,
+			FilePath: req.FilePath,
+			Format:   req.Format,
+		}, nil
+	}
+
+	dialect := lease.Conn().Dialect()
+	sourceFilePath := ""
+	if dialect == dto.EngineSQLite {
+		sourceFilePath = expected.Target.FilePath
+	}
+	res, err := transfer.ExportTableData(lease.Context(), lease.Conn(), transfer.ExportDataOptions{
+		TaskID:          taskID,
+		Dialect:         dialect,
+		Database:        effectiveDB,
+		Schema:          effectiveSchema,
+		Table:           req.Table,
+		FilePath:        req.FilePath,
+		SourceFilePath:  sourceFilePath,
+		Format:          req.Format,
+		Columns:         req.Columns,
+		Delimiter:       req.Delimiter,
+		IncludeHeader:   req.IncludeHeader,
+		IncludeBOM:      req.IncludeBOM,
+		NullToken:       req.NullToken,
+		LineEnding:      req.LineEnding,
+		PrettyJSON:      req.PrettyJSON,
+		CancelRequested: &task.cancelRequested,
+		CommitGate:      task.tryEnterCommit,
+		OnProgress:      s.emitProgress,
+	})
+	if err != nil {
+		appErr := asAppError(err, dto.ErrInternal, "流式数据导出失败")
+		attachSaveOutcomeToError(appErr, carrier)
+		return dto.TransferResult{}, appErr
+	}
+	if carrier != nil {
+		res.CredentialSaved = carrier.credentialSaved.Load()
+		res.SaveWarning = carrier.getSaveWarning()
+	}
+	return res, nil
+}
+
+// PreviewImportData inspects bounded file metadata & sample rows (<= 64 KiB / <= 20 rows),
+// captures OperationTargetSnapshot, and reuses an already-idle metadata connection via
+// TryWithIdleMetaConn (zero secrets, zero SSH dial, zero new DB connections when offline)
+// to populate TargetColumns and SuggestedMappings.
+func (s *TransferService) PreviewImportData(ctx context.Context, req dto.ImportDataPreviewRequest) (dto.ImportDataPreview, error) {
+	if s.inspectSnapshot == nil {
+		return dto.ImportDataPreview{}, dto.NewAppError(dto.ErrInternal, "目标快照服务未初始化", "")
+	}
+	if strings.TrimSpace(req.Table) == "" {
+		return dto.ImportDataPreview{}, dto.NewAppError(dto.ErrInvalidArgument, "导入目标表名不能为空", "")
+	}
+	if strings.TrimSpace(req.FilePath) == "" {
+		return dto.ImportDataPreview{}, dto.NewAppError(dto.ErrInvalidArgument, "请先选择要导入的数据文件", "")
+	}
+	info, err := s.inspectSnapshot(ctx, req.ConnectionID, req.Database, req.Schema)
+	if err != nil {
+		return dto.ImportDataPreview{}, asAppError(err, dto.ErrInternal, "读取连接目标快照失败")
+	}
+	if info.Snapshot.ReadOnly {
+		return dto.ImportDataPreview{}, dto.NewAppError(dto.ErrReadOnlyDenied, "当前连接处于只读模式，已拦截数据导入操作", "")
+	}
+	if info.Snapshot.Engine == dto.EngineOracle || info.EffectiveDialect == dto.EngineOracle {
+		if strings.TrimSpace(info.Snapshot.Schema) == "" {
+			return dto.ImportDataPreview{}, dto.NewAppError(dto.ErrInvalidArgument, "Oracle 导入必须指定目标 Schema (Owner)", "")
+		}
+	}
+	if info.Snapshot.Engine == dto.EngineSQLite || info.EffectiveDialect == dto.EngineSQLite {
+		if dbErr := validateSQLiteCleanupDB(req.Database); dbErr != nil {
+			return dto.ImportDataPreview{}, dbErr
+		}
+	}
+
+	filePrev, err := transfer.ReadBoundedDataPreview(req.FilePath, req.Format, req.Delimiter, req.HasHeader)
+	if err != nil {
+		return dto.ImportDataPreview{}, asAppError(err, dto.ErrInternal, "读取数据文件预览失败")
+	}
+
+	var targetCols []dto.ColumnDetail
+	var metaWarning string
+	usedIdleMeta := false
+	if s.sessMgr != nil {
+		used, idleErr := s.sessMgr.TryWithIdleMetaConn(
+			ctx,
+			req.ConnectionID,
+			info.Snapshot.Database,
+			info.Snapshot.LifecycleEpoch,
+			func(conn driver.Conn) error {
+				cols, fetchErr := loadIdleImportTargetColumns(ctx, conn, info.Snapshot.Database, info.Snapshot.Schema, req.Table)
+				if fetchErr != nil {
+					var ae *dto.AppError
+					if errors.As(fetchErr, &ae) && ae != nil {
+						switch ae.Code {
+						case dto.ErrSessionLost, dto.ErrConnectionFailed, dto.ErrTunnelFailed:
+							return fetchErr
+						default:
+							metaWarning = fmt.Sprintf("读取目标表 %s 列元数据失败: %s", req.Table, ae.Message)
+							return nil
+						}
+					}
+					metaWarning = fmt.Sprintf("读取目标表 %s 列元数据失败: %v", req.Table, fetchErr)
+					return nil
+				}
+				targetCols = cols
+				return nil
+			},
+		)
+		usedIdleMeta = used && idleErr == nil
+	}
+
+	suggested := transfer.BuildSuggestedDataMappings(
+		filePrev.DetectedColumns,
+		targetCols,
+		filePrev.DetectedFormat,
+		req.HasHeader,
+	)
+
+	confirmTarget := deriveImportConfirmTarget(info)
+
+	var warnings []string
+	if len(filePrev.Warnings) > 0 {
+		warnings = append(warnings, filePrev.Warnings...)
+	}
+	if metaWarning != "" {
+		warnings = append(warnings, metaWarning)
+	} else if !usedIdleMeta || len(targetCols) == 0 {
+		warnings = append(warnings, "当前未复用在线空闲元数据会话，未自动加载目标表列清单；执行导入前仍会从数据库核验所有映射目标列")
+	} else {
+		for _, tc := range targetCols {
+			if strings.TrimSpace(tc.GeneratedKind) != "" || strings.EqualFold(strings.TrimSpace(tc.IdentityKind), "always") {
+				warnings = append(warnings, "目标表包含生成列或 GENERATED ALWAYS 身份列，已自动跳过且禁止映射写入")
+				break
+			}
+		}
+	}
+
+	switch info.EffectiveDialect {
+	case dto.EnginePostgres:
+		warnings = append(warnings, "PostgreSQL 未勾选遇错继续时将启用协议级 pgx.CopyFrom 快速批量导入 (单事务原子提交)；勾选遇错继续时将改用保存点隔离的逐行参数化 INSERT")
+	case dto.EngineOracle:
+		warnings = append(warnings, "Oracle 导入将先申请 ROW SHARE NOWAIT 表锁并使用参数化绑定写入；注意 Oracle 将空字符串视作 NULL")
+	}
+
+	return dto.ImportDataPreview{
+		TargetSnapshot:    info.Snapshot,
+		FilePath:          req.FilePath,
+		FileSizeBytes:     filePrev.FileSizeBytes,
+		FileModTimeNs:     filePrev.FileModTimeNs,
+		FileHeadSHA256:    filePrev.FileHeadSHA256,
+		DetectedFormat:    filePrev.DetectedFormat,
+		DetectedDelimiter: filePrev.DetectedDelimiter,
+		DetectedColumns:   filePrev.DetectedColumns,
+		SampleRows:        filePrev.SampleRows,
+		TargetColumns:     targetCols,
+		SuggestedMappings: suggested,
+		ConfirmTarget:     confirmTarget,
+		Warnings:          warnings,
+		PreviewTruncated:  filePrev.PreviewTruncated,
+	}, nil
+}
+
+func loadIdleImportTargetColumns(ctx context.Context, conn driver.Conn, db, schema, table string) ([]dto.ColumnDetail, error) {
+	if writeInsp, ok := conn.(driver.TableWriteInspector); ok {
+		ws, err := writeInsp.InspectWriteSchema(ctx, driver.WriteTarget{
+			Database: db,
+			Schema:   schema,
+			Table:    table,
+		}, false)
+		if err != nil {
+			return nil, err
+		}
+		cols := make([]dto.ColumnDetail, len(ws.Columns))
+		for i, wc := range ws.Columns {
+			cols[i] = wc.Detail
+		}
+		return cols, nil
+	}
+	if metaInsp, ok := conn.(driver.MetaInspector); ok {
+		detail, err := metaInsp.GetTableDetail(ctx, db, schema, table)
+		if err != nil {
+			return nil, err
+		}
+		if detail != nil {
+			return append([]dto.ColumnDetail(nil), detail.Columns...), nil
+		}
+	}
+	if expInsp, ok := conn.(driver.TableExportInspector); ok {
+		spec, err := expInsp.InspectTableForExport(ctx, db, schema, table)
+		if err != nil {
+			return nil, err
+		}
+		if spec != nil {
+			cols := make([]dto.ColumnDetail, len(spec.Columns))
+			for i, c := range spec.Columns {
+				genKind := ""
+				if c.IsGenerated {
+					genKind = "generated"
+				}
+				dt := c.DatabaseType
+				if dt == "" {
+					dt = string(c.Kind)
+				}
+				ins := !c.IsGenerated && !strings.EqualFold(c.IdentityKind, "always")
+				cols[i] = dto.ColumnDetail{
+					Name:          c.Name,
+					DataType:      dt,
+					ColumnType:    dt,
+					Nullable:      true,
+					AutoIncrement: c.AutoIncrement,
+					GeneratedKind: genKind,
+					IdentityKind:  c.IdentityKind,
+					Insertable:    ins,
+					Updatable:     ins,
+					OrdinalPos:    i + 1,
+				}
+			}
+			return cols, nil
+		}
+	}
+	return nil, nil
+}
+
+func deriveImportConfirmTarget(info TargetSnapshotInfo) string {
+	confirmTarget := info.Snapshot.Database
+	if info.EffectiveDialect == dto.EngineSQLite && strings.TrimSpace(info.ConnectionName) != "" {
+		confirmTarget = strings.TrimSpace(info.ConnectionName)
+	}
+	if confirmTarget == "" {
+		confirmTarget = strings.TrimSpace(info.ConnectionName)
+	}
+	return confirmTarget
+}
+
+// ImportTableData streams CSV, JSON Array, or NDJSON data into req.Table on a dedicated physical connection
+// after verifying TargetSnapshot, ReadOnly status, and live target column metadata.
+func (s *TransferService) ImportTableData(ctx context.Context, req dto.ImportDataRequest) (dto.TransferResult, error) {
+	return s.importTableDataInternal(ctx, req, nil)
+}
+
+// ImportTableDataWithSSHSecret runs ImportTableData supplying a runtime SSH password or passphrase.
+func (s *TransferService) ImportTableDataWithSSHSecret(
+	ctx context.Context,
+	req dto.ImportDataRequest,
+	sshSecret string,
+	saveSecret bool,
+) (dto.TransferResult, error) {
+	reqCtx, carrier := withRuntimeSSHSecret(ctx, sshSecret, saveSecret)
+	return s.importTableDataInternal(reqCtx, req, carrier)
+}
+
+func (s *TransferService) importTableDataInternal(
+	ctx context.Context,
+	req dto.ImportDataRequest,
+	carrier *runtimeSSHSecret,
+) (dto.TransferResult, error) {
+	expected, snapErr := validateTargetSnapshot(req.ConnectionID, req.Database, req.Schema, req.TargetSnapshot)
+	if snapErr != nil {
+		attachSaveOutcomeToError(snapErr, carrier)
+		return dto.TransferResult{}, snapErr
+	}
+	if req.TargetSnapshot.ReadOnly {
+		appErr := dto.NewAppError(dto.ErrReadOnlyDenied, "当前连接处于只读模式，已拦截数据导入操作", "")
+		attachSaveOutcomeToError(appErr, carrier)
+		return dto.TransferResult{}, appErr
+	}
+	if req.TargetSnapshot.Engine == dto.EngineOracle {
+		if strings.TrimSpace(req.Schema) == "" && strings.TrimSpace(req.TargetSnapshot.Schema) == "" {
+			appErr := dto.NewAppError(dto.ErrInvalidArgument, "Oracle 导入必须指定目标 Schema (Owner)", "")
+			attachSaveOutcomeToError(appErr, carrier)
+			return dto.TransferResult{}, appErr
+		}
+	}
+	if req.TargetSnapshot.Engine == dto.EngineSQLite {
+		if dbErr := validateSQLiteCleanupDB(req.Database); dbErr != nil {
+			attachSaveOutcomeToError(dbErr, carrier)
+			return dto.TransferResult{}, dbErr
+		}
+		if dbErr := validateSQLiteCleanupDB(req.TargetSnapshot.Database); dbErr != nil {
+			attachSaveOutcomeToError(dbErr, carrier)
+			return dto.TransferResult{}, dbErr
+		}
+	}
+	if strings.TrimSpace(req.FilePath) == "" {
+		appErr := dto.NewAppError(dto.ErrInvalidArgument, "导入文件路径不能为空", "")
+		attachSaveOutcomeToError(appErr, carrier)
+		return dto.TransferResult{}, appErr
+	}
+
+	if _, _, _, argErr := transfer.ValidateImportDataArgs(
+		req.Table, req.Format, req.Delimiter, req.HasHeader, req.Mappings, req.BatchRows,
+	); argErr != nil {
+		attachSaveOutcomeToError(argErr, carrier)
+		return dto.TransferResult{}, argErr
+	}
+
+	if s.inspectSnapshot != nil {
+		liveInfo, err := s.inspectSnapshot(ctx, req.ConnectionID, req.Database, req.Schema)
+		if err != nil {
+			appErr := asAppError(err, dto.ErrInternal, "读取连接配置失败")
+			attachSaveOutcomeToError(appErr, carrier)
+			return dto.TransferResult{}, appErr
+		}
+		if liveInfo.Snapshot.ReadOnly {
+			appErr := dto.NewAppError(dto.ErrReadOnlyDenied, "当前连接处于只读模式，已拦截数据导入操作", "")
+			attachSaveOutcomeToError(appErr, carrier)
+			return dto.TransferResult{}, appErr
+		}
+		if liveInfo.Snapshot.ConfigVersion != expected.ConfigVersion {
+			appErr := dto.NewAppError(dto.ErrPlanInvalidated, "连接配置在预览后已被修改，为确保目标安全已拒绝导入，请重新预览", "")
+			attachSaveOutcomeToError(appErr, carrier)
+			return dto.TransferResult{}, appErr
+		}
+		if strings.EqualFold(strings.TrimSpace(liveInfo.EnvColor), "red") {
+			expectedConfirm := deriveImportConfirmTarget(liveInfo)
+			if expectedConfirm == "" || req.ConfirmTarget != expectedConfirm {
+				appErr := dto.NewAppError(
+					dto.ErrInvalidArgument,
+					"生产环境 (红色) 数据导入必须提供与目标库/连接完全匹配的确认名称",
+					"confirm_target_mismatch",
+				)
+				attachSaveOutcomeToError(appErr, carrier)
+				return dto.TransferResult{}, appErr
+			}
+		}
+	}
+
+	taskID := strings.TrimSpace(req.TaskID)
+	if taskID == "" {
+		taskID = uuid.NewString()
+	}
+	effectiveDB := req.Database
+	if effectiveDB == "" {
+		effectiveDB = expected.Target.Database
+	}
+	effectiveSchema := req.Schema
+	if effectiveSchema == "" {
+		effectiveSchema = expected.Target.Schema
+	}
+
+	taskCtx, cancelTask := context.WithCancel(ctx)
+	task, earlyCanceled, regErr := s.registerTask(taskID, req.ConnectionID, effectiveDB, expected, cancelTask)
+	if regErr != nil {
+		cancelTask()
+		attachSaveOutcomeToError(regErr, carrier)
+		return dto.TransferResult{}, regErr
+	}
+	if earlyCanceled {
+		cancelTask()
+		return dto.TransferResult{
+			TaskID:   taskID,
+			Kind:     dto.TransferKindImportData,
+			Status:   dto.TransferStatusCanceled,
+			FilePath: req.FilePath,
+			Format:   req.Format,
+		}, nil
+	}
+	defer func() {
+		task.finish()
+		s.unregisterTask(taskID)
+		cancelTask()
+	}()
+
+	acquireCtx := withExpectedConfigVersion(taskCtx, expected.ConfigVersion)
+	if carrier != nil {
+		carrier.expectedCfgVer = expected.ConfigVersion
+	}
+	if s.prepareSSHSecret != nil {
+		s.prepareSSHSecret(acquireCtx, req.ConnectionID, carrier)
+	}
+
+	lease, err := s.sessMgr.AcquireOperation(acquireCtx, req.ConnectionID, effectiveDB, &expected)
+	if err != nil {
+		if task.cancelRequested.Load() {
+			return dto.TransferResult{
+				TaskID:   taskID,
+				Kind:     dto.TransferKindImportData,
+				Status:   dto.TransferStatusCanceled,
+				FilePath: req.FilePath,
+				Format:   req.Format,
+			}, nil
+		}
+		appErr := asAppError(err, dto.ErrConnectionFailed, "建立数据导入专用连接失败")
+		attachSaveOutcomeToError(appErr, carrier)
+		return dto.TransferResult{}, appErr
+	}
+	defer func() {
+		// Detach conn and signal done BEFORE releasing lease so CancelTransfer's escalation
+		// goroutine can never race AbortInFlight() against lease.Release().
+		task.finish()
+		lease.Release()
+	}()
+
+	if lease.ReadOnly() {
+		appErr := dto.NewAppError(dto.ErrReadOnlyDenied, "当前连接处于只读模式，已拦截数据导入操作", "")
+		attachSaveOutcomeToError(appErr, carrier)
+		return dto.TransferResult{}, appErr
+	}
+
+	task.setConn(lease.Conn())
+	if task.cancelRequested.Load() {
+		return dto.TransferResult{
+			TaskID:   taskID,
+			Kind:     dto.TransferKindImportData,
+			Status:   dto.TransferStatusCanceled,
+			FilePath: req.FilePath,
+			Format:   req.Format,
+		}, nil
+	}
+
+	dialect := lease.Conn().Dialect()
+	res, err := transfer.ImportTableData(lease.Context(), lease.Conn(), transfer.ImportDataOptions{
+		TaskID:                 taskID,
+		Dialect:                dialect,
+		Database:               effectiveDB,
+		Schema:                 effectiveSchema,
+		Table:                  req.Table,
+		FilePath:               req.FilePath,
+		Format:                 req.Format,
+		Delimiter:              req.Delimiter,
+		HasHeader:              req.HasHeader,
+		NullToken:              req.NullToken,
+		EmptyStringAsNull:      req.EmptyStringAsNull,
+		Mappings:               req.Mappings,
+		BatchRows:              req.BatchRows,
+		ContinueOnError:        req.ContinueOnError,
+		ExpectedFileSizeBytes:  req.ExpectedFileSizeBytes,
+		ExpectedFileModTimeNs:  req.ExpectedFileModTimeNs,
+		ExpectedFileHeadSHA256: req.ExpectedFileHeadSHA256,
+		CancelRequested:        &task.cancelRequested,
+		AbortedViaFallback:     &task.abortedViaFallback,
+		OnProgress:             s.emitProgress,
+	})
+	if err != nil {
+		appErr := asAppError(err, dto.ErrInternal, "流式数据导入失败")
 		attachSaveOutcomeToError(appErr, carrier)
 		return dto.TransferResult{}, appErr
 	}

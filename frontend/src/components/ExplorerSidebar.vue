@@ -724,6 +724,24 @@ const ctxMenuReadOnly = computed(() => {
   return Boolean(conn?.readOnly || active?.capabilities.viewDefinitionsOnly)
 })
 
+const ctxMenuTargetEval = computed(() =>
+  ctxMenu.value ? evaluateContextMenuTarget(ctxMenu.value) : null,
+)
+
+const ctxMenuImportDisabled = computed(
+  () => ctxMenuReadOnly.value || ctxMenuTargetEval.value?.status !== 'valid',
+)
+
+const ctxMenuImportTitle = computed(() => {
+  if (ctxMenuReadOnly.value) return '当前连接处于只读模式，已禁用 CSV/JSON 数据导入'
+  const ev = ctxMenuTargetEval.value
+  if (ev && ev.status !== 'valid') {
+    if (ev.status === 'refreshing') return '目录正在刷新中，请等待刷新完成后再导入'
+    return ev.reason || '目标表目录状态已失效，请刷新对象列表后再导入'
+  }
+  return '从本地 CSV / JSON / NDJSON 文件导入数据到该表'
+})
+
 function openExportSqlFromMenu() {
   if (!ctxMenu.value) return
   const { connId, db, schema, table } = ctxMenu.value
@@ -732,6 +750,43 @@ function openExportSqlFromMenu() {
     database: db,
     schema,
     tables: [table],
+  })
+  closeContextMenu()
+}
+
+function openExportDataFromMenu() {
+  if (!ctxMenu.value) return
+  const { connId, db, schema, table } = ctxMenu.value
+  uiStore.openDataExportModal({
+    connectionId: connId,
+    database: db,
+    schema,
+    table,
+  })
+  closeContextMenu()
+}
+
+function openImportDataFromMenu() {
+  if (!ctxMenu.value || ctxMenuReadOnly.value) return
+  const target = ctxMenu.value
+  const evalRes = evaluateContextMenuTarget(target)
+  if (evalRes.status !== 'valid') {
+    const title =
+      evalRes.status === 'refreshing'
+        ? '目录正在刷新中'
+        : evalRes.status === 'failed'
+          ? '目录加载失败'
+          : '目标对象已失效'
+    uiStore.notify('warning', title, evalRes.reason || '请等待或刷新最新对象列表后重新选择')
+    closeContextMenu()
+    return
+  }
+  const { connId, db, schema, table } = target
+  uiStore.openDataImportModal({
+    connectionId: connId,
+    database: db,
+    schema,
+    table,
   })
   closeContextMenu()
 }
@@ -1259,6 +1314,26 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
         @click="openExportSqlFromMenu"
       >
         导出 SQL 文件
+      </button>
+      <button
+        type="button"
+        data-testid="explorer-ctx-export-data"
+        class="w-full text-left px-3 py-1.5 text-xs text-ink hover:bg-subtle border-0 bg-transparent cursor-pointer"
+        title="导出该表数据为 CSV / JSON / NDJSON"
+        @click="openExportDataFromMenu"
+      >
+        导出 CSV/JSON
+      </button>
+      <button
+        type="button"
+        data-testid="explorer-ctx-import-data"
+        class="w-full text-left px-3 py-1.5 text-xs border-0 bg-transparent"
+        :class="ctxMenuImportDisabled ? 'text-ink-faint cursor-not-allowed' : 'text-ink hover:bg-subtle cursor-pointer'"
+        :disabled="ctxMenuImportDisabled"
+        :title="ctxMenuImportTitle"
+        @click="openImportDataFromMenu"
+      >
+        导入 CSV/JSON
       </button>
       <div class="my-1 border-t border-border" />
       <button

@@ -742,3 +742,371 @@ func TestTransferServiceCancelDualOutcomeAndRaceClean(t *testing.T) {
 		oraOp.executedMu.Unlock()
 	})
 }
+
+func (c *blockingTransferConn) InspectWriteSchema(_ context.Context, target driver.WriteTarget, _ bool) (driver.WriteSchema, error) {
+	return driver.WriteSchema{
+		Dialect:  c.parent.dialect,
+		Database: target.Database,
+		Schema:   target.Schema,
+		Table:    target.Table,
+		Columns: []driver.WriteColumn{
+			{Detail: dto.ColumnDetail{Name: "id", DataType: "bigint", IdentityKind: "always"}},
+			{Detail: dto.ColumnDetail{Name: "tag", DataType: "text"}},
+			{Detail: dto.ColumnDetail{Name: "gen", DataType: "text", GeneratedKind: "stored"}},
+		},
+		Editability: dto.TableEditability{CanWrite: true, BatchTransactional: true},
+	}, nil
+}
+
+func TestTransferServiceDataTransfer_OfflinePreviewSnapshotReadOnlyAndCancelRace(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Offline PreviewImportData MUST NOT open any DB connection or read secrets (openCount == 0),
+	//    and once an idle meta conn exists in metaPool, TryWithIdleMetaConn reuses it without dialing!
+	t.Run("offline_preview_zero_dial_and_idle_meta_reuse", func(t *testing.T) {
+		pgOp := &blockingTransferOpener{dialect: dto.EnginePostgres}
+		connSvc, transferSvc, sessMgr, tmp := newTransferTestEnv(t, pgOp)
+
+		saved, err := connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+			Name: "pg-offline-data", Driver: dto.EnginePostgres, ReadOnly: false,
+			Params:   dto.ConnectionParams{Host: "127.0.0.1", Port: 5432, Username: "postgres", DefaultDatabase: "app"},
+			Password: "pw", UpdatePassword: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		csvPath := filepath.Join(tmp, "sample.csv")
+		if err := os.WriteFile(csvPath, []byte("id,tag,gen\n1,hello,ignored\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Offline: zero DB opens!
+		offPrev, err := transferSvc.PreviewImportData(ctx, dto.ImportDataPreviewRequest{
+			ConnectionID: saved.ID, Database: "app", Schema: "public", Table: "events",
+			FilePath: csvPath, HasHeader: true,
+		})
+		if err != nil {
+			t.Fatalf("offline PreviewImportData: %v", err)
+		}
+		if pgOp.openCount.Load() != 0 {
+			t.Fatalf("offline PreviewImportData MUST NOT open any DB connection, opens=%d", pgOp.openCount.Load())
+		}
+		if offPrev.DetectedFormat != dto.DataFormatCSV || len(offPrev.DetectedColumns) != 3 ||
+			offPrev.FileModTimeNs == "" || offPrev.ConfirmTarget != "app" || len(offPrev.TargetColumns) != 0 {
+			t.Fatalf("unexpected offline PreviewImportData: %+v", offPrev)
+		}
+
+		// Warm an idle meta connection in Track A metaPool (1 open), then re-run PreviewImportData:
+		// MUST reuse idle meta conn (openCount stays 1!) and populate TargetColumns + auto-skip generated/always cols!
+		if err := sessMgr.WithMetaConn(ctx, saved.ID, "app", func(driver.Conn) error { return nil }); err != nil {
+			t.Fatalf("warm metaPool: %v", err)
+		}
+		opensAfterWarm := pgOp.openCount.Load()
+		if opensAfterWarm != 1 {
+			t.Fatalf("expected 1 open after warming metaPool, got %d", opensAfterWarm)
+		}
+		onlinePrev, err := transferSvc.PreviewImportData(ctx, dto.ImportDataPreviewRequest{
+			ConnectionID: saved.ID, Database: "app", Schema: "public", Table: "events",
+			FilePath: csvPath, HasHeader: true,
+		})
+		if err != nil {
+			t.Fatalf("idle-meta PreviewImportData: %v", err)
+		}
+		if pgOp.openCount.Load() != opensAfterWarm {
+			t.Fatalf("PreviewImportData with idle meta conn must NOT dial a new connection, opens=%d", pgOp.openCount.Load())
+		}
+		if len(onlinePrev.TargetColumns) != 3 {
+			t.Fatalf("expected 3 TargetColumns from idle meta conn, got %+v", onlinePrev.TargetColumns)
+		}
+		if len(onlinePrev.SuggestedMappings) != 3 || !onlinePrev.SuggestedMappings[0].Skip ||
+			onlinePrev.SuggestedMappings[1].TargetColumn != "tag" || onlinePrev.SuggestedMappings[1].Skip ||
+			!onlinePrev.SuggestedMappings[2].Skip {
+			t.Fatalf("expected generated/always columns skipped in SuggestedMappings, got %+v", onlinePrev.SuggestedMappings)
+		}
+	})
+
+	// 2. ReadOnly rejection + OperationTargetSnapshot ConfigVersion invalidation on both ExportTableData & ImportTableData.
+	t.Run("readonly_and_snapshot_invalidation", func(t *testing.T) {
+		pgOp := &blockingTransferOpener{dialect: dto.EnginePostgres}
+		connSvc, transferSvc, _, tmp := newTransferTestEnv(t, pgOp)
+
+		roConn, err := connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+			Name: "pg-ro", Driver: dto.EnginePostgres, ReadOnly: true,
+			Params:   dto.ConnectionParams{Host: "127.0.0.1", Port: 5432, Username: "postgres", DefaultDatabase: "app"},
+			Password: "pw", UpdatePassword: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		csvPath := filepath.Join(tmp, "ro.csv")
+		if err := os.WriteFile(csvPath, []byte("tag\nhello\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// PreviewImportData rejects RO connection.
+		_, err = transferSvc.PreviewImportData(ctx, dto.ImportDataPreviewRequest{
+			ConnectionID: roConn.ID, Database: "app", Schema: "public", Table: "events",
+			FilePath: csvPath, HasHeader: true,
+		})
+		var ae *dto.AppError
+		if !errors.As(err, &ae) || ae.Code != dto.ErrReadOnlyDenied {
+			t.Fatalf("expected ErrReadOnlyDenied on RO PreviewImportData, got %v", err)
+		}
+
+		// RW connection -> preview -> edit connection config (bumping ConfigVersion) -> ImportTableData rejected with ErrPlanInvalidated!
+		rwConn, err := connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+			Name: "pg-rw", Driver: dto.EnginePostgres, ReadOnly: false,
+			Params:   dto.ConnectionParams{Host: "127.0.0.1", Port: 5432, Username: "postgres", DefaultDatabase: "app"},
+			Password: "pw", UpdatePassword: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		prev, err := transferSvc.PreviewImportData(ctx, dto.ImportDataPreviewRequest{
+			ConnectionID: rwConn.ID, Database: "app", Schema: "public", Table: "events",
+			FilePath: csvPath, HasHeader: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Mutate connection config to bump ConfigVersion.
+		if _, err := connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+			ID: rwConn.ID, Name: "pg-rw-edited", Driver: dto.EnginePostgres, ReadOnly: false,
+			Params: dto.ConnectionParams{Host: "127.0.0.1", Port: 5433, Username: "postgres", DefaultDatabase: "app"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err = transferSvc.ImportTableData(ctx, dto.ImportDataRequest{
+			ConnectionID:   rwConn.ID,
+			Database:       "app",
+			Schema:         "public",
+			Table:          "events",
+			FilePath:       csvPath,
+			Format:         dto.DataFormatCSV,
+			HasHeader:      true,
+			Mappings:       []dto.DataColumnMapping{{SourceColumn: "tag", TargetColumn: "tag"}},
+			TargetSnapshot: prev.TargetSnapshot,
+		})
+		if !errors.As(err, &ae) || ae.Code != dto.ErrPlanInvalidated {
+			t.Fatalf("expected ErrPlanInvalidated after ConfigVersion edit on ImportTableData, got %v", err)
+		}
+
+		_, err = transferSvc.ExportTableData(ctx, dto.ExportDataRequest{
+			ConnectionID:   rwConn.ID,
+			Database:       "app",
+			Schema:         "public",
+			Table:          "events",
+			FilePath:       filepath.Join(tmp, "out.csv"),
+			Format:         dto.DataFormatCSV,
+			TargetSnapshot: prev.TargetSnapshot,
+		})
+		if !errors.As(err, &ae) || ae.Code != dto.ErrPlanInvalidated {
+			t.Fatalf("expected ErrPlanInvalidated after ConfigVersion edit on ExportTableData, got %v", err)
+		}
+	})
+
+	// 3. Active CancelTransfer mid-write with bypass cancel failure -> AbortInFlight fallback ->
+	//    outcome_unknown (strictly beats canceled!) with -race clean single-owner lease cleanup!
+	t.Run("cancel_transfer_abort_in_flight_outcome_unknown_race_clean", func(t *testing.T) {
+		pgOp := &blockingTransferOpener{
+			dialect:       dto.EnginePostgres,
+			blockOnSubstr: "INSERT INTO ",
+			blockedCh:     make(chan struct{}, 1),
+			cancelErr:     errors.New("bypass control unreachable"),
+		}
+		connSvc, transferSvc, _, tmp := newTransferTestEnv(t, pgOp)
+		transferSvc.SetCancelGracePeriod(20 * time.Millisecond)
+
+		rwConn, err := connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+			Name: "pg-cancel-data", Driver: dto.EnginePostgres, ReadOnly: false,
+			Params:   dto.ConnectionParams{Host: "127.0.0.1", Port: 5432, Username: "postgres", DefaultDatabase: "app"},
+			Password: "pw", UpdatePassword: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		csvPath := filepath.Join(tmp, "cancel.csv")
+		if err := os.WriteFile(csvPath, []byte("tag\nWAIT_BLOCK\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		prev, err := transferSvc.PreviewImportData(ctx, dto.ImportDataPreviewRequest{
+			ConnectionID: rwConn.ID, Database: "app", Schema: "public", Table: "events",
+			FilePath: csvPath, HasHeader: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		resCh := make(chan dto.TransferResult, 1)
+		errCh := make(chan error, 1)
+		go func() {
+			r, e := transferSvc.ImportTableData(ctx, dto.ImportDataRequest{
+				TaskID:         "data-cancel-1",
+				ConnectionID:   rwConn.ID,
+				Database:       "app",
+				Schema:         "public",
+				Table:          "events",
+				FilePath:       csvPath,
+				Format:         dto.DataFormatCSV,
+				HasHeader:      true,
+				Mappings:       []dto.DataColumnMapping{{SourceColumn: "tag", TargetColumn: "tag"}},
+				TargetSnapshot: prev.TargetSnapshot,
+			})
+			resCh <- r
+			errCh <- e
+		}()
+
+		select {
+		case <-pgOp.blockedCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for ImportTableData INSERT to block")
+		}
+		if !transferSvc.CancelTransfer(ctx, "data-cancel-1") {
+			t.Fatal("CancelTransfer must return true for active ImportTableData task")
+		}
+
+		var res dto.TransferResult
+		select {
+		case res = <-resCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for ImportTableData to exit after CancelTransfer")
+		}
+		if runErr := <-errCh; runErr != nil {
+			t.Fatalf("unexpected transport err: %v", runErr)
+		}
+		if res.Status != dto.TransferStatusOutcomeUnknown || !res.RequireInspectDDL {
+			t.Fatalf("expected outcome_unknown + RequireInspectDDL after mid-write AbortInFlight, got %+v", res)
+		}
+		if pgOp.abortCalls.Load() != 1 {
+			t.Fatalf("expected 1 AbortInFlight fallback call, got %d", pgOp.abortCalls.Load())
+		}
+	})
+
+	// 4. Red-env (production) backend ConfirmTarget enforcement: rejects missing/wrong ConfirmTarget
+	//    pre-dial (openCount == 0), and allows exact ConfirmTarget match for both PG and SQLite.
+	t.Run("red_prod_confirm_target_enforcement", func(t *testing.T) {
+		pgOp := &blockingTransferOpener{dialect: dto.EnginePostgres}
+		connSvc, transferSvc, _, tmp := newTransferTestEnv(t, pgOp)
+
+		redConn, err := connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+			Name: "prod-pg", Driver: dto.EnginePostgres, EnvColor: "red", ReadOnly: false,
+			Params:   dto.ConnectionParams{Host: "127.0.0.1", Port: 5432, Username: "postgres", DefaultDatabase: "prod_db"},
+			Password: "pw", UpdatePassword: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		csvPath := filepath.Join(tmp, "prod.csv")
+		if err := os.WriteFile(csvPath, []byte("tag\nok\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		prev, err := transferSvc.PreviewImportData(ctx, dto.ImportDataPreviewRequest{
+			ConnectionID: redConn.ID, Database: "prod_db", Schema: "public", Table: "events",
+			FilePath: csvPath, HasHeader: true,
+		})
+		if err != nil {
+			t.Fatalf("PreviewImportData red conn: %v", err)
+		}
+		if prev.ConfirmTarget != "prod_db" {
+			t.Fatalf("expected ConfirmTarget=prod_db, got %q", prev.ConfirmTarget)
+		}
+
+		// Missing ConfirmTarget rejected pre-dial!
+		_, err = transferSvc.ImportTableData(ctx, dto.ImportDataRequest{
+			ConnectionID:   redConn.ID,
+			Database:       "prod_db",
+			Schema:         "public",
+			Table:          "events",
+			FilePath:       csvPath,
+			Format:         dto.DataFormatCSV,
+			HasHeader:      true,
+			Mappings:       []dto.DataColumnMapping{{SourceColumn: "tag", TargetColumn: "tag"}},
+			TargetSnapshot: prev.TargetSnapshot,
+		})
+		var ae *dto.AppError
+		if !errors.As(err, &ae) || ae.Code != dto.ErrInvalidArgument {
+			t.Fatalf("expected ErrInvalidArgument for missing ConfirmTarget on red env, got %v", err)
+		}
+		if pgOp.openCount.Load() != 0 {
+			t.Fatalf("missing ConfirmTarget must fail before dialing DB, opens=%d", pgOp.openCount.Load())
+		}
+
+		// Wrong ConfirmTarget rejected pre-dial!
+		_, err = transferSvc.ImportTableData(ctx, dto.ImportDataRequest{
+			ConnectionID:   redConn.ID,
+			Database:       "prod_db",
+			Schema:         "public",
+			Table:          "events",
+			FilePath:       csvPath,
+			Format:         dto.DataFormatCSV,
+			HasHeader:      true,
+			Mappings:       []dto.DataColumnMapping{{SourceColumn: "tag", TargetColumn: "tag"}},
+			ConfirmTarget:  "wrong_db",
+			TargetSnapshot: prev.TargetSnapshot,
+		})
+		if !errors.As(err, &ae) || ae.Code != dto.ErrInvalidArgument {
+			t.Fatalf("expected ErrInvalidArgument for wrong ConfirmTarget on red env, got %v", err)
+		}
+		if pgOp.openCount.Load() != 0 {
+			t.Fatalf("wrong ConfirmTarget must fail before dialing DB, opens=%d", pgOp.openCount.Load())
+		}
+
+		// Exact ConfirmTarget succeeds!
+		res, err := transferSvc.ImportTableData(ctx, dto.ImportDataRequest{
+			ConnectionID:   redConn.ID,
+			Database:       "prod_db",
+			Schema:         "public",
+			Table:          "events",
+			FilePath:       csvPath,
+			Format:         dto.DataFormatCSV,
+			HasHeader:      true,
+			Mappings:       []dto.DataColumnMapping{{SourceColumn: "tag", TargetColumn: "tag"}},
+			ConfirmTarget:  prev.ConfirmTarget,
+			TargetSnapshot: prev.TargetSnapshot,
+		})
+		if err != nil || res.Status != dto.TransferStatusSucceeded || res.RowsImported != 1 {
+			t.Fatalf("exact ConfirmTarget on red env must succeed, got res=%+v err=%v", res, err)
+		}
+	})
+
+	// 5. Malformed NDJSON line warning from ReadBoundedDataPreview is surfaced in PreviewImportData.Warnings.
+	t.Run("ndjson_malformed_line_warning_forwarded_in_preview", func(t *testing.T) {
+		pgOp := &blockingTransferOpener{dialect: dto.EnginePostgres}
+		connSvc, transferSvc, _, tmp := newTransferTestEnv(t, pgOp)
+
+		saved, err := connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+			Name: "pg-ndjson-warn", Driver: dto.EnginePostgres, ReadOnly: false,
+			Params:   dto.ConnectionParams{Host: "127.0.0.1", Port: 5432, Username: "postgres", DefaultDatabase: "app"},
+			Password: "pw", UpdatePassword: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ndjsonPath := filepath.Join(tmp, "mixed.ndjson")
+		if err := os.WriteFile(ndjsonPath, []byte("{\"tag\":\"ok1\"}\n{malformed\n{\"tag\":\"ok2\"}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		prev, err := transferSvc.PreviewImportData(ctx, dto.ImportDataPreviewRequest{
+			ConnectionID: saved.ID, Database: "app", Schema: "public", Table: "events",
+			FilePath: ndjsonPath, HasHeader: true,
+		})
+		if err != nil {
+			t.Fatalf("PreviewImportData mixed NDJSON should succeed with warning, got %v", err)
+		}
+		if len(prev.SampleRows) != 2 {
+			t.Fatalf("expected 2 valid sample rows, got %+v", prev.SampleRows)
+		}
+		foundWarn := false
+		for _, w := range prev.Warnings {
+			if strings.Contains(w, "NDJSON") && strings.Contains(w, "2") {
+				foundWarn = true
+				break
+			}
+		}
+		if !foundWarn {
+			t.Fatalf("expected NDJSON malformed-line warning forwarded in PreviewImportData.Warnings, got %+v", prev.Warnings)
+		}
+	})
+}
