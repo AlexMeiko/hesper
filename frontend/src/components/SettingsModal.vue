@@ -483,7 +483,7 @@ const draftPositionOptions = computed<
                 data-testid="current-app-version"
                 class="font-mono-tabular font-semibold text-ink px-1.5 py-0.5 rounded bg-subtle"
               >
-                {{ updaterStore.currentVersionLabel || 'v0.5.0-dev' }}
+                {{ updaterStore.currentVersionLabel || 'v0.0.0-dev' }}
               </span>
               <span
                 v-if="shortCommit"
