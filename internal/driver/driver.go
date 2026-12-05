@@ -792,6 +792,22 @@ type OracleDataImporter interface {
 	BeginDataImport(ctx context.Context, target OracleDataImportTarget, clientReadOnly bool) (OracleDataImportTx, error)
 }
 
+// --- Transparent Table Designer Support Interfaces ---
+
+// TableDesignInspector inspects a table's full structural definition, indexes, foreign keys,
+// CHECK constraints, triggers, dependent views, and deterministic schema fingerprint for the Table Designer.
+type TableDesignInspector interface {
+	InspectTableDesign(ctx context.Context, db, schema, table string) (*dto.TableDesignSpec, error)
+}
+
+// OracleDesignerExecutor is an optional interface implemented by the Oracle driver strictly for
+// OperationLease Table Designer DDL execution, keeping SQL Editor Conn.Exec 100% fail-closed.
+// Implementations MUST enforce !readOnly before touching the wire, reset the wire tracker
+// immediately before dispatching DDL, and preserve WriteSent() on any transport or protocol error.
+type OracleDesignerExecutor interface {
+	ExecOracleDesignerDDL(ctx context.Context, sql string) error
+}
+
 // ConnTxState is the driver-observed transaction state on a physical connection.
 type ConnTxState string
 

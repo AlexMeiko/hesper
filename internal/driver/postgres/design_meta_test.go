@@ -1,0 +1,102 @@
+package postgres
+
+import (
+	"testing"
+
+	"hesper/internal/dto"
+)
+
+func TestDecodePGFKAction(t *testing.T) {
+	cases := map[string]string{
+		"a": "NO ACTION",
+		"r": "RESTRICT",
+		"c": "CASCADE",
+		"n": "SET NULL",
+		"d": "SET DEFAULT",
+		"":  "NO ACTION",
+	}
+	for code, want := range cases {
+		if got := decodePGFKAction(code); got != want {
+			t.Errorf("decodePGFKAction(%q) = %q, want %q", code, got, want)
+		}
+	}
+}
+
+func TestDecodePGTriggerType(t *testing.T) {
+	tests := []struct {
+		tgType     int16
+		wantTiming string
+		wantEvent  string
+	}{
+		{tgType: 2 | 4, wantTiming: "BEFORE", wantEvent: "INSERT"},
+		{tgType: 16 | 8, wantTiming: "AFTER", wantEvent: "DELETE OR UPDATE"},
+		{tgType: 64 | 4 | 16, wantTiming: "INSTEAD OF", wantEvent: "INSERT OR UPDATE"},
+		{tgType: 32, wantTiming: "AFTER", wantEvent: "TRUNCATE"},
+	}
+	for _, tc := range tests {
+		timing, event := decodePGTriggerType(tc.tgType)
+		if timing != tc.wantTiming || event != tc.wantEvent {
+			t.Errorf("decodePGTriggerType(%d) = (%q, %q), want (%q, %q)", tc.tgType, timing, event, tc.wantTiming, tc.wantEvent)
+		}
+	}
+}
+
+func TestExtractPGCheckExpression(t *testing.T) {
+	cases := map[string]string{
+		"CHECK ((price >= 0))":                         "(price >= 0)",
+		"CHECK (qty > 0)":                              "qty > 0",
+		"CHECK ((a > 0) AND (b > 0))":                  "(a > 0) AND (b > 0)",
+		"CHECK (status <> ')')":                        "status <> ')'",
+		"CHECK ((\"col\" > 0))":                        "(\"col\" > 0)",
+	}
+	for in, want := range cases {
+		if got := extractPGCheckExpression(in); got != want {
+			t.Errorf("extractPGCheckExpression(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestComputePGDesignFingerprint_IncludesOIDAndRelFileNode(t *testing.T) {
+	spec := &dto.TableDesignSpec{
+		Dialect:  dto.EnginePostgres,
+		Database: "appdb",
+		Schema:   "public",
+		Table:    "orders",
+		Engine:   "heap",
+		TableIdentity: &dto.TableIdentity{
+			DatabaseOID: 16384,
+			SchemaOID:   2200,
+			RelationOID: 40001,
+		},
+		Columns: []dto.DesignerColumn{
+			{OriginalName: "id", Name: "id", DataType: "bigint", PrimaryKey: true, PrimaryKeyOrdinal: 1, IdentityKind: "by_default", AutoIncrement: true},
+		},
+		Indexes:     []dto.DesignerIndex{},
+		ForeignKeys: []dto.DesignerForeignKey{},
+		Checks:      []dto.DesignerCheck{},
+	}
+
+	fp1 := computePGDesignFingerprint(spec, 50001)
+	fp2 := computePGDesignFingerprint(spec, 50001)
+	if len(fp1) != 64 || fp1 != fp2 {
+		t.Fatalf("expected stable 64-char sha256 fingerprint, got %q / %q", fp1, fp2)
+	}
+
+	// Changing relfilenode (e.g. VACUUM FULL / TRUNCATE / table rewrite) must change fingerprint!
+	fpRelFileChanged := computePGDesignFingerprint(spec, 50002)
+	if fpRelFileChanged == fp1 {
+		t.Fatalf("expected fingerprint to change when relfilenode changes")
+	}
+
+	// Drop-and-recreate under same name (different RelationOID) must change fingerprint!
+	specRecreated := *spec
+	specRecreated.TableIdentity = &dto.TableIdentity{
+		DatabaseOID: 16384,
+		SchemaOID:   2200,
+		RelationOID: 40009,
+	}
+	fpOIDChanged := computePGDesignFingerprint(&specRecreated, 50001)
+	if fpOIDChanged == fp1 {
+		t.Fatalf("expected fingerprint to change when RelationOID changes")
+	}
+}
