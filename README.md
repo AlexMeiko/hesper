@@ -15,7 +15,7 @@
 - **MySQL / MariaDB / PostgreSQL / SQLite**：统一操作习惯，并按引擎原生能力自动展现层级结构 (PostgreSQL 展示 Database → Schema → Table / View / Sequence；MariaDB 支持原生 Sequence；SQLite 直接打开本地数据库文件)。
 - **Oracle (受限查询 + 可选事务网格编辑、对象清理、透明表设计器与流式 SQL / CSV / JSON 导入导出)**：纯 Go 驱动访问单个固定 `service` 的业务 PDB，支持直连 TCP、SSH 隧道与 TCPS `verify-full` / mTLS 加密传输 (`prefer`/`require`/`verify-ca` 严格拒绝，校验失败绝不降级 TCP)，支持多 `owner` 目录浏览 (普通表、视图、物化视图与序列)、普通表只读分页浏览与结构查看、视图与物化视图声明查看/复制、只读序列元数据展示 (绝不调用 `NEXTVAL`)，以及独占会话内的受限单条 `SELECT` 查询 (支持表别名、`JOIN`、非递归 `WITH` CTE、`DISTINCT`、安全聚合、`GROUP BY`/`HAVING`、`IN`/`BETWEEN`/`LIKE`/`CASE`、`OFFSET ... FETCH ...`、`Execute-Once` 快照翻页、38 位 `NUMBER` 无损展示与显式中断断线)。新建 Oracle 配置默认只读 (支持只读浏览、查询、表设计器只读检查与 SQL 预览，以及流式 `.sql` / CSV / JSON 导出)；显式取消只读后开放参数化 (`:1`/`:2`) 事务网格编辑 (`INSERT`/`UPDATE`/`DELETE`，含表锁与物理对象身份/结构指纹复核、无稳定键仅新增、虚拟/自增/LOB 列只读保护与空字符串等价 `NULL` 提示)、对象清理 (`TRUNCATE TABLE` / `DROP TABLE|VIEW|MATERIALIZED VIEW|SEQUENCE` 五态报告与事后只读核对)、透明表设计器 (`CREATE TABLE` / `ALTER TABLE` 独立 `OracleDesignerExecutor` 通道)、流式 `.sql` 导入 (支持含独立 `/` 终结符的 PL/SQL 块，派发前拒绝 SQL*Plus 客户端指令，活跃事务内拒绝隐式提交 DDL) 以及流式 CSV / JSON 数据导入 (事务内 `LOCK TABLE ... IN ROW SHARE MODE NOWAIT` 与 `:1`/`:2` 参数化无损 `NUMBER` 批量写入)。自由 SQL 编辑器写入/DDL/PL/SQL、优雅取消 (`SupportsCancel=false`) 与 Oracle 19c 实库认证留待后续版本开放。
 - **多方言 SQL 编辑器**：基于 CodeMirror 6，支持语法高亮 (含 Oracle PL/SQL 方言)、表与列自动补全，切换标签保留编辑历史、光标与分屏比例。
-- **高效浏览与导航**：虚拟滚动对象树与数据网格，双击表开启实时浏览 (支持 `WHERE` 过滤、排序与 DDL 查看)，内置浅色 / 深色 / 跟随系统主题及多档字号。
+- **高效浏览与导航**：虚拟滚动对象树与数据网格，双击表开启实时浏览 (支持 `WHERE` 过滤、排序与 DDL 查看)，内置浅色 / 深色 / 跟随系统主题、多档字号与简体中文 / English 双语界面。
 
 ### 事务网格行内编辑
 
@@ -78,6 +78,11 @@
 
 - **静默检查与 SemVer 2.0.0 版本比对**：应用启动时默认按「启动时自动检查更新」偏好静默查询 GitHub Releases (离线或网络受限时静默吞掉错误，绝不弹窗或弹 Toast 打扰)，也可在「偏好设置 -> 应用版本与更新」随时手动触发检查；检测到新版本时在顶部工具栏展示可点击更新徽标，并支持一键忽略指定版本或随时恢复提醒。
 - **HTTPS 白名单与强制 SHA-256 校验下载**：后端对 API 请求、校验和清单 (`SHA256SUMS` / `SHA256SUMS-windows.txt`)、安装包下载以及每一次 HTTP 重定向均严格限制 HTTPS 与 GitHub 官方域名白名单，并在应用内提供带实时进度与取消按钮的下载体验；下载内容先写入目标目录唯一临时文件并强制完成 SHA-256 校验后再原子替换保存，校验失败或取消时自动清理临时文件、绝不覆写已有文件，且**绝不自动执行下载的安装包** (由用户手动解压或替换运行)。发布页跳转同样经后端白名单校验，仅允许打开官方仓库 `https://github.com/AlexMeiko/hesper/...` 链接。
+
+### 多语言界面 (简体中文 / English)
+
+- **首次启动自动跟随系统语言**：默认采用「跟随系统 (自动)」(`system`) 策略，启动时优先读取原生操作系统语言 (Windows 通过纯 Go `kernel32.dll` `GetUserDefaultLocaleName`，Linux/Unix 按 `LC_ALL` → `LC_MESSAGES` → `LANG` → `LANGUAGE` 读取并安全忽略 `C`/`POSIX`) 并结合 WebView/浏览器 `navigator.languages` 自动匹配 (`zh*` 映射为 `zh-CN`，其余语言映射为 `en-US`)，运行期亦响应系统语言变更事件 (`languagechange`)。
+- **偏好设置即时手动切换**：可在「偏好设置 (`Ctrl+,`) -> 语言 / Language」中随时切换 `跟随系统 (自动)`、`简体中文` 或 `English` (界面同步展示当前检测到的系统语言)，无需重启即全量刷新所有工作台视图、弹窗与工具页，并将偏好持久化至 `localStorage` (`sqlm:locale`) 与 `<html lang>` 属性。
 
 ---
 
@@ -181,6 +186,7 @@ hesper/
 │   ├── driver/             # 共享 TLS/mTLS 与四库驱动实现
 │   ├── resultbuf/          # 查询结果快照与磁盘溢写缓存
 │   ├── sqlsplit/           # 多方言 SQL 切分与高危语句识别
+│   ├── platform/           # Linux 图形兼容自检与跨平台纯 Go 系统语言检测
 │   ├── repository/         # 本地 SQLite 配置与历史存储
 │   ├── secret/             # 系统钥匙串与加密回退凭据库
 │   ├── updater/            # GitHub Releases 更新检查、SemVer 2.0.0 比对与 SHA-256 校验下载器

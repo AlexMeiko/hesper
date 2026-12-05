@@ -37,6 +37,7 @@ import {
   type SchemaDiffStatus,
   type TableDiffItem,
 } from '@/api/types'
+import { useI18n } from '@/i18n'
 import { useConnectionsStore } from '@/stores/connections'
 import { useSchemaStore } from '@/stores/schema'
 import { useUiStore } from '@/stores/ui'
@@ -54,6 +55,7 @@ const props = withDefaults(
   },
 )
 
+const { t } = useI18n()
 const connStore = useConnectionsStore()
 const schemaStore = useSchemaStore()
 const wsStore = useWorkspaceStore()
@@ -238,34 +240,34 @@ const canOpenSyncInQuery = computed(() =>
 const openSyncInQueryTitle = computed(() => {
   if (!result.value) return ''
   if (comparing.value) {
-    return '正在重新对比结构，请等待新对比结果返回'
+    return t('tools.schemaDiff.openQueryComparing')
   }
   if (isResultStale.value) {
-    return '源端或目标端选择/连接配置已变更，当前同步 DDL 已过期，请重新点击「开始对比」后再打开查询标签'
+    return t('tools.schemaDiff.openQueryStale')
   }
   if (!comparedTargetConnExists.value) {
-    return '原目标连接已不存在，无法在查询标签打开同步 DDL'
+    return t('tools.schemaDiff.openQueryTargetMissing')
   }
   if (!result.value.sameEngine) {
-    return '跨引擎对比不自动生成同步 DDL，同步脚本仅支持同方言目标'
+    return t('tools.schemaDiff.openQueryCrossEngine')
   }
   if (isTargetOracle.value) {
-    return 'Oracle 自由 SQL 编辑器为受限只读模式，同步 DDL 仅供只读预览与复制，不可直接打开执行'
+    return t('tools.schemaDiff.openQueryOracleReadOnly')
   }
   if (!hasSyncSql.value) {
-    return '当前无待同步的 DDL 语句'
+    return t('tools.schemaDiff.openQueryNoSql')
   }
-  return '在目标连接的新建查询标签中打开同步 DDL (需手动审阅后执行)'
+  return t('tools.schemaDiff.openQueryReady')
 })
 
 function syncTabMetadata() {
   const srcLabel = [sourceDb.value || sourceConn.value?.name || '', sourceSchema.value].filter(Boolean).join('.')
   const tgtLabel = [targetDb.value || targetConn.value?.name || '', targetSchema.value].filter(Boolean).join('.')
-  let title = '结构对比'
+  let title = t('tools.schemaDiff.tabTitleDefault')
   if (srcLabel && tgtLabel) {
-    title = `对比: ${srcLabel} -> ${tgtLabel}`
+    title = t('tools.schemaDiff.tabTitlePair', { src: srcLabel, tgt: tgtLabel })
   } else if (srcLabel) {
-    title = `结构对比 · ${srcLabel}`
+    title = t('tools.schemaDiff.tabTitleSourceOnly', { src: srcLabel })
   }
   wsStore.setSchemaDiffTabState(props.tab.id, {
     title,
@@ -487,15 +489,15 @@ function toggleStatusFilter(next: 'all' | SchemaDiffStatus) {
 function statusMeta(status: string): { label: string; badgeClass: string } {
   switch (status) {
     case SCHEMA_DIFF_STATUS.OnlyInSource:
-      return { label: '仅源库', badgeClass: 'bg-success-soft text-success' }
+      return { label: t('tools.schemaDiff.statusOnlyInSource'), badgeClass: 'bg-success-soft text-success' }
     case SCHEMA_DIFF_STATUS.OnlyInTarget:
-      return { label: '仅目标库', badgeClass: 'bg-warning-soft text-warning' }
+      return { label: t('tools.schemaDiff.statusOnlyInTarget'), badgeClass: 'bg-warning-soft text-warning' }
     case SCHEMA_DIFF_STATUS.Modified:
-      return { label: '有差异', badgeClass: 'bg-accent-soft text-accent-text' }
+      return { label: t('tools.schemaDiff.statusModified'), badgeClass: 'bg-accent-soft text-accent-text' }
     case SCHEMA_DIFF_STATUS.Identical:
-      return { label: '一致', badgeClass: 'bg-subtle text-ink-muted' }
+      return { label: t('tools.schemaDiff.statusIdentical'), badgeClass: 'bg-subtle text-ink-muted' }
     case SCHEMA_DIFF_STATUS.Unsupported:
-      return { label: '不支持', badgeClass: 'bg-danger-soft text-danger' }
+      return { label: t('tools.schemaDiff.statusUnsupported'), badgeClass: 'bg-danger-soft text-danger' }
     default:
       return { label: status, badgeClass: 'bg-subtle text-ink-secondary' }
   }
@@ -504,11 +506,11 @@ function statusMeta(status: string): { label: string; badgeClass: string } {
 function changeKindMeta(kind: string): { label: string; badgeClass: string } {
   switch (kind) {
     case SCHEMA_DIFF_CHANGE.Added:
-      return { label: '新增', badgeClass: 'bg-success-soft text-success' }
+      return { label: t('tools.schemaDiff.changeAdded'), badgeClass: 'bg-success-soft text-success' }
     case SCHEMA_DIFF_CHANGE.Removed:
-      return { label: '移除', badgeClass: 'bg-danger-soft text-danger' }
+      return { label: t('tools.schemaDiff.changeRemoved'), badgeClass: 'bg-danger-soft text-danger' }
     case SCHEMA_DIFF_CHANGE.Modified:
-      return { label: '修改', badgeClass: 'bg-warning-soft text-warning' }
+      return { label: t('tools.schemaDiff.changeModified'), badgeClass: 'bg-warning-soft text-warning' }
     default:
       return { label: kind, badgeClass: 'bg-subtle text-ink-secondary' }
   }
@@ -552,11 +554,11 @@ function formatFkSummary(fk?: DesignerForeignKey | null): string {
 
 function tableDiffSummaryChips(item: TableDiffItem): string[] {
   const chips: string[] = []
-  if (item.columnDiffs?.length) chips.push(`列 ${item.columnDiffs.length}`)
-  if (item.indexDiffs?.length) chips.push(`索引 ${item.indexDiffs.length}`)
-  if (item.fkDiffs?.length) chips.push(`外键 ${item.fkDiffs.length}`)
-  if (item.checkDiffs?.length) chips.push(`检查 ${item.checkDiffs.length}`)
-  if (item.optionDiffs?.length) chips.push(`选项 ${item.optionDiffs.length}`)
+  if (item.columnDiffs?.length) chips.push(t('tools.schemaDiff.chipColumns', { count: item.columnDiffs.length }))
+  if (item.indexDiffs?.length) chips.push(t('tools.schemaDiff.chipIndexes', { count: item.indexDiffs.length }))
+  if (item.fkDiffs?.length) chips.push(t('tools.schemaDiff.chipFks', { count: item.fkDiffs.length }))
+  if (item.checkDiffs?.length) chips.push(t('tools.schemaDiff.chipChecks', { count: item.checkDiffs.length }))
+  if (item.optionDiffs?.length) chips.push(t('tools.schemaDiff.chipOptions', { count: item.optionDiffs.length }))
   return chips
 }
 
@@ -574,12 +576,12 @@ async function copyFullSyncSql() {
   if (!hasSyncSql.value || !result.value) return
   if (await copyToClipboard(result.value.syncSql)) {
     copiedFullSql.value = true
-    uiStore.notify('success', '已复制同步 DDL 脚本')
+    uiStore.notify('success', t('tools.schemaDiff.copiedFullSql'))
     window.setTimeout(() => {
       copiedFullSql.value = false
     }, 1800)
   } else {
-    uiStore.notify('warning', '复制失败', '当前环境不支持剪贴板写入')
+    uiStore.notify('warning', t('tools.common.copyFailed'), t('tools.common.clipboardUnsupported'))
   }
 }
 
@@ -587,12 +589,12 @@ async function copyTableSyncSql(sql: string) {
   if (!sql.trim()) return
   if (await copyToClipboard(sql)) {
     copiedTableSql.value = true
-    uiStore.notify('success', '已复制本表同步 SQL')
+    uiStore.notify('success', t('tools.schemaDiff.copiedTableSql'))
     window.setTimeout(() => {
       copiedTableSql.value = false
     }, 1800)
   } else {
-    uiStore.notify('warning', '复制失败', '当前环境不支持剪贴板写入')
+    uiStore.notify('warning', t('tools.common.copyFailed'), t('tools.common.clipboardUnsupported'))
   }
 }
 
@@ -615,7 +617,7 @@ async function openSyncSqlInQueryTab() {
     targetDbName,
     targetSchemaName,
     result.value.syncSql,
-    label ? `同步 DDL · ${label}` : '同步 DDL',
+    label ? t('tools.schemaDiff.queryTabTitleWithScope', { scope: label }) : t('tools.schemaDiff.queryTabTitle'),
     { explicitSchema: Boolean(targetSchemaName) },
   )
 }
@@ -644,14 +646,14 @@ onMounted(() => {
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex items-center gap-2 min-w-0">
           <GitCompareArrows class="w-4 h-4 text-accent shrink-0" />
-          <span class="font-semibold text-sm text-ink">五引擎结构对比 (Schema Diff)</span>
+          <span class="font-semibold text-sm text-ink">{{ t('tools.schemaDiff.title') }}</span>
           <span
             data-testid="schemadiff-readonly-badge"
             class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-subtle text-ink-secondary"
-            title="对比过程 100% 只读，仅读取目录元数据并生成预览同步脚本，绝不自动修改源库或目标库"
+            :title="t('tools.schemaDiff.readOnlyBadgeTitle')"
           >
             <Shield class="w-3 h-3 text-success" />
-            只读对比 · 预览同步 DDL
+            {{ t('tools.schemaDiff.readOnlyBadge') }}
           </span>
         </div>
 
@@ -661,11 +663,11 @@ onMounted(() => {
             data-testid="schemadiff-swap-btn"
             class="btn btn-sm"
             :disabled="comparing || loadingSourceMeta || loadingTargetMeta || (!sourceConnId && !targetConnId)"
-            title="互换源端与目标端"
+            :title="t('tools.schemaDiff.swapTitle')"
             @click="swapSides"
           >
             <ArrowLeftRight class="w-3.5 h-3.5" />
-            互换
+            {{ t('tools.schemaDiff.swapBtn') }}
           </button>
           <button
             type="button"
@@ -676,7 +678,7 @@ onMounted(() => {
           >
             <Loader2 v-if="comparing" class="w-3.5 h-3.5 animate-spin" />
             <Play v-else class="w-3.5 h-3.5 fill-current" />
-            {{ comparing ? '正在对比...' : '开始对比' }}
+            {{ comparing ? t('tools.schemaDiff.comparing') : t('tools.schemaDiff.startCompare') }}
           </button>
         </div>
       </div>
@@ -690,18 +692,18 @@ onMounted(() => {
               class="w-2 h-2 rounded-full shrink-0"
               :style="{ background: envColorHex(sourceConn?.envColor) }"
             />
-            <span>源端 (基准)</span>
+            <span>{{ t('tools.schemaDiff.sourceSideLabel') }}</span>
           </div>
 
           <select
             data-testid="schemadiff-source-conn"
-            aria-label="源端连接"
+            :aria-label="t('tools.schemaDiff.sourceConnAria')"
             :value="sourceConnId"
             class="input-field select-xs flex-1 min-w-[130px]"
             :disabled="comparing"
             @change="onSourceConnChange(($event.target as HTMLSelectElement).value)"
           >
-            <option value="">选择源连接...</option>
+            <option value="">{{ t('tools.schemaDiff.selectSourceConn') }}</option>
             <option v-for="c in connStore.connections" :key="c.id" :value="c.id">
               {{ c.name }} ({{ engineLabel(c.driver) }})
             </option>
@@ -712,13 +714,13 @@ onMounted(() => {
               <Database class="w-3.5 h-3.5 text-ink-muted shrink-0" />
               <select
                 data-testid="schemadiff-source-db"
-                aria-label="源端数据库"
+                :aria-label="t('tools.schemaDiff.sourceDbAria')"
                 :value="sourceDb"
                 class="input-field select-xs max-w-[150px]"
                 :disabled="comparing || loadingSourceMeta"
                 @change="onSourceDbChange(($event.target as HTMLSelectElement).value)"
               >
-                <option value="">选择数据库...</option>
+                <option value="">{{ t('tools.schemaDiff.selectDb') }}</option>
                 <option v-for="db in sourceDatabases" :key="db.name" :value="db.name">
                   {{ db.name }}
                 </option>
@@ -735,13 +737,13 @@ onMounted(() => {
               <Layers class="w-3.5 h-3.5 text-ink-muted shrink-0" />
               <select
                 data-testid="schemadiff-source-schema"
-                aria-label="源端 Schema"
+                :aria-label="t('tools.schemaDiff.sourceSchemaAria')"
                 :value="sourceSchema"
                 class="input-field select-xs max-w-[140px]"
                 :disabled="comparing || loadingSourceMeta"
                 @change="onSourceSchemaChange(($event.target as HTMLSelectElement).value)"
               >
-                <option value="">选择 Schema...</option>
+                <option value="">{{ t('tools.schemaDiff.selectSchema') }}</option>
                 <option v-for="sch in sourceSchemas" :key="sch" :value="sch">
                   {{ sch }}
                 </option>
@@ -759,18 +761,18 @@ onMounted(() => {
               class="w-2 h-2 rounded-full shrink-0"
               :style="{ background: envColorHex(targetConn?.envColor) }"
             />
-            <span>目标端 (待对齐)</span>
+            <span>{{ t('tools.schemaDiff.targetSideLabel') }}</span>
           </div>
 
           <select
             data-testid="schemadiff-target-conn"
-            aria-label="目标端连接"
+            :aria-label="t('tools.schemaDiff.targetConnAria')"
             :value="targetConnId"
             class="input-field select-xs flex-1 min-w-[130px]"
             :disabled="comparing"
             @change="onTargetConnChange(($event.target as HTMLSelectElement).value)"
           >
-            <option value="">选择目标连接...</option>
+            <option value="">{{ t('tools.schemaDiff.selectTargetConn') }}</option>
             <option v-for="c in connStore.connections" :key="c.id" :value="c.id">
               {{ c.name }} ({{ engineLabel(c.driver) }})
             </option>
@@ -781,13 +783,13 @@ onMounted(() => {
               <Database class="w-3.5 h-3.5 text-ink-muted shrink-0" />
               <select
                 data-testid="schemadiff-target-db"
-                aria-label="目标端数据库"
+                :aria-label="t('tools.schemaDiff.targetDbAria')"
                 :value="targetDb"
                 class="input-field select-xs max-w-[150px]"
                 :disabled="comparing || loadingTargetMeta"
                 @change="onTargetDbChange(($event.target as HTMLSelectElement).value)"
               >
-                <option value="">选择数据库...</option>
+                <option value="">{{ t('tools.schemaDiff.selectDb') }}</option>
                 <option v-for="db in targetDatabases" :key="db.name" :value="db.name">
                   {{ db.name }}
                 </option>
@@ -804,13 +806,13 @@ onMounted(() => {
               <Layers class="w-3.5 h-3.5 text-ink-muted shrink-0" />
               <select
                 data-testid="schemadiff-target-schema"
-                aria-label="目标端 Schema"
+                :aria-label="t('tools.schemaDiff.targetSchemaAria')"
                 :value="targetSchema"
                 class="input-field select-xs max-w-[140px]"
                 :disabled="comparing || loadingTargetMeta"
                 @change="onTargetSchemaChange(($event.target as HTMLSelectElement).value)"
               >
-                <option value="">选择 Schema...</option>
+                <option value="">{{ t('tools.schemaDiff.selectSchema') }}</option>
                 <option v-for="sch in targetSchemas" :key="sch" :value="sch">
                   {{ sch }}
                 </option>
@@ -831,7 +833,7 @@ onMounted(() => {
     >
       <AlertTriangle class="w-4 h-4 shrink-0 mt-0.5" />
       <div class="min-w-0 flex-1">
-        <div class="font-semibold">结构对比失败 ({{ compareError.code }})</div>
+        <div class="font-semibold">{{ t('tools.schemaDiff.compareErrorTitle', { code: compareError.code }) }}</div>
         <div class="mt-0.5">{{ compareError.message }}</div>
         <div v-if="compareError.detail" class="mt-0.5 font-mono-tabular opacity-85">{{ compareError.detail }}</div>
       </div>
@@ -844,9 +846,9 @@ onMounted(() => {
       class="flex-1 flex flex-col items-center justify-center p-8 text-center gap-2 text-xs text-ink-muted"
     >
       <GitCompareArrows class="w-8 h-8 text-accent opacity-70" />
-      <div class="text-sm font-medium text-ink">选择源端与目标端后点击「开始对比」</div>
+      <div class="text-sm font-medium text-ink">{{ t('tools.schemaDiff.emptyTitle') }}</div>
       <div class="max-w-md leading-relaxed">
-        支持 MySQL、MariaDB、PostgreSQL、SQLite 与 Oracle 五引擎只读表结构对比 (列、索引、外键、检查约束与表选项)；同方言目标自动生成预览同步 DDL，跨引擎对比清晰展示差异明细。
+        {{ t('tools.schemaDiff.emptyDesc') }}
       </div>
     </div>
 
@@ -856,7 +858,7 @@ onMounted(() => {
       class="flex-1 flex items-center justify-center gap-2 text-xs text-ink-muted"
     >
       <Loader2 class="w-4 h-4 animate-spin text-accent" />
-      <span>正在读取源端与目标端表结构元数据...</span>
+      <span>{{ t('tools.schemaDiff.loadingMeta') }}</span>
     </div>
 
     <!-- Comparison Result Workspace -->
@@ -873,7 +875,7 @@ onMounted(() => {
         >
           <AlertTriangle class="w-4 h-4 shrink-0" />
           <span>
-            源端或目标端选择/连接配置已变更，当前对比结果与同步 DDL 基于旧目标生成，已禁用「在查询标签打开」，请重新点击「开始对比」后再操作。
+            {{ t('tools.schemaDiff.staleBanner') }}
           </span>
         </div>
         <div
@@ -883,7 +885,7 @@ onMounted(() => {
         >
           <AlertTriangle class="w-4 h-4 shrink-0" />
           <span>
-            跨引擎对比 ({{ engineLabel(result.sourceEngine) }} -> {{ engineLabel(result.targetEngine) }})：已展示完整结构差异，同步 DDL 脚本仅在同方言目标之间自动生成。
+            {{ t('tools.schemaDiff.crossEngineBanner', { src: engineLabel(result.sourceEngine), tgt: engineLabel(result.targetEngine) }) }}
           </span>
         </div>
 
@@ -894,7 +896,7 @@ onMounted(() => {
         >
           <Shield class="w-4 h-4 text-accent shrink-0" />
           <span>
-            目标端为 Oracle：因自由 SQL 编辑器保持受限只读模式，同步 DDL 预览仅供只读审阅与复制，不支持直接打开至查询标签执行。
+            {{ t('tools.schemaDiff.oracleTargetNotice') }}
           </span>
         </div>
 
@@ -922,7 +924,7 @@ onMounted(() => {
             "
             @click="toggleStatusFilter('all')"
           >
-            <div class="text-[11px] opacity-80">全部表</div>
+            <div class="text-[11px] opacity-80">{{ t('tools.schemaDiff.statAllTables') }}</div>
             <div class="text-base font-semibold font-mono-tabular">{{ result.summary.totalTables }}</div>
           </button>
 
@@ -937,7 +939,7 @@ onMounted(() => {
             "
             @click="toggleStatusFilter(SCHEMA_DIFF_STATUS.OnlyInSource)"
           >
-            <div class="text-[11px] opacity-80">仅源库</div>
+            <div class="text-[11px] opacity-80">{{ t('tools.schemaDiff.statusOnlyInSource') }}</div>
             <div class="text-base font-semibold font-mono-tabular text-success">{{ result.summary.onlyInSource }}</div>
           </button>
 
@@ -952,7 +954,7 @@ onMounted(() => {
             "
             @click="toggleStatusFilter(SCHEMA_DIFF_STATUS.OnlyInTarget)"
           >
-            <div class="text-[11px] opacity-80">仅目标库</div>
+            <div class="text-[11px] opacity-80">{{ t('tools.schemaDiff.statusOnlyInTarget') }}</div>
             <div class="text-base font-semibold font-mono-tabular text-warning">{{ result.summary.onlyInTarget }}</div>
           </button>
 
@@ -967,7 +969,7 @@ onMounted(() => {
             "
             @click="toggleStatusFilter(SCHEMA_DIFF_STATUS.Modified)"
           >
-            <div class="text-[11px] opacity-80">有差异</div>
+            <div class="text-[11px] opacity-80">{{ t('tools.schemaDiff.statusModified') }}</div>
             <div class="text-base font-semibold font-mono-tabular text-accent-text">{{ result.summary.modified }}</div>
           </button>
 
@@ -982,7 +984,7 @@ onMounted(() => {
             "
             @click="toggleStatusFilter(SCHEMA_DIFF_STATUS.Identical)"
           >
-            <div class="text-[11px] opacity-80">一致</div>
+            <div class="text-[11px] opacity-80">{{ t('tools.schemaDiff.statusIdentical') }}</div>
             <div class="text-base font-semibold font-mono-tabular text-ink-secondary">{{ result.summary.identical }}</div>
           </button>
 
@@ -997,7 +999,7 @@ onMounted(() => {
             "
             @click="toggleStatusFilter(SCHEMA_DIFF_STATUS.Unsupported)"
           >
-            <div class="text-[11px] opacity-80">不支持</div>
+            <div class="text-[11px] opacity-80">{{ t('tools.schemaDiff.statusUnsupported') }}</div>
             <div class="text-base font-semibold font-mono-tabular text-danger">{{ result.summary.unsupported }}</div>
           </button>
         </div>
@@ -1007,12 +1009,12 @@ onMounted(() => {
           <div class="flex flex-wrap items-center gap-1">
             <button
               v-for="chip in [
-                { key: 'all', label: '全部' },
-                { key: SCHEMA_DIFF_STATUS.OnlyInSource, label: '仅源库' },
-                { key: SCHEMA_DIFF_STATUS.OnlyInTarget, label: '仅目标库' },
-                { key: SCHEMA_DIFF_STATUS.Modified, label: '有差异' },
-                { key: SCHEMA_DIFF_STATUS.Identical, label: '一致' },
-                { key: SCHEMA_DIFF_STATUS.Unsupported, label: '不支持' },
+                { key: 'all', label: t('tools.schemaDiff.filterAll') },
+                { key: SCHEMA_DIFF_STATUS.OnlyInSource, label: t('tools.schemaDiff.statusOnlyInSource') },
+                { key: SCHEMA_DIFF_STATUS.OnlyInTarget, label: t('tools.schemaDiff.statusOnlyInTarget') },
+                { key: SCHEMA_DIFF_STATUS.Modified, label: t('tools.schemaDiff.statusModified') },
+                { key: SCHEMA_DIFF_STATUS.Identical, label: t('tools.schemaDiff.statusIdentical') },
+                { key: SCHEMA_DIFF_STATUS.Unsupported, label: t('tools.schemaDiff.statusUnsupported') },
               ]"
               :key="chip.key"
               type="button"
@@ -1036,13 +1038,13 @@ onMounted(() => {
                 data-testid="schemadiff-table-search"
                 type="text"
                 class="input-field input-field-sm h-7 w-full pl-7 pr-6 text-xs"
-                placeholder="筛选表名..."
+                :placeholder="t('tools.schemaDiff.searchPlaceholder')"
               />
               <button
                 v-if="tableSearch"
                 type="button"
-                aria-label="清除表名筛选"
-                title="清除表名筛选"
+                :aria-label="t('tools.schemaDiff.clearSearch')"
+                :title="t('tools.schemaDiff.clearSearch')"
                 class="absolute right-1 top-1/2 -translate-y-1/2 border-0 bg-transparent text-ink-muted cursor-pointer"
                 @click="tableSearch = ''"
               >
@@ -1061,7 +1063,7 @@ onMounted(() => {
           class="w-72 shrink-0 border-r border-border bg-surface/40 overflow-y-auto p-2 space-y-1"
         >
           <div v-if="filteredTables.length === 0" class="py-10 text-center text-xs text-ink-muted">
-            当前筛选条件下无匹配表
+            {{ t('tools.schemaDiff.noMatchingTables') }}
           </div>
 
           <button
@@ -1105,7 +1107,7 @@ onMounted(() => {
                 v-if="item.requiresRebuild"
                 class="px-1.5 py-0.2 rounded bg-warning-soft text-warning font-medium"
               >
-                需重建
+                {{ t('tools.schemaDiff.rebuildShortBadge') }}
               </span>
             </div>
           </button>
@@ -1116,7 +1118,7 @@ onMounted(() => {
           <!-- Selected Table Detail Diff -->
           <div data-testid="schemadiff-detail-pane" class="flex-1 min-h-0 overflow-y-auto p-4 space-y-4">
             <div v-if="!selectedTable" class="py-12 text-center text-xs text-ink-muted">
-              从左侧选择一张表查看详细结构差异
+              {{ t('tools.schemaDiff.selectTablePrompt') }}
             </div>
 
             <template v-else>
@@ -1135,7 +1137,7 @@ onMounted(() => {
                     v-if="selectedTable.requiresRebuild"
                     class="px-2 py-0.5 rounded-full text-[11px] font-medium bg-warning-soft text-warning"
                   >
-                    SQLite 需 12 步安全表重建
+                    {{ t('tools.schemaDiff.sqliteRebuildBadge') }}
                   </span>
                 </div>
 
@@ -1148,7 +1150,7 @@ onMounted(() => {
                 >
                   <Check v-if="copiedTableSql" class="w-3 h-3 text-success" />
                   <Copy v-else class="w-3 h-3" />
-                  复制本表 SQL
+                  {{ t('tools.schemaDiff.copyTableSqlBtn') }}
                 </button>
               </div>
 
@@ -1158,7 +1160,7 @@ onMounted(() => {
                 class="rounded-lg border border-border bg-surface p-4 flex items-center gap-2 text-xs text-ink-secondary"
               >
                 <CheckCircle2 class="w-4 h-4 text-success shrink-0" />
-                <span>源端与目标端结构完全一致，无需生成同步 DDL。</span>
+                <span>{{ t('tools.schemaDiff.identicalSummary') }}</span>
               </div>
 
               <div
@@ -1166,10 +1168,10 @@ onMounted(() => {
                 class="rounded-lg border border-success/40 bg-success-soft/50 p-3 text-xs text-ink"
               >
                 <template v-if="result.sameEngine && hasExecutableSyncSql(selectedTable)">
-                  该表仅存在于源端，目标端缺失。同方言同步 DDL 中已按外键拓扑序生成对应 <code class="font-mono-tabular">CREATE TABLE</code> 语句。
+                  {{ t('tools.schemaDiff.onlyInSourceGeneratedPrefix') }}<code class="font-mono-tabular">CREATE TABLE</code>{{ t('tools.schemaDiff.onlyInSourceGeneratedSuffix') }}
                 </template>
                 <template v-else>
-                  该表仅存在于源端，目标端缺失。当前对比未自动生成同步 <code class="font-mono-tabular">CREATE TABLE</code> 语句。
+                  {{ t('tools.schemaDiff.onlyInSourceNotGeneratedPrefix') }}<code class="font-mono-tabular">CREATE TABLE</code>{{ t('tools.schemaDiff.onlyInSourceNotGeneratedSuffix') }}
                 </template>
               </div>
 
@@ -1178,10 +1180,10 @@ onMounted(() => {
                 class="rounded-lg border border-warning/40 bg-warning-soft/50 p-3 text-xs text-ink"
               >
                 <template v-if="result.sameEngine && selectedTable.syncSql">
-                  该表仅存在于目标端，源端不存在。为防止误删数据，同步 DDL 仅输出注释态 <code class="font-mono-tabular">-- DROP TABLE ...;</code> 提示，绝不自动删表。
+                  {{ t('tools.schemaDiff.onlyInTargetCommentPrefix') }}<code class="font-mono-tabular">-- DROP TABLE ...;</code>{{ t('tools.schemaDiff.onlyInTargetCommentSuffix') }}
                 </template>
                 <template v-else>
-                  该表仅存在于目标端，源端不存在。当前对比未生成同步删除语句，绝不自动删表。
+                  {{ t('tools.schemaDiff.onlyInTargetNoSql') }}
                 </template>
               </div>
 
@@ -1193,7 +1195,7 @@ onMounted(() => {
               >
                 <div class="font-semibold flex items-center gap-1.5">
                   <AlertTriangle class="w-3.5 h-3.5" />
-                  不支持自动对比或同步的原因
+                  {{ t('tools.schemaDiff.unsupportedReasonsTitle') }}
                 </div>
                 <ul class="m-0 pl-4 space-y-0.5">
                   <li v-for="(reason, idx) in selectedTable.unsupportedReasons" :key="idx">{{ reason }}</li>
@@ -1207,7 +1209,7 @@ onMounted(() => {
               >
                 <div class="font-semibold flex items-center gap-1.5">
                   <AlertTriangle class="w-3.5 h-3.5" />
-                  同步注意事项
+                  {{ t('tools.schemaDiff.syncWarningsTitle') }}
                 </div>
                 <ul class="m-0 pl-4 space-y-0.5">
                   <li v-for="(w, idx) in selectedTable.syncWarnings" :key="idx">{{ w }}</li>
@@ -1222,16 +1224,16 @@ onMounted(() => {
               >
                 <div class="flex items-center gap-1.5 text-xs font-semibold text-ink">
                   <Table2 class="w-3.5 h-3.5 text-accent" />
-                  <span>列差异 ({{ selectedTable.columnDiffs.length }})</span>
+                  <span>{{ t('tools.schemaDiff.sectionColumns', { count: selectedTable.columnDiffs.length }) }}</span>
                 </div>
                 <div class="rounded-lg border border-border overflow-hidden">
                   <table class="w-full border-collapse text-xs">
                     <thead>
                       <tr class="bg-subtle/70 text-ink-muted text-left border-b border-border">
-                        <th class="px-2.5 py-1.5 font-medium w-16">变更</th>
-                        <th class="px-2.5 py-1.5 font-medium w-36">列名</th>
-                        <th class="px-2.5 py-1.5 font-medium">源端定义</th>
-                        <th class="px-2.5 py-1.5 font-medium">目标端定义</th>
+                        <th class="px-2.5 py-1.5 font-medium w-16">{{ t('tools.schemaDiff.colHeaderChange') }}</th>
+                        <th class="px-2.5 py-1.5 font-medium w-36">{{ t('tools.schemaDiff.colHeaderColName') }}</th>
+                        <th class="px-2.5 py-1.5 font-medium">{{ t('tools.schemaDiff.colHeaderSourceDef') }}</th>
+                        <th class="px-2.5 py-1.5 font-medium">{{ t('tools.schemaDiff.colHeaderTargetDef') }}</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -1260,7 +1262,7 @@ onMounted(() => {
                               :key="cIdx"
                               class="px-1.5 py-0.5 rounded bg-warning-soft text-warning text-[10px]"
                             >
-                              {{ ch.field }}: {{ ch.targetValue || '(空)' }} -> {{ ch.sourceValue || '(空)' }}
+                              {{ ch.field }}: {{ ch.targetValue || t('tools.schemaDiff.emptyValue') }} -> {{ ch.sourceValue || t('tools.schemaDiff.emptyValue') }}
                             </span>
                           </div>
                         </td>
@@ -1278,16 +1280,16 @@ onMounted(() => {
               >
                 <div class="flex items-center gap-1.5 text-xs font-semibold text-ink">
                   <KeyRound class="w-3.5 h-3.5 text-accent" />
-                  <span>索引差异 ({{ selectedTable.indexDiffs.length }})</span>
+                  <span>{{ t('tools.schemaDiff.sectionIndexes', { count: selectedTable.indexDiffs.length }) }}</span>
                 </div>
                 <div class="rounded-lg border border-border overflow-hidden">
                   <table class="w-full border-collapse text-xs">
                     <thead>
                       <tr class="bg-subtle/70 text-ink-muted text-left border-b border-border">
-                        <th class="px-2.5 py-1.5 font-medium w-16">变更</th>
-                        <th class="px-2.5 py-1.5 font-medium w-40">索引名</th>
-                        <th class="px-2.5 py-1.5 font-medium">源端定义</th>
-                        <th class="px-2.5 py-1.5 font-medium">目标端定义</th>
+                        <th class="px-2.5 py-1.5 font-medium w-16">{{ t('tools.schemaDiff.colHeaderChange') }}</th>
+                        <th class="px-2.5 py-1.5 font-medium w-40">{{ t('tools.schemaDiff.colHeaderIdxName') }}</th>
+                        <th class="px-2.5 py-1.5 font-medium">{{ t('tools.schemaDiff.colHeaderSourceDef') }}</th>
+                        <th class="px-2.5 py-1.5 font-medium">{{ t('tools.schemaDiff.colHeaderTargetDef') }}</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -1316,7 +1318,7 @@ onMounted(() => {
                               :key="cIdx"
                               class="px-1.5 py-0.5 rounded bg-warning-soft text-warning text-[10px]"
                             >
-                              {{ ch.field }}: {{ ch.targetValue || '(空)' }} -> {{ ch.sourceValue || '(空)' }}
+                              {{ ch.field }}: {{ ch.targetValue || t('tools.schemaDiff.emptyValue') }} -> {{ ch.sourceValue || t('tools.schemaDiff.emptyValue') }}
                             </span>
                           </div>
                         </td>
@@ -1334,16 +1336,16 @@ onMounted(() => {
               >
                 <div class="flex items-center gap-1.5 text-xs font-semibold text-ink">
                   <Link2 class="w-3.5 h-3.5 text-accent" />
-                  <span>外键差异 ({{ selectedTable.fkDiffs.length }})</span>
+                  <span>{{ t('tools.schemaDiff.sectionFks', { count: selectedTable.fkDiffs.length }) }}</span>
                 </div>
                 <div class="rounded-lg border border-border overflow-hidden">
                   <table class="w-full border-collapse text-xs">
                     <thead>
                       <tr class="bg-subtle/70 text-ink-muted text-left border-b border-border">
-                        <th class="px-2.5 py-1.5 font-medium w-16">变更</th>
-                        <th class="px-2.5 py-1.5 font-medium w-40">外键名</th>
-                        <th class="px-2.5 py-1.5 font-medium">源端定义</th>
-                        <th class="px-2.5 py-1.5 font-medium">目标端定义</th>
+                        <th class="px-2.5 py-1.5 font-medium w-16">{{ t('tools.schemaDiff.colHeaderChange') }}</th>
+                        <th class="px-2.5 py-1.5 font-medium w-40">{{ t('tools.schemaDiff.colHeaderFkName') }}</th>
+                        <th class="px-2.5 py-1.5 font-medium">{{ t('tools.schemaDiff.colHeaderSourceDef') }}</th>
+                        <th class="px-2.5 py-1.5 font-medium">{{ t('tools.schemaDiff.colHeaderTargetDef') }}</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -1372,7 +1374,7 @@ onMounted(() => {
                               :key="cIdx"
                               class="px-1.5 py-0.5 rounded bg-warning-soft text-warning text-[10px]"
                             >
-                              {{ ch.field }}: {{ ch.targetValue || '(空)' }} -> {{ ch.sourceValue || '(空)' }}
+                              {{ ch.field }}: {{ ch.targetValue || t('tools.schemaDiff.emptyValue') }} -> {{ ch.sourceValue || t('tools.schemaDiff.emptyValue') }}
                             </span>
                           </div>
                         </td>
@@ -1390,16 +1392,16 @@ onMounted(() => {
               >
                 <div class="flex items-center gap-1.5 text-xs font-semibold text-ink">
                   <ListChecks class="w-3.5 h-3.5 text-accent" />
-                  <span>检查约束差异 ({{ selectedTable.checkDiffs.length }})</span>
+                  <span>{{ t('tools.schemaDiff.sectionChecks', { count: selectedTable.checkDiffs.length }) }}</span>
                 </div>
                 <div class="rounded-lg border border-border overflow-hidden">
                   <table class="w-full border-collapse text-xs">
                     <thead>
                       <tr class="bg-subtle/70 text-ink-muted text-left border-b border-border">
-                        <th class="px-2.5 py-1.5 font-medium w-16">变更</th>
-                        <th class="px-2.5 py-1.5 font-medium w-40">约束名</th>
-                        <th class="px-2.5 py-1.5 font-medium">源端表达式</th>
-                        <th class="px-2.5 py-1.5 font-medium">目标端表达式</th>
+                        <th class="px-2.5 py-1.5 font-medium w-16">{{ t('tools.schemaDiff.colHeaderChange') }}</th>
+                        <th class="px-2.5 py-1.5 font-medium w-40">{{ t('tools.schemaDiff.colHeaderConstraintName') }}</th>
+                        <th class="px-2.5 py-1.5 font-medium">{{ t('tools.schemaDiff.colHeaderSourceExpr') }}</th>
+                        <th class="px-2.5 py-1.5 font-medium">{{ t('tools.schemaDiff.colHeaderTargetExpr') }}</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -1437,15 +1439,15 @@ onMounted(() => {
               >
                 <div class="flex items-center gap-1.5 text-xs font-semibold text-ink">
                   <Settings2 class="w-3.5 h-3.5 text-accent" />
-                  <span>表选项差异 ({{ selectedTable.optionDiffs.length }})</span>
+                  <span>{{ t('tools.schemaDiff.sectionOptions', { count: selectedTable.optionDiffs.length }) }}</span>
                 </div>
                 <div class="rounded-lg border border-border overflow-hidden">
                   <table class="w-full border-collapse text-xs">
                     <thead>
                       <tr class="bg-subtle/70 text-ink-muted text-left border-b border-border">
-                        <th class="px-2.5 py-1.5 font-medium w-40">选项</th>
-                        <th class="px-2.5 py-1.5 font-medium">源端值</th>
-                        <th class="px-2.5 py-1.5 font-medium">目标端值</th>
+                        <th class="px-2.5 py-1.5 font-medium w-40">{{ t('tools.schemaDiff.colHeaderOption') }}</th>
+                        <th class="px-2.5 py-1.5 font-medium">{{ t('tools.schemaDiff.colHeaderSourceVal') }}</th>
+                        <th class="px-2.5 py-1.5 font-medium">{{ t('tools.schemaDiff.colHeaderTargetVal') }}</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -1456,10 +1458,10 @@ onMounted(() => {
                       >
                         <td class="px-2.5 py-2 font-mono-tabular font-medium text-ink">{{ opt.option }}</td>
                         <td class="px-2.5 py-2 font-mono-tabular text-[11px] text-ink-secondary">
-                          {{ opt.sourceValue || '(空)' }}
+                          {{ opt.sourceValue || t('tools.schemaDiff.emptyValue') }}
                         </td>
                         <td class="px-2.5 py-2 font-mono-tabular text-[11px] text-ink-secondary">
-                          {{ opt.targetValue || '(空)' }}
+                          {{ opt.targetValue || t('tools.schemaDiff.emptyValue') }}
                         </td>
                       </tr>
                     </tbody>
@@ -1471,7 +1473,7 @@ onMounted(() => {
               <section v-if="selectedTable.syncSql" class="space-y-1.5">
                 <div class="flex items-center gap-1.5 text-xs font-semibold text-ink">
                   <Code2 class="w-3.5 h-3.5 text-accent" />
-                  <span>本表同步 SQL 片段</span>
+                  <span>{{ t('tools.schemaDiff.tableSyncSqlTitle') }}</span>
                 </div>
                 <pre
                   class="m-0 p-3 rounded-lg border border-border bg-surface font-mono-tabular text-[11px] text-ink whitespace-pre-wrap break-all overflow-x-auto"
@@ -1494,9 +1496,9 @@ onMounted(() => {
                 <ChevronDown v-if="syncPanelExpanded" class="w-3.5 h-3.5 text-ink-muted" />
                 <ChevronRight v-else class="w-3.5 h-3.5 text-ink-muted" />
                 <Code2 class="w-3.5 h-3.5 text-accent" />
-                <span>同步 DDL 预览</span>
+                <span>{{ t('tools.schemaDiff.syncDdlPreviewTitle') }}</span>
                 <span class="text-[11px] font-normal text-ink-muted">
-                  (仅供预览，目标端独有表仅生成注释提示，绝不自动删表)
+                  {{ t('tools.schemaDiff.syncDdlPreviewHint') }}
                 </span>
               </button>
 
@@ -1506,12 +1508,12 @@ onMounted(() => {
                   data-testid="schemadiff-copy-sync-sql"
                   class="btn btn-xs"
                   :disabled="!hasSyncSql"
-                  :title="hasSyncSql ? '复制完整同步 DDL 脚本' : '当前无同步 DDL 可复制'"
+                  :title="hasSyncSql ? t('tools.schemaDiff.copyFullSqlTitle') : t('tools.schemaDiff.copyFullSqlDisabledTitle')"
                   @click="copyFullSyncSql"
                 >
                   <Check v-if="copiedFullSql" class="w-3 h-3 text-success" />
                   <Copy v-else class="w-3 h-3" />
-                  复制同步 SQL
+                  {{ t('tools.schemaDiff.copyFullSqlBtn') }}
                 </button>
                 <button
                   type="button"
@@ -1522,7 +1524,7 @@ onMounted(() => {
                   @click="openSyncSqlInQueryTab"
                 >
                   <ExternalLink class="w-3 h-3" />
-                  在查询标签打开
+                  {{ t('tools.schemaDiff.openInQueryBtn') }}
                 </button>
               </div>
             </div>
@@ -1534,7 +1536,7 @@ onMounted(() => {
                 class="text-xs text-warning flex items-center gap-2"
               >
                 <AlertTriangle class="w-3.5 h-3.5 shrink-0" />
-                <span>跨引擎结构对比不自动生成同步 DDL，同步脚本仅支持同方言目标。</span>
+                <span>{{ t('tools.schemaDiff.crossEngineSyncMsg') }}</span>
               </div>
               <pre
                 v-else-if="hasSyncSql"
@@ -1542,7 +1544,7 @@ onMounted(() => {
                 class="m-0 font-mono-tabular text-[11px] text-ink whitespace-pre-wrap break-all"
               >{{ result.syncSql }}</pre>
               <div v-else class="text-xs text-ink-muted">
-                当前对比无待同步 DDL 语句。
+                {{ t('tools.schemaDiff.noSyncSqlMsg') }}
               </div>
             </div>
           </div>

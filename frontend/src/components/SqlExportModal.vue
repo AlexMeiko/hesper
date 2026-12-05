@@ -22,6 +22,7 @@ import {
   type ExportSQLPreview,
   type TransferResult,
 } from '@/api/types'
+import { useI18n } from '@/i18n'
 import { useConnectionsStore } from '@/stores/connections'
 import { useSchemaStore } from '@/stores/schema'
 import { useTransferStore } from '@/stores/transfer'
@@ -30,6 +31,7 @@ import { envColorHex, formatBytes, formatDuration } from '@/utils/format'
 import { runWithSSHChallenges } from '@/utils/sshChallenge'
 import BaseModal from './BaseModal.vue'
 
+const { t } = useI18n()
 const uiStore = useUiStore()
 const connStore = useConnectionsStore()
 const schemaStore = useSchemaStore()
@@ -116,11 +118,11 @@ const canStartExport = computed(() => {
 const resultBadge = computed(() => {
   switch (result.value?.status) {
     case TransferStatus.TransferStatusSucceeded:
-      return { label: '导出完成', cls: 'bg-success-soft text-success', icon: CheckCircle2 }
+      return { label: t('tools.sqlExport.statusSucceeded'), cls: 'bg-success-soft text-success', icon: CheckCircle2 }
     case TransferStatus.TransferStatusCanceled:
-      return { label: '已取消', cls: 'bg-warning-soft text-warning', icon: AlertTriangle }
+      return { label: t('tools.common.canceled'), cls: 'bg-warning-soft text-warning', icon: AlertTriangle }
     default:
-      return { label: '导出失败', cls: 'bg-danger-soft text-danger', icon: XCircle }
+      return { label: t('tools.sqlExport.statusFailed'), cls: 'bg-danger-soft text-danger', icon: XCircle }
   }
 })
 
@@ -164,7 +166,7 @@ async function pickSavePath() {
     }
   } catch (err) {
     const appErr = parseAppError(err)
-    uiStore.notify('warning', '选择导出路径失败', appErr.message)
+    uiStore.notify('warning', t('tools.sqlExport.pickPathFailed'), appErr.message)
   } finally {
     pickingPath.value = false
   }
@@ -214,7 +216,7 @@ async function loadPreview() {
   if (outcome.ok) {
     preview.value = outcome.value
     if (connStore.getConnectionEpoch(curReq.connectionId) !== capturedConnEpoch) {
-      invalidatedNotice.value = '连接配置或连接状态已变化，旧导出预览已失效，请重新预览确认后再执行。'
+      invalidatedNotice.value = t('tools.sqlExport.previewInvalidated')
     }
     return
   }
@@ -275,7 +277,7 @@ watch(
   (nextEpoch) => {
     if (!req.value || isRunning.value || !preview.value) return
     if (nextEpoch !== modalConnEpoch) {
-      invalidatedNotice.value = '连接配置或连接状态已变化，旧导出预览已失效，请重新预览确认后再执行。'
+      invalidatedNotice.value = t('tools.sqlExport.previewInvalidated')
     }
   },
 )
@@ -336,22 +338,29 @@ async function handleStartExport() {
       result.value = outcome.value
     }
     if (outcome.value.status === TransferStatus.TransferStatusSucceeded) {
-      uiStore.notify('success', 'SQL 导出完成', `${outcome.value.tablesExported ?? 0} 张表 · ${outcome.value.rowsExported ?? 0} 行`)
+      uiStore.notify(
+        'success',
+        t('tools.sqlExport.notifySucceededTitle'),
+        t('tools.sqlExport.notifySucceededDetail', {
+          tables: outcome.value.tablesExported ?? 0,
+          rows: outcome.value.rowsExported ?? 0,
+        }),
+      )
     } else if (outcome.value.status === TransferStatus.TransferStatusCanceled) {
-      uiStore.notify('info', 'SQL 导出已取消', '未替换目标文件，临时文件已清理')
+      uiStore.notify('info', t('tools.sqlExport.notifyCanceledTitle'), t('tools.sqlExport.notifyCanceledDetail'))
     }
     return
   }
 
   const err: AppError = outcome.error ?? {
     code: ErrorCode.ErrStatementCanceled,
-    message: outcome.canceled ? '已取消导出' : '导出任务已中止',
+    message: outcome.canceled ? t('tools.sqlExport.errCanceled') : t('tools.sqlExport.errAborted'),
     retrySafe: false,
   }
   transferStore.failTask(taskId, err)
   if (activeTaskId.value !== taskId) return
   if (err.code === ErrorCode.ErrPlanInvalidated) {
-    invalidatedNotice.value = err.message || '连接配置或目标在预览后已变化，请重新预览确认后再导出。'
+    invalidatedNotice.value = err.message || t('tools.sqlExport.planInvalidatedFallback')
     preview.value = null
   } else {
     runError.value = err
@@ -385,7 +394,7 @@ function handleClose() {
           :style="{ background: envColorHex(conn?.envColor) }"
         />
         <Download class="w-4 h-4 shrink-0 text-accent" />
-        <span class="font-semibold text-sm text-ink truncate">导出 SQL 文件 (.sql)</span>
+        <span class="font-semibold text-sm text-ink truncate">{{ t('tools.sqlExport.title') }}</span>
       </div>
     </template>
 
@@ -393,11 +402,11 @@ function handleClose() {
       <!-- Target Scope Summary -->
       <div class="rounded-lg border border-border bg-subtle px-3 py-2 flex flex-wrap items-center justify-between gap-2">
         <div class="min-w-0">
-          <span class="text-ink-muted">导出源：</span>
+          <span class="text-ink-muted">{{ t('tools.sqlExport.sourceLabel') }}</span>
           <span class="font-medium text-ink">{{ conn?.name || req.connectionId }}</span>
           <span v-if="targetSummary" class="font-mono-tabular text-ink-secondary"> · {{ targetSummary }}</span>
         </div>
-        <span class="text-[11px] text-ink-muted">同方言往返保真流式导出 (不做 Schema 重映射)</span>
+        <span class="text-[11px] text-ink-muted">{{ t('tools.sqlExport.subtitle') }}</span>
       </div>
 
       <!-- Oracle Export Semantics Notice -->
@@ -408,7 +417,7 @@ function handleClose() {
       >
         <Info class="w-4 h-4 shrink-0 mt-0.5 text-accent" />
         <span>
-          Oracle 流式导出说明：单连接 <code class="font-mono-tabular">SET TRANSACTION READ ONLY</code> 一致性读快照；分离建表、独立索引、装载后触发器 (独立 <code class="font-mono-tabular">/</code> 终结) 与自增身份列 (<code class="font-mono-tabular">START WITH LIMIT VALUE</code>，绝不消耗源序列 <code class="font-mono-tabular">NEXTVAL</code>)；支持有界完整 <code class="font-mono-tabular">CLOB</code>/<code class="font-mono-tabular">NCLOB</code>/<code class="font-mono-tabular">BLOB</code>/<code class="font-mono-tabular">RAW</code> (区分 <code class="font-mono-tabular">NULL</code> 与 <code class="font-mono-tabular">EMPTY_CLOB()</code>/<code class="font-mono-tabular">EMPTY_BLOB()</code>)。
+          {{ t('tools.sqlExport.oracleNoticePrefix') }}<code class="font-mono-tabular">SET TRANSACTION READ ONLY</code>{{ t('tools.sqlExport.oracleNoticeMid1') }}<code class="font-mono-tabular">/</code>{{ t('tools.sqlExport.oracleNoticeMid2') }}<code class="font-mono-tabular">START WITH LIMIT VALUE</code>{{ t('tools.sqlExport.oracleNoticeMid3') }}<code class="font-mono-tabular">NEXTVAL</code>{{ t('tools.sqlExport.oracleNoticeMid4') }}<code class="font-mono-tabular">CLOB</code>/<code class="font-mono-tabular">NCLOB</code>/<code class="font-mono-tabular">BLOB</code>/<code class="font-mono-tabular">RAW</code>{{ t('tools.sqlExport.oracleNoticeMid5') }}<code class="font-mono-tabular">NULL</code>{{ t('tools.sqlExport.oracleNoticeMid6') }}<code class="font-mono-tabular">EMPTY_CLOB()</code>/<code class="font-mono-tabular">EMPTY_BLOB()</code>{{ t('tools.sqlExport.oracleNoticeSuffix') }}
         </span>
       </div>
 
@@ -430,7 +439,7 @@ function handleClose() {
           @click="loadPreview"
         >
           <RefreshCw class="w-3 h-3" />
-          重新预览
+          {{ t('tools.common.repreview') }}
         </button>
       </div>
 
@@ -438,14 +447,14 @@ function handleClose() {
       <div class="space-y-1.5">
         <div class="flex items-center justify-between gap-2">
           <span class="font-medium text-ink">
-            选择导出表 (已选 <span class="font-mono-tabular text-accent-text">{{ selectedTables.length }}</span> / {{ availableTables.length }})
+            {{ t('tools.sqlExport.selectTablesPrefix') }}<span class="font-mono-tabular text-accent-text">{{ selectedTables.length }}</span>{{ t('tools.sqlExport.selectCountSuffix', { total: availableTables.length }) }}
           </span>
           <div class="flex items-center gap-1.5">
             <button type="button" class="btn btn-ghost btn-xs" :disabled="isRunning" @click="selectAllTables">
-              全选
+              {{ t('tools.common.selectAll') }}
             </button>
             <button type="button" class="btn btn-ghost btn-xs" :disabled="isRunning" @click="clearAllTables">
-              清空
+              {{ t('tools.common.clear') }}
             </button>
           </div>
         </div>
@@ -470,7 +479,7 @@ function handleClose() {
             <span class="font-mono-tabular">{{ tbl }}</span>
           </label>
           <span v-if="availableTables.length === 0" class="text-ink-muted px-1 py-1">
-            当前作用域暂无可导出的普通表
+            {{ t('tools.sqlExport.noTables') }}
           </span>
         </div>
       </div>
@@ -485,7 +494,7 @@ function handleClose() {
               type="checkbox"
               :disabled="isRunning"
             />
-            <span>包含表结构 (DDL / 索引 / 触发器 / 序列)</span>
+            <span>{{ t('tools.sqlExport.includeDdl') }}</span>
           </label>
           <label class="inline-flex items-center gap-1.5 cursor-pointer select-none text-ink">
             <input
@@ -494,7 +503,7 @@ function handleClose() {
               type="checkbox"
               :disabled="isRunning"
             />
-            <span>包含表数据 (批量 INSERT)</span>
+            <span>{{ t('tools.sqlExport.includeData') }}</span>
           </label>
         </div>
 
@@ -502,7 +511,7 @@ function handleClose() {
           <label
             class="inline-flex items-center gap-1.5 select-none"
             :class="!includeDdl ? 'text-ink-faint cursor-not-allowed' : 'text-ink cursor-pointer'"
-            :title="!includeDdl ? '仅数据导出时禁止输出 DROP TABLE IF EXISTS' : '在建表前按逆依赖序输出 DROP TABLE IF EXISTS'"
+            :title="!includeDdl ? t('tools.sqlExport.dropDisabledTitle') : t('tools.sqlExport.dropEnabledTitle')"
           >
             <input
               v-model="includeDropTable"
@@ -510,11 +519,11 @@ function handleClose() {
               type="checkbox"
               :disabled="!includeDdl || isRunning"
             />
-            <span>建表前输出 DROP TABLE IF EXISTS</span>
+            <span>{{ t('tools.sqlExport.includeDropTable') }}</span>
           </label>
 
           <label v-if="includeData && !isOracle" class="inline-flex items-center gap-1.5 text-ink-secondary">
-            <span>每批行数 (1-500):</span>
+            <span>{{ t('tools.sqlExport.batchRowsLabel') }}</span>
             <input
               v-model.number="batchRows"
               data-testid="export-batch-rows"
@@ -526,25 +535,25 @@ function handleClose() {
             />
           </label>
           <span v-else-if="includeData && isOracle" class="text-[11px] text-ink-muted">
-            Oracle 按单行安全字面量流式写出 (单句上限 64 MiB)
+            {{ t('tools.sqlExport.oracleBatchNote') }}
           </span>
         </div>
 
         <div v-if="!includeDdl && !includeData" class="text-danger text-[11px]">
-          请至少勾选「包含表结构」或「包含表数据」其中一项。
+          {{ t('tools.sqlExport.requireDdlOrData') }}
         </div>
       </div>
 
       <!-- Target File Path -->
       <div class="space-y-1.5">
-        <label class="font-medium text-ink block">导出文件路径 (.sql)</label>
+        <label class="font-medium text-ink block">{{ t('tools.sqlExport.filePathLabel') }}</label>
         <div class="flex items-center gap-2">
           <input
             v-model="filePath"
             data-testid="export-file-path-input"
             type="text"
             class="input-field input-field-sm flex-1 font-mono-tabular"
-            placeholder="请选择或输入目标 .sql 文件绝对路径..."
+            :placeholder="t('tools.sqlExport.filePathPlaceholder')"
             :disabled="isRunning"
           />
           <button
@@ -556,7 +565,7 @@ function handleClose() {
           >
             <Loader2 v-if="pickingPath" class="w-3.5 h-3.5 animate-spin" />
             <FolderOpen v-else class="w-3.5 h-3.5" />
-            选择保存路径
+            {{ t('tools.common.chooseSavePath') }}
           </button>
         </div>
       </div>
@@ -568,7 +577,7 @@ function handleClose() {
         class="rounded-lg border border-border bg-subtle px-3 py-2.5 flex items-center gap-2 text-ink-muted"
       >
         <Loader2 class="w-3.5 h-3.5 animate-spin" />
-        <span>正在检查导出结构、外键依赖与一致性快照边界...</span>
+        <span>{{ t('tools.sqlExport.previewLoading') }}</span>
       </div>
 
       <div
@@ -579,11 +588,11 @@ function handleClose() {
         <div class="flex items-start gap-2 min-w-0">
           <AlertOctagon class="w-4 h-4 shrink-0 mt-0.5" />
           <div class="min-w-0">
-            <div class="font-semibold">导出预检失败 ({{ previewError.code }})</div>
+            <div class="font-semibold">{{ t('tools.sqlExport.previewErrorTitle', { code: previewError.code }) }}</div>
             <div class="mt-0.5 break-all">{{ previewError.message }}</div>
           </div>
         </div>
-        <button type="button" class="btn btn-xs shrink-0" @click="loadPreview">重试</button>
+        <button type="button" class="btn btn-xs shrink-0" @click="loadPreview">{{ t('tools.common.retry') }}</button>
       </div>
 
       <!-- Preview Findings: Unsupported Objects, Missing FK Parents, Cross-Schema Prerequisites, Snapshot Warnings -->
@@ -595,11 +604,11 @@ function handleClose() {
         >
           <div class="font-semibold flex items-center gap-1.5">
             <AlertOctagon class="w-4 h-4 shrink-0" />
-            以下对象包含当前版本暂不支持保真导出的特性，已阻断导出：
+            {{ t('tools.sqlExport.unsupportedTitle') }}
           </div>
           <ul class="m-0 pl-5 space-y-1">
             <li v-for="obj in unsupportedObjects" :key="obj.table">
-              <span class="font-mono-tabular font-semibold">{{ obj.table }}</span>：{{ (obj.reasons ?? []).join('；') }}
+              <span class="font-mono-tabular font-semibold">{{ obj.table }}</span>{{ t('tools.common.colonSep') }}{{ (obj.reasons ?? []).join(t('tools.common.semicolonSep')) }}
             </li>
           </ul>
         </div>
@@ -612,7 +621,7 @@ function handleClose() {
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div class="font-semibold flex items-center gap-1.5">
               <AlertTriangle class="w-4 h-4 shrink-0" />
-              检测到同库/同 Schema 下未选中的外键父表 ({{ externalFkParents.length }})
+              {{ t('tools.sqlExport.externalFkTitle', { count: externalFkParents.length }) }}
             </div>
             <button
               type="button"
@@ -622,14 +631,14 @@ function handleClose() {
               @click="addMissingParents"
             >
               <Plus class="w-3 h-3" />
-              补选缺失父表
+              {{ t('tools.sqlExport.addMissingParents') }}
             </button>
           </div>
           <div class="font-mono-tabular text-[11px] break-all">
             {{ externalFkParents.join(', ') }}
           </div>
           <p class="m-0 text-[11px] opacity-90">
-            若不补选，导出文件头将写入「恢复前提：目标库须已存在下列外部父表」。
+            {{ t('tools.sqlExport.externalFkNote') }}
           </p>
         </div>
 
@@ -640,11 +649,11 @@ function handleClose() {
         >
           <div class="font-medium flex items-center gap-1.5 text-ink">
             <Info class="w-3.5 h-3.5 shrink-0 text-accent" />
-            恢复前提：存在跨库/跨 Schema 外键父表
+            {{ t('tools.sqlExport.crossSchemaFkTitle') }}
           </div>
           <div class="font-mono-tabular text-[11px] break-all">{{ crossSchemaFkParents.join(', ') }}</div>
           <p class="m-0 text-[11px] text-ink-muted">
-            恢复至目标库前，请确保这些外部父表已在对应 Schema 中存在。
+            {{ t('tools.sqlExport.crossSchemaFkNote') }}
           </p>
         </div>
 
@@ -669,7 +678,7 @@ function handleClose() {
           <div class="flex items-center gap-2 font-medium text-ink">
             <Loader2 class="w-4 h-4 animate-spin text-accent shrink-0" />
             <span>
-              正在导出
+              {{ t('tools.sqlExport.exportingPrefix') }}
               <span v-if="activeTask.progress.currentObject" class="font-mono-tabular text-accent-text">
                 {{ activeTask.progress.currentObject }}
               </span>
@@ -683,13 +692,13 @@ function handleClose() {
             :disabled="activeTask.cancelRequested"
             @click="handleCancelTransfer"
           >
-            {{ activeTask.cancelRequested ? '正在取消...' : '取消导出' }}
+            {{ activeTask.cancelRequested ? t('tools.common.canceling') : t('tools.sqlExport.cancelExport') }}
           </button>
         </div>
         <div class="flex flex-wrap items-center gap-4 text-[11px] font-mono-tabular text-ink-secondary">
-          <span>已完成表: {{ activeTask.progress.completedTables ?? 0 }} / {{ activeTask.progress.totalTables ?? selectedTables.length }}</span>
-          <span>已处理行: {{ (activeTask.progress.rowsProcessed ?? 0).toLocaleString() }}</span>
-          <span>已写入: {{ formatBytes(activeTask.progress.bytesProcessed) }}</span>
+          <span>{{ t('tools.sqlExport.progressTables', { done: activeTask.progress.completedTables ?? 0, total: activeTask.progress.totalTables ?? selectedTables.length }) }}</span>
+          <span>{{ t('tools.common.progressRows', { rows: (activeTask.progress.rowsProcessed ?? 0).toLocaleString() }) }}</span>
+          <span>{{ t('tools.common.progressBytesWritten', { bytes: formatBytes(activeTask.progress.bytesProcessed) }) }}</span>
         </div>
       </div>
 
@@ -701,7 +710,7 @@ function handleClose() {
       >
         <div class="font-semibold flex items-center gap-1.5">
           <XCircle class="w-4 h-4 shrink-0" />
-          导出失败 ({{ runError.code }})
+          {{ t('tools.sqlExport.runErrorTitle', { code: runError.code }) }}
         </div>
         <p class="m-0 break-all">{{ runError.message }}</p>
         <p v-if="runError.detail" class="m-0 text-[11px] font-mono-tabular opacity-85 break-all">
@@ -721,22 +730,22 @@ function handleClose() {
             {{ resultBadge.label }}
           </span>
           <span class="text-[11px] font-mono-tabular text-ink-muted">
-            耗时 {{ formatDuration(result.durationMs) }}
+            {{ t('tools.common.elapsed', { duration: formatDuration(result.durationMs) }) }}
           </span>
         </div>
         <div class="font-mono-tabular text-[11px] text-ink-secondary break-all">
-          文件：{{ result.filePath }}
+          {{ t('tools.common.fileWithColon', { path: result.filePath }) }}
         </div>
         <div class="flex flex-wrap items-center gap-4 font-mono-tabular text-[11px] text-ink">
-          <span>导出表数: {{ result.tablesExported ?? 0 }}</span>
-          <span>导出行数: {{ (result.rowsExported ?? 0).toLocaleString() }}</span>
-          <span>文件大小: {{ formatBytes(result.bytesWritten) }}</span>
+          <span>{{ t('tools.sqlExport.resultTables', { count: result.tablesExported ?? 0 }) }}</span>
+          <span>{{ t('tools.common.resultRowsExported', { rows: (result.rowsExported ?? 0).toLocaleString() }) }}</span>
+          <span>{{ t('tools.common.resultFileSize', { size: formatBytes(result.bytesWritten) }) }}</span>
         </div>
         <div
           v-if="(result.externalFkPrerequisites ?? []).length > 0"
           class="text-[11px] text-ink-muted"
         >
-          已写入外部父表前提: <span class="font-mono-tabular">{{ (result.externalFkPrerequisites ?? []).join(', ') }}</span>
+          {{ t('tools.sqlExport.resultExternalFkPrefix') }}<span class="font-mono-tabular">{{ (result.externalFkPrerequisites ?? []).join(', ') }}</span>
         </div>
       </div>
     </div>
@@ -744,7 +753,7 @@ function handleClose() {
     <template #footer>
       <div class="flex items-center justify-between gap-2 w-full">
         <span class="text-[11px] text-ink-muted">
-          先写目标目录唯一临时文件，全部落盘并 Sync 后原子替换原文件
+          {{ t('tools.common.atomicWriteHint') }}
         </span>
         <div class="flex items-center gap-2 shrink-0">
           <button
@@ -754,7 +763,7 @@ function handleClose() {
             :disabled="isRunning"
             @click="handleClose"
           >
-            {{ result ? '关闭' : '取消' }}
+            {{ result ? t('tools.common.close') : t('tools.common.cancel') }}
           </button>
           <button
             type="button"
@@ -765,7 +774,7 @@ function handleClose() {
           >
             <Loader2 v-if="isRunning" class="w-3.5 h-3.5 animate-spin" />
             <Download v-else class="w-3.5 h-3.5" />
-            {{ isRunning ? '导出中...' : '开始导出' }}
+            {{ isRunning ? t('tools.common.exporting') : t('tools.common.startExport') }}
           </button>
         </div>
       </div>

@@ -24,6 +24,7 @@ import {
   type ImportSQLPreview,
   type TransferResult,
 } from '@/api/types'
+import { useI18n } from '@/i18n'
 import { useConnectionsStore } from '@/stores/connections'
 import { useSchemaStore } from '@/stores/schema'
 import { useTransferStore } from '@/stores/transfer'
@@ -33,6 +34,7 @@ import { envColorHex, formatBytes, formatDuration } from '@/utils/format'
 import { runWithSSHChallenges } from '@/utils/sshChallenge'
 import BaseModal from './BaseModal.vue'
 
+const { t } = useI18n()
 const uiStore = useUiStore()
 const connStore = useConnectionsStore()
 const schemaStore = useSchemaStore()
@@ -107,15 +109,15 @@ const isOutcomeUnknown = computed(() =>
 const resultBadge = computed(() => {
   switch (result.value?.status) {
     case TransferStatus.TransferStatusSucceeded:
-      return { label: '导入完成', cls: 'bg-success-soft text-success', icon: CheckCircle2 }
+      return { label: t('tools.sqlImport.statusSucceeded'), cls: 'bg-success-soft text-success', icon: CheckCircle2 }
     case TransferStatus.TransferStatusPartialFailed:
-      return { label: '部分语句失败', cls: 'bg-warning-soft text-warning', icon: AlertTriangle }
+      return { label: t('tools.sqlImport.statusPartialFailed'), cls: 'bg-warning-soft text-warning', icon: AlertTriangle }
     case TransferStatus.TransferStatusCanceled:
-      return { label: '已取消', cls: 'bg-warning-soft text-warning', icon: AlertTriangle }
+      return { label: t('tools.common.canceled'), cls: 'bg-warning-soft text-warning', icon: AlertTriangle }
     case TransferStatus.TransferStatusOutcomeUnknown:
-      return { label: '存在最终结果未知语句', cls: 'bg-danger text-white', icon: HelpCircle }
+      return { label: t('tools.sqlImport.statusOutcomeUnknown'), cls: 'bg-danger text-white', icon: HelpCircle }
     default:
-      return { label: '导入失败', cls: 'bg-danger-soft text-danger', icon: XCircle }
+      return { label: t('tools.sqlImport.statusFailed'), cls: 'bg-danger-soft text-danger', icon: XCircle }
   }
 })
 
@@ -135,7 +137,7 @@ async function pickImportFile() {
     }
   } catch (err) {
     const appErr = parseAppError(err)
-    uiStore.notify('warning', '选择导入文件失败', appErr.message)
+    uiStore.notify('warning', t('tools.common.pickImportFileFailed'), appErr.message)
   } finally {
     pickingFile.value = false
   }
@@ -177,7 +179,7 @@ async function loadPreview() {
     }
     preview.value = res
     if (connStore.getConnectionEpoch(curReq.connectionId) !== capturedConnEpoch) {
-      invalidatedNotice.value = '连接配置或连接状态已变化，旧导入预览已失效，请重新预览确认后再执行。'
+      invalidatedNotice.value = t('tools.common.importPreviewInvalidated')
     }
     if (isProduction.value) {
       await nextTick()
@@ -265,14 +267,17 @@ async function handleStartImport() {
     if (outcome.value.status === TransferStatus.TransferStatusSucceeded) {
       uiStore.notify(
         'success',
-        'SQL 文件导入完成',
-        `执行成功语句数: ${outcome.value.executedSucceededStmts ?? 0}`,
+        t('tools.sqlImport.notifySucceededTitle'),
+        t('tools.sqlImport.succeededStmts', { count: outcome.value.executedSucceededStmts ?? 0 }),
       )
     } else if (outcome.value.status === TransferStatus.TransferStatusOutcomeUnknown) {
       uiStore.notify(
         'error',
-        'SQL 导入存在最终结果未知语句',
-        `第 #${outcome.value.unknownStmtIndex ?? 0} 条语句 (第 ${outcome.value.unknownStmtLine ?? 0} 行) 请先核对目标库现状`,
+        t('tools.sqlImport.notifyUnknownTitle'),
+        t('tools.sqlImport.notifyUnknownDetail', {
+          index: outcome.value.unknownStmtIndex ?? 0,
+          line: outcome.value.unknownStmtLine ?? 0,
+        }),
         6500,
       )
     }
@@ -281,13 +286,13 @@ async function handleStartImport() {
 
   const err: AppError = outcome.error ?? {
     code: ErrorCode.ErrStatementCanceled,
-    message: outcome.canceled ? '已取消导入' : '导入任务已中止',
+    message: outcome.canceled ? t('tools.common.errImportCanceled') : t('tools.common.errImportAborted'),
     retrySafe: false,
   }
   transferStore.failTask(taskId, err)
   if (activeTaskId.value !== taskId) return
   if (err.code === ErrorCode.ErrPlanInvalidated) {
-    invalidatedNotice.value = err.message || '连接配置或目标在预览后已变化，为防止误导入其他数据库已拦截，请重新预览。'
+    invalidatedNotice.value = err.message || t('tools.sqlImport.planInvalidatedFallback')
     preview.value = null
   } else {
     runError.value = err
@@ -305,7 +310,10 @@ async function copyErrorDetails() {
   const lines: string[] = []
   if (res.status === TransferStatus.TransferStatusOutcomeUnknown || res.requireInspectDdl) {
     lines.push(
-      `[OUTCOME_UNKNOWN] 语句 #${res.unknownStmtIndex ?? 0} (第 ${res.unknownStmtLine ?? 0} 行) 写入已发送但未收到服务端明确结果，请先人工核对数据库状态`,
+      t('tools.sqlImport.copyUnknownLine', {
+        index: res.unknownStmtIndex ?? 0,
+        line: res.unknownStmtLine ?? 0,
+      }),
     )
   }
   for (const item of res.errors ?? []) {
@@ -316,9 +324,9 @@ async function copyErrorDetails() {
   const text = lines.join('\n')
   if (!text) return
   if (await copyToClipboard(text)) {
-    uiStore.notify('success', '已复制错误明细')
+    uiStore.notify('success', t('tools.common.copiedErrorDetails'))
   } else {
-    uiStore.notify('warning', '复制失败', '当前环境不支持剪贴板写入')
+    uiStore.notify('warning', t('tools.common.copyFailed'), t('tools.common.clipboardUnsupported'))
   }
 }
 
@@ -368,7 +376,7 @@ watch(
   (nextEpoch) => {
     if (!req.value || isRunning.value || !preview.value) return
     if (nextEpoch !== modalConnEpoch) {
-      invalidatedNotice.value = '连接配置或连接状态已变化，旧导入预览已失效，请重新预览确认后再执行。'
+      invalidatedNotice.value = t('tools.common.importPreviewInvalidated')
     }
   },
 )
@@ -396,12 +404,12 @@ function handleClose() {
         />
         <AlertOctagon v-if="isProduction" class="w-4 h-4 shrink-0 text-danger" />
         <FileUp v-else class="w-4 h-4 shrink-0 text-accent" />
-        <span class="font-semibold text-sm text-ink truncate">导入 SQL 文件 (.sql)</span>
+        <span class="font-semibold text-sm text-ink truncate">{{ t('tools.sqlImport.title') }}</span>
         <span
           v-if="isProduction"
           class="px-1.5 py-0.5 rounded text-[11px] font-semibold bg-danger-soft text-danger shrink-0"
         >
-          生产环境
+          {{ t('tools.common.productionEnv') }}
         </span>
       </div>
     </template>
@@ -415,23 +423,23 @@ function handleClose() {
       >
         <ShieldAlert class="w-4 h-4 shrink-0 mt-0.5" />
         <div>
-          <div class="font-semibold">只读连接已拦截 SQL 导入</div>
-          <p class="m-0 mt-0.5">当前连接处于只读模式，禁止执行 SQL 文件导入操作。</p>
+          <div class="font-semibold">{{ t('tools.sqlImport.readOnlyTitle') }}</div>
+          <p class="m-0 mt-0.5">{{ t('tools.sqlImport.readOnlyDesc') }}</p>
         </div>
       </div>
 
       <!-- Target Connection Strip -->
       <div class="rounded-lg border border-border bg-subtle px-3 py-2 flex flex-wrap items-center justify-between gap-2">
         <div class="min-w-0">
-          <span class="text-ink-muted">目标连接：</span>
+          <span class="text-ink-muted">{{ t('tools.sqlImport.targetConnLabel') }}</span>
           <span class="font-medium text-ink">{{ conn?.name || req.connectionId }}</span>
           <span
             data-testid="import-starting-scope"
             class="font-mono-tabular text-ink-secondary"
           >
-            · 起始库 {{ preview?.startingDb || req.database || conn?.name || 'main' }}
+            {{ t('tools.sqlImport.startingDb', { db: preview?.startingDb || req.database || conn?.name || 'main' }) }}
             <template v-if="preview?.startingSchema || req.schema">
-              / Schema {{ preview?.startingSchema || req.schema }}
+              {{ t('tools.sqlImport.startingSchema', { schema: preview?.startingSchema || req.schema }) }}
             </template>
           </span>
         </div>
@@ -444,9 +452,7 @@ function handleClose() {
       >
         <AlertTriangle class="w-4 h-4 shrink-0 mt-0.5" />
         <span>
-          执行作用域说明：脚本内的显式限定对象名将按原名直接执行，不做 Schema 重映射；脚本中的
-          <code class="font-mono-tabular">USE</code> / <code class="font-mono-tabular">SET search_path</code>
-          等语句也可能作用到其他数据库或 Schema。
+          {{ t('tools.sqlImport.scopeWarningPrefix') }}<code class="font-mono-tabular">USE</code> / <code class="font-mono-tabular">SET search_path</code>{{ t('tools.sqlImport.scopeWarningSuffix') }}
         </span>
       </div>
 
@@ -458,7 +464,7 @@ function handleClose() {
       >
         <AlertTriangle class="w-4 h-4 shrink-0 mt-0.5 text-accent" />
         <span>
-          Oracle 流式导入说明：支持标准 Oracle SQL 与含独立 <code class="font-mono-tabular">/</code> 终结符的 PL/SQL 块 (触发器/过程/匿名块)；派发前直接拒绝 SQL*Plus 客户端指令 (<code class="font-mono-tabular">SET DEFINE</code> / <code class="font-mono-tabular">SPOOL</code> / <code class="font-mono-tabular">@script</code> / <code class="font-mono-tabular">&amp;var</code> 等)，并在活跃未提交事务内拒绝隐式提交 DDL；自由 SQL 编辑器仍保持受限只读查询。
+          {{ t('tools.sqlImport.oracleNoticePrefix') }}<code class="font-mono-tabular">/</code>{{ t('tools.sqlImport.oracleNoticeMid') }}<code class="font-mono-tabular">SET DEFINE</code> / <code class="font-mono-tabular">SPOOL</code> / <code class="font-mono-tabular">@script</code> / <code class="font-mono-tabular">&amp;var</code>{{ t('tools.sqlImport.oracleNoticeSuffix') }}
         </span>
       </div>
 
@@ -480,20 +486,20 @@ function handleClose() {
           @click="loadPreview"
         >
           <RefreshCw class="w-3 h-3" />
-          重新预览
+          {{ t('tools.common.repreview') }}
         </button>
       </div>
 
       <!-- SQL File Picker -->
       <div class="space-y-1.5">
-        <label class="font-medium text-ink block">选择本地 .sql 文件</label>
+        <label class="font-medium text-ink block">{{ t('tools.sqlImport.fileLabel') }}</label>
         <div class="flex items-center gap-2">
           <input
             v-model="filePath"
             data-testid="import-file-path-input"
             type="text"
             class="input-field input-field-sm flex-1 font-mono-tabular"
-            placeholder="请选择本地 .sql 文件..."
+            :placeholder="t('tools.sqlImport.filePlaceholder')"
             :disabled="isRunning"
             @keyup.enter="loadPreview"
           />
@@ -505,7 +511,7 @@ function handleClose() {
             @click="loadPreview"
           >
             <RefreshCw class="w-3.5 h-3.5" />
-            加载预览
+            {{ t('tools.common.loadPreview') }}
           </button>
           <button
             type="button"
@@ -516,7 +522,7 @@ function handleClose() {
           >
             <Loader2 v-if="pickingFile" class="w-3.5 h-3.5 animate-spin" />
             <FolderOpen v-else class="w-3.5 h-3.5" />
-            选择 .sql 文件
+            {{ t('tools.sqlImport.pickFileBtn') }}
           </button>
         </div>
       </div>
@@ -528,7 +534,7 @@ function handleClose() {
         class="rounded-lg border border-border bg-subtle px-3 py-2.5 flex items-center gap-2 text-ink-muted"
       >
         <Loader2 class="w-3.5 h-3.5 animate-spin" />
-        <span>正在读取文件元数据与前段预览...</span>
+        <span>{{ t('tools.sqlImport.previewLoading') }}</span>
       </div>
 
       <div
@@ -539,11 +545,11 @@ function handleClose() {
         <div class="flex items-start gap-2 min-w-0">
           <AlertOctagon class="w-4 h-4 shrink-0 mt-0.5" />
           <div class="min-w-0">
-            <div class="font-semibold">读取导入预览失败 ({{ previewError.code }})</div>
+            <div class="font-semibold">{{ t('tools.common.importPreviewErrorTitle', { code: previewError.code }) }}</div>
             <div class="mt-0.5 break-all">{{ previewError.message }}</div>
           </div>
         </div>
-        <button type="button" class="btn btn-xs shrink-0" @click="loadPreview">重试</button>
+        <button type="button" class="btn btn-xs shrink-0" @click="loadPreview">{{ t('tools.common.retry') }}</button>
       </div>
 
       <!-- File Metadata & Bounded Preview -->
@@ -554,7 +560,7 @@ function handleClose() {
               {{ preview.filePath }}
             </span>
             <span data-testid="import-file-size" class="font-mono-tabular text-ink-secondary shrink-0">
-              大小: {{ formatBytes(preview.fileSizeBytes) }}
+              {{ t('tools.sqlImport.fileSizeLabel', { size: formatBytes(preview.fileSizeBytes) }) }}
             </span>
           </div>
 
@@ -568,8 +574,8 @@ function handleClose() {
 
           <div class="space-y-1">
             <div class="flex items-center justify-between text-[11px] text-ink-muted">
-              <span>文件前段有限预览 (绝不整文件载入内存)</span>
-              <span v-if="preview.previewTruncated" class="text-warning">已截断显示</span>
+              <span>{{ t('tools.sqlImport.boundedPreviewLabel') }}</span>
+              <span v-if="preview.previewTruncated" class="text-warning">{{ t('tools.sqlImport.previewTruncated') }}</span>
             </div>
             <pre
               data-testid="import-preview-text"
@@ -587,10 +593,10 @@ function handleClose() {
               type="checkbox"
               :disabled="isRunning || isReadOnly"
             />
-            <span class="font-medium">遇错继续执行后续语句</span>
+            <span class="font-medium">{{ t('tools.sqlImport.continueOnErrorLabel') }}</span>
           </label>
           <p class="m-0 text-[11px] text-ink-muted leading-relaxed">
-            仅在报错前后均确认处于显式事务外、连接健康且服务端返回明确 SQL 拒绝错误时生效；显式事务内出错、不支持语句或传输中断均立即中止。
+            {{ t('tools.sqlImport.continueOnErrorDesc') }}
           </p>
         </div>
 
@@ -601,7 +607,7 @@ function handleClose() {
           class="rounded-lg border border-danger bg-danger-soft text-danger px-3 py-2.5 flex items-start gap-2"
         >
           <ShieldAlert class="w-4 h-4 shrink-0 mt-0.5" />
-          <span>生产环境预览未返回确认目标名，已安全拦截导入操作，请重新预览或核对连接配置。</span>
+          <span>{{ t('tools.common.prodMissingConfirmTarget') }}</span>
         </div>
 
         <!-- Production Environment Confirm Target Gate -->
@@ -612,21 +618,17 @@ function handleClose() {
         >
           <div class="font-semibold text-danger flex items-center gap-1.5">
             <ShieldAlert class="w-4 h-4 shrink-0" />
-            生产环境二次确认
+            {{ t('tools.common.prodConfirmTitle') }}
           </div>
           <p class="m-0 text-ink leading-relaxed">
-            当前连接标记为生产环境 (红标)。请准确输入起始目标名称
-            <code class="px-1.5 py-0.5 rounded bg-surface border border-border font-mono-tabular text-danger font-semibold">
-              {{ preview.confirmTarget }}
-            </code>
-            以解锁导入操作：
+            {{ t('tools.sqlImport.prodConfirmPrefix') }}<code class="px-1.5 py-0.5 rounded bg-surface border border-border font-mono-tabular text-danger font-semibold">{{ preview.confirmTarget }}</code>{{ t('tools.sqlImport.prodConfirmSuffix') }}
           </p>
           <input
             v-model="typedConfirm"
             data-testid="import-prod-confirm-input"
             type="text"
             class="input-field input-field-sm w-full font-mono-tabular"
-            :placeholder="`请输入 ${preview.confirmTarget}`"
+            :placeholder="t('tools.common.prodConfirmPlaceholder', { target: preview.confirmTarget })"
             :disabled="isRunning"
           />
         </div>
@@ -642,7 +644,7 @@ function handleClose() {
           <div class="flex items-center gap-2 font-medium text-ink">
             <Loader2 class="w-4 h-4 animate-spin text-accent shrink-0" />
             <span>
-              正在流式导入 (第 {{ activeTask.progress.currentLine ?? 0 }} 行)
+              {{ t('tools.sqlImport.importingLine', { line: activeTask.progress.currentLine ?? 0 }) }}
               <template v-if="progressPercent !== null"> · {{ progressPercent }}%</template>
             </span>
           </div>
@@ -653,7 +655,7 @@ function handleClose() {
             :disabled="activeTask.cancelRequested"
             @click="handleCancelTransfer"
           >
-            {{ activeTask.cancelRequested ? '正在取消...' : '取消导入' }}
+            {{ activeTask.cancelRequested ? t('tools.common.canceling') : t('tools.common.cancelImport') }}
           </button>
         </div>
 
@@ -663,16 +665,16 @@ function handleClose() {
 
         <div class="flex flex-wrap items-center gap-4 text-[11px] font-mono-tabular text-ink-secondary">
           <span>
-            已读取: {{ formatBytes(activeTask.progress.bytesProcessed) }}
+            {{ t('tools.common.progressBytesRead', { bytes: formatBytes(activeTask.progress.bytesProcessed) }) }}
             <template v-if="activeTask.progress.totalBytes">
               / {{ formatBytes(activeTask.progress.totalBytes) }}
             </template>
           </span>
-          <span>已执行语句数: {{ activeTask.progress.executedStmts ?? 0 }}</span>
+          <span>{{ t('tools.sqlImport.executedStmts', { count: activeTask.progress.executedStmts ?? 0 }) }}</span>
           <span data-testid="import-progress-succeeded-stmts">
-            执行成功语句数: {{ activeTask.progress.executedSucceededStmts ?? 0 }}
+            {{ t('tools.sqlImport.succeededStmts', { count: activeTask.progress.executedSucceededStmts ?? 0 }) }}
           </span>
-          <span>失败语句数: {{ activeTask.progress.failedStmts ?? 0 }}</span>
+          <span>{{ t('tools.sqlImport.failedStmts', { count: activeTask.progress.failedStmts ?? 0 }) }}</span>
         </div>
       </div>
 
@@ -684,7 +686,7 @@ function handleClose() {
       >
         <div class="font-semibold flex items-center gap-1.5">
           <XCircle class="w-4 h-4 shrink-0" />
-          导入失败 ({{ runError.code }})
+          {{ t('tools.common.importRunErrorTitle', { code: runError.code }) }}
         </div>
         <p class="m-0 break-all">{{ runError.message }}</p>
         <p v-if="runError.detail" class="m-0 text-[11px] font-mono-tabular opacity-85 break-all">
@@ -704,7 +706,7 @@ function handleClose() {
             {{ resultBadge.label }}
           </span>
           <span class="text-[11px] font-mono-tabular text-ink-muted">
-            耗时 {{ formatDuration(result.durationMs) }}
+            {{ t('tools.common.elapsed', { duration: formatDuration(result.durationMs) }) }}
           </span>
         </div>
 
@@ -716,10 +718,10 @@ function handleClose() {
         >
           <div class="font-semibold flex items-center gap-1.5">
             <HelpCircle class="w-4 h-4 shrink-0" />
-            第 #{{ result.unknownStmtIndex ?? 0 }} 条语句 (第 {{ result.unknownStmtLine ?? 0 }} 行) 最终结果未知
+            {{ t('tools.sqlImport.unknownBannerTitle', { index: result.unknownStmtIndex ?? 0, line: result.unknownStmtLine ?? 0 }) }}
           </div>
           <p class="m-0 leading-relaxed">
-            语句字节已发送到数据库，但在收到服务端明确回执前连接中断或被强制打断。请先人工核对目标数据库对象与数据现状，切勿直接重复导入。
+            {{ t('tools.sqlImport.unknownBannerDesc') }}
           </p>
           <label class="inline-flex items-center gap-1.5 pt-1 cursor-pointer select-none font-medium text-danger">
             <input
@@ -728,7 +730,7 @@ function handleClose() {
               type="checkbox"
               :disabled="isRunning"
             />
-            <span>我已人工核对目标数据库现状，知晓重复导入风险</span>
+            <span>{{ t('tools.sqlImport.unknownAckLabel') }}</span>
           </label>
         </div>
 
@@ -739,7 +741,7 @@ function handleClose() {
           class="rounded-lg border border-border bg-subtle text-ink px-3 py-2 flex items-center gap-2"
         >
           <RotateCcw class="w-3.5 h-3.5 shrink-0 text-accent" />
-          <span>检测到显式事务内出错，事务性改动已回滚 (非事务引擎表写入不受 ROLLBACK 撤销)。</span>
+          <span>{{ t('tools.sqlImport.txRolledBackNotice') }}</span>
         </div>
 
         <div
@@ -748,17 +750,17 @@ function handleClose() {
           class="rounded-lg border border-warning bg-warning-soft text-warning px-3 py-2 flex items-center gap-2"
         >
           <RotateCcw class="w-3.5 h-3.5 shrink-0" />
-          <span>脚本结束时检测到未提交的活跃事务，已自动执行回滚 (事务性改动已回滚，未自动提交)。</span>
+          <span>{{ t('tools.sqlImport.uncommittedTxRolledBackNotice') }}</span>
         </div>
 
-        <!-- Statement Counters (strictly 执行成功语句数, NEVER 已提交数) -->
+        <!-- Statement Counters (strictly Succeeded statements, NEVER Committed) -->
         <div class="flex flex-wrap items-center gap-4 font-mono-tabular text-[11px] text-ink">
-          <span>已执行语句数: {{ result.executedStmts ?? 0 }}</span>
+          <span>{{ t('tools.sqlImport.executedStmts', { count: result.executedStmts ?? 0 }) }}</span>
           <span data-testid="import-result-succeeded-stmts" class="font-semibold text-success">
-            执行成功语句数: {{ result.executedSucceededStmts ?? 0 }}
+            {{ t('tools.sqlImport.succeededStmts', { count: result.executedSucceededStmts ?? 0 }) }}
           </span>
           <span :class="(result.failedStmts ?? 0) > 0 ? 'font-semibold text-danger' : 'text-ink-secondary'">
-            失败语句数: {{ result.failedStmts ?? 0 }}
+            {{ t('tools.sqlImport.failedStmts', { count: result.failedStmts ?? 0 }) }}
           </span>
         </div>
 
@@ -770,10 +772,10 @@ function handleClose() {
           <div class="flex items-center justify-between gap-2">
             <span class="font-medium text-ink">
               <template v-if="(result.errors ?? []).length > 0">
-                错误明细 (显示前 {{ (result.errors ?? []).length }} 条)
+                {{ t('tools.sqlImport.errorDetailsTitle', { count: (result.errors ?? []).length }) }}
               </template>
               <template v-else>
-                异常详情
+                {{ t('tools.common.exceptionDetails') }}
               </template>
             </span>
             <button
@@ -783,7 +785,7 @@ function handleClose() {
               @click="copyErrorDetails"
             >
               <Copy class="w-3 h-3" />
-              复制错误明细
+              {{ t('tools.common.copyErrorDetails') }}
             </button>
           </div>
 
@@ -799,7 +801,7 @@ function handleClose() {
             >
               <div class="flex flex-wrap items-center justify-between gap-2 font-mono-tabular">
                 <span class="font-semibold text-danger">
-                  #{{ item.index }} · 第 {{ item.line }} 行 · {{ item.errorCode }}
+                  {{ t('tools.sqlImport.errorItemHeader', { index: item.index, line: item.line, code: item.errorCode }) }}
                 </span>
                 <span class="px-1.5 py-0.5 rounded bg-subtle text-ink-secondary">{{ item.outcome }}</span>
               </div>
@@ -817,7 +819,7 @@ function handleClose() {
     <template #footer>
       <div class="flex items-center justify-between gap-2 w-full">
         <span class="text-[11px] text-ink-muted">
-          流式按句执行，支持点击「取消导入」即时打断阻塞或慢语句
+          {{ t('tools.sqlImport.footerHint') }}
         </span>
         <div class="flex items-center gap-2 shrink-0">
           <button
@@ -829,7 +831,7 @@ function handleClose() {
             :disabled="isRunning"
             @click="handleClose"
           >
-            {{ result ? '关闭' : '取消' }}
+            {{ result ? t('tools.common.close') : t('tools.common.cancel') }}
           </button>
           <button
             type="button"
@@ -841,7 +843,7 @@ function handleClose() {
           >
             <Loader2 v-if="isRunning" class="w-3.5 h-3.5 animate-spin" />
             <FileUp v-else class="w-3.5 h-3.5" />
-            {{ isRunning ? '导入中...' : '开始导入' }}
+            {{ isRunning ? t('tools.common.importing') : t('tools.common.startImport') }}
           </button>
         </div>
       </div>

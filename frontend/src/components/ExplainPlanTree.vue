@@ -14,6 +14,7 @@ import {
   Shield,
 } from 'lucide-vue-next'
 import type { ExplainNode, ExplainResult } from '@/api/types'
+import { useI18n } from '@/i18n'
 import { useUiStore } from '@/stores/ui'
 import { copyToClipboard } from '@/utils/clipboard'
 import { engineLabel, formatDuration } from '@/utils/format'
@@ -22,6 +23,7 @@ const props = defineProps<{
   result: ExplainResult
 }>()
 
+const { t } = useI18n()
 const uiStore = useUiStore()
 
 const viewMode = ref<'tree' | 'raw'>('tree')
@@ -199,12 +201,12 @@ async function copyRawPlan() {
   if (!text) return
   if (await copyToClipboard(text)) {
     copiedRaw.value = true
-    uiStore.notify('success', '已复制原始执行计划')
+    uiStore.notify('success', t('tools.explain.copiedRawPlan'))
     window.setTimeout(() => {
       copiedRaw.value = false
     }, 1800)
   } else {
-    uiStore.notify('warning', '复制失败', '当前环境不支持剪贴板写入')
+    uiStore.notify('warning', t('tools.common.copyFailed'), t('tools.common.clipboardUnsupported'))
   }
 }
 </script>
@@ -219,13 +221,13 @@ async function copyRawPlan() {
         </span>
         <span
           class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] bg-subtle text-ink-secondary"
-          title="仅使用 EXPLAIN 估算执行计划，绝不运行 EXPLAIN ANALYZE 或修改数据"
+          :title="t('tools.explain.estimatedOnlyTitle')"
         >
           <Shield class="w-3 h-3 text-success" />
-          仅估算计划
+          {{ t('tools.explain.estimatedOnlyBadge') }}
         </span>
         <span class="text-xs font-mono-tabular text-ink-muted">
-          {{ totalNodeCount }} 个节点 · {{ formatDuration(result.durationMs) }}
+          {{ t('tools.explain.nodeCountDuration', { count: totalNodeCount, duration: formatDuration(result.durationMs) }) }}
         </span>
         <span v-if="result.summary" class="text-xs text-ink-secondary truncate max-w-[360px]" :title="result.summary">
           {{ result.summary }}
@@ -233,7 +235,7 @@ async function copyRawPlan() {
       </div>
 
       <div class="flex flex-wrap items-center gap-1.5 shrink-0">
-        <!-- View Mode Switch: 树形视图 / 原始计划 -->
+        <!-- View Mode Switch: Tree View / Raw Plan -->
         <div class="inline-flex items-center rounded-md border border-border bg-canvas p-0.5">
           <button
             type="button"
@@ -243,7 +245,7 @@ async function copyRawPlan() {
             @click="viewMode = 'tree'"
           >
             <ListTree class="w-3 h-3" />
-            树形视图
+            {{ t('tools.explain.treeView') }}
           </button>
           <button
             type="button"
@@ -253,7 +255,7 @@ async function copyRawPlan() {
             @click="viewMode = 'raw'"
           >
             <Code2 class="w-3 h-3" />
-            原始计划
+            {{ t('tools.explain.rawPlanView') }}
           </button>
         </div>
 
@@ -263,22 +265,22 @@ async function copyRawPlan() {
             data-testid="explain-expand-all-btn"
             class="btn btn-xs"
             :disabled="collapsedKeys.size === 0"
-            title="展开全部计划节点"
+            :title="t('tools.explain.expandAllTitle')"
             @click="expandAll"
           >
             <ChevronsUpDown class="w-3 h-3" />
-            全部展开
+            {{ t('tools.explain.expandAll') }}
           </button>
           <button
             type="button"
             data-testid="explain-collapse-all-btn"
             class="btn btn-xs"
             :disabled="allCollapsed"
-            title="折叠全部子节点"
+            :title="t('tools.explain.collapseAllTitle')"
             @click="collapseAll"
           >
             <ChevronsDownUp class="w-3 h-3" />
-            全部折叠
+            {{ t('tools.explain.collapseAll') }}
           </button>
         </template>
 
@@ -287,12 +289,12 @@ async function copyRawPlan() {
           data-testid="explain-copy-raw-btn"
           class="btn btn-xs"
           :disabled="!result.rawPlan"
-          title="复制数据库返回的原始执行计划 (JSON / 文本)"
+          :title="t('tools.explain.copyRawTitle')"
           @click="copyRawPlan"
         >
           <Check v-if="copiedRaw" class="w-3 h-3 text-success" />
           <Copy v-else class="w-3 h-3" />
-          {{ copiedRaw ? '已复制' : '复制原始计划' }}
+          {{ copiedRaw ? t('tools.common.copied') : t('tools.explain.copyRawPlan') }}
         </button>
       </div>
     </div>
@@ -305,7 +307,7 @@ async function copyRawPlan() {
     >
       <span class="inline-flex items-center gap-1 text-[11px] font-semibold text-warning mr-1">
         <AlertTriangle class="w-3.5 h-3.5" />
-        性能提示:
+        {{ t('tools.explain.perfWarningsLabel') }}
       </span>
       <span
         v-for="(w, idx) in result.warnings"
@@ -352,7 +354,7 @@ async function copyRawPlan() {
               :data-testid="`explain-toggle-${row.node.id || row.key}`"
               :aria-expanded="row.expanded"
               class="w-5 h-5 -ml-1 rounded flex items-center justify-center border-0 bg-transparent text-ink-muted hover:bg-hover cursor-pointer shrink-0"
-              :title="row.expanded ? '折叠子节点' : '展开子节点'"
+              :title="row.expanded ? t('tools.explain.collapseChildrenTitle') : t('tools.explain.expandChildrenTitle')"
               @click="toggleNode(row.key)"
             >
               <ChevronDown v-if="row.expanded" class="w-3.5 h-3.5" />
@@ -392,7 +394,7 @@ async function copyRawPlan() {
               v-if="row.node.indexName"
               data-testid="explain-index-badge"
               class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-mono-tabular font-medium bg-accent-soft text-accent-text"
-              title="使用的索引"
+              :title="t('tools.explain.indexUsedTitle')"
             >
               <KeyRound class="w-3 h-3 shrink-0" />
               {{ row.node.indexName }}
@@ -403,7 +405,7 @@ async function copyRawPlan() {
               v-if="row.hasChildren && !row.expanded"
               class="px-1.5 py-0.5 rounded-full text-[10px] bg-subtle text-ink-muted font-mono-tabular"
             >
-              +{{ row.childCount }} 子节点
+              {{ t('tools.explain.collapsedChildCount', { count: row.childCount }) }}
             </span>
 
             <!-- Cost / Rows / Width Metrics -->
@@ -466,7 +468,7 @@ async function copyRawPlan() {
       <pre
         data-testid="explain-raw-plan"
         class="m-0 p-3 rounded-lg border border-border bg-surface font-mono-tabular text-xs text-ink whitespace-pre-wrap break-all"
-      >{{ rawPlanText || '(无原始执行计划输出)' }}</pre>
+      >{{ rawPlanText || t('tools.explain.emptyRawPlan') }}</pre>
     </div>
   </div>
 </template>
