@@ -1837,7 +1837,7 @@ watch(
 )
 
 function onWindowKeydown(ev: KeyboardEvent) {
-  if (ev.defaultPrevented || ev.key !== 'Escape' || !props.active) return
+  if (ev.defaultPrevented || ev.isComposing || ev.keyCode === 229 || ev.key !== 'Escape' || !props.active) return
   if (uiStore.hasNonDesignerModal) return
   if (handleDesignerModalEscape()) {
     ev.preventDefault()
