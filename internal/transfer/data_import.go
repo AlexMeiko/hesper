@@ -1035,10 +1035,136 @@ func ImportTableData(ctx context.Context, conn driver.Conn, opts ImportDataOptio
 		return result, nil
 	}
 
-	// Validate target columns against live table metadata BEFORE starting any write transaction!
-	// Rejects missing tables, views, read-only tables, non-transactional tables in atomic mode,
+	var (
+		rowsProcessed int64
+		rowsImported  int64
+		failedRows    int64
+		currentLine   int64
+		lastEmit      time.Time
+		oraTx         driver.OracleDataImportTx
+		inTx          bool
+		committed     bool
+		stopped       bool
+		txInspector   driver.TxStateInspector
+		hasTxInsp     bool
+		rbCounter     driver.RollbackCounter
+		hasRBCounter  bool
+	)
+	txInspector, hasTxInsp = conn.(driver.TxStateInspector)
+	rbCounter, hasRBCounter = conn.(driver.RollbackCounter)
+
+	rollbackTx := func() bool {
+		if !inTx {
+			return false
+		}
+		inTx = false
+		rbCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if dialect == dto.EngineOracle && oraTx != nil {
+			return oraTx.Rollback(rbCtx) == nil
+		}
+		if qExec == nil {
+			return false
+		}
+		rbSQL := "ROLLBACK"
+		if dialect == dto.EngineMySQL || dialect == dto.EngineMariaDB {
+			rbSQL = "ROLLBACK AND NO CHAIN NO RELEASE"
+		}
+		_, rbErr := qExec.Exec(rbCtx, driver.BoundStatement{SQL: rbSQL})
+		return rbErr == nil
+	}
+
+	rollbackAndMarkError := func() dto.StepOutcome {
+		rolledBack := rollbackTx()
+		rowsImported = 0
+		if rolledBack {
+			result.TxRolledBackOnError = true
+			return dto.StepRolledBack
+		}
+		return dto.StepFailed
+	}
+
+	rollbackAndMarkCancel := func() {
+		rolledBack := rollbackTx()
+		rowsImported = 0
+		if rolledBack {
+			result.UncommittedTxRolledBack = true
+		}
+	}
+
+	defer func() {
+		if !committed {
+			if inTx {
+				_ = rollbackTx()
+			} else if dialect == dto.EngineOracle && oraTx != nil {
+				// Always release OracleDataImportTx's active slot (no-op if already finished;
+				// sends zero wire bytes if Conn was aborted/closed on outcome_unknown) so
+				// subsequent lease.Release() -> Conn.Close() can never deadlock.
+				rbCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				_ = oraTx.Rollback(rbCtx)
+				cancel()
+			}
+		}
+	}()
+
+	qualTable := QualifyTable(dialect, db, schema, opts.Table)
+
+	// For MySQL / MariaDB, open the write transaction and acquire a transaction-scoped
+	// SHARED_READ metadata lock (MDL) BEFORE reading information_schema storage engine
+	// and column metadata, closing the TOCTOU window against concurrent ALTER TABLE ... ENGINE=MyISAM.
+	if dialect == dto.EngineMySQL || dialect == dto.EngineMariaDB {
+		if _, initErr := qExec.Exec(ctx, driver.BoundStatement{SQL: "SET SESSION autocommit = 1"}); initErr != nil {
+			if isCanceled() {
+				result.Status = dto.TransferStatusCanceled
+				result.DurationMs = time.Since(start).Milliseconds()
+				return result, nil
+			}
+			return result, wrapDriverErr(conn, initErr, "初始化 MySQL/MariaDB 导入会话 autocommit=1 失败")
+		}
+		if _, bErr := qExec.Exec(ctx, driver.BoundStatement{SQL: "START TRANSACTION"}); bErr != nil {
+			if isCanceled() {
+				result.Status = dto.TransferStatusCanceled
+				result.DurationMs = time.Since(start).Milliseconds()
+				return result, nil
+			}
+			return result, wrapDriverErr(conn, bErr, "开启 MySQL/MariaDB 数据导入事务失败")
+		}
+		inTx = true
+		mdlStream, mdlErr := qExec.Query(ctx, driver.BoundStatement{SQL: fmt.Sprintf("SELECT 1 FROM %s WHERE 1 = 0", qualTable)})
+		if mdlErr != nil {
+			if isCanceled() {
+				result.Status = dto.TransferStatusCanceled
+				result.DurationMs = time.Since(start).Milliseconds()
+				return result, nil
+			}
+			return result, wrapDriverErr(conn, mdlErr, "获取 MySQL/MariaDB 目标表元数据锁失败")
+		}
+		if mdlStream != nil {
+			_, _, nextErr := mdlStream.Next(nil)
+			closeErr := mdlStream.Close()
+			if nextErr != nil {
+				if isCanceled() {
+					result.Status = dto.TransferStatusCanceled
+					result.DurationMs = time.Since(start).Milliseconds()
+					return result, nil
+				}
+				return result, wrapDriverErr(conn, nextErr, "读取 MySQL/MariaDB 元数据锁查询结果失败")
+			}
+			if closeErr != nil {
+				if isCanceled() {
+					result.Status = dto.TransferStatusCanceled
+					result.DurationMs = time.Since(start).Milliseconds()
+					return result, nil
+				}
+				return result, wrapDriverErr(conn, closeErr, "关闭 MySQL/MariaDB 元数据锁查询结果失败")
+			}
+		}
+	}
+
+	// Validate target columns against live table metadata BEFORE writing any rows!
+	// Rejects missing tables, views, read-only tables, non-transactional tables,
 	// generated columns (VIRTUAL/STORED), and GENERATED ALWAYS identity columns upfront.
-	targetCols, isTransactional, metaErr := inspectAndValidateImportTargetColumns(ctx, conn, dialect, db, schema, opts.Table, activeMappings, opts.ContinueOnError)
+	targetCols, metaErr := inspectAndValidateImportTargetColumns(ctx, conn, dialect, db, schema, opts.Table, activeMappings)
 	if metaErr != nil {
 		if isCanceled() {
 			result.Status = dto.TransferStatusCanceled
@@ -1134,14 +1260,6 @@ func ImportTableData(ctx context.Context, conn driver.Conn, opts ImportDataOptio
 		}
 	}
 
-	var (
-		rowsProcessed int64
-		rowsImported  int64
-		failedRows    int64
-		currentLine   int64
-		lastEmit      time.Time
-	)
-
 	emitProgress := func(status dto.TransferStatus, force bool) {
 		if opts.OnProgress == nil {
 			return
@@ -1179,125 +1297,31 @@ func ImportTableData(ctx context.Context, conn driver.Conn, opts ImportDataOptio
 		})
 	}
 
-	// Open dialect-appropriate write transaction.
-	var (
-		oraTx         driver.OracleDataImportTx
-		inTx          bool
-		committed     bool
-		stopped       bool
-		txInspector   driver.TxStateInspector
-		hasTxInsp     bool
-		rbCounter     driver.RollbackCounter
-		hasRBCounter  bool
-	)
-	txInspector, hasTxInsp = conn.(driver.TxStateInspector)
-	rbCounter, hasRBCounter = conn.(driver.RollbackCounter)
-
-	rollbackTx := func() bool {
-		if !inTx {
-			return false
-		}
-		inTx = false
-		rbCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		if dialect == dto.EngineOracle && oraTx != nil {
-			return oraTx.Rollback(rbCtx) == nil
-		}
-		if qExec == nil {
-			return false
-		}
-		rbSQL := "ROLLBACK"
-		if dialect == dto.EngineMySQL || dialect == dto.EngineMariaDB {
-			rbSQL = "ROLLBACK AND NO CHAIN NO RELEASE"
-		}
-		_, rbErr := qExec.Exec(rbCtx, driver.BoundStatement{SQL: rbSQL})
-		return rbErr == nil
-	}
-
-	// rollbackAndMarkError closes any open tx on fatal error. For nontransactional engines
-	// (e.g. MyISAM under ContinueOnError=true), earlier rows are already persisted non-transactionally,
-	// so we still close the session tx cleanly without claiming rollback or zeroing rowsImported.
-	rollbackAndMarkError := func() dto.StepOutcome {
-		rolledBack := rollbackTx()
-		if isTransactional {
-			rowsImported = 0
-			if rolledBack {
-				result.TxRolledBackOnError = true
-				return dto.StepRolledBack
+	// Open dialect-appropriate write transaction (MySQL/MariaDB already opened with MDL above).
+	if !inTx {
+		if dialect == dto.EngineOracle {
+			oraCols := make([]driver.OracleDataImportColumn, len(targetCols))
+			for i, c := range targetCols {
+				dt := c.NativeType
+				if dt == "" {
+					dt = c.DataType
+				}
+				oraCols[i] = driver.OracleDataImportColumn{Name: c.Name, DataType: dt}
 			}
-		}
-		return dto.StepFailed
-	}
-
-	// rollbackAndMarkCancel closes any open tx on cancellation without falsely reporting
-	// UncommittedTxRolledBack or resetting rowsImported on nontransactional targets.
-	rollbackAndMarkCancel := func() {
-		rolledBack := rollbackTx()
-		if isTransactional {
-			rowsImported = 0
-			if rolledBack {
-				result.UncommittedTxRolledBack = true
-			}
-		}
-	}
-
-	defer func() {
-		if !committed {
-			if inTx {
-				_ = rollbackTx()
-			} else if dialect == dto.EngineOracle && oraTx != nil {
-				// Always release OracleDataImportTx's active slot (no-op if already finished;
-				// sends zero wire bytes if Conn was aborted/closed on outcome_unknown) so
-				// subsequent lease.Release() -> Conn.Close() can never deadlock.
-				rbCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-				_ = oraTx.Rollback(rbCtx)
-				cancel()
-			}
-		}
-	}()
-
-	if dialect == dto.EngineOracle {
-		oraCols := make([]driver.OracleDataImportColumn, len(targetCols))
-		for i, c := range targetCols {
-			dt := c.NativeType
-			if dt == "" {
-				dt = c.DataType
-			}
-			oraCols[i] = driver.OracleDataImportColumn{Name: c.Name, DataType: dt}
-		}
-		var bErr error
-		oraTx, bErr = oraImporter.BeginDataImport(ctx, driver.OracleDataImportTarget{
-			Database: db,
-			Schema:   schema,
-			Table:    opts.Table,
-			Columns:  oraCols,
-		}, false)
-		if bErr != nil {
-			if isCanceled() {
-				result.Status = dto.TransferStatusCanceled
-				result.DurationMs = time.Since(start).Milliseconds()
-				return result, nil
-			}
-			return result, wrapDriverErr(conn, bErr, "开启 Oracle 数据导入事务失败")
-		}
-		inTx = true
-	} else {
-		if dialect == dto.EngineMySQL || dialect == dto.EngineMariaDB {
-			if _, initErr := qExec.Exec(ctx, driver.BoundStatement{SQL: "SET SESSION autocommit = 1"}); initErr != nil {
+			var bErr error
+			oraTx, bErr = oraImporter.BeginDataImport(ctx, driver.OracleDataImportTarget{
+				Database: db,
+				Schema:   schema,
+				Table:    opts.Table,
+				Columns:  oraCols,
+			}, false)
+			if bErr != nil {
 				if isCanceled() {
 					result.Status = dto.TransferStatusCanceled
 					result.DurationMs = time.Since(start).Milliseconds()
 					return result, nil
 				}
-				return result, wrapDriverErr(conn, initErr, "初始化 MySQL/MariaDB 导入会话 autocommit=1 失败")
-			}
-			if _, bErr := qExec.Exec(ctx, driver.BoundStatement{SQL: "START TRANSACTION"}); bErr != nil {
-				if isCanceled() {
-					result.Status = dto.TransferStatusCanceled
-					result.DurationMs = time.Since(start).Milliseconds()
-					return result, nil
-				}
-				return result, wrapDriverErr(conn, bErr, "开启 MySQL/MariaDB 数据导入事务失败")
+				return result, wrapDriverErr(conn, bErr, "开启 Oracle 数据导入事务失败")
 			}
 			inTx = true
 		} else if dialect == dto.EnginePostgres {
@@ -1346,7 +1370,6 @@ func ImportTableData(ctx context.Context, conn driver.Conn, opts ImportDataOptio
 		}
 	}
 
-	qualTable := QualifyTable(dialect, db, schema, opts.Table)
 	quotedColList := make([]string, len(targetCols))
 	for i, c := range targetCols {
 		quotedColList[i] = QuoteIdent(dialect, c.Name)
@@ -1383,13 +1406,10 @@ func ImportTableData(ctx context.Context, conn driver.Conn, opts ImportDataOptio
 
 		// Priority 2: canceled (pre-send cancel or server-confirmed cancel e.g. PG 57014 / MySQL 1317 / SQLite interrupt).
 		if isCanceled() && (!writeSent || (definitive && classified != nil && classified.Code == dto.ErrStatementCanceled)) {
-			rolledBack := rollbackTx()
-			if isTransactional {
-				if rolledBack {
-					result.TxRolledBackOnError = true
-				}
-				rowsImported = 0
+			if rollbackTx() {
+				result.TxRolledBackOnError = true
 			}
+			rowsImported = 0
 			result.Status = dto.TransferStatusCanceled
 			stopped = true
 			return errStopDataImport
@@ -1417,7 +1437,7 @@ func ImportTableData(ctx context.Context, conn driver.Conn, opts ImportDataOptio
 			outcome := dto.StepFailed
 			if connHealthy {
 				outcome = rollbackAndMarkError()
-			} else if isTransactional {
+			} else {
 				rowsImported = 0
 			}
 			appendRowErr(meta.RowNumber, meta.Line, errCode, errMsg, outcome)
@@ -1481,9 +1501,7 @@ func ImportTableData(ctx context.Context, conn driver.Conn, opts ImportDataOptio
 			outcome = rollbackAndMarkError()
 		} else {
 			inTx = false
-			if isTransactional {
-				rowsImported = 0
-			}
+			rowsImported = 0
 		}
 		appendRowErr(meta.RowNumber, meta.Line, errCode, errMsg, outcome)
 		result.Status = dto.TransferStatusFailed
@@ -1558,7 +1576,11 @@ func ImportTableData(ctx context.Context, conn driver.Conn, opts ImportDataOptio
 			return nil
 		}
 
-		if dialect == dto.EnginePostgres {
+		if dialect == dto.EnginePostgres || dialect == dto.EngineSQLite {
+			var rbBefore uint64
+			if hasRBCounter {
+				rbBefore = rbCounter.RollbackCount()
+			}
 			conn.ResetWireTracker()
 			if _, spErr := qExec.Exec(ctx, driver.BoundStatement{SQL: "SAVEPOINT hesper_row_ins"}); spErr != nil {
 				return handleTxControlFailure(meta, spErr, conn.WriteSent(), true)
@@ -1571,6 +1593,31 @@ func ImportTableData(ctx context.Context, conn driver.Conn, opts ImportDataOptio
 				// Capture WriteSent() BEFORE issuing ROLLBACK TO SAVEPOINT!
 				if stopErr := handleWriteFailure(meta, execErr, writeSent); stopErr != nil {
 					return stopErr
+				}
+				// Verify the enclosing transaction was NOT implicitly rolled back
+				// (e.g. SQLite ON CONFLICT ROLLBACK constraint/trigger).
+				if hasRBCounter && rbCounter.RollbackCount() != rbBefore {
+					inTx = false
+					rowsImported = 0
+					result.TxRolledBackOnError = true
+					result.Status = dto.TransferStatusFailed
+					stopped = true
+					return errStopDataImport
+				}
+				if dialect == dto.EngineSQLite && hasTxInsp {
+					probeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+					txState, stErr := txInspector.InspectTxState(probeCtx)
+					cancel()
+					if stErr != nil || txState != driver.ConnTxInTx {
+						if txState == driver.ConnTxIdle {
+							inTx = false
+							result.TxRolledBackOnError = true
+						}
+						rowsImported = 0
+						result.Status = dto.TransferStatusFailed
+						stopped = true
+						return errStopDataImport
+					}
 				}
 				conn.ResetWireTracker()
 				if _, rbErr := qExec.Exec(ctx, driver.BoundStatement{SQL: "ROLLBACK TO SAVEPOINT hesper_row_ins"}); rbErr != nil {
@@ -1592,7 +1639,7 @@ func ImportTableData(ctx context.Context, conn driver.Conn, opts ImportDataOptio
 			return nil
 		}
 
-		// MySQL / MariaDB / SQLite / fake: single-row parameterized INSERT inside tx.
+		// MySQL / MariaDB / fake: single-row parameterized INSERT inside tx.
 		var rbBefore uint64
 		if hasRBCounter {
 			rbBefore = rbCounter.RollbackCount()
@@ -1605,14 +1652,11 @@ func ImportTableData(ctx context.Context, conn driver.Conn, opts ImportDataOptio
 			if stopErr := handleWriteFailure(meta, execErr, writeSent); stopErr != nil {
 				return stopErr
 			}
-			// Verify the enclosing transaction was NOT implicitly rolled back (e.g. MySQL deadlock 1213
-			// or SQLite ON CONFLICT ROLLBACK trigger).
+			// Verify the enclosing transaction was NOT implicitly rolled back (e.g. MySQL deadlock 1213).
 			if hasRBCounter && rbCounter.RollbackCount() != rbBefore {
 				inTx = false
-				if isTransactional {
-					rowsImported = 0
-					result.TxRolledBackOnError = true
-				}
+				rowsImported = 0
+				result.TxRolledBackOnError = true
 				result.Status = dto.TransferStatusFailed
 				stopped = true
 				return errStopDataImport
@@ -1624,13 +1668,9 @@ func ImportTableData(ctx context.Context, conn driver.Conn, opts ImportDataOptio
 				if stErr != nil || txState != driver.ConnTxInTx {
 					if txState == driver.ConnTxIdle {
 						inTx = false
-						if isTransactional {
-							result.TxRolledBackOnError = true
-						}
+						result.TxRolledBackOnError = true
 					}
-					if isTransactional {
-						rowsImported = 0
-					}
+					rowsImported = 0
 					result.Status = dto.TransferStatusFailed
 					stopped = true
 					return errStopDataImport
@@ -2251,15 +2291,13 @@ func inspectAndValidateImportTargetColumns(
 	dialect dto.EngineType,
 	db, schema, table string,
 	activeMappings []dto.DataColumnMapping,
-	continueOnError bool,
-) ([]importTargetCol, bool, error) {
+) ([]importTargetCol, error) {
 	type colInfo struct {
 		col           importTargetCol
 		generatedKind string
 		identityKind  string
 	}
 	byName := make(map[string]colInfo)
-	isTransactional := true
 
 	if writeInsp, ok := conn.(driver.TableWriteInspector); ok {
 		ws, err := writeInsp.InspectWriteSchema(ctx, driver.WriteTarget{
@@ -2268,24 +2306,21 @@ func inspectAndValidateImportTargetColumns(
 			Table:    table,
 		}, false)
 		if err != nil {
-			return nil, false, err
+			return nil, err
 		}
 		for _, reason := range ws.Editability.Reasons {
 			if strings.HasPrefix(reason, "non_base_table:") {
-				return nil, false, dto.NewAppError(dto.ErrUnsupported, fmt.Sprintf("目标对象 %s 不是可写入的普通基表 (%s)", table, reason), reason)
+				return nil, dto.NewAppError(dto.ErrUnsupported, fmt.Sprintf("目标对象 %s 不是可写入的普通基表 (%s)", table, reason), reason)
 			}
 			if reason == "read_only_connection" || reason == "table_read_only" {
-				return nil, false, dto.NewAppError(dto.ErrReadOnlyDenied, "目标表或当前连接为只读状态，禁止导入写入", reason)
+				return nil, dto.NewAppError(dto.ErrReadOnlyDenied, "目标表或当前连接为只读状态，禁止导入写入", reason)
 			}
 			if strings.HasPrefix(reason, "non_transactional_engine:") {
-				isTransactional = false
-				if !continueOnError {
-					return nil, false, dto.NewAppError(
-						dto.ErrUnsupported,
-						fmt.Sprintf("目标表 %s 使用非事务存储引擎 (%s)，无法保证原子回滚；请迁移至事务引擎或勾选“遇错继续”后再导入", table, reason),
-						reason,
-					)
-				}
+				return nil, dto.NewAppError(
+					dto.ErrUnsupported,
+					fmt.Sprintf("目标表 %s 使用非事务存储引擎 (%s)，不支持流式数据导入以避免产生无法回滚的部分写入；请先迁移至事务型存储引擎 (如 InnoDB)", table, reason),
+					reason,
+				)
 			}
 		}
 		for _, wc := range ws.Columns {
@@ -2306,10 +2341,10 @@ func inspectAndValidateImportTargetColumns(
 	} else if metaInsp, ok := conn.(driver.MetaInspector); ok {
 		detail, err := metaInsp.GetTableDetail(ctx, db, schema, table)
 		if err != nil {
-			return nil, false, err
+			return nil, err
 		}
 		if detail == nil {
-			return nil, false, dto.NewAppError(dto.ErrNotFound, fmt.Sprintf("表 %s 不存在", table), table)
+			return nil, dto.NewAppError(dto.ErrNotFound, fmt.Sprintf("表 %s 不存在", table), table)
 		}
 		for _, c := range detail.Columns {
 			byName[c.Name] = colInfo{
@@ -2329,21 +2364,18 @@ func inspectAndValidateImportTargetColumns(
 	} else if expInsp, ok := conn.(driver.TableExportInspector); ok {
 		spec, err := expInsp.InspectTableForExport(ctx, db, schema, table)
 		if err != nil {
-			return nil, false, err
+			return nil, err
 		}
 		if spec == nil {
-			return nil, false, dto.NewAppError(dto.ErrNotFound, fmt.Sprintf("表 %s 不存在", table), table)
+			return nil, dto.NewAppError(dto.ErrNotFound, fmt.Sprintf("表 %s 不存在", table), table)
 		}
 		if !spec.IsTransactional && strings.TrimSpace(spec.StorageEngine) != "" {
-			isTransactional = false
-			if !continueOnError {
-				reason := "non_transactional_engine:" + strings.TrimSpace(spec.StorageEngine)
-				return nil, false, dto.NewAppError(
-					dto.ErrUnsupported,
-					fmt.Sprintf("目标表 %s 使用非事务存储引擎 (%s)，无法保证原子回滚；请迁移至事务引擎或勾选“遇错继续”后再导入", table, reason),
-					reason,
-				)
-			}
+			reason := "non_transactional_engine:" + strings.TrimSpace(spec.StorageEngine)
+			return nil, dto.NewAppError(
+				dto.ErrUnsupported,
+				fmt.Sprintf("目标表 %s 使用非事务存储引擎 (%s)，不支持流式数据导入以避免产生无法回滚的部分写入；请先迁移至事务型存储引擎 (如 InnoDB)", table, reason),
+				reason,
+			)
 		}
 		for _, c := range spec.Columns {
 			genKind := ""
@@ -2365,32 +2397,32 @@ func inspectAndValidateImportTargetColumns(
 			}
 		}
 	} else {
-		return nil, false, dto.NewAppError(dto.ErrUnsupported, "当前数据库驱动不支持导入目标表列元数据校验", string(dialect))
+		return nil, dto.NewAppError(dto.ErrUnsupported, "当前数据库驱动不支持导入目标表列元数据校验", string(dialect))
 	}
 
 	if len(byName) == 0 {
-		return nil, false, dto.NewAppError(dto.ErrNotFound, fmt.Sprintf("目标表 %s 不存在或不包含列元数据", table), table)
+		return nil, dto.NewAppError(dto.ErrNotFound, fmt.Sprintf("目标表 %s 不存在或不包含列元数据", table), table)
 	}
 
 	resolved := make([]importTargetCol, 0, len(activeMappings))
 	for _, m := range activeMappings {
 		info, ok := byName[m.TargetColumn]
 		if !ok {
-			return nil, false, dto.NewAppError(
+			return nil, dto.NewAppError(
 				dto.ErrSchemaChanged,
 				fmt.Sprintf("目标列 %q 在表 %s 中不存在，请重新预览表结构", m.TargetColumn, table),
 				m.TargetColumn,
 			)
 		}
 		if strings.TrimSpace(info.generatedKind) != "" {
-			return nil, false, dto.NewAppError(
+			return nil, dto.NewAppError(
 				dto.ErrInvalidArgument,
 				fmt.Sprintf("目标列 %q 为生成列 (%s)，禁止写入数据", m.TargetColumn, info.generatedKind),
 				m.TargetColumn,
 			)
 		}
 		if strings.EqualFold(strings.TrimSpace(info.identityKind), "always") {
-			return nil, false, dto.NewAppError(
+			return nil, dto.NewAppError(
 				dto.ErrInvalidArgument,
 				fmt.Sprintf("目标列 %q 为 GENERATED ALWAYS 身份列，禁止直接导入写入", m.TargetColumn),
 				m.TargetColumn,
@@ -2398,7 +2430,7 @@ func inspectAndValidateImportTargetColumns(
 		}
 		resolved = append(resolved, info.col)
 	}
-	return resolved, isTransactional, nil
+	return resolved, nil
 }
 
 func inferSQLiteAffinityFromType(decl string) string {

@@ -23,6 +23,7 @@ import (
 	oranet "github.com/sijms/go-ora/v3/network"
 
 	"hesper/internal/driver"
+	sqlitedrv "hesper/internal/driver/sqlite"
 	"hesper/internal/dto"
 )
 
@@ -55,9 +56,10 @@ type mockDataConn struct {
 	oraCommitted       bool
 	oraRolledBack      bool
 
-	execWithArgsFn func(stmt driver.BoundStatement) (driver.ExecFact, bool, error)
-	execArgsLog    []driver.BoundStatement
-	queryFn        func(stmt driver.BoundStatement) (driver.RowStream, error)
+	execWithArgsFn   func(stmt driver.BoundStatement) (driver.ExecFact, bool, error)
+	execArgsLog      []driver.BoundStatement
+	queryFn          func(stmt driver.BoundStatement) (driver.RowStream, error)
+	onInspectSchema  func()
 }
 
 func newMockDataConn(dialect dto.EngineType) *mockDataConn {
@@ -71,7 +73,16 @@ func (c *mockDataConn) Query(ctx context.Context, stmt driver.BoundStatement) (d
 	fn := c.queryFn
 	c.mu.Unlock()
 	if fn != nil {
+		c.mu.Lock()
+		c.executed = append(c.executed, stmt.SQL)
+		c.mu.Unlock()
 		return fn(stmt)
+	}
+	if strings.HasPrefix(stmt.SQL, "SELECT 1 FROM ") && strings.HasSuffix(stmt.SQL, " WHERE 1 = 0") {
+		c.mu.Lock()
+		c.executed = append(c.executed, stmt.SQL)
+		c.mu.Unlock()
+		return &mockTransferRowStream{}, nil
 	}
 	return c.mockTransferConn.Query(ctx, stmt)
 }
@@ -95,6 +106,12 @@ func (c *mockDataConn) Exec(ctx context.Context, stmt driver.BoundStatement) (dr
 }
 
 func (c *mockDataConn) InspectWriteSchema(_ context.Context, target driver.WriteTarget, _ bool) (driver.WriteSchema, error) {
+	c.mu.Lock()
+	hook := c.onInspectSchema
+	c.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	if c.writeSchemaErr != nil {
 		return driver.WriteSchema{}, c.writeSchemaErr
 	}
@@ -1904,15 +1921,15 @@ func TestDataTransfer_CodeRabbitReviewFixes(t *testing.T) {
 		}
 	})
 
-	// 8. Nontransactional storage engines (e.g. MyISAM) are rejected in atomic mode (!ContinueOnError)
-	//    before writing any rows, and allowed when ContinueOnError == true.
-	t.Run("nontransactional_engine_rejected_in_atomic_mode", func(t *testing.T) {
+	// 8. Nontransactional storage engines (e.g. MyISAM) are fail-closed rejected upfront in BOTH
+	//    atomic (!ContinueOnError) AND ContinueOnError=true modes, AND MySQL/MariaDB acquires
+	//    a transaction-scoped SHARED_READ MDL before inspecting storage engine metadata!
+	t.Run("nontransactional_engine_rejected_in_both_modes_with_mysql_mdl_order", func(t *testing.T) {
 		csvPath := filepath.Join(dir, "myisam.csv")
 		if err := os.WriteFile(csvPath, []byte("id\n1\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		c := newMockDataConn(dto.EngineMySQL)
-		c.writeSchema = &driver.WriteSchema{
+		myisamSchema := &driver.WriteSchema{
 			Dialect:  dto.EngineMySQL,
 			Database: "app",
 			Table:    "legacy_myisam",
@@ -1926,107 +1943,160 @@ func TestDataTransfer_CodeRabbitReviewFixes(t *testing.T) {
 			},
 		}
 
-		// Atomic mode (!ContinueOnError): rejected upfront with ErrUnsupported and 0 SQL executed.
-		_, err := ImportTableData(context.Background(), c, ImportDataOptions{
-			Dialect:         dto.EngineMySQL,
-			Database:        "app",
-			Table:           "legacy_myisam",
-			FilePath:        csvPath,
-			Format:          dto.DataFormatCSV,
-			HasHeader:       true,
-			ContinueOnError: false,
-			Mappings:        []dto.DataColumnMapping{{SourceColumn: "id", TargetColumn: "id"}},
-		})
-		var ae *dto.AppError
-		if !errors.As(err, &ae) || ae.Code != dto.ErrUnsupported {
-			t.Fatalf("MyISAM in atomic mode must return ErrUnsupported, got %v", err)
-		}
-		if len(c.executed) != 0 {
-			t.Fatalf("MyISAM rejection must execute zero SQL statements, got %v", c.executed)
-		}
-
-		// ContinueOnError == true: permitted!
-		res, err := ImportTableData(context.Background(), c, ImportDataOptions{
-			Dialect:         dto.EngineMySQL,
-			Database:        "app",
-			Table:           "legacy_myisam",
-			FilePath:        csvPath,
-			Format:          dto.DataFormatCSV,
-			HasHeader:       true,
-			ContinueOnError: true,
-			Mappings:        []dto.DataColumnMapping{{SourceColumn: "id", TargetColumn: "id"}},
-		})
-		if err != nil || res.Status != dto.TransferStatusSucceeded || res.RowsImported != 1 {
-			t.Fatalf("MyISAM with ContinueOnError=true should succeed, got res=%+v err=%v", res, err)
-		}
-
-		// ContinueOnError == true on MyISAM hitting a fatal parse error after row 1 was already
-		// persisted MUST close the session tx via ROLLBACK while honestly reporting RowsImported=1,
-		// TxRolledBackOnError=false, UncommittedTxRolledBack=false, and Outcome=StepFailed.
-		badJSON := filepath.Join(dir, "myisam_fatal_parse.json")
-		if err := os.WriteFile(badJSON, []byte(`[{"id":1}, {broken]`), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		cFatal := newMockDataConn(dto.EngineMySQL)
-		cFatal.writeSchema = c.writeSchema
-		fatalRes, err := ImportTableData(context.Background(), cFatal, ImportDataOptions{
-			Dialect:         dto.EngineMySQL,
-			Database:        "app",
-			Table:           "legacy_myisam",
-			FilePath:        badJSON,
-			Format:          dto.DataFormatJSONArray,
-			ContinueOnError: true,
-			Mappings:        []dto.DataColumnMapping{{SourceColumn: "id", TargetColumn: "id"}},
-		})
-		if err != nil {
-			t.Fatalf("MyISAM fatal abort returned unexpected error: %v", err)
-		}
-		if fatalRes.Status != dto.TransferStatusFailed || fatalRes.RowsImported != 1 || fatalRes.FailedRows != 1 ||
-			fatalRes.TxRolledBackOnError || fatalRes.UncommittedTxRolledBack {
-			t.Fatalf("MyISAM fatal abort must preserve RowsImported=1 and NOT claim rollback, got %+v", fatalRes)
-		}
-		if len(fatalRes.RowErrors) != 1 || fatalRes.RowErrors[0].Outcome != dto.StepFailed {
-			t.Fatalf("MyISAM fatal abort must record StepFailed (not StepRolledBack), got %+v", fatalRes.RowErrors)
-		}
-		if !slices.Contains(cFatal.executed, "ROLLBACK AND NO CHAIN NO RELEASE") {
-			t.Fatalf("MyISAM fatal abort must still close open MySQL tx cleanly, executed=%v", cFatal.executed)
-		}
-
-		// ContinueOnError == true on MyISAM canceled mid-import after row 1 was persisted MUST
-		// close the session tx while honestly reporting RowsImported=1 and UncommittedTxRolledBack=false.
-		twoRowCSV := filepath.Join(dir, "myisam_cancel.csv")
-		if err := os.WriteFile(twoRowCSV, []byte("id\n1\n2\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		var cancelFlag atomic.Bool
-		cCancel := newMockDataConn(dto.EngineMySQL)
-		cCancel.writeSchema = c.writeSchema
-		cCancel.execWithArgsFn = func(stmt driver.BoundStatement) (driver.ExecFact, bool, error) {
-			if strings.HasPrefix(stmt.SQL, "INSERT INTO ") {
-				cancelFlag.Store(true)
+		for _, cont := range []bool{false, true} {
+			name := "atomic"
+			if cont {
+				name = "continue_on_error"
 			}
-			return driver.ExecFact{AffectedRows: 1}, true, nil
+			t.Run(name, func(t *testing.T) {
+				c := newMockDataConn(dto.EngineMySQL)
+				c.writeSchema = myisamSchema
+				var events []string
+				c.execWithArgsFn = func(stmt driver.BoundStatement) (driver.ExecFact, bool, error) {
+					events = append(events, stmt.SQL)
+					return driver.ExecFact{AffectedRows: 1}, true, nil
+				}
+				c.queryFn = func(stmt driver.BoundStatement) (driver.RowStream, error) {
+					events = append(events, stmt.SQL)
+					return &mockTransferRowStream{}, nil
+				}
+				c.onInspectSchema = func() {
+					events = append(events, "INSPECT_WRITE_SCHEMA")
+				}
+
+				_, err := ImportTableData(context.Background(), c, ImportDataOptions{
+					Dialect:         dto.EngineMySQL,
+					Database:        "app",
+					Table:           "legacy_myisam",
+					FilePath:        csvPath,
+					Format:          dto.DataFormatCSV,
+					HasHeader:       true,
+					ContinueOnError: cont,
+					Mappings:        []dto.DataColumnMapping{{SourceColumn: "id", TargetColumn: "id"}},
+				})
+				var ae *dto.AppError
+				if !errors.As(err, &ae) || ae.Code != dto.ErrUnsupported {
+					t.Fatalf("MyISAM (%s) must fail closed with ErrUnsupported, got %v", name, err)
+				}
+				wantOrder := []string{
+					"SET SESSION autocommit = 1",
+					"START TRANSACTION",
+					"SELECT 1 FROM `app`.`legacy_myisam` WHERE 1 = 0",
+					"INSPECT_WRITE_SCHEMA",
+					"ROLLBACK AND NO CHAIN NO RELEASE",
+				}
+				if !slices.Equal(events, wantOrder) {
+					t.Fatalf("MySQL MDL -> Inspect -> Rollback order mismatch (%s):\ngot:  %#v\nwant: %#v", name, events, wantOrder)
+				}
+			})
 		}
-		cancelRes, err := ImportTableData(context.Background(), cCancel, ImportDataOptions{
-			Dialect:         dto.EngineMySQL,
-			Database:        "app",
-			Table:           "legacy_myisam",
-			FilePath:        twoRowCSV,
-			Format:          dto.DataFormatCSV,
-			HasHeader:       true,
-			ContinueOnError: true,
-			CancelRequested: &cancelFlag,
-			Mappings:        []dto.DataColumnMapping{{SourceColumn: "id", TargetColumn: "id"}},
-		})
-		if err != nil {
-			t.Fatalf("MyISAM mid-import cancel returned unexpected error: %v", err)
-		}
-		if cancelRes.Status != dto.TransferStatusCanceled || cancelRes.RowsImported != 1 ||
-			cancelRes.UncommittedTxRolledBack || cancelRes.TxRolledBackOnError {
-			t.Fatalf("MyISAM mid-import cancel must preserve RowsImported=1 and NOT claim rollback, got %+v", cancelRes)
-		}
-		if !slices.Contains(cCancel.executed, "ROLLBACK AND NO CHAIN NO RELEASE") {
-			t.Fatalf("MyISAM mid-import cancel must still close open MySQL tx cleanly, executed=%v", cCancel.executed)
+
+		// TableExportInspector fallback also rejects non-transactional targets in both modes.
+		for _, cont := range []bool{false, true} {
+			expOnly := &exportOnlyDataConn{mockTransferConn: newMockTransferConn(dto.EngineMySQL)}
+			expOnly.specs["legacy_myisam"] = &driver.ExportTableSpec{
+				Database:        "app",
+				Table:           "legacy_myisam",
+				StorageEngine:   "MyISAM",
+				IsTransactional: false,
+				Columns:         []driver.ExportColumnSpec{{Name: "id", DatabaseType: "BIGINT", Kind: dto.KindBigInt}},
+			}
+			_, err := ImportTableData(context.Background(), expOnly, ImportDataOptions{
+				Dialect:         dto.EngineMySQL,
+				Database:        "app",
+				Table:           "legacy_myisam",
+				FilePath:        csvPath,
+				Format:          dto.DataFormatCSV,
+				HasHeader:       true,
+				ContinueOnError: cont,
+				Mappings:        []dto.DataColumnMapping{{SourceColumn: "id", TargetColumn: "id"}},
+			})
+			var ae *dto.AppError
+			if !errors.As(err, &ae) || ae.Code != dto.ErrUnsupported {
+				t.Fatalf("TableExportInspector MyISAM (ContinueOnError=%v) must return ErrUnsupported, got %v", cont, err)
+			}
 		}
 	})
+
+	// 9. SQLite ContinueOnError isolates every row in SAVEPOINT hesper_row_ins so an AFTER INSERT
+	//    trigger executing RAISE(FAIL, ...) rolls back that failed row cleanly while keeping valid rows!
+	t.Run("sqlite_continue_on_error_savepoint_rolls_back_after_insert_raise_fail", func(t *testing.T) {
+		ctx := context.Background()
+		dbPath := filepath.Join(dir, "sqlite_trigger_fail.db")
+		if err := os.WriteFile(dbPath, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		opener := sqlitedrv.NewOpener()
+		conn, err := opener.Open(ctx, driver.ResolvedConfig{
+			ConnectionID: "sqlite-sp-test",
+			Engine:       dto.EngineSQLite,
+			FilePath:     dbPath,
+			Database:     "main",
+		})
+		if err != nil {
+			t.Fatalf("open real sqlite: %v", err)
+		}
+		defer func() { _ = conn.Close() }()
+
+		qExec := conn.(driver.QueryExecutor)
+		for _, ddl := range []string{
+			`CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT NOT NULL)`,
+			`CREATE TRIGGER trg_fail_row2 AFTER INSERT ON items WHEN NEW.id = 2 BEGIN SELECT RAISE(FAIL, 'blocked_after_insert'); END`,
+		} {
+			if _, err := qExec.Exec(ctx, driver.BoundStatement{SQL: ddl}); err != nil {
+				t.Fatalf("sqlite setup %q: %v", ddl, err)
+			}
+		}
+
+		csvPath := filepath.Join(dir, "sqlite_trigger_fail.csv")
+		if err := os.WriteFile(csvPath, []byte("id,label\n1,ok1\n2,must_rollback\n3,ok3\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := ImportTableData(ctx, conn, ImportDataOptions{
+			Dialect:         dto.EngineSQLite,
+			Database:        "main",
+			Table:           "items",
+			FilePath:        csvPath,
+			Format:          dto.DataFormatCSV,
+			HasHeader:       true,
+			ContinueOnError: true,
+			Mappings: []dto.DataColumnMapping{
+				{SourceColumn: "id", TargetColumn: "id"},
+				{SourceColumn: "label", TargetColumn: "label"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("SQLite ContinueOnError import failed: %v", err)
+		}
+		if res.Status != dto.TransferStatusPartialFailed || res.RowsImported != 2 || res.FailedRows != 1 ||
+			len(res.RowErrors) != 1 || res.RowErrors[0].RowNumber != 2 || res.RowErrors[0].Line != 3 {
+			t.Fatalf("expected partial_failed with rowsImported=2 failedRows=1 row 2 error, got %+v", res)
+		}
+
+		stream, err := qExec.Query(ctx, driver.BoundStatement{SQL: `SELECT id, label FROM items ORDER BY id`})
+		if err != nil {
+			t.Fatalf("query sqlite items: %v", err)
+		}
+		defer func() { _ = stream.Close() }()
+		var gotIDs []string
+		for {
+			row, ok, nErr := stream.Next(nil)
+			if nErr != nil {
+				t.Fatal(nErr)
+			}
+			if !ok {
+				break
+			}
+			gotIDs = append(gotIDs, row[0].Text+":"+row[1].Text)
+		}
+		wantIDs := []string{"1:ok1", "3:ok3"}
+		if !slices.Equal(gotIDs, wantIDs) {
+			t.Fatalf("SQLite SAVEPOINT must roll back AFTER INSERT RAISE(FAIL) row 2: got %v want %v", gotIDs, wantIDs)
+		}
+	})
+}
+
+type exportOnlyDataConn struct {
+	*mockTransferConn
 }
