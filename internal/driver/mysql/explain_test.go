@@ -591,18 +591,16 @@ func TestMySQL84_RealExplainQueryFormatV2(t *testing.T) {
 		_, _ = execConn.Exec(context.Background(), driver.BoundStatement{SQL: "SET SESSION completion_type = 'NO_CHAIN'"})
 	}()
 
-	readInTx := func() string {
+	txInspector := conn.(driver.TxStateInspector)
+	assertIdleTx := func(label string) {
 		t.Helper()
-		stream, err := execConn.Query(ctx, driver.BoundStatement{SQL: "SELECT @@in_transaction"})
+		st, err := txInspector.InspectTxState(ctx)
 		if err != nil {
-			t.Fatalf("SELECT @@in_transaction failed: %v", err)
+			t.Fatalf("%s: InspectTxState failed: %v", label, err)
 		}
-		defer stream.Close()
-		row, ok, err := stream.Next(nil)
-		if err != nil || !ok || len(row) == 0 {
-			t.Fatalf("read @@in_transaction failed: ok=%v err=%v", ok, err)
+		if st != driver.ConnTxIdle {
+			t.Fatalf("%s: expected ConnTxIdle after ExplainQuery under completion_type=CHAIN, got %q", label, st)
 		}
-		return row[0].Text
 	}
 
 	explainer := conn.(driver.QueryExplainer)
@@ -611,9 +609,7 @@ func TestMySQL84_RealExplainQueryFormatV2(t *testing.T) {
 		t.Fatalf("real MySQL 8.4 v2 ExplainQuery failed: %v", err)
 	}
 	// Verify ROLLBACK AND NO CHAIN NO RELEASE left the connection idle even with completion_type='CHAIN'.
-	if inTx := readInTx(); inTx != "0" {
-		t.Fatalf("expected @@in_transaction == 0 after ExplainQuery under completion_type=CHAIN, got %q", inTx)
-	}
+	assertIdleTx("first ExplainQuery")
 	if !strings.Contains(res.RawPlan, `"operation"`) || !strings.Contains(res.RawPlan, `"inputs"`) {
 		t.Fatalf("expected MySQL 8.4 v2 JSON payload with operation/inputs, got:\n%s", res.RawPlan)
 	}
@@ -629,9 +625,7 @@ func TestMySQL84_RealExplainQueryFormatV2(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second real MySQL 8.4 v2 ExplainQuery failed: %v", err)
 	}
-	if inTx := readInTx(); inTx != "0" {
-		t.Fatalf("expected @@in_transaction == 0 after second ExplainQuery, got %q", inTx)
-	}
+	assertIdleTx("second ExplainQuery")
 	if len(pkRes.Warnings) != 0 {
 		t.Fatalf("expected 0 warnings for PK lookup under v2, got %v raw=\n%s", pkRes.Warnings, pkRes.RawPlan)
 	}
