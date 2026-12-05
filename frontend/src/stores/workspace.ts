@@ -1613,9 +1613,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     tab.explainError = null
     tab.activeResultIdx = -2
 
-    const isCurrent = () =>
-      findQueryTab(tabId) === tab &&
-      queryExplainSeq[tab.id] === seq &&
+    const isOwner = () => findQueryTab(tabId) === tab && queryExplainSeq[tab.id] === seq
+    const canPublish = () =>
+      isOwner() &&
       connStore.getConnectionEpoch(tab.connectionId) === reqConnEpoch &&
       tab.database === reqDb &&
       tab.schema === reqSchema &&
@@ -1624,24 +1624,25 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     try {
       const res = await api.explainSQL({
         connectionId: tab.connectionId,
+        tabId: tab.id,
         database: reqDb,
         schema: effectiveExplainSchema,
         sql: rawSql,
         cursorOffset: opts.cursorOffset,
         runMode: opts.runMode,
       })
-      if (!isCurrent()) return null
+      if (!canPublish()) return null
       tab.explainResult = markRaw(res)
       tab.explainError = null
       tab.activeResultIdx = -2
       return res
     } catch (err) {
-      if (!isCurrent()) return null
+      if (!canPublish()) return null
       tab.explainError = parseAppError(err)
       tab.activeResultIdx = -2
       return null
     } finally {
-      if (isCurrent()) {
+      if (isOwner()) {
         tab.explainLoading = false
       }
     }

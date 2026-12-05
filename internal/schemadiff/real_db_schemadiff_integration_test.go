@@ -476,59 +476,92 @@ func TestRealDBSchemaDiff_SQLiteRebuildOrphanRowAbortsAndRollsBack(t *testing.T)
 	if modItem.Status != dto.SchemaDiffStatusModified || !modItem.RequiresRebuild {
 		t.Fatalf("expected items modified + rebuild, got %+v", modItem)
 	}
-
-	scratchPath := filepath.Join(st.tmpDir, "orphan_replay.db")
-	copyFile(t, dstPath, scratchPath)
-
-	replayDB, err := sql.Open("sqlite", scratchPath)
-	if err != nil {
-		t.Fatal(err)
+	if !strings.Contains(res.SyncSQL, `CREATE TEMP TABLE "__hesper_fk_guard_`) || strings.Contains(res.SyncSQL, `"__hesper_fk_check_guard"`) {
+		t.Fatalf("expected unique randomized __hesper_fk_guard_<hex> temp guard table in SyncSQL:\n%s", res.SyncSQL)
 	}
-	t.Cleanup(func() { _ = replayDB.Close() })
-
-	sqlConn, err := replayDB.Conn(ctx)
-	if err != nil {
-		t.Fatal(err)
+	if !strings.Contains(res.SyncSQL, "PRAGMA foreign_keys = ON;") {
+		t.Fatalf("expected PRAGMA foreign_keys = ON reminder/restore in SyncSQL:\n%s", res.SyncSQL)
 	}
-	defer func() { _ = sqlConn.Close() }()
 
-	// Simulate a naive standalone SQL runner that executes EVERY statement in sequence
-	// without stopping on error (including continuing to COMMIT;!).
-	guardFailed := false
-	commitFailed := false
-	for _, stmt := range sqlsplit.Split(res.SyncSQL, sqlsplit.DialectSQLite) {
-		text := strings.TrimSpace(stmt.Text)
-		if text == "" {
-			continue
+	// Verify BOTH stopping on first error AND a naive runner blindly continuing through COMMIT;
+	// while ensuring a pre-existing decoy temp table "__hesper_fk_check_guard" is never touched or dropped!
+	for _, stopOnErr := range []bool{true, false} {
+		label := "continue_to_commit"
+		if stopOnErr {
+			label = "stop_on_first_error"
 		}
-		_, eErr := sqlConn.ExecContext(ctx, text)
-		if eErr != nil {
-			if strings.Contains(text, "__hesper_fk_check_guard") && strings.Contains(strings.ToUpper(text), "INSERT OR ROLLBACK") {
-				guardFailed = true
-			}
-			if strings.EqualFold(strings.TrimRight(text, "; "), "COMMIT") {
-				commitFailed = true
-			}
-		}
-	}
-	if !guardFailed {
-		t.Fatalf("expected INSERT OR ROLLBACK guard to fail on orphan row! SyncSQL:\n%s", res.SyncSQL)
-	}
-	if !commitFailed {
-		t.Fatalf("expected COMMIT to fail because INSERT OR ROLLBACK already rolled back the tx! SyncSQL:\n%s", res.SyncSQL)
-	}
+		t.Run(label, func(t *testing.T) {
+			scratchPath := filepath.Join(st.tmpDir, "orphan_replay_"+label+".db")
+			copyFile(t, dstPath, scratchPath)
 
-	// Verify original table schema (NO FK added) and orphan row (10, 9999) are 100% intact!
-	var fkCount int
-	if err := sqlConn.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_foreign_key_list('items')`).Scan(&fkCount); err != nil {
-		t.Fatalf("inspect rolled-back items FKs: %v", err)
-	}
-	if fkCount != 0 {
-		t.Fatalf("expected original items table (0 FKs) after rollback, got %d FKs", fkCount)
-	}
-	var parentID int
-	if err := sqlConn.QueryRowContext(ctx, `SELECT parent_id FROM items WHERE id = 10`).Scan(&parentID); err != nil || parentID != 9999 {
-		t.Fatalf("expected original row (10, 9999) intact after rollback, got parentID=%d err=%v", parentID, err)
+			replayDB, err := sql.Open("sqlite", scratchPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = replayDB.Close() })
+
+			sqlConn, err := replayDB.Conn(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = sqlConn.Close() }()
+
+			// Pre-create decoy temp table "__hesper_fk_check_guard" before replay!
+			if _, err := sqlConn.ExecContext(ctx, `CREATE TEMP TABLE "__hesper_fk_check_guard" ("fk_violation" INTEGER); INSERT INTO "temp"."__hesper_fk_check_guard" VALUES (42);`); err != nil {
+				t.Fatalf("create decoy temp table: %v", err)
+			}
+
+			guardFailed := false
+			commitFailed := false
+			for _, stmt := range sqlsplit.Split(res.SyncSQL, sqlsplit.DialectSQLite) {
+				text := strings.TrimSpace(stmt.Text)
+				if text == "" {
+					continue
+				}
+				_, eErr := sqlConn.ExecContext(ctx, text)
+				if eErr != nil {
+					if strings.Contains(text, "__hesper_fk_guard_") && strings.Contains(strings.ToUpper(text), "INSERT OR ROLLBACK") {
+						guardFailed = true
+					}
+					if strings.EqualFold(strings.TrimRight(text, "; "), "COMMIT") {
+						commitFailed = true
+					}
+					if stopOnErr {
+						break
+					}
+				}
+			}
+			if !guardFailed {
+				t.Fatalf("expected INSERT OR ROLLBACK guard to fail on orphan row! SyncSQL:\n%s", res.SyncSQL)
+			}
+			if !stopOnErr && !commitFailed {
+				t.Fatalf("expected COMMIT to fail because INSERT OR ROLLBACK already rolled back the tx! SyncSQL:\n%s", res.SyncSQL)
+			}
+
+			// Decoy temp table "__hesper_fk_check_guard" must remain intact and untouched!
+			var decoyVal int
+			if err := sqlConn.QueryRowContext(ctx, `SELECT fk_violation FROM "temp"."__hesper_fk_check_guard"`).Scan(&decoyVal); err != nil || decoyVal != 42 {
+				t.Fatalf("pre-existing decoy temp table must remain untouched with value 42, got val=%d err=%v", decoyVal, err)
+			}
+			// No temporary __hesper_fk_guard_* table should remain leaked in sqlite_temp_master!
+			var leakedGuards int
+			if err := sqlConn.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_temp_master WHERE type='table' AND name LIKE '__hesper_fk_guard_%'`).Scan(&leakedGuards); err != nil || leakedGuards != 0 {
+				t.Fatalf("expected 0 leaked __hesper_fk_guard_* tables, got %d err=%v", leakedGuards, err)
+			}
+
+			// Verify original table schema (NO FK added) and orphan row (10, 9999) are 100% intact (0 orphan rows committed under new FK)!
+			var fkCount int
+			if err := sqlConn.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_foreign_key_list('items')`).Scan(&fkCount); err != nil {
+				t.Fatalf("inspect rolled-back items FKs: %v", err)
+			}
+			if fkCount != 0 {
+				t.Fatalf("expected original items table (0 FKs) after rollback, got %d FKs", fkCount)
+			}
+			var parentID int
+			if err := sqlConn.QueryRowContext(ctx, `SELECT parent_id FROM items WHERE id = 10`).Scan(&parentID); err != nil || parentID != 9999 {
+				t.Fatalf("expected original row (10, 9999) intact after rollback, got parentID=%d err=%v", parentID, err)
+			}
+		})
 	}
 }
 

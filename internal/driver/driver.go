@@ -834,6 +834,13 @@ type QueryExplainer interface {
 	ExplainQuery(ctx context.Context, schema string, querySQL string) (*dto.ExplainResult, error)
 }
 
+// SearchPathQueryExplainer is an optional extension of QueryExplainer (implemented by PostgreSQL)
+// that reproduces an exact ordered schema search_path transaction-locally during plan-only EXPLAIN
+// without mutating the pooled Track A connection's session search_path.
+type SearchPathQueryExplainer interface {
+	ExplainQueryWithSearchPath(ctx context.Context, searchPath []string, querySQL string) (*dto.ExplainResult, error)
+}
+
 // ValidateExplainSingleSQL splits rawSQL under dialect and validates that it contains exactly one
 // safe read-only query eligible for plan-only EXPLAIN.
 func ValidateExplainSingleSQL(rawSQL string, dialect sqlsplit.Dialect) (string, *dto.AppError) {

@@ -410,6 +410,20 @@ describe('Phase 5 EXPLAIN Tree Analyzer & 5-Engine Schema Diff UI', () => {
       expect(wrapper.text()).toContain('72 个节点')
       expect(wrapper.find('[data-testid="explain-node-deep-0"]').exists()).toBe(true)
       expect(wrapper.find('[data-testid="explain-node-deep-71"]').exists()).toBe(true)
+
+      // Cyclic node references terminate cleanly via O(N) enter/exit activePath guard
+      const cycRoot: { id: string; nodeType: string; children?: Array<{ id: string; nodeType: string; children?: unknown[] }> } = {
+        id: 'cyc-root',
+        nodeType: 'Nested Loop',
+      }
+      const cycChild = { id: 'cyc-child', nodeType: 'Seq Scan', children: [cycRoot] }
+      cycRoot.children = [cycChild]
+      const cycWrapper = mount(ExplainPlanTree, {
+        props: { result: makeExplainResult({ root: cycRoot as unknown as ExplainResult['root'], warnings: [] }) },
+      })
+      expect(cycWrapper.text()).toContain('2 个节点')
+      expect(cycWrapper.find('[data-testid="explain-node-cyc-root"]').exists()).toBe(true)
+      expect(cycWrapper.find('[data-testid="explain-node-cyc-child"]').exists()).toBe(true)
     })
   })
 
@@ -477,6 +491,7 @@ describe('Phase 5 EXPLAIN Tree Analyzer & 5-Engine Schema Diff UI', () => {
 
       expect(explainSpy).toHaveBeenCalledWith({
         connectionId: 'pg-1',
+        tabId: 'q-pg',
         database: 'app_db',
         schema: 'public',
         sql: 'SELECT * FROM users;',
@@ -581,6 +596,44 @@ describe('Phase 5 EXPLAIN Tree Analyzer & 5-Engine Schema Diff UI', () => {
       await pendingExplain
       // Stale response from app_db must NOT overwrite state after switching to other_db
       expect(tab.explainResult).toBeNull()
+      expect(tab.explainLoading).toBe(false)
+
+      // 4. Mid-flight connection epoch change discards stale result AND still clears explainLoading so retry succeeds
+      let resolveEpochInflight!: (val: ExplainResult) => void
+      explainSpy.mockImplementationOnce(
+        () => new Promise<ExplainResult>((resolve) => {
+          resolveEpochInflight = resolve
+        }),
+      )
+      vi.spyOn(api, 'saveConnection').mockResolvedValue({ ...pgConn, updatedAt: Date.now() })
+      vi.spyOn(api, 'listConnections').mockResolvedValue([pgConn])
+
+      const pendingEpochExplain = wsStore.explainQuery(tab.id, { runMode: 'current', cursorOffset: 0 })
+      expect(tab.explainLoading).toBe(true)
+      expect(explainSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({ tabId: tab.id, database: 'other_db', schema: '' }),
+      )
+
+      // Edit connection mid-flight -> bumps connection epoch
+      await connStore.saveConnection({
+        id: pgConn.id,
+        name: pgConn.name,
+        driver: pgConn.driver,
+        envColor: pgConn.envColor,
+        readOnly: pgConn.readOnly,
+        updatePassword: false,
+        params: { ...pgConn.params, host: '10.0.0.55' },
+      })
+
+      resolveEpochInflight(makeExplainResult({ summary: 'stale-old-epoch' }))
+      await pendingEpochExplain
+      // Stale result discarded, yet explainLoading MUST be cleared so subsequent retry is unblocked
+      expect(tab.explainResult).toBeNull()
+      expect(tab.explainLoading).toBe(false)
+
+      explainSpy.mockResolvedValueOnce(makeExplainResult({ summary: 'fresh-retry-plan' }))
+      await wsStore.explainQuery(tab.id, { runMode: 'current', cursorOffset: 0 })
+      expect(tab.explainResult?.summary).toBe('fresh-retry-plan')
       expect(tab.explainLoading).toBe(false)
     })
 
@@ -1063,6 +1116,85 @@ describe('Phase 5 EXPLAIN Tree Analyzer & 5-Engine Schema Diff UI', () => {
       expect(wsStore.activeTabId).toBe(tab.id)
       expect(tab.targetConnectionId).toBe('pg-b')
       expect(tab.targetDatabase).toBe('db_b')
+    })
+
+    it('ignores stale loadSchemas rejection on connection switch and does not claim CREATE TABLE for skipped OnlyInSource tables', async () => {
+      const connStore = useConnectionsStore()
+      const schemaStore = useSchemaStore()
+      const wsStore = useWorkspaceStore()
+
+      const pgSlow = makeConn({ id: 'pg-slow', name: 'pg-slow', driver: EngineType.EnginePostgres })
+      const pgFast = makeConn({ id: 'pg-fast', name: 'pg-fast', driver: EngineType.EnginePostgres })
+      connStore.connections = [pgSlow, pgFast]
+      connStore.activeMap['pg-slow'] = makeConnectResult({ connectionId: 'pg-slow', currentDb: 'db_slow' })
+      connStore.activeMap['pg-fast'] = makeConnectResult({ connectionId: 'pg-fast', currentDb: 'db_fast' })
+      schemaStore.databasesMap['pg-slow'] = [{ name: 'db_slow', isSystem: false }]
+      schemaStore.databasesMap['pg-fast'] = [{ name: 'db_fast', isSystem: false }]
+      schemaStore.schemasMap[schemaStore.dbKey('pg-fast', 'db_fast')] = ['reporting']
+
+      let rejectSlowSchemas!: (err: unknown) => void
+      vi.spyOn(api, 'listSchemaInfos').mockImplementationOnce(
+        () => new Promise((_, reject) => {
+          rejectSlowSchemas = reject
+        }),
+      )
+
+      const tab = wsStore.openSchemaDiff({
+        sourceConnectionId: 'pg-slow',
+        sourceDatabase: 'db_slow',
+        targetConnectionId: 'pg-fast',
+        targetDatabase: 'db_fast',
+        targetSchema: 'reporting',
+      })
+      const wrapper = mount(SchemaDiffView, { props: { tab, active: true } })
+      await nextTick()
+
+      // Switch source connection to pg-fast BEFORE pg-slow's listSchemaInfos rejects
+      await wrapper.get('[data-testid="schemadiff-source-conn"]').setValue('pg-fast')
+      await flushPromises()
+      expect(tab.sourceConnectionId).toBe('pg-fast')
+      expect(tab.sourceDatabase).toBe('db_fast')
+      expect(tab.sourceSchema).toBe('reporting')
+
+      // Now reject stale pg-slow loadSchemas -> must NOT overwrite pg-fast's state
+      rejectSlowSchemas({ code: ErrorCode.ErrInternal, message: 'slow timeout', retrySafe: false })
+      await flushPromises()
+      expect(tab.sourceConnectionId).toBe('pg-fast')
+      expect(tab.sourceDatabase).toBe('db_fast')
+      expect(tab.sourceSchema).toBe('reporting')
+
+      // Same-engine OnlyInSource table with skip-only comment / unsupportedReasons must NOT falsely claim CREATE TABLE was generated
+      vi.spyOn(api, 'compareSchemas').mockResolvedValue(
+        makeSchemaDiffResult({
+          sameEngine: true,
+          tables: [
+            {
+              tableName: 'skipped_tbl',
+              status: SCHEMA_DIFF_STATUS.OnlyInSource,
+              syncSql: '-- [跳过创建表 skipped_tbl]: 包含不支持的生成列类型',
+              unsupportedReasons: ['包含不支持的生成列类型'],
+            },
+          ],
+          summary: {
+            totalTables: 1,
+            onlyInSource: 1,
+            onlyInTarget: 0,
+            modified: 0,
+            identical: 0,
+            unsupported: 0,
+          },
+          syncSql: '-- [跳过创建表 skipped_tbl]: 包含不支持的生成列类型',
+        }),
+      )
+
+      await wrapper.get('[data-testid="schemadiff-run-btn"]').trigger('click')
+      await flushPromises()
+
+      const detailText = wrapper.get('[data-testid="schemadiff-detail-pane"]').text()
+      expect(detailText).toContain('未自动生成同步')
+      expect(detailText).not.toContain('已按外键拓扑序生成对应 CREATE TABLE')
+      expect(detailText).toContain('-- [跳过创建表 skipped_tbl]')
+      expect(wrapper.get('[data-testid="schemadiff-unsupported-reasons"]').text()).toContain('包含不支持的生成列类型')
     })
   })
 

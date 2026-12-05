@@ -1,10 +1,13 @@
 package schemadiff
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"hesper/internal/designer"
 	"hesper/internal/dto"
@@ -309,15 +312,70 @@ func compareSchemaTables(in CompareInput, res *dto.SchemaDiffResult) {
 
 	// 2. ALTER TABLE / SQLite safe rebuild for modified tables.
 	if len(modifiedEntries) > 0 {
+		dstScope := effectiveOwnerScope(in.TargetEngine, in.TargetDatabase, in.TargetSchema)
+		orderedModified := modifiedEntries
+		if in.TargetEngine == dto.EngineSQLite && len(modifiedEntries) > 1 {
+			var modCyclic []string
+			orderedModified, modCyclic = topoSortModifiedSQLiteEntries(in, srcScope, dstScope, modifiedEntries)
+			if len(modCyclic) > 0 {
+				res.Warnings = appendUniqueStrings(
+					res.Warnings,
+					fmt.Sprintf("检测到待修改表之间存在循环外键约束依赖 (%s)，重建顺序已按名称排序；执行前请人工核对约束变更顺序", strings.Join(modCyclic, ", ")),
+				)
+			}
+		}
+
 		var alterBlocks []string
-		for _, e := range modifiedEntries {
-			sqlText, rebuild, warns, unsup := buildAlterSyncSQL(in, e.src, e.dst)
+		for _, e := range orderedModified {
+			srcForAlter := e.src
+			var deferredFKs []dto.DesignerForeignKey
+			if in.TargetEngine != dto.EngineSQLite && len(modifiedDstSpecs) > 1 && len(e.src.ForeignKeys) > 0 {
+				fkMatches, _ := matchForeignKeyPairs(
+					in.SourceEngine, in.TargetEngine,
+					srcScope, dstScope, e.src.Table, e.dst.Table,
+					e.src.ForeignKeys, e.dst.ForeignKeys,
+				)
+				var keepFKs []dto.DesignerForeignKey
+				for i, sfk := range e.src.ForeignKeys {
+					// Keep local self-references (handled inside the table's own ALTER plan)
+					// and pre-existing unchanged FKs untouched in Section 2.
+					if isLocalSelfRefFK(in.SourceEngine, in.TargetEngine, srcScope, e.src.Table, sfk) {
+						keepFKs = append(keepFKs, sfk)
+						continue
+					}
+					if dj := fkMatches[i]; dj >= 0 &&
+						len(compareFKFields(in.SourceEngine, in.TargetEngine, srcScope, dstScope, e.src.Table, e.dst.Table, sfk, e.dst.ForeignKeys[dj])) == 0 {
+						keepFKs = append(keepFKs, sfk)
+						continue
+					}
+					if fkDependsOnModifiedParentConstraint(in, srcScope, sfk, modifiedDstSpecs) {
+						deferredFKs = append(deferredFKs, sfk)
+					} else {
+						keepFKs = append(keepFKs, sfk)
+					}
+				}
+				if len(deferredFKs) > 0 {
+					trimmed := cloneTableDesignSpec(e.src)
+					trimmed.ForeignKeys = keepFKs
+					srcForAlter = &trimmed
+				}
+			}
+
+			sqlText, rebuild, warns, unsup := buildAlterSyncSQL(in, srcForAlter, e.dst)
 			res.Tables[e.itemIdx].SyncSQL = sqlText
 			res.Tables[e.itemIdx].RequiresRebuild = rebuild
 			res.Tables[e.itemIdx].SyncWarnings = appendUniqueStrings(res.Tables[e.itemIdx].SyncWarnings, warns...)
 			if len(unsup) > 0 {
 				res.Tables[e.itemIdx].UnsupportedReasons = appendUniqueStrings(res.Tables[e.itemIdx].UnsupportedReasons, unsup...)
 				res.Warnings = appendUniqueStrings(res.Warnings, fmt.Sprintf("表 %s 无法自动生成 ALTER 同步语句: %s", res.Tables[e.itemIdx].TableName, strings.Join(unsup, "; ")))
+			} else if len(deferredFKs) > 0 {
+				adaptedBase, _ := adaptSourceForTargetAlter(in, srcForAlter, e.dst)
+				deferredFKJobs = append(deferredFKJobs, deferredFKJob{
+					entryIdx:    e.itemIdx,
+					tableName:   e.dst.Table,
+					adaptedBase: adaptedBase,
+					deferredFKs: deferredFKs,
+				})
 			}
 			if sqlText != "" {
 				alterBlocks = append(alterBlocks, sqlText)
@@ -1465,7 +1523,17 @@ func compareFKFields(
 		if sRefSchKey != tRefSchKey {
 			add("refSchema", strings.TrimSpace(a.RefSchema), strings.TrimSpace(b.RefSchema))
 		}
-		if identMatchKey(srcEngine, dstEngine, a.RefTable) != identMatchKey(srcEngine, dstEngine, b.RefTable) {
+		if aSelf != bSelf {
+			sLabel := a.RefTable
+			if aSelf {
+				sLabel = a.RefTable + " (self)"
+			}
+			tLabel := b.RefTable
+			if bSelf {
+				tLabel = b.RefTable + " (self)"
+			}
+			add("refTable", sLabel, tLabel)
+		} else if identMatchKey(srcEngine, dstEngine, a.RefTable) != identMatchKey(srcEngine, dstEngine, b.RefTable) {
 			add("refTable", a.RefTable, b.RefTable)
 		}
 	}
@@ -1924,6 +1992,116 @@ func topoSortCreateEntries(
 		for _, i := range rem {
 			ordered = append(ordered, entries[i])
 			cyclic = append(cyclic, entries[i].src.Table)
+		}
+	}
+	return ordered, cyclic
+}
+
+func topoSortModifiedSQLiteEntries(
+	in CompareInput,
+	srcScope, dstScope string,
+	entries []*matchedTableEntry,
+) ([]*matchedTableEntry, []string) {
+	if len(entries) <= 1 {
+		return append([]*matchedTableEntry(nil), entries...), nil
+	}
+
+	dstSpecs := make([]*dto.TableDesignSpec, len(entries))
+	idxByDst := make(map[*dto.TableDesignSpec]int, len(entries))
+	for i, e := range entries {
+		dstSpecs[i] = e.dst
+		idxByDst[e.dst] = i
+	}
+
+	inDegree := make([]int, len(entries))
+	adj := make([][]int, len(entries))
+	edgeSeen := make(map[[2]int]bool)
+	addEdge := func(before, after int) {
+		if before == after {
+			return
+		}
+		pair := [2]int{before, after}
+		if edgeSeen[pair] {
+			return
+		}
+		edgeSeen[pair] = true
+		adj[before] = append(adj[before], after)
+		inDegree[after]++
+	}
+
+	for childIdx, child := range entries {
+		// Edge parent -> child: child adds/updates an FK referencing a modified parent whose dst lacks matching PK/UNIQUE.
+		for _, fk := range child.src.ForeignKeys {
+			if fk.RefTable == "" || !effectiveRefSchemaKey(in.SourceEngine, in.TargetEngine, srcScope, fk.RefSchema).local {
+				continue
+			}
+			parentDst := findSpecByRefTable(in.SourceEngine, in.TargetEngine, dstSpecs, fk.RefTable)
+			if parentDst == nil {
+				continue
+			}
+			parentIdx, ok := idxByDst[parentDst]
+			if !ok || parentIdx == childIdx {
+				continue
+			}
+			if !tableSupportsFKTarget(in.TargetEngine, parentDst, fk.RefColumns) {
+				addEdge(parentIdx, childIdx)
+			}
+		}
+		// Edge child -> parent: child currently holds an FK to a parent key that parent removes in src.
+		for _, fk := range child.dst.ForeignKeys {
+			if fk.RefTable == "" || !effectiveRefSchemaKey(in.TargetEngine, in.TargetEngine, dstScope, fk.RefSchema).local {
+				continue
+			}
+			parentDst := findSpecByRefTable(in.TargetEngine, in.TargetEngine, dstSpecs, fk.RefTable)
+			if parentDst == nil {
+				continue
+			}
+			parentIdx, ok := idxByDst[parentDst]
+			if !ok || parentIdx == childIdx {
+				continue
+			}
+			if !tableSupportsFKTarget(in.TargetEngine, entries[parentIdx].src, fk.RefColumns) {
+				addEdge(childIdx, parentIdx)
+			}
+		}
+	}
+
+	var ready []int
+	for i := range entries {
+		if inDegree[i] == 0 {
+			ready = append(ready, i)
+		}
+	}
+	sortEntryIndices(ready, entries)
+
+	ordered := make([]*matchedTableEntry, 0, len(entries))
+	visited := make([]bool, len(entries))
+	for len(ready) > 0 {
+		curr := ready[0]
+		ready = ready[1:]
+		visited[curr] = true
+		ordered = append(ordered, entries[curr])
+		for _, next := range adj[curr] {
+			inDegree[next]--
+			if inDegree[next] == 0 {
+				ready = append(ready, next)
+			}
+		}
+		sortEntryIndices(ready, entries)
+	}
+
+	var cyclic []string
+	if len(ordered) < len(entries) {
+		var rem []int
+		for i := range entries {
+			if !visited[i] {
+				rem = append(rem, i)
+			}
+		}
+		sortEntryIndices(rem, entries)
+		for _, i := range rem {
+			ordered = append(ordered, entries[i])
+			cyclic = append(cyclic, entries[i].dst.Table)
 		}
 	}
 	return ordered, cyclic
@@ -2392,24 +2570,35 @@ func commentOutSQLBlock(sqlBlock string) string {
 	return strings.Join(lines, "\n")
 }
 
+func newSQLiteFKGuardTableName() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("__hesper_fk_guard_%016x", time.Now().UnixNano())
+	}
+	return "__hesper_fk_guard_" + hex.EncodeToString(b[:])
+}
+
 func renderBuiltPlanSQL(dialect dto.EngineType, built *designer.BuiltPlan) string {
 	if built == nil || len(built.ExecSteps) == 0 {
 		return ""
 	}
 	var lines []string
 	if dialect == dto.EngineSQLite && built.SQLiteRebuild {
+		lines = append(lines, "-- 注意: 若脚本中途失败或中止，请手工执行 PRAGMA foreign_keys = ON; 或重新建立连接后再继续操作")
 		lines = append(lines, "PRAGMA foreign_keys = OFF;")
 		lines = append(lines, "BEGIN IMMEDIATE;")
 	}
 	for _, st := range built.ExecSteps {
 		if dialect == dto.EngineSQLite && st.Kind == designer.StepKindSQLiteFKCheck {
 			// Plain PRAGMA foreign_key_check only returns rows without raising an error, so a standalone
-			// script would proceed to COMMIT and persist orphan rows. This pure-SQLite guard fails with
-			// CHECK constraint + OR ROLLBACK on the very first violation, aborting and rolling back the tx!
+			// script would proceed to COMMIT and persist orphan rows. This pure-SQLite guard uses a unique
+			// temp table name so it never collides with pre-existing temp tables, and fails with CHECK +
+			// OR ROLLBACK on the very first violation, aborting and rolling back the transaction!
+			guardTbl := quoteIdent(dto.EngineSQLite, newSQLiteFKGuardTableName())
 			lines = append(lines,
-				`CREATE TEMP TABLE "__hesper_fk_check_guard" ("fk_violation" INTEGER NOT NULL CHECK ("fk_violation" = 0));`,
-				`INSERT OR ROLLBACK INTO "temp"."__hesper_fk_check_guard" ("fk_violation") SELECT 1 FROM pragma_foreign_key_check LIMIT 1;`,
-				`DROP TABLE "temp"."__hesper_fk_check_guard";`,
+				fmt.Sprintf(`CREATE TEMP TABLE %s ("fk_violation" INTEGER NOT NULL CHECK ("fk_violation" = 0));`, guardTbl),
+				fmt.Sprintf(`INSERT OR ROLLBACK INTO "temp".%s ("fk_violation") SELECT 1 FROM pragma_foreign_key_check LIMIT 1;`, guardTbl),
+				fmt.Sprintf(`DROP TABLE "temp".%s;`, guardTbl),
 			)
 			continue
 		}

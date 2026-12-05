@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -363,5 +364,185 @@ func TestQueryService_ExplainSQL_TrackAIsolationFromOpenTrackBTx(t *testing.T) {
 	info, ok := svc.GetTabSessionInfo(tabID)
 	if !ok || info.SessionState != dto.SessionAliveInTx {
 		t.Fatalf("Track B tx state must remain AliveInTx after Track A EXPLAIN, got ok=%v info=%+v", ok, info)
+	}
+}
+
+type pgSearchPathFakeOpener struct {
+	*fake.Opener
+}
+
+func (o *pgSearchPathFakeOpener) Open(ctx context.Context, cfg driver.ResolvedConfig) (driver.Conn, error) {
+	c, err := o.Opener.Open(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	return &pgSearchPathFakeConn{Conn: c.(*fake.Conn)}, nil
+}
+
+type pgSearchPathFakeConn struct {
+	*fake.Conn
+}
+
+func (c *pgSearchPathFakeConn) SwitchSchema(_ context.Context, _ string) error { return nil }
+
+func (c *pgSearchPathFakeConn) CurrentSearchPathLive(ctx context.Context) (string, string, error) {
+	fact, err := c.ServerFact(ctx)
+	if err != nil {
+		return "", "", err
+	}
+	return fact.CurrentSchema, fact.CurrentSearchPath, nil
+}
+
+func newPGTabExplainFixture(t *testing.T, behavior fake.FaultBehavior) (*service.QueryService, *fake.Opener) {
+	t.Helper()
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+
+	repo, err := repository.OpenLocalDB(filepath.Join(tmpDir, "app.db"))
+	if err != nil {
+		t.Fatalf("open local repo: %v", err)
+	}
+	t.Cleanup(func() { _ = repo.Close() })
+
+	if err := repo.UpsertConnection(ctx, entity.ConnectionEntity{
+		ID: "fake-pg", Name: "Fake PG", Driver: string(dto.EngineFake), EnvColor: "green", ConfigJSON: "{}",
+	}); err != nil {
+		t.Fatalf("upsert connection: %v", err)
+	}
+
+	baseOpener := fake.NewOpener(behavior)
+	reg := driver.NewRegistry()
+	reg.Register(&pgSearchPathFakeOpener{Opener: baseOpener})
+
+	sessMgr := session.NewManager(reg, func(_ context.Context, connID, db string) (driver.ResolvedConfig, error) {
+		return driver.ResolvedConfig{
+			ConnectionID: connID,
+			Engine:       dto.EngineFake,
+			Database:     db,
+		}, nil
+	})
+	t.Cleanup(sessMgr.CloseAll)
+
+	resMgr := resultbuf.NewManager(resultbuf.Options{SpillDir: filepath.Join(tmpDir, "results")})
+	t.Cleanup(resMgr.CloseAll)
+
+	return service.NewQueryService(sessMgr, resMgr, repo), baseOpener
+}
+
+func TestQueryService_ExplainSQL_PGTabSearchPathSync(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Default-scope PG tab with ordered search_path reproduces exact user schemas on Track A without querying Track B.
+	svc, opener := newPGTabExplainFixture(t, fake.FaultBehavior{
+		DetectedType:      dto.EnginePostgres,
+		CurrentSchema:     "analytics",
+		CurrentSearchPath: `schemas=["pg_temp_3","pg_catalog","analytics","reporting","public"]|raw=28:analytics, reporting, public`,
+	})
+	tabID := "tab-pg-sp-1"
+	if _, err := svc.OpenTabSession(ctx, tabID, "fake-pg", "sqlm_demo", ""); err != nil {
+		t.Fatalf("OpenTabSession failed: %v", err)
+	}
+	queriesBefore := len(opener.QueriedStatements())
+	execsBefore := len(opener.ExecutedStatements())
+
+	if _, err := svc.ExplainSQL(ctx, dto.ExplainSQLRequest{
+		TabID:        tabID,
+		ConnectionID: "fake-pg",
+		Database:     "sqlm_demo",
+		Schema:       "",
+		SQL:          "SELECT * FROM events WHERE code = 'a'",
+		RunMode:      "all",
+	}); err != nil {
+		t.Fatalf("ExplainSQL with TabID failed: %v", err)
+	}
+	if len(opener.QueriedStatements()) != queriesBefore || len(opener.ExecutedStatements()) != execsBefore {
+		t.Fatalf("ExplainSQL must read Track B tab search_path purely in memory without touching Track B (queries=%d->%d execs=%d->%d)",
+			queriesBefore, len(opener.QueriedStatements()), execsBefore, len(opener.ExecutedStatements()))
+	}
+	calls := opener.ExplainCalls()
+	if len(calls) != 1 || !calls[0].UseSearchPath || !slices.Equal(calls[0].SearchPath, []string{"analytics", "reporting", "public"}) {
+		t.Fatalf("expected ExplainQueryWithSearchPath([analytics reporting public]), got %+v", calls)
+	}
+
+	// 2. Empty user search_path (pg_catalog only) forwards empty slice to ExplainQueryWithSearchPath.
+	svcEmpty, openerEmpty := newPGTabExplainFixture(t, fake.FaultBehavior{
+		DetectedType:      dto.EnginePostgres,
+		CurrentSchema:     "",
+		CurrentSearchPath: `schemas=["pg_catalog"]|raw=0:`,
+	})
+	if _, err := svcEmpty.OpenTabSession(ctx, "tab-pg-empty", "fake-pg", "sqlm_demo", ""); err != nil {
+		t.Fatalf("OpenTabSession (empty sp) failed: %v", err)
+	}
+	if _, err := svcEmpty.ExplainSQL(ctx, dto.ExplainSQLRequest{
+		TabID:        "tab-pg-empty",
+		ConnectionID: "fake-pg",
+		Database:     "sqlm_demo",
+		Schema:       "",
+		SQL:          "SELECT 1",
+		RunMode:      "all",
+	}); err != nil {
+		t.Fatalf("ExplainSQL with empty search_path failed: %v", err)
+	}
+	emptyCalls := openerEmpty.ExplainCalls()
+	if len(emptyCalls) != 1 || !emptyCalls[0].UseSearchPath || len(emptyCalls[0].SearchPath) != 0 {
+		t.Fatalf("expected ExplainQueryWithSearchPath([]), got %+v", emptyCalls)
+	}
+
+	// 3. Unknown search_path / failed PG tx rejects schema="" with ErrSchemaChanged, while explicit req.Schema still works.
+	svcFail, openerFail := newPGTabExplainFixture(t, fake.FaultBehavior{
+		DetectedType:      dto.EnginePostgres,
+		CurrentSchema:     "public",
+		CurrentSearchPath: `schemas=["pg_catalog","public"]|raw=6:public`,
+		QueryAnswer: func(stmt driver.BoundStatement) ([][]dto.CellValue, error) {
+			if strings.Contains(stmt.SQL, "1/0") {
+				return nil, &dto.AppError{Code: dto.ErrInternal, Message: "division by zero", SQLState: "22012"}
+			}
+			return [][]dto.CellValue{{{Kind: dto.KindInt, Text: "1"}}}, nil
+		},
+	})
+	if _, err := svcFail.OpenTabSession(ctx, "tab-pg-fail", "fake-pg", "sqlm_demo", ""); err != nil {
+		t.Fatalf("OpenTabSession (fail) failed: %v", err)
+	}
+	failResp, err := svcFail.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		TabID:        "tab-pg-fail",
+		ExecID:       "exec-fail-1",
+		ConnectionID: "fake-pg",
+		Database:     "sqlm_demo",
+		SQL:          "BEGIN; SELECT 1/0;",
+		RunMode:      "all",
+	})
+	if err != nil || failResp.SessionState != dto.SessionAliveFailedTx {
+		t.Fatalf("expected AliveFailedTx on PG tab, err=%v resp=%+v", err, failResp)
+	}
+	if _, err := svcFail.ExplainSQL(ctx, dto.ExplainSQLRequest{
+		TabID:        "tab-pg-fail",
+		ConnectionID: "fake-pg",
+		Database:     "sqlm_demo",
+		Schema:       "",
+		SQL:          "SELECT * FROM events",
+		RunMode:      "all",
+	}); err == nil {
+		t.Fatalf("expected ErrSchemaChanged when PG tab is in AliveFailedTx with schema=\"\"")
+	} else {
+		assertExplainAppError(t, err, dto.ErrSchemaChanged)
+	}
+	if len(openerFail.ExplainCalls()) != 0 {
+		t.Fatalf("expected 0 Track A EXPLAIN calls when PG tab search_path unreliable, got %+v", openerFail.ExplainCalls())
+	}
+
+	// Explicit req.Schema bypasses tab search_path uncertainty cleanly.
+	if _, err := svcFail.ExplainSQL(ctx, dto.ExplainSQLRequest{
+		TabID:        "tab-pg-fail",
+		ConnectionID: "fake-pg",
+		Database:     "sqlm_demo",
+		Schema:       "public",
+		SQL:          "SELECT * FROM events",
+		RunMode:      "all",
+	}); err != nil {
+		t.Fatalf("expected explicit req.Schema to succeed even when tab is AliveFailedTx, got %v", err)
+	}
+	failCalls := openerFail.ExplainCalls()
+	if len(failCalls) != 1 || failCalls[0].UseSearchPath || failCalls[0].Schema != "public" {
+		t.Fatalf("expected direct ExplainQuery(public), got %+v", failCalls)
 	}
 }

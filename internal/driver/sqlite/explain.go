@@ -169,7 +169,7 @@ var (
 	reSQLiteConstantRows = regexp.MustCompile(`(?i)^(?:\d+\s+)?CONSTANT\s+ROWS?$`)
 	reSQLiteValuesClause = regexp.MustCompile(`(?i)^\d+-ROW\s+VALUES\s+CLAUSE$`)
 	reSQLiteLeftJoin     = regexp.MustCompile(`(?i)^(.*?)\s+LEFT-JOIN$`)
-	reSQLiteVirtualTable = regexp.MustCompile(`(?i)^(.*?)\s+VIRTUAL\s+TABLE\s+INDEX\s*(.*)$`)
+	reSQLiteVirtualTable = regexp.MustCompile(`(?i)^(.*?)\s+VIRTUAL\s+TABLE\s+INDEX\s+((?:[0-9]+|0x[0-9a-fA-F]+):.*)$`)
 	reSQLiteUsingIdx     = regexp.MustCompile(`(?i)^(.*?)\s+USING\s+(.+)$`)
 	reSQLiteAlias        = regexp.MustCompile(`(?i)^(.+?)\s+AS\s+([^\s(]+)$`)
 	reSQLiteTrailingCond = regexp.MustCompile(`^(.*?)\s*\((.+)\)\s*$`)

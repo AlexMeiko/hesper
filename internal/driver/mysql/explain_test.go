@@ -455,6 +455,111 @@ func TestParseExplainJSON_MySQL84_FormatVersion2(t *testing.T) {
 	}
 }
 
+func TestParseExplainJSON_MySQL84_V2IndexAccessTypesAndSelectListInputs(t *testing.T) {
+	rawV2 := `{
+		"operation": "Nested loop inner join",
+		"access_type": "join",
+		"estimated_total_cost": 50.0,
+		"inputs": [
+			{
+				"operation": "Index lookup on orders using idx_mrr",
+				"access_type": "index",
+				"index_access_type": "multi_range_read",
+				"table_name": "orders",
+				"index_name": "idx_mrr"
+			},
+			{
+				"operation": "Index access on customers using PRIMARY",
+				"access_type": "index",
+				"index_access_type": "single_row",
+				"table_name": "customers",
+				"index_name": "PRIMARY"
+			},
+			{
+				"operation": "Index access on payments using idx_ref",
+				"access_type": "index",
+				"index_access_type": "ref",
+				"table_name": "payments",
+				"index_name": "idx_ref"
+			},
+			{
+				"operation": "Index access on refunds using idx_ref_null",
+				"access_type": "index",
+				"index_access_type": "ref_or_null",
+				"table_name": "refunds",
+				"index_name": "idx_ref_null"
+			},
+			{
+				"operation": "Index access on logs using idx_range",
+				"access_type": "index",
+				"index_access_type": "range",
+				"table_name": "logs",
+				"index_name": "idx_range"
+			},
+			{
+				"operation": "Index scan on audit using idx_full",
+				"access_type": "index",
+				"table_name": "audit",
+				"index_name": "idx_full"
+			}
+		],
+		"inputs_from_select_list": [
+			{
+				"operation": "Aggregate: count(0)",
+				"access_type": "aggregate",
+				"inputs": [
+					{
+						"operation": "Table scan on projection_items",
+						"access_type": "table",
+						"table_name": "projection_items",
+						"estimated_rows": 400.0
+					}
+				]
+			},
+			{
+				"operation": "Index lookup on projection_tags using idx_tag",
+				"access_type": "index",
+				"index_access_type": "ref",
+				"table_name": "projection_tags",
+				"index_name": "idx_tag"
+			}
+		]
+	}`
+
+	res, err := mysql.ParseExplainJSON(dto.EngineMySQL, "SELECT (SELECT COUNT(*) FROM projection_items), ... FROM orders ...", rawV2)
+	if err != nil {
+		t.Fatalf("ParseExplainJSON v2 index_access_type & select_list failed: %v", err)
+	}
+	if len(res.Root.Children) != 8 {
+		t.Fatalf("expected 6 inputs + 2 inputs_from_select_list children = 8, got %d (%+v)", len(res.Root.Children), res.Root.Children)
+	}
+	wantTypes := []string{
+		"Multi-Range Index Lookup",
+		"Unique Index Lookup",
+		"Index Lookup",
+		"Index Lookup",
+		"Index Range Scan",
+		"Full Index Scan",
+		"Aggregate",
+		"Index Lookup",
+	}
+	for i, want := range wantTypes {
+		if res.Root.Children[i].NodeType != want {
+			t.Fatalf("child[%d]: expected NodeType=%q, got %q (full=%+v)", i, want, res.Root.Children[i].NodeType, res.Root.Children[i])
+		}
+	}
+	// Projection subplan warning must propagate to result.Warnings
+	if len(res.Root.Children[6].Children) != 1 || res.Root.Children[6].Children[0].Relation != "projection_items" {
+		t.Fatalf("expected projection_items scan inside first inputs_from_select_list child, got %+v", res.Root.Children[6])
+	}
+	if !containsSubstring(res.Warnings, "projection_items: 全表扫描") {
+		t.Fatalf("expected projection_items full table scan warning propagated from inputs_from_select_list, got %v", res.Warnings)
+	}
+	if res.Root.Children[7].Relation != "projection_tags" {
+		t.Fatalf("expected second inputs_from_select_list child to preserve order (projection_tags), got %+v", res.Root.Children[7])
+	}
+}
+
 func TestMySQL84_RealExplainQueryFormatV2(t *testing.T) {
 	host, port := requireRealMySQL(t)
 	ctx := context.Background()
@@ -479,11 +584,35 @@ func TestMySQL84_RealExplainQueryFormatV2(t *testing.T) {
 	if _, err := execConn.Exec(ctx, driver.BoundStatement{SQL: "SET SESSION explain_json_format_version = 2"}); err != nil {
 		t.Fatalf("SET SESSION explain_json_format_version = 2 failed: %v", err)
 	}
+	if _, err := execConn.Exec(ctx, driver.BoundStatement{SQL: "SET SESSION completion_type = 'CHAIN'"}); err != nil {
+		t.Fatalf("SET SESSION completion_type = 'CHAIN' failed: %v", err)
+	}
+	defer func() {
+		_, _ = execConn.Exec(context.Background(), driver.BoundStatement{SQL: "SET SESSION completion_type = 'NO_CHAIN'"})
+	}()
+
+	readInTx := func() string {
+		t.Helper()
+		stream, err := execConn.Query(ctx, driver.BoundStatement{SQL: "SELECT @@in_transaction"})
+		if err != nil {
+			t.Fatalf("SELECT @@in_transaction failed: %v", err)
+		}
+		defer stream.Close()
+		row, ok, err := stream.Next(nil)
+		if err != nil || !ok || len(row) == 0 {
+			t.Fatalf("read @@in_transaction failed: ok=%v err=%v", ok, err)
+		}
+		return row[0].Text
+	}
 
 	explainer := conn.(driver.QueryExplainer)
 	res, err := explainer.ExplainQuery(ctx, "", "SELECT * FROM events WHERE message LIKE '%Event%' ORDER BY created_at DESC")
 	if err != nil {
 		t.Fatalf("real MySQL 8.4 v2 ExplainQuery failed: %v", err)
+	}
+	// Verify ROLLBACK AND NO CHAIN NO RELEASE left the connection idle even with completion_type='CHAIN'.
+	if inTx := readInTx(); inTx != "0" {
+		t.Fatalf("expected @@in_transaction == 0 after ExplainQuery under completion_type=CHAIN, got %q", inTx)
 	}
 	if !strings.Contains(res.RawPlan, `"operation"`) || !strings.Contains(res.RawPlan, `"inputs"`) {
 		t.Fatalf("expected MySQL 8.4 v2 JSON payload with operation/inputs, got:\n%s", res.RawPlan)
@@ -499,6 +628,9 @@ func TestMySQL84_RealExplainQueryFormatV2(t *testing.T) {
 	pkRes, err := explainer.ExplainQuery(ctx, "", "SELECT id, name FROM customers WHERE id = 1")
 	if err != nil {
 		t.Fatalf("second real MySQL 8.4 v2 ExplainQuery failed: %v", err)
+	}
+	if inTx := readInTx(); inTx != "0" {
+		t.Fatalf("expected @@in_transaction == 0 after second ExplainQuery, got %q", inTx)
 	}
 	if len(pkRes.Warnings) != 0 {
 		t.Fatalf("expected 0 warnings for PK lookup under v2, got %v raw=\n%s", pkRes.Warnings, pkRes.RawPlan)

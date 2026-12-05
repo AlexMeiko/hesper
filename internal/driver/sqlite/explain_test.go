@@ -118,16 +118,18 @@ func TestParseExplainQueryPlan_ConstantRowsVirtualTableAndLeftJoin(t *testing.T)
 	rows := []sqlite.EQPRow{
 		{ID: 1, Parent: 0, Detail: "SCAN 3 CONSTANT ROWS"},
 		{ID: 2, Parent: 0, Detail: "SCAN docs AS d VIRTUAL TABLE INDEX 0:M1"},
-		{ID: 3, Parent: 0, Detail: "SEARCH orders AS o USING INDEX idx_orders_uid (user_id=?) LEFT-JOIN"},
-		{ID: 4, Parent: 0, Detail: "SCAN notes AS n LEFT-JOIN"},
+		{ID: 3, Parent: 0, Detail: "SCAN rtree_tbl VIRTUAL TABLE INDEX 0x1a:2"},
+		{ID: 4, Parent: 0, Detail: "SEARCH orders AS o USING INDEX idx_orders_uid (user_id=?) LEFT-JOIN"},
+		{ID: 5, Parent: 0, Detail: "SCAN notes AS n LEFT-JOIN"},
+		{ID: 6, Parent: 0, Detail: "SCAN forged AS VIRTUAL TABLE INDEX fake"},
 	}
 
 	res, err := sqlite.ParseExplainQueryPlan("SELECT ...", rows)
 	if err != nil {
 		t.Fatalf("ParseExplainQueryPlan failed: %v", err)
 	}
-	if res.Root.NodeType != "Query Plan" || len(res.Root.Children) != 4 {
-		t.Fatalf("expected 4 root children, got %+v", res.Root)
+	if res.Root.NodeType != "Query Plan" || len(res.Root.Children) != 6 {
+		t.Fatalf("expected 6 root children, got %+v", res.Root)
 	}
 
 	// 1. SCAN 3 CONSTANT ROWS -> Constant Rows, 0 warnings
@@ -142,8 +144,14 @@ func TestParseExplainQueryPlan_ConstantRowsVirtualTableAndLeftJoin(t *testing.T)
 		t.Fatalf("unexpected VIRTUAL TABLE node: %+v", vNode)
 	}
 
-	// 3. SEARCH orders AS o USING INDEX idx_orders_uid (user_id=?) LEFT-JOIN
-	ljSearch := res.Root.Children[2]
+	// 3. Hex virtual table index -> Virtual Table Scan, 0 warnings
+	vHex := res.Root.Children[2]
+	if vHex.NodeType != "Virtual Table Scan" || vHex.Relation != "rtree_tbl" || vHex.IndexName != "VIRTUAL TABLE INDEX 0x1a:2" || len(vHex.Warnings) != 0 {
+		t.Fatalf("unexpected hex VIRTUAL TABLE node: %+v", vHex)
+	}
+
+	// 4. SEARCH orders AS o USING INDEX idx_orders_uid (user_id=?) LEFT-JOIN
+	ljSearch := res.Root.Children[3]
 	if ljSearch.NodeType != "Index Search" || ljSearch.Relation != "orders" || ljSearch.Alias != "o" ||
 		ljSearch.IndexName != "idx_orders_uid" || ljSearch.Filter != "user_id=?" || len(ljSearch.Warnings) != 0 {
 		t.Fatalf("unexpected LEFT-JOIN SEARCH node: %+v", ljSearch)
@@ -158,19 +166,25 @@ func TestParseExplainQueryPlan_ConstantRowsVirtualTableAndLeftJoin(t *testing.T)
 		t.Fatalf("expected LEFT-JOIN preserved in Extra, got %v", ljSearch.Extra)
 	}
 
-	// 4. SCAN notes AS n LEFT-JOIN -> alias cleanly "n", keeps LEFT-JOIN in Extra and warns SCAN
-	ljScan := res.Root.Children[3]
+	// 5. SCAN notes AS n LEFT-JOIN -> alias cleanly "n", keeps LEFT-JOIN in Extra and warns SCAN
+	ljScan := res.Root.Children[4]
 	if ljScan.NodeType != "Table Scan" || ljScan.Relation != "notes" || ljScan.Alias != "n" || len(ljScan.Warnings) == 0 {
 		t.Fatalf("unexpected LEFT-JOIN SCAN node: %+v", ljScan)
+	}
+
+	// 6. Forged alias containing "VIRTUAL TABLE INDEX fake" (missing <num|0xhex>:) must NOT suppress full-table-scan warning!
+	forged := res.Root.Children[5]
+	if forged.NodeType != "Table Scan" || len(forged.Warnings) == 0 || !strings.Contains(forged.Warnings[0], "SCAN") {
+		t.Fatalf("expected forged VIRTUAL TABLE INDEX alias to remain Table Scan with SCAN warning, got %+v", forged)
 	}
 
 	// RawPlan must preserve exact original detail text including LEFT-JOIN
 	if !strings.Contains(res.RawPlan, "SEARCH orders AS o USING INDEX idx_orders_uid (user_id=?) LEFT-JOIN") {
 		t.Fatalf("expected RawPlan to preserve LEFT-JOIN verbatim, got:\n%s", res.RawPlan)
 	}
-	// Only "notes" should produce a full-table-scan warning (not CONSTANT ROWS or VIRTUAL TABLE)
-	if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "notes") {
-		t.Fatalf("expected only notes SCAN warning, got %v", res.Warnings)
+	// Only "notes" and "forged" should produce full-table-scan warnings (not CONSTANT ROWS or valid VIRTUAL TABLE INDEX)
+	if len(res.Warnings) != 2 {
+		t.Fatalf("expected exactly 2 SCAN warnings (notes + forged), got %v", res.Warnings)
 	}
 }
 

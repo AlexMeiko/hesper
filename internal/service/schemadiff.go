@@ -76,13 +76,7 @@ func (s *SchemaDiffService) CompareSchemas(ctx context.Context, req dto.SchemaDi
 	}
 
 	srcTable := req.SourceTable
-	if strings.TrimSpace(srcTable) == "" {
-		srcTable = ""
-	}
 	dstTable := req.TargetTable
-	if strings.TrimSpace(dstTable) == "" {
-		dstTable = ""
-	}
 	singlePair := srcTable != "" || dstTable != ""
 	if singlePair {
 		if srcTable == "" {
@@ -526,10 +520,10 @@ func resolveLiveEngine(ctx context.Context, conn driver.Conn, fallback dto.Engin
 func filterTableNames(engine dto.EngineType, summaries []dto.TableSummary, filter []string) []string {
 	caseInsensitive := engine == dto.EngineMySQL || engine == dto.EngineMariaDB || engine == dto.EngineSQLite
 
-	// Preserve exact catalog names; never trim non-whitespace-only names or case-fold during dedup.
+	// Preserve exact catalog names (including whitespace-only names like " "); never trim or case-fold during dedup.
 	exactDiscovered := make(map[string]bool, len(summaries))
 	for _, sm := range summaries {
-		if strings.TrimSpace(sm.Name) == "" {
+		if sm.Name == "" {
 			continue
 		}
 		exactDiscovered[sm.Name] = true
@@ -543,7 +537,7 @@ func filterTableNames(engine dto.EngineType, summaries []dto.TableSummary, filte
 			allowFolded = make(map[string]bool, len(filter))
 		}
 		for _, f := range filter {
-			if strings.TrimSpace(f) == "" {
+			if f == "" {
 				continue
 			}
 			if exactDiscovered[f] {
@@ -560,7 +554,7 @@ func filterTableNames(engine dto.EngineType, summaries []dto.TableSummary, filte
 	seen := make(map[string]bool, len(summaries))
 	for _, sm := range summaries {
 		name := sm.Name
-		if strings.TrimSpace(name) == "" {
+		if name == "" {
 			continue
 		}
 		if seen[name] {
@@ -586,8 +580,8 @@ func formatDiffEndpointLabel(ep resolvedDiffEndpoint) string {
 	if strings.TrimSpace(ep.schema) != "" {
 		scopeParts = append(scopeParts, strings.TrimSpace(ep.schema))
 	}
-	if strings.TrimSpace(ep.table) != "" {
-		scopeParts = append(scopeParts, strings.TrimSpace(ep.table))
+	if ep.table != "" {
+		scopeParts = append(scopeParts, ep.table)
 	}
 	scope := strings.Join(scopeParts, ".")
 	if scope == "" {

@@ -37,7 +37,7 @@ func (c *Conn) ExplainQuery(ctx context.Context, _ string, querySQL string) (res
 	defer func() {
 		rbCtx, cancel := context.WithTimeout(context.Background(), mysqlExplainRollbackTimeout)
 		defer cancel()
-		if _, rbErr := c.conn.ExecContext(rbCtx, "ROLLBACK"); rbErr != nil {
+		if _, rbErr := c.conn.ExecContext(rbCtx, "ROLLBACK AND NO CHAIN NO RELEASE"); rbErr != nil {
 			_ = c.Close()
 			if retErr == nil {
 				retErr = &dto.AppError{
@@ -156,12 +156,13 @@ func (p *mysqlPlanParser) nextID() string {
 func (p *mysqlPlanParser) parseV2Node(m map[string]any) dto.ExplainNode {
 	op := parseJSONString(m["operation"])
 	accessType := parseJSONString(m["access_type"])
+	indexAccessType := parseJSONString(m["index_access_type"])
 	lowerAccess := strings.ToLower(accessType)
 	lowerOp := strings.ToLower(op)
 
 	node := dto.ExplainNode{
 		ID:         p.nextID(),
-		NodeType:   mysqlV2NodeType(op, accessType),
+		NodeType:   mysqlV2NodeType(op, accessType, indexAccessType),
 		Relation:   parseJSONString(m["table_name"]),
 		Alias:      parseJSONString(m["alias"]),
 		IndexName:  parseJSONString(m["index_name"]),
@@ -213,6 +214,9 @@ func (p *mysqlPlanParser) parseV2Node(m map[string]any) dto.ExplainNode {
 	if op != "" && !strings.EqualFold(op, node.NodeType) {
 		node.Extra = append(node.Extra, op)
 	}
+	if indexAccessType != "" {
+		node.Extra = append(node.Extra, "index_access_type: "+indexAccessType)
+	}
 	if schemaName := parseJSONString(m["schema_name"]); schemaName != "" {
 		node.Extra = append(node.Extra, "schema: "+schemaName)
 	}
@@ -253,11 +257,19 @@ func (p *mysqlPlanParser) parseV2Node(m map[string]any) dto.ExplainNode {
 			}
 		}
 	}
+	if selectInputs, ok := asSlice(m["inputs_from_select_list"]); ok {
+		for _, item := range selectInputs {
+			if childObj, ok := asObject(item); ok {
+				node.Children = append(node.Children, p.parseV2Node(childObj))
+			}
+		}
+	}
 	return node
 }
 
-func mysqlV2NodeType(op, accessType string) string {
+func mysqlV2NodeType(op, accessType, indexAccessType string) string {
 	lowerAccess := strings.ToLower(strings.TrimSpace(accessType))
+	lowerIdxAccess := strings.ToLower(strings.TrimSpace(indexAccessType))
 	lowerOp := strings.ToLower(strings.TrimSpace(op))
 
 	switch {
@@ -267,12 +279,20 @@ func mysqlV2NodeType(op, accessType string) string {
 		return "Sort"
 	case lowerAccess == "filter" || strings.HasPrefix(lowerOp, "filter:"):
 		return "Filter"
+	case lowerAccess == "index" && lowerIdxAccess == "multi_range_read":
+		return "Multi-Range Index Lookup"
+	case lowerAccess == "index" && lowerIdxAccess == "single_row":
+		return "Unique Index Lookup"
 	case strings.HasPrefix(lowerOp, "covering index scan"):
 		return "Covering Index Scan"
 	case strings.HasPrefix(lowerOp, "covering index lookup"):
 		return "Covering Index Lookup"
 	case strings.HasPrefix(lowerOp, "covering index range scan"):
 		return "Covering Index Range Scan"
+	case lowerAccess == "index" && (lowerIdxAccess == "ref" || lowerIdxAccess == "ref_or_null"):
+		return "Index Lookup"
+	case lowerAccess == "index" && lowerIdxAccess == "range":
+		return "Index Range Scan"
 	case strings.HasPrefix(lowerOp, "single-row index lookup") || lowerAccess == "eq_ref":
 		return "Unique Index Lookup"
 	case strings.HasPrefix(lowerOp, "index lookup") || lowerAccess == "ref":

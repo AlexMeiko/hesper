@@ -3,6 +3,7 @@ package dto
 // ExplainSQLRequest requests a plan-only EXPLAIN execution plan for one read-only SQL statement.
 // Execution runs on a Track A metadata connection so it never disturbs an active Track B tab transaction.
 type ExplainSQLRequest struct {
+	TabID        string `json:"tabId,omitempty"`
 	ConnectionID string `json:"connectionId"`
 	Database     string `json:"database,omitempty"`
 	Schema       string `json:"schema,omitempty"`

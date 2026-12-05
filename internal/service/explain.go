@@ -8,6 +8,7 @@ import (
 
 	"hesper/internal/driver"
 	"hesper/internal/dto"
+	"hesper/internal/session"
 	"hesper/internal/sqlsplit"
 )
 
@@ -86,7 +87,48 @@ func (s *QueryService) ExplainSQL(ctx context.Context, req dto.ExplainSQLRequest
 		}
 
 		schema := strings.TrimSpace(req.Schema)
-		res, eerr := explainer.ExplainQuery(ctx, schema, stmtSQL)
+		var (
+			res  *dto.ExplainResult
+			eerr error
+		)
+		if engine == dto.EnginePostgres && schema == "" {
+			if tabID := strings.TrimSpace(req.TabID); tabID != "" {
+				if ts, exists := s.sessMgr.GetTabSession(tabID); exists && ts.ConnectionID() == connID {
+					// Read Track B tab session state purely in memory (ZERO queries on Track B).
+					info := ts.Info()
+					pathSig := ts.CurrentSearchPath()
+					sameDB := req.Database == "" || !info.CurrentDBKnown || info.CurrentDB == "" || info.CurrentDB == req.Database
+					if sameDB {
+						if !info.CurrentSchemaKnown || info.SessionState == dto.SessionAliveFailedTx {
+							return dto.NewAppError(
+								dto.ErrSchemaChanged,
+								"当前标签页的 PostgreSQL search_path 状态未知或处于中止事务中，无法在独立分析连接上可靠复现，请使用 schema.table 限定表名或恢复会话后重试",
+								fmt.Sprintf("tabId=%s sessionState=%s schemaKnown=%v", tabID, info.SessionState, info.CurrentSchemaKnown),
+							)
+						}
+						if pathSig != "" {
+							rawSchemas := session.ParsePGEffectiveSearchPath(pathSig)
+							if rawSchemas == nil {
+								return dto.NewAppError(
+									dto.ErrSchemaChanged,
+									"无法解析当前标签页的 PostgreSQL search_path，请使用 schema.table 限定表名或重连会话后重试",
+									fmt.Sprintf("tabId=%s pathSig=%q", tabID, pathSig),
+								)
+							}
+							if spExplainer, hasSP := conn.(driver.SearchPathQueryExplainer); hasSP {
+								userSchemas := filterPGUserSearchPath(rawSchemas)
+								res, eerr = spExplainer.ExplainQueryWithSearchPath(ctx, userSchemas, stmtSQL)
+							} else {
+								res, eerr = explainer.ExplainQuery(ctx, schema, stmtSQL)
+							}
+						}
+					}
+				}
+			}
+		}
+		if res == nil && eerr == nil {
+			res, eerr = explainer.ExplainQuery(ctx, schema, stmtSQL)
+		}
 		if eerr != nil {
 			return eerr
 		}
@@ -109,6 +151,17 @@ func (s *QueryService) ExplainSQL(ctx context.Context, req dto.ExplainSQLRequest
 		return nil, wrapErr(err, dto.ErrInternal, "分析 SQL 执行计划失败")
 	}
 	return result, nil
+}
+
+func filterPGUserSearchPath(raw []string) []string {
+	out := make([]string, 0, len(raw))
+	for _, s := range raw {
+		if s == "" || s == "pg_catalog" || s == "pg_temp" || strings.HasPrefix(s, "pg_temp_") {
+			continue
+		}
+		out = append(out, s)
+	}
+	return out
 }
 
 func explainDialectForEngine(engine dto.EngineType) sqlsplit.Dialect {

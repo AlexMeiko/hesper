@@ -53,20 +53,26 @@ function buildNodeKey(node: ExplainNode, path: string): string {
 const allParentKeys = computed<string[]>(() => {
   const parents: string[] = []
   if (!props.result?.root) return parents
-  const stack: Array<{ node: ExplainNode; path: string; ancestors: Set<ExplainNode> }> = [
-    { node: props.result.root, path: 'root', ancestors: new Set() },
-  ]
+  const activePath = new Set<ExplainNode>()
+  const stack: Array<
+    | { phase: 'enter'; node: ExplainNode; path: string }
+    | { phase: 'exit'; node: ExplainNode }
+  > = [{ phase: 'enter', node: props.result.root, path: 'root' }]
   while (stack.length > 0) {
-    const item = stack.pop()!
-    if (item.ancestors.has(item.node)) continue
-    const key = buildNodeKey(item.node, item.path)
-    const children = item.node.children ?? []
+    const frame = stack.pop()!
+    if (frame.phase === 'exit') {
+      activePath.delete(frame.node)
+      continue
+    }
+    if (activePath.has(frame.node)) continue
+    activePath.add(frame.node)
+    stack.push({ phase: 'exit', node: frame.node })
+    const key = buildNodeKey(frame.node, frame.path)
+    const children = frame.node.children ?? []
     if (children.length > 0) {
       parents.push(key)
-      const nextAncestors = new Set(item.ancestors)
-      nextAncestors.add(item.node)
       for (let idx = children.length - 1; idx >= 0; idx--) {
-        stack.push({ node: children[idx], path: `${item.path}.${idx}`, ancestors: nextAncestors })
+        stack.push({ phase: 'enter', node: children[idx], path: `${frame.path}.${idx}` })
       }
     }
   }
@@ -76,20 +82,24 @@ const allParentKeys = computed<string[]>(() => {
 const totalNodeCount = computed<number>(() => {
   if (!props.result?.root) return 0
   let count = 0
-  const stack: Array<{ node: ExplainNode; ancestors: Set<ExplainNode> }> = [
-    { node: props.result.root, ancestors: new Set() },
-  ]
+  const activePath = new Set<ExplainNode>()
+  const stack: Array<
+    | { phase: 'enter'; node: ExplainNode }
+    | { phase: 'exit'; node: ExplainNode }
+  > = [{ phase: 'enter', node: props.result.root }]
   while (stack.length > 0) {
-    const item = stack.pop()!
-    if (item.ancestors.has(item.node)) continue
+    const frame = stack.pop()!
+    if (frame.phase === 'exit') {
+      activePath.delete(frame.node)
+      continue
+    }
+    if (activePath.has(frame.node)) continue
+    activePath.add(frame.node)
+    stack.push({ phase: 'exit', node: frame.node })
     count++
-    const children = item.node.children ?? []
-    if (children.length > 0) {
-      const nextAncestors = new Set(item.ancestors)
-      nextAncestors.add(item.node)
-      for (let idx = children.length - 1; idx >= 0; idx--) {
-        stack.push({ node: children[idx], ancestors: nextAncestors })
-      }
+    const children = frame.node.children ?? []
+    for (let idx = children.length - 1; idx >= 0; idx--) {
+      stack.push({ phase: 'enter', node: children[idx] })
     }
   }
   return count
@@ -99,33 +109,39 @@ const visibleRows = computed<FlatPlanRow[]>(() => {
   const rows: FlatPlanRow[] = []
   if (!props.result?.root) return rows
   const collapsed = collapsedKeys.value
-  const stack: Array<{ node: ExplainNode; path: string; depth: number; ancestors: Set<ExplainNode> }> = [
-    { node: props.result.root, path: 'root', depth: 0, ancestors: new Set() },
-  ]
+  const activePath = new Set<ExplainNode>()
+  const stack: Array<
+    | { phase: 'enter'; node: ExplainNode; path: string; depth: number }
+    | { phase: 'exit'; node: ExplainNode }
+  > = [{ phase: 'enter', node: props.result.root, path: 'root', depth: 0 }]
   while (stack.length > 0) {
-    const item = stack.pop()!
-    if (item.ancestors.has(item.node)) continue
-    const key = buildNodeKey(item.node, item.path)
-    const children = item.node.children ?? []
+    const frame = stack.pop()!
+    if (frame.phase === 'exit') {
+      activePath.delete(frame.node)
+      continue
+    }
+    if (activePath.has(frame.node)) continue
+    activePath.add(frame.node)
+    stack.push({ phase: 'exit', node: frame.node })
+    const key = buildNodeKey(frame.node, frame.path)
+    const children = frame.node.children ?? []
     const hasChildren = children.length > 0
     const expanded = !collapsed.has(key)
     rows.push({
       key,
-      node: item.node,
-      depth: item.depth,
+      node: frame.node,
+      depth: frame.depth,
       hasChildren,
       childCount: children.length,
       expanded,
     })
     if (hasChildren && expanded) {
-      const nextAncestors = new Set(item.ancestors)
-      nextAncestors.add(item.node)
       for (let idx = children.length - 1; idx >= 0; idx--) {
         stack.push({
+          phase: 'enter',
           node: children[idx],
-          path: `${item.path}.${idx}`,
-          depth: item.depth + 1,
-          ancestors: nextAncestors,
+          path: `${frame.path}.${idx}`,
+          depth: frame.depth + 1,
         })
       }
     }

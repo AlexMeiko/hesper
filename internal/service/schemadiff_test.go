@@ -408,4 +408,69 @@ func TestSchemaDiffService_SingleTablePairAndCrossEngineAndCancel(t *testing.T) 
 			t.Fatalf(`expected both "padded" and "padded " preserved distinctly as identical, got summary=%+v tables=%+v`, res.Summary, res.Tables)
 		}
 	})
+
+	t.Run("WhitespaceOnlyTableNamePreservedVerbatim", func(t *testing.T) {
+		wsStack := newSchemaDiffTestStack(t, fake.FaultBehavior{
+			DetectedType: dto.EnginePostgres,
+			DesignSpecs: map[string]*dto.TableDesignSpec{
+				"public. ": {
+					Database: "pgdb",
+					Schema:   "public",
+					Table:    " ",
+					Dialect:  dto.EnginePostgres,
+					Columns:  []dto.DesignerColumn{{Name: "id", DataType: "BIGINT", PrimaryKey: true}},
+				},
+			},
+		})
+		pgConn, err := wsStack.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+			Name:   "fake-pg-ws",
+			Driver: dto.EngineFake,
+			Params: dto.ConnectionParams{Host: "127.0.0.1", Port: 5432, Username: "pg", DefaultDatabase: "pgdb"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Single-pair mode MUST preserve " " verbatim instead of trimming to empty and falling back to full schema list!
+		res, err := wsStack.schemaDiffSvc.CompareSchemas(ctx, dto.SchemaDiffRequest{
+			SourceConnectionID: pgConn.ID,
+			SourceDatabase:     "pgdb",
+			SourceSchema:       "public",
+			SourceTable:        " ",
+			TargetConnectionID: pgConn.ID,
+			TargetDatabase:     "pgdb",
+			TargetSchema:       "public",
+			TargetTable:        " ",
+		})
+		if err != nil {
+			t.Fatalf(`CompareSchemas single-pair on whitespace-only table " " failed: %v`, err)
+		}
+		if len(res.Tables) != 1 || res.Tables[0].TableName != " " || res.Tables[0].Status != dto.SchemaDiffStatusIdentical {
+			t.Fatalf(`expected single-pair table " " identical, got: %+v`, res.Tables)
+		}
+
+		// Schema-level filterTableNames MUST NOT strip or skip " " when filtering discovered tables!
+		sqWSPath := filepath.Join(wsStack.tmpDir, "ws_only.db")
+		seedSQLiteFile(t, sqWSPath, `CREATE TABLE " " (id INTEGER PRIMARY KEY); CREATE TABLE other (id INTEGER PRIMARY KEY);`)
+		sqWSConn, err := wsStack.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+			Name:   "sq-ws-only",
+			Driver: dto.EngineSQLite,
+			Params: dto.ConnectionParams{FilePath: sqWSPath},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// SQLite InspectTableDesign itself rejects TrimSpace(table)=="", so receiving ErrInvalidArgument
+		// (rather than silently returning 0 tables) proves filterTableNames preserved " " verbatim!
+		_, err = wsStack.schemaDiffSvc.CompareSchemas(ctx, dto.SchemaDiffRequest{
+			SourceConnectionID: sqWSConn.ID,
+			SourceDatabase:     "main",
+			TargetConnectionID: sqWSConn.ID,
+			TargetDatabase:     "main",
+			Tables:             []string{" "},
+		})
+		var ae *dto.AppError
+		if !errors.As(err, &ae) || ae.Code != dto.ErrInvalidArgument {
+			t.Fatalf(`expected filterTableNames to preserve " " and forward it to InspectTableDesign, got err=%v`, err)
+		}
+	})
 }

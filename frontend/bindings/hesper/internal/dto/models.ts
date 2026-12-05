@@ -1954,6 +1954,7 @@ export interface ApplyTableDesignRequest {
  */
 export interface ExplainSQLRequest {
     "connectionId": string;
+    "tabId"?: string;
     "database"?: string;
     "schema"?: string;
     "sql": string;

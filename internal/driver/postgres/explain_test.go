@@ -2,6 +2,9 @@ package postgres_test
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -189,7 +192,17 @@ func TestPostgres16_RealExplainPreservesInheritedSearchPath(t *testing.T) {
 	ctx := context.Background()
 	host, port := pgHostPort()
 
-	rawConn, err := postgres.NewOpener().Open(ctx, driver.ResolvedConfig{
+	var randBuf [4]byte
+	if _, err := rand.Read(randBuf[:]); err != nil {
+		t.Fatalf("rand suffix: %v", err)
+	}
+	suf := hex.EncodeToString(randBuf[:])
+	expA := "exp_a_" + suf
+	expB := "exp_b_" + suf
+	expC := "exp_c_" + suf
+	idxName := "idx_exp_b_events_code_" + suf
+
+	adminCfg := driver.ResolvedConfig{
 		ConnectionID: "pg16-searchpath-explain",
 		Engine:       dto.EnginePostgres,
 		Host:         host,
@@ -198,44 +211,60 @@ func TestPostgres16_RealExplainPreservesInheritedSearchPath(t *testing.T) {
 		Password:     "sqlm_pg_pw",
 		Database:     "sqlm_demo",
 		TLS:          dto.TLSConfig{Mode: "disable"},
-	})
+	}
+	rawConn, err := postgres.NewOpener().Open(ctx, adminCfg)
 	if err != nil {
 		t.Fatalf("open real PG16 conn: %v", err)
 	}
-	defer rawConn.Close()
+	// Register rawConn.Close() FIRST so LIFO cleanup drops schemas before closing the connection.
+	t.Cleanup(func() {
+		if err := rawConn.Close(); err != nil {
+			t.Errorf("close raw PG16 conn: %v", err)
+		}
+	})
 
 	execConn := rawConn.(driver.QueryExecutor)
 	explainer := rawConn.(driver.QueryExplainer)
+	spExplainer := rawConn.(driver.SearchPathQueryExplainer)
 
-	// Provision reporting.events (indexed) and public.events (unindexed) alongside existing analytics schema.
+	// Register SQL fixture cleanup BEFORE creating any disposable schema/table.
+	t.Cleanup(func() {
+		cleanCtx := context.Background()
+		cleanupSQLs := []string{
+			"RESET search_path",
+			fmt.Sprintf("DROP SCHEMA IF EXISTS %s CASCADE", postgres.QuoteIdent(expA)),
+			fmt.Sprintf("DROP SCHEMA IF EXISTS %s CASCADE", postgres.QuoteIdent(expB)),
+			fmt.Sprintf("DROP SCHEMA IF EXISTS %s CASCADE", postgres.QuoteIdent(expC)),
+		}
+		for _, s := range cleanupSQLs {
+			if _, err := execConn.Exec(cleanCtx, driver.BoundStatement{SQL: s}); err != nil {
+				t.Errorf("cleanup SQL %q failed: %v", s, err)
+			}
+		}
+	})
+
+	// Provision three isolated disposable schemas: expA (empty), expB (indexed events), expC (unindexed events).
 	setupSQLs := []string{
-		"CREATE SCHEMA IF NOT EXISTS reporting",
-		"DROP TABLE IF EXISTS reporting.events",
-		"DROP TABLE IF EXISTS public.events",
-		"CREATE TABLE reporting.events (id BIGINT PRIMARY KEY, code TEXT NOT NULL)",
-		"CREATE INDEX idx_reporting_events_code ON reporting.events (code)",
-		"INSERT INTO reporting.events (id, code) SELECT g, 'code_' || g FROM generate_series(1, 500) AS g",
-		"ANALYZE reporting.events",
-		"CREATE TABLE public.events (id BIGINT, code TEXT NOT NULL)",
-		"INSERT INTO public.events (id, code) SELECT g, 'code_' || g FROM generate_series(1, 500) AS g",
-		"ANALYZE public.events",
+		fmt.Sprintf("CREATE SCHEMA %s", postgres.QuoteIdent(expA)),
+		fmt.Sprintf("CREATE SCHEMA %s", postgres.QuoteIdent(expB)),
+		fmt.Sprintf("CREATE SCHEMA %s", postgres.QuoteIdent(expC)),
+		fmt.Sprintf("CREATE TABLE %s.events (id BIGINT PRIMARY KEY, code TEXT NOT NULL)", postgres.QuoteIdent(expB)),
+		fmt.Sprintf("CREATE INDEX %s ON %s.events (code)", postgres.QuoteIdent(idxName), postgres.QuoteIdent(expB)),
+		fmt.Sprintf("INSERT INTO %s.events (id, code) SELECT g, 'code_' || g FROM generate_series(1, 500) AS g", postgres.QuoteIdent(expB)),
+		fmt.Sprintf("ANALYZE %s.events", postgres.QuoteIdent(expB)),
+		fmt.Sprintf("CREATE TABLE %s.events (id BIGINT, code TEXT NOT NULL)", postgres.QuoteIdent(expC)),
+		fmt.Sprintf("INSERT INTO %s.events (id, code) SELECT g, 'code_' || g FROM generate_series(1, 500) AS g", postgres.QuoteIdent(expC)),
+		fmt.Sprintf("ANALYZE %s.events", postgres.QuoteIdent(expC)),
 	}
 	for _, s := range setupSQLs {
 		if _, err := execConn.Exec(ctx, driver.BoundStatement{SQL: s}); err != nil {
 			t.Fatalf("setup SQL %q failed: %v", s, err)
 		}
 	}
-	t.Cleanup(func() {
-		cleanCtx := context.Background()
-		_, _ = execConn.Exec(cleanCtx, driver.BoundStatement{SQL: "RESET search_path"})
-		_, _ = execConn.Exec(cleanCtx, driver.BoundStatement{SQL: "DROP TABLE IF EXISTS reporting.events"})
-		_, _ = execConn.Exec(cleanCtx, driver.BoundStatement{SQL: "DROP TABLE IF EXISTS public.events"})
-		_, _ = execConn.Exec(cleanCtx, driver.BoundStatement{SQL: "DROP SCHEMA IF EXISTS reporting CASCADE"})
-	})
 
-	readSearchPath := func() string {
+	readSearchPath := func(ec driver.QueryExecutor) string {
 		t.Helper()
-		stream, err := execConn.Query(ctx, driver.BoundStatement{SQL: "SHOW search_path"})
+		stream, err := ec.Query(ctx, driver.BoundStatement{SQL: "SHOW search_path"})
 		if err != nil {
 			t.Fatalf("SHOW search_path failed: %v", err)
 		}
@@ -247,48 +276,115 @@ func TestPostgres16_RealExplainPreservesInheritedSearchPath(t *testing.T) {
 		return row[0].Text
 	}
 
-	if _, err := execConn.Exec(ctx, driver.BoundStatement{SQL: "SET search_path TO analytics, reporting, public"}); err != nil {
+	wantPath := fmt.Sprintf("%s, %s, %s", expA, expB, expC)
+	if _, err := execConn.Exec(ctx, driver.BoundStatement{
+		SQL: fmt.Sprintf("SET search_path TO %s, %s, %s", postgres.QuoteIdent(expA), postgres.QuoteIdent(expB), postgres.QuoteIdent(expC)),
+	}); err != nil {
 		t.Fatalf("SET search_path failed: %v", err)
 	}
-	beforePath := readSearchPath()
-	if beforePath != "analytics, reporting, public" {
-		t.Fatalf("expected initial search_path 'analytics, reporting, public', got %q", beforePath)
+	beforePath := readSearchPath(execConn)
+	if beforePath != wantPath {
+		t.Fatalf("expected initial search_path %q, got %q", wantPath, beforePath)
 	}
 
-	// 1. schema == "" preserves the full inherited multi-schema search_path and resolves reporting.events (indexed).
+	// 1. schema == "" preserves the full inherited multi-schema search_path and resolves expB.events (indexed).
 	inheritedRes, err := explainer.ExplainQuery(ctx, "", "SELECT id, code FROM events WHERE code = 'code_42'")
 	if err != nil {
 		t.Fatalf("ExplainQuery with inherited search_path failed: %v", err)
 	}
-	if !strings.Contains(inheritedRes.RawPlan, "idx_reporting_events_code") {
-		t.Fatalf("expected schema=\"\" to preserve inherited search_path and plan reporting.events via idx_reporting_events_code, got raw:\n%s", inheritedRes.RawPlan)
+	if !strings.Contains(inheritedRes.RawPlan, idxName) {
+		t.Fatalf("expected schema=\"\" to preserve inherited search_path and plan %s.events via %s, got raw:\n%s", expB, idxName, inheritedRes.RawPlan)
 	}
-	if afterPath := readSearchPath(); afterPath != beforePath {
+	if afterPath := readSearchPath(execConn); afterPath != beforePath {
 		t.Fatalf("search_path changed after inherited ExplainQuery: before=%q after=%q", beforePath, afterPath)
 	}
 
-	// 2. Explicit schema == "analytics" uses SET LOCAL search_path TO "analytics", public (resolving public.events unindexed)
-	// and MUST NOT leak onto the physical connection's search_path after rollback.
-	explicitRes, err := explainer.ExplainQuery(ctx, "analytics", "SELECT id, code FROM events WHERE code = 'code_42'")
+	// 2. Explicit schema == expC uses SET LOCAL search_path TO expC, public (resolving unindexed expC.events)
+	// and MUST NOT leak onto rawConn's search_path after rollback.
+	explicitRes, err := explainer.ExplainQuery(ctx, expC, "SELECT id, code FROM events WHERE code = 'code_42'")
 	if err != nil {
-		t.Fatalf("ExplainQuery with explicit schema=analytics failed: %v", err)
+		t.Fatalf("ExplainQuery with explicit schema=%s failed: %v", expC, err)
 	}
-	if strings.Contains(explicitRes.RawPlan, "idx_reporting_events_code") {
-		t.Fatalf("expected explicit schema=analytics to resolve public.events (not reporting.events), got raw:\n%s", explicitRes.RawPlan)
+	if strings.Contains(explicitRes.RawPlan, idxName) {
+		t.Fatalf("expected explicit schema=%s to resolve unindexed %s.events, got raw:\n%s", expC, expC, explicitRes.RawPlan)
 	}
 	if len(explicitRes.Warnings) == 0 || !strings.Contains(explicitRes.Warnings[0], "Seq Scan") {
-		t.Fatalf("expected Seq Scan warning on unindexed public.events, got warnings=%v raw:\n%s", explicitRes.Warnings, explicitRes.RawPlan)
+		t.Fatalf("expected Seq Scan warning on unindexed %s.events, got warnings=%v raw:\n%s", expC, explicitRes.Warnings, explicitRes.RawPlan)
 	}
-	if afterExplicitPath := readSearchPath(); afterExplicitPath != beforePath {
+	if afterExplicitPath := readSearchPath(execConn); afterExplicitPath != beforePath {
 		t.Fatalf("explicit schema leaked onto physical connection search_path: before=%q after=%q", beforePath, afterExplicitPath)
 	}
 
-	// 3. Subsequent schema == "" on the SAME physical connection still plans reporting.events via idx_reporting_events_code.
-	againRes, err := explainer.ExplainQuery(ctx, "", "SELECT id, code FROM events WHERE code = 'code_42'")
+	// 3. ExplainQueryWithSearchPath reproduces exact ordered search_path on a separate connection without leaking its search_path.
+	spRes, err := spExplainer.ExplainQueryWithSearchPath(ctx, []string{expA, expC}, "SELECT id, code FROM events WHERE code = 'code_42'")
 	if err != nil {
-		t.Fatalf("follow-up inherited ExplainQuery failed: %v", err)
+		t.Fatalf("ExplainQueryWithSearchPath([%s, %s]) failed: %v", expA, expC, err)
 	}
-	if !strings.Contains(againRes.RawPlan, "idx_reporting_events_code") {
-		t.Fatalf("expected follow-up schema=\"\" to still plan reporting.events, got raw:\n%s", againRes.RawPlan)
+	if strings.Contains(spRes.RawPlan, idxName) {
+		t.Fatalf("expected ExplainQueryWithSearchPath([%s, %s]) to plan %s.events, got raw:\n%s", expA, expC, expC, spRes.RawPlan)
+	}
+	if afterSPPath := readSearchPath(execConn); afterSPPath != beforePath {
+		t.Fatalf("ExplainQueryWithSearchPath leaked search_path: before=%q after=%q", beforePath, afterSPPath)
+	}
+
+	// Empty search_path reproduces SET LOCAL search_path TO '' cleanly.
+	if _, err := spExplainer.ExplainQueryWithSearchPath(ctx, []string{}, "SELECT 1"); err != nil {
+		t.Fatalf("ExplainQueryWithSearchPath([]) failed: %v", err)
+	}
+	if afterEmptyPath := readSearchPath(execConn); afterEmptyPath != beforePath {
+		t.Fatalf("ExplainQueryWithSearchPath([]) leaked search_path: before=%q after=%q", beforePath, afterEmptyPath)
+	}
+
+	// 4. End-to-end QueryService.ExplainSQL with TabID reproduces Track B's SET search_path on Track A!
+	dir := t.TempDir()
+	repo, err := repository.OpenLocalDB(dir + "/app.db")
+	if err != nil {
+		t.Fatalf("open app.db: %v", err)
+	}
+	defer repo.Close()
+	sec := secret.NewFileOnlyStore(dir)
+	reg := driver.NewRegistry()
+	reg.Register(postgres.NewOpener())
+	resMgr := resultbuf.NewManager(resultbuf.Options{SpillDir: dir + "/results"})
+	defer resMgr.CloseAll()
+	connSvc := service.NewConnectionService(repo, sec, nil, resMgr)
+	sessMgr := session.NewManager(reg, connSvc.ResolveConfig)
+	defer sessMgr.CloseAll()
+	connSvc.SetSessionManager(sessMgr)
+	qrySvc := service.NewQueryService(sessMgr, resMgr, repo)
+
+	pgConnDTO, err := connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+		Name: "pg16-tab-sp", Driver: dto.EnginePostgres, Password: "sqlm_pg_pw", UpdatePassword: true,
+		Params: dto.ConnectionParams{Host: host, Port: port, Username: "postgres", DefaultDatabase: "sqlm_demo"},
+	})
+	if err != nil {
+		t.Fatalf("save pg conn: %v", err)
+	}
+	tabID := "tab-pg-sp-" + suf
+	if _, err := qrySvc.OpenTabSession(ctx, tabID, pgConnDTO.ID, "sqlm_demo", ""); err != nil {
+		t.Fatalf("OpenTabSession failed: %v", err)
+	}
+	setResp, err := qrySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+		TabID: tabID, ExecID: "set-sp-1", ConnectionID: pgConnDTO.ID, Database: "sqlm_demo",
+		SQL:     fmt.Sprintf("SET search_path TO %s, %s, %s;", postgres.QuoteIdent(expA), postgres.QuoteIdent(expB), postgres.QuoteIdent(expC)),
+		RunMode: "all",
+	})
+	if err != nil || setResp.Error != nil {
+		t.Fatalf("SET search_path on Track B failed: err=%v respErr=%+v", err, setResp.Error)
+	}
+
+	tabExplainRes, err := qrySvc.ExplainSQL(ctx, dto.ExplainSQLRequest{
+		TabID:        tabID,
+		ConnectionID: pgConnDTO.ID,
+		Database:     "sqlm_demo",
+		Schema:       "",
+		SQL:          "SELECT id, code FROM events WHERE code = 'code_42'",
+		RunMode:      "all",
+	})
+	if err != nil {
+		t.Fatalf("QueryService.ExplainSQL with TabID failed: %v", err)
+	}
+	if !strings.Contains(tabExplainRes.RawPlan, idxName) {
+		t.Fatalf("expected Track A EXPLAIN with TabID to reproduce Track B search_path and plan %s.events via %s, got raw:\n%s", expB, idxName, tabExplainRes.RawPlan)
 	}
 }

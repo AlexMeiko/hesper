@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -16,14 +17,29 @@ import (
 	"hesper/internal/sqlsplit"
 )
 
-var _ driver.QueryExplainer = (*Conn)(nil)
+var (
+	_ driver.QueryExplainer           = (*Conn)(nil)
+	_ driver.SearchPathQueryExplainer = (*Conn)(nil)
+)
 
 // ExplainQuery executes a strictly plan-only "EXPLAIN (FORMAT JSON)" query on PostgreSQL 16
 // inside a short READ ONLY transaction, always rolling back so pooled Track A connections never
 // leak session state or mutate data. When schema is empty, the connection/role's full inherited
 // search_path is preserved; when schema is explicitly provided, transaction-local SET LOCAL search_path
 // is applied and verified via current_schema().
-func (c *Conn) ExplainQuery(ctx context.Context, schema string, querySQL string) (result *dto.ExplainResult, retErr error) {
+func (c *Conn) ExplainQuery(ctx context.Context, schema string, querySQL string) (*dto.ExplainResult, error) {
+	return c.explainQueryInternal(ctx, strings.TrimSpace(schema), false, nil, querySQL)
+}
+
+// ExplainQueryWithSearchPath executes a strictly plan-only "EXPLAIN (FORMAT JSON)" query on PostgreSQL 16
+// inside a short READ ONLY transaction with an exact ordered transaction-local search_path
+// (or empty search_path when searchPath has no user schemas), verifying current_schemas(false) matches
+// before planning and always rolling back afterwards.
+func (c *Conn) ExplainQueryWithSearchPath(ctx context.Context, searchPath []string, querySQL string) (*dto.ExplainResult, error) {
+	return c.explainQueryInternal(ctx, "", true, searchPath, querySQL)
+}
+
+func (c *Conn) explainQueryInternal(ctx context.Context, schema string, useExplicitSearchPath bool, searchPath []string, querySQL string) (result *dto.ExplainResult, retErr error) {
 	stmtSQL, appErr := validatePGExplainQuery(querySQL)
 	if appErr != nil {
 		return nil, appErr
@@ -77,8 +93,38 @@ func (c *Conn) ExplainQuery(ctx context.Context, schema string, querySQL string)
 		}()
 	}
 
-	schema = strings.TrimSpace(schema)
-	if schema != "" {
+	if useExplicitSearchPath {
+		expected := normalizePGExplainUserSearchPath(searchPath)
+		var setSQL string
+		if len(expected) == 0 {
+			setSQL = "SET LOCAL search_path TO ''"
+		} else {
+			quoted := make([]string, len(expected))
+			for i, s := range expected {
+				quoted[i] = QuoteIdent(s)
+			}
+			setSQL = fmt.Sprintf("SET LOCAL search_path TO %s", strings.Join(quoted, ", "))
+		}
+		if _, err := c.conn.Exec(ctx, setSQL); err != nil {
+			return nil, c.classifyError(err)
+		}
+		var actualJSON string
+		if err := c.conn.QueryRow(ctx, "SELECT COALESCE(pg_catalog.array_to_json(pg_catalog.current_schemas(false))::text, '[]')").Scan(&actualJSON); err != nil {
+			return nil, c.classifyError(err)
+		}
+		var actual []string
+		if err := json.Unmarshal([]byte(actualJSON), &actual); err != nil {
+			return nil, dto.NewAppError(dto.ErrInternal, "解析 PostgreSQL current_schemas(false) 失败", err.Error())
+		}
+		if !slices.Equal(actual, expected) {
+			return nil, dto.NewAppError(
+				dto.ErrSchemaChanged,
+				fmt.Sprintf("无法在分析连接上复现会话 search_path (%s): 实际解析为 (%s)，请使用 schema.table 限定表名或重新选择 Schema",
+					formatPGSearchPathList(expected), formatPGSearchPathList(actual)),
+				fmt.Sprintf("expected=%v actual=%v", expected, actual),
+			)
+		}
+	} else if schema != "" {
 		q := fmt.Sprintf("SET LOCAL search_path TO %s, public", QuoteIdent(schema))
 		if _, err := c.conn.Exec(ctx, q); err != nil {
 			return nil, c.classifyError(err)
@@ -112,6 +158,29 @@ func (c *Conn) ExplainQuery(ctx context.Context, schema string, querySQL string)
 	}
 	res.DurationMs = time.Since(startedAt).Milliseconds()
 	return res, nil
+}
+
+func normalizePGExplainUserSearchPath(raw []string) []string {
+	out := make([]string, 0, len(raw))
+	seen := make(map[string]struct{}, len(raw))
+	for _, s := range raw {
+		if s == "" || s == "pg_catalog" || s == "pg_temp" || strings.HasPrefix(s, "pg_temp_") {
+			continue
+		}
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
+}
+
+func formatPGSearchPathList(schemas []string) string {
+	if len(schemas) == 0 {
+		return "(empty)"
+	}
+	return strings.Join(schemas, ", ")
 }
 
 func validatePGExplainQuery(rawSQL string) (string, *dto.AppError) {

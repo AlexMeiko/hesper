@@ -357,6 +357,7 @@ async function ensureSideMeta(side: 'source' | 'target', connId: string, preferr
           if (!isStillCurrent()) return
           schList = loaded ?? schemaStore.schemasMap[dKey] ?? []
         } catch {
+          if (!isStillCurrent()) return
           // Ignore schema list errors here; user can still inspect error on compare
         }
       }
@@ -557,6 +558,16 @@ function tableDiffSummaryChips(item: TableDiffItem): string[] {
   if (item.checkDiffs?.length) chips.push(`检查 ${item.checkDiffs.length}`)
   if (item.optionDiffs?.length) chips.push(`选项 ${item.optionDiffs.length}`)
   return chips
+}
+
+function hasExecutableSyncSql(item: TableDiffItem): boolean {
+  if ((item.unsupportedReasons?.length ?? 0) > 0) return false
+  const sql = item.syncSql ?? ''
+  if (!sql.trim()) return false
+  return sql
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .some((line) => line.length > 0 && !line.startsWith('--'))
 }
 
 async function copyFullSyncSql() {
@@ -1154,7 +1165,7 @@ onMounted(() => {
                 v-else-if="selectedTable.status === SCHEMA_DIFF_STATUS.OnlyInSource"
                 class="rounded-lg border border-success/40 bg-success-soft/50 p-3 text-xs text-ink"
               >
-                <template v-if="result.sameEngine && selectedTable.syncSql">
+                <template v-if="result.sameEngine && hasExecutableSyncSql(selectedTable)">
                   该表仅存在于源端，目标端缺失。同方言同步 DDL 中已按外键拓扑序生成对应 <code class="font-mono-tabular">CREATE TABLE</code> 语句。
                 </template>
                 <template v-else>
