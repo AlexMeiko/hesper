@@ -73,10 +73,20 @@ const entries = computed<PaletteEntry[]>(() => {
           wsStore.setActiveTab(tab.id)
           return
         }
-        if (
-          tab &&
-          (tab.kind === 'overview' || tab.kind === 'browse' || tab.kind === 'query' || tab.kind === 'designer')
-        ) {
+        if (tab && tab.kind === 'overview') {
+          const active = connStore.getActive(tab.connectionId)
+          const conn = connStore.getConnection(tab.connectionId)
+          const hasSchemas = active
+            ? Boolean(active.capabilities.hasSchemas)
+            : conn?.driver === 'postgres' || conn?.driver === 'oracle'
+          if (hasSchemas && !tab.schema) {
+            uiStore.notify('warning', '请先确认当前 Schema 后再查看 ER 图')
+            return
+          }
+          wsStore.openERDiagram(tab.connectionId, tab.database, hasSchemas ? tab.schema : '')
+          return
+        }
+        if (tab && (tab.kind === 'browse' || tab.kind === 'query' || tab.kind === 'designer')) {
           wsStore.openERDiagram(tab.connectionId, tab.database, tab.schema)
           return
         }

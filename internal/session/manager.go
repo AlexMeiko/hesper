@@ -126,7 +126,7 @@ func (m *Manager) WithMetaConn(ctx context.Context, connID, db string, fn func(c
 	if err != nil {
 		return err
 	}
-	conn, gen, err := pool.acquire(ctx)
+	conn, gen, cfgVer, err := pool.acquire(ctx)
 	if err != nil {
 		return err
 	}
@@ -140,7 +140,45 @@ func (m *Manager) WithMetaConn(ctx context.Context, connID, db string, fn func(c
 			broken = true
 		}
 	}
-	pool.release(conn, gen, broken)
+	pool.release(conn, gen, cfgVer, broken)
+	return err
+}
+
+// WithMetaConnPinned borrows a connection from Track A pinned strictly to expectedLifecycle
+// and (when > 0) expectedConfigVer. If the connection's lifecycle epoch has advanced before,
+// during, or after execution, or if pooled/resolved configVersion mismatches expectedConfigVer,
+// it refuses to create/borrow a newer-lifecycle pool or mix configs and returns ErrPlanInvalidated.
+func (m *Manager) WithMetaConnPinned(
+	ctx context.Context,
+	connID, db string,
+	expectedLifecycle, expectedConfigVer uint64,
+	fn func(conn driver.Conn) error,
+) error {
+	pool, err := m.getOrCreateMetaPoolPinned(connID, db, expectedLifecycle)
+	if err != nil {
+		return err
+	}
+	conn, gen, cfgVer, err := pool.acquirePinned(ctx, expectedConfigVer)
+	if err != nil {
+		return err
+	}
+	err = fn(conn)
+	broken := false
+	lifecycleMismatch := m.CurrentLifecycleEpoch(connID) != expectedLifecycle
+	if lifecycleMismatch {
+		broken = true
+	} else if err != nil {
+		var ae *dto.AppError
+		if errors.As(err, &ae) && ae.Code == dto.ErrSessionLost {
+			broken = true
+		} else if pingErr := conn.Ping(ctx); pingErr != nil {
+			broken = true
+		}
+	}
+	pool.release(conn, gen, cfgVer, broken)
+	if lifecycleMismatch {
+		return dto.NewAppError(dto.ErrPlanInvalidated, "连接配置已变更或会话已重置，当前操作已失效", "")
+	}
 	return err
 }
 
@@ -178,12 +216,12 @@ func (m *Manager) TryWithIdleMetaConn(ctx context.Context, connID, db string, ex
 	if p == nil {
 		return false, nil
 	}
-	conn, gen, borrowed := p.tryAcquireIdle(ctx)
+	conn, gen, cfgVer, borrowed := p.tryAcquireIdle(ctx)
 	if !borrowed {
 		return false, nil
 	}
 	err := fn(conn)
-	p.release(conn, gen, err != nil)
+	p.release(conn, gen, cfgVer, err != nil)
 	return true, err
 }
 
@@ -193,11 +231,11 @@ func (m *Manager) AcquireBypassControlConn(ctx context.Context, connID, db strin
 	if err != nil {
 		return nil, nil, err
 	}
-	conn, gen, err := pool.acquire(ctx)
+	conn, gen, cfgVer, err := pool.acquire(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
-	return conn, func(broken bool) { pool.release(conn, gen, broken) }, nil
+	return conn, func(broken bool) { pool.release(conn, gen, cfgVer, broken) }, nil
 }
 
 // GetOrCreateTabSession returns the dedicated Track B session for tabID, opening a physical connection if needed.
@@ -520,7 +558,47 @@ func (m *Manager) getOrCreateMetaPool(_ context.Context, connID, db string) (*me
 		maxIdle:   maxIdle,
 		idleTTL:   m.metaIdleTTL,
 		idle:      make([]pooledMetaConn, 0, maxIdle),
-		inUse:     make(map[driver.Conn]uint64),
+		inUse:     make(map[driver.Conn]inUseMetaConn),
+	}
+	m.metaPools[key] = p
+	m.mu.Unlock()
+	if stale != nil {
+		stale.closeAll()
+	}
+	return p, nil
+}
+
+func (m *Manager) getOrCreateMetaPoolPinned(connID, db string, expectedLifecycle uint64) (*metaPool, error) {
+	key := connID + "\x00" + db
+	m.mu.Lock()
+	lifecycle := m.connLifecycle[connID]
+	if lifecycle != expectedLifecycle {
+		m.mu.Unlock()
+		return nil, dto.NewAppError(dto.ErrPlanInvalidated, "连接配置已变更或会话已重置，当前操作已失效", "")
+	}
+	var stale *metaPool
+	if p, ok := m.metaPools[key]; ok {
+		if p.lifecycle == lifecycle {
+			m.mu.Unlock()
+			return p, nil
+		}
+		stale = p
+		delete(m.metaPools, key)
+	}
+	maxIdle := m.metaMaxIdle
+	if maxIdle < 0 {
+		maxIdle = 0
+	}
+	p := &metaPool{
+		mgr:       m,
+		connID:    connID,
+		db:        db,
+		lifecycle: lifecycle,
+		sem:       make(chan struct{}, defaultMetaPoolConcurrency),
+		maxIdle:   maxIdle,
+		idleTTL:   m.metaIdleTTL,
+		idle:      make([]pooledMetaConn, 0, maxIdle),
+		inUse:     make(map[driver.Conn]inUseMetaConn),
 	}
 	m.metaPools[key] = p
 	m.mu.Unlock()
@@ -535,7 +613,13 @@ func (m *Manager) getOrCreateMetaPool(_ context.Context, connID, db string) (*me
 type pooledMetaConn struct {
 	conn       driver.Conn
 	tunnelGen  uint64
+	configVer  uint64
 	returnedAt time.Time
+}
+
+type inUseMetaConn struct {
+	tunnelGen uint64
+	configVer uint64
 }
 
 type metaPool struct {
@@ -551,7 +635,7 @@ type metaPool struct {
 	engine    dto.EngineType
 	actualDB  string
 	idle      []pooledMetaConn
-	inUse     map[driver.Conn]uint64
+	inUse     map[driver.Conn]inUseMetaConn
 	reapTimer *time.Timer
 	closed    bool
 }
@@ -571,25 +655,25 @@ func (p *metaPool) matchesDatabase(targetDB string) bool {
 	return false
 }
 
-func (p *metaPool) tryAcquireIdle(ctx context.Context) (driver.Conn, uint64, bool) {
+func (p *metaPool) tryAcquireIdle(ctx context.Context) (driver.Conn, uint64, uint64, bool) {
 	if !p.lifecycleCurrent() {
-		return nil, 0, false
+		return nil, 0, 0, false
 	}
 	select {
 	case p.sem <- struct{}{}:
 	default:
-		return nil, 0, false
+		return nil, 0, 0, false
 	}
 	if !p.lifecycleCurrent() {
 		<-p.sem
-		return nil, 0, false
+		return nil, 0, 0, false
 	}
 
 	p.mu.Lock()
 	if p.closed || !p.lifecycleCurrent() {
 		p.mu.Unlock()
 		<-p.sem
-		return nil, 0, false
+		return nil, 0, 0, false
 	}
 	for len(p.idle) > 0 {
 		pc := p.idle[len(p.idle)-1]
@@ -602,13 +686,13 @@ func (p *metaPool) tryAcquireIdle(ctx context.Context) (driver.Conn, uint64, boo
 			if p.closed || !p.lifecycleCurrent() {
 				p.mu.Unlock()
 				<-p.sem
-				return nil, 0, false
+				return nil, 0, 0, false
 			}
 			continue
 		}
 		// Track the borrowed connection in p.inUse before releasing p.mu and calling Ping(ctx)
 		// so closeAll() or evictGeneration() can immediately interrupt a stalled Ping socket.
-		p.inUse[pc.conn] = pc.tunnelGen
+		p.inUse[pc.conn] = inUseMetaConn{tunnelGen: pc.tunnelGen, configVer: pc.configVer}
 		p.mu.Unlock()
 
 		if err := pc.conn.Ping(ctx); err == nil {
@@ -618,10 +702,10 @@ func (p *metaPool) tryAcquireIdle(ctx context.Context) (driver.Conn, uint64, boo
 				p.mu.Unlock()
 				_ = pc.conn.Close()
 				<-p.sem
-				return nil, 0, false
+				return nil, 0, 0, false
 			}
 			p.mu.Unlock()
-			return pc.conn, pc.tunnelGen, true
+			return pc.conn, pc.tunnelGen, pc.configVer, true
 		}
 
 		p.mu.Lock()
@@ -633,70 +717,109 @@ func (p *metaPool) tryAcquireIdle(ctx context.Context) (driver.Conn, uint64, boo
 		if p.closed || !p.lifecycleCurrent() {
 			p.mu.Unlock()
 			<-p.sem
-			return nil, 0, false
+			return nil, 0, 0, false
 		}
 	}
 	p.mu.Unlock()
 	<-p.sem
-	return nil, 0, false
+	return nil, 0, 0, false
 }
 
-func (p *metaPool) acquire(ctx context.Context) (driver.Conn, uint64, error) {
+func (p *metaPool) acquire(ctx context.Context) (driver.Conn, uint64, uint64, error) {
+	return p.acquireInternal(ctx, false, 0)
+}
+
+func (p *metaPool) acquirePinned(ctx context.Context, expectedConfigVer uint64) (driver.Conn, uint64, uint64, error) {
+	return p.acquireInternal(ctx, true, expectedConfigVer)
+}
+
+func (p *metaPool) acquireInternal(ctx context.Context, pinned bool, expectedConfigVer uint64) (driver.Conn, uint64, uint64, error) {
+	staleErr := func(msg string) error {
+		if pinned {
+			return dto.NewAppError(dto.ErrPlanInvalidated, msg, "")
+		}
+		return dto.NewAppError(dto.ErrSessionLost, msg, "")
+	}
+
 	if !p.lifecycleCurrent() {
-		return nil, 0, dto.NewAppError(dto.ErrSessionLost, "连接配置已更新，元数据连接池已失效", "")
+		return nil, 0, 0, staleErr("连接配置已更新，元数据连接池已失效")
 	}
 	select {
 	case p.sem <- struct{}{}:
 	case <-ctx.Done():
-		return nil, 0, ctx.Err()
+		return nil, 0, 0, ctx.Err()
 	}
 	if !p.lifecycleCurrent() {
 		<-p.sem
-		return nil, 0, dto.NewAppError(dto.ErrSessionLost, "连接配置已更新，元数据连接池已失效", "")
+		return nil, 0, 0, staleErr("连接配置已更新，元数据连接池已失效")
 	}
 
 	p.mu.Lock()
 	if p.closed || !p.lifecycleCurrent() {
 		p.mu.Unlock()
 		<-p.sem
-		return nil, 0, dto.NewAppError(dto.ErrSessionLost, "连接配置已更新，元数据连接池已失效", "")
+		return nil, 0, 0, staleErr("连接配置已更新，元数据连接池已失效")
 	}
 	for len(p.idle) > 0 {
 		pc := p.idle[len(p.idle)-1]
-		p.idle = p.idle[:len(p.idle)-1]
-		expired := p.idleTTL > 0 && !pc.returnedAt.IsZero() && time.Since(pc.returnedAt) >= p.idleTTL
-		p.mu.Unlock()
-
-		if expired || p.mgr.isTunnelGenLost(p.connID, pc.tunnelGen) {
+		if expectedConfigVer > 0 && pc.configVer != expectedConfigVer {
+			if pc.configVer > expectedConfigVer {
+				// Leave newer-config idle connection intact for callers on the newer config.
+				p.mu.Unlock()
+				<-p.sem
+				return nil, 0, 0, dto.NewAppError(dto.ErrPlanInvalidated, "连接配置已变更，元数据连接池版本不匹配", "")
+			}
+			// Evict older/untagged idle connection before resolving fresh config.
+			p.idle = p.idle[:len(p.idle)-1]
+			p.mu.Unlock()
 			_ = pc.conn.Close()
 			p.mu.Lock()
 			if p.closed || !p.lifecycleCurrent() {
 				p.mu.Unlock()
 				<-p.sem
-				return nil, 0, dto.NewAppError(dto.ErrSessionLost, "连接配置已更新，元数据连接池已失效", "")
+				return nil, 0, 0, staleErr("连接配置已更新，元数据连接池已失效")
 			}
 			continue
 		}
+		p.idle = p.idle[:len(p.idle)-1]
+		expired := p.idleTTL > 0 && !pc.returnedAt.IsZero() && time.Since(pc.returnedAt) >= p.idleTTL
+		if expired || p.mgr.isTunnelGenLost(p.connID, pc.tunnelGen) {
+			p.mu.Unlock()
+			_ = pc.conn.Close()
+			p.mu.Lock()
+			if p.closed || !p.lifecycleCurrent() {
+				p.mu.Unlock()
+				<-p.sem
+				return nil, 0, 0, staleErr("连接配置已更新，元数据连接池已失效")
+			}
+			continue
+		}
+
+		p.inUse[pc.conn] = inUseMetaConn{tunnelGen: pc.tunnelGen, configVer: pc.configVer}
+		p.mu.Unlock()
 
 		if err := pc.conn.Ping(ctx); err == nil {
 			// Re-verify pool & tunnel generation state before handing out to caller.
 			p.mu.Lock()
 			if p.closed || !p.lifecycleCurrent() || p.mgr.isTunnelGenLost(p.connID, pc.tunnelGen) {
+				delete(p.inUse, pc.conn)
 				p.mu.Unlock()
 				_ = pc.conn.Close()
 				<-p.sem
-				return nil, 0, dto.NewAppError(dto.ErrSessionLost, "连接或隧道已失效", "")
+				return nil, 0, 0, staleErr("连接或隧道已失效")
 			}
-			p.inUse[pc.conn] = pc.tunnelGen
 			p.mu.Unlock()
-			return pc.conn, pc.tunnelGen, nil
+			return pc.conn, pc.tunnelGen, pc.configVer, nil
 		}
+		p.mu.Lock()
+		delete(p.inUse, pc.conn)
+		p.mu.Unlock()
 		_ = pc.conn.Close()
 		p.mu.Lock()
 		if p.closed || !p.lifecycleCurrent() {
 			p.mu.Unlock()
 			<-p.sem
-			return nil, 0, dto.NewAppError(dto.ErrSessionLost, "连接配置已更新，元数据连接池已失效", "")
+			return nil, 0, 0, staleErr("连接配置已更新，元数据连接池已失效")
 		}
 	}
 	p.mu.Unlock()
@@ -704,12 +827,20 @@ func (p *metaPool) acquire(ctx context.Context) (driver.Conn, uint64, error) {
 	cfg, err := p.mgr.resolve(ctx, p.connID, p.db)
 	if err != nil {
 		<-p.sem
-		return nil, 0, err
+		return nil, 0, 0, err
+	}
+	if expectedConfigVer > 0 && cfg.ConfigVersion != expectedConfigVer {
+		<-p.sem
+		return nil, 0, 0, dto.NewAppError(dto.ErrPlanInvalidated, "连接配置已变更，元数据请求已失效", "")
+	}
+	if !p.lifecycleCurrent() {
+		<-p.sem
+		return nil, 0, 0, staleErr("连接配置已更新，元数据连接池已失效")
 	}
 	c, err := p.mgr.OpenTransient(ctx, cfg)
 	if err != nil {
 		<-p.sem
-		return nil, 0, err
+		return nil, 0, 0, err
 	}
 
 	resolvedDB := cfg.Database
@@ -723,34 +854,34 @@ func (p *metaPool) acquire(ctx context.Context) (driver.Conn, uint64, error) {
 		p.mu.Unlock()
 		_ = c.Close()
 		<-p.sem
-		return nil, 0, dto.NewAppError(dto.ErrSessionLost, "连接建立期间隧道已失效", "")
+		return nil, 0, 0, staleErr("连接建立期间连接配置或隧道已失效")
 	}
 	p.engine = cfg.Engine
 	if resolvedDB != "" {
 		p.actualDB = resolvedDB
 	}
-	p.inUse[c] = cfg.TunnelGen
+	p.inUse[c] = inUseMetaConn{tunnelGen: cfg.TunnelGen, configVer: cfg.ConfigVersion}
 	p.mu.Unlock()
-	return c, cfg.TunnelGen, nil
+	return c, cfg.TunnelGen, cfg.ConfigVersion, nil
 }
 
 func (p *metaPool) lifecycleCurrent() bool {
 	return p.lifecycle == p.mgr.CurrentLifecycleEpoch(p.connID)
 }
 
-func (p *metaPool) release(c driver.Conn, gen uint64, broken bool) {
+func (p *metaPool) release(c driver.Conn, gen, configVer uint64, broken bool) {
 	defer func() { <-p.sem }()
 	if c == nil {
 		return
 	}
 	p.mu.Lock()
 	delete(p.inUse, c)
-	if p.closed || broken || p.mgr.isTunnelGenLost(p.connID, gen) || len(p.idle) >= p.maxIdle {
+	if p.closed || broken || !p.lifecycleCurrent() || p.mgr.isTunnelGenLost(p.connID, gen) || len(p.idle) >= p.maxIdle {
 		p.mu.Unlock()
 		_ = c.Close()
 		return
 	}
-	p.idle = append(p.idle, pooledMetaConn{conn: c, tunnelGen: gen, returnedAt: time.Now()})
+	p.idle = append(p.idle, pooledMetaConn{conn: c, tunnelGen: gen, configVer: configVer, returnedAt: time.Now()})
 	p.scheduleReapLocked()
 	p.mu.Unlock()
 }
@@ -817,8 +948,8 @@ func (p *metaPool) evictGeneration(lostGen uint64) {
 		}
 	}
 	p.idle = kept
-	for c, gen := range p.inUse {
-		if gen > 0 && gen <= lostGen {
+	for c, meta := range p.inUse {
+		if meta.tunnelGen > 0 && meta.tunnelGen <= lostGen {
 			toClose = append(toClose, c)
 			delete(p.inUse, c)
 		}

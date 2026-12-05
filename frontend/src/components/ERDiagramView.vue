@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import {
   AlertTriangle,
   ArrowRight,
@@ -46,6 +46,7 @@ import {
   computeERHighlights,
   computeERLayout,
   computeGraphBounds,
+  createPositionMap,
   ER_CARD_EMPTY_BODY_HEIGHT,
   ER_CARD_FOOTER_HEIGHT,
   ER_CARD_HEADER_HEIGHT,
@@ -53,8 +54,11 @@ import {
   ER_CARD_WIDTH,
   exportERToMermaid,
   exportERToSVG,
+  getPosition,
   getVisibleColumns,
+  mergeERPositions,
   normalizeCardinality,
+  setPosition,
   type EREdgeRoute,
   type ERPositionMap,
 } from '@/utils/erLayout'
@@ -86,7 +90,8 @@ const selectedSchema = ref(props.tab.schema)
 const loading = ref(false)
 const error = ref<AppError | null>(null)
 const graph = ref<ERGraphResult | null>(null)
-const positions = ref<ERPositionMap>({})
+const positions = shallowRef<ERPositionMap>(createPositionMap())
+const configChangedStale = ref(false)
 const zoom = ref(1)
 const panX = ref(0)
 const panY = ref(0)
@@ -101,8 +106,12 @@ const copiedMermaid = ref(false)
 const copiedSvg = ref(false)
 const exportedSvg = ref(false)
 const warningsExpanded = ref(false)
+const externalEdgesExpanded = ref(false)
 
 let loadSeq = 0
+let pendingInitialFit = false
+let connectingInternally = false
+let connectingBeforeEpoch = 0
 let cleanupActivePointer: (() => void) | null = null
 let suppressNextCardClick = false
 let suppressClickTimer: ReturnType<typeof setTimeout> | null = null
@@ -149,11 +158,12 @@ const edges = computed<EREdge[]>(() => graph.value?.edges ?? [])
 const warnings = computed<string[]>(() => (graph.value?.warnings ?? []).filter(Boolean))
 
 const externalEdges = computed<EREdge[]>(() => edges.value.filter((e) => e.externalTarget))
-const externalEdgesByTable = computed<Record<string, EREdge[]>>(() => {
-  const map: Record<string, EREdge[]> = {}
+const externalEdgesByTable = computed<Map<string, EREdge[]>>(() => {
+  const map = new Map<string, EREdge[]>()
   for (const e of externalEdges.value) {
-    if (!map[e.sourceTable]) map[e.sourceTable] = []
-    map[e.sourceTable].push(e)
+    const list = map.get(e.sourceTable)
+    if (list) list.push(e)
+    else map.set(e.sourceTable, [e])
   }
   return map
 })
@@ -246,14 +256,16 @@ function syncTabMetadata(db: string, schema: string) {
 
 function applyAutoLayout(shouldFit = true) {
   if (!graph.value) return
+  pendingInitialFit = false
   const layout = computeERLayout(graph.value, { keysOnly: keysOnly.value })
-  positions.value = { ...layout.positions }
+  positions.value = createPositionMap(layout.positions)
   if (shouldFit) {
     fitToCanvas()
   }
 }
 
 function fitToCanvas() {
+  pendingInitialFit = false
   if (tables.value.length === 0) {
     zoom.value = 1
     panX.value = 0
@@ -281,6 +293,7 @@ function fitToCanvas() {
 }
 
 function zoomBy(delta: number, anchorX?: number, anchorY?: number) {
+  pendingInitialFit = false
   const prevZoom = zoom.value
   const nextZoom = clampZoom(prevZoom + delta)
   if (nextZoom === prevZoom) return
@@ -328,6 +341,7 @@ function onCanvasPointerDown(ev: PointerEvent) {
     const dy = moveEv.clientY - startY
     if (!moved && Math.hypot(dx, dy) > 3) {
       moved = true
+      pendingInitialFit = false
     }
     panX.value = Math.round(origPanX + dx)
     panY.value = Math.round(origPanY + dy)
@@ -352,7 +366,7 @@ function onCanvasPointerDown(ev: PointerEvent) {
 
 function onCardPointerDown(ev: PointerEvent, tableName: string) {
   if (ev.button !== 0) return
-  const pos = positions.value[tableName]
+  const pos = getPosition(positions.value, tableName)
   if (!pos) return
 
   stopActivePointer()
@@ -368,13 +382,11 @@ function onCardPointerDown(ev: PointerEvent, tableName: string) {
     const rawDy = moveEv.clientY - startY
     if (!moved && Math.hypot(rawDx, rawDy) > 2) {
       moved = true
+      pendingInitialFit = false
     }
     const nextX = Math.round(origX + rawDx / zoom.value)
     const nextY = Math.round(origY + rawDy / zoom.value)
-    positions.value = {
-      ...positions.value,
-      [tableName]: { x: nextX, y: nextY },
-    }
+    positions.value = setPosition(positions.value, tableName, { x: nextX, y: nextY })
   }
 
   const onUp = () => {
@@ -442,7 +454,7 @@ function isEdgeHighlighted(edgeId: string): boolean {
 }
 
 function tableCardStyle(tableName: string) {
-  const pos = positions.value[tableName] ?? { x: 0, y: 0 }
+  const pos = getPosition(positions.value, tableName) ?? { x: 0, y: 0 }
   return {
     left: `${pos.x}px`,
     top: `${pos.y}px`,
@@ -580,17 +592,30 @@ async function loadERGraph(opts?: { overrideSchema?: string; preservePositions?:
   if (!connId || connStore.isPendingTeardown(connId)) return
 
   const seq = ++loadSeq
-  const isCurrent = () => seq === loadSeq && !connStore.isPendingTeardown(connId)
-
   loading.value = true
   error.value = null
+  configChangedStale.value = false
+
+  let startEpoch = connStore.getConnectionEpoch(connId)
+  const isCurrent = () =>
+    seq === loadSeq &&
+    !connStore.isPendingTeardown(connId) &&
+    connStore.getConnectionEpoch(connId) === startEpoch
 
   try {
     let active = connStore.getActive(connId)
     if (!active) {
-      const connected = await connStore.connect(connId)
-      if (!isCurrent()) return
-      active = connected ?? undefined
+      connectingBeforeEpoch = connStore.getConnectionEpoch(connId)
+      connectingInternally = true
+      try {
+        const connected = await connStore.connect(connId)
+        if (seq !== loadSeq || connStore.isPendingTeardown(connId)) return
+        active = connected ?? undefined
+      } finally {
+        connectingInternally = false
+      }
+      // Capture epoch after our own connect() finishes so subsequent config edits invalidate this load.
+      startEpoch = connStore.getConnectionEpoch(connId)
     }
     if (!active) {
       error.value = {
@@ -634,14 +659,15 @@ async function loadERGraph(opts?: { overrideSchema?: string; preservePositions?:
           if (!isCurrent()) return
         }
       }
-      const requested = opts?.overrideSchema ?? selectedSchema.value ?? props.tab.schema
-      nextSchema = requested
-      if (!nextSchema || (schList.length > 0 && !schList.includes(nextSchema))) {
+      const requested =
+        opts?.overrideSchema !== undefined ? opts.overrideSchema : selectedSchema.value || props.tab.schema
+      if (requested) {
+        nextSchema = requested
+      } else {
         nextSchema =
           (active.currentSchema && schList.includes(active.currentSchema) ? active.currentSchema : '') ||
           schemaStore.resolveDefaultSchema(schList) ||
           schList[0] ||
-          requested ||
           ''
       }
     }
@@ -650,7 +676,7 @@ async function loadERGraph(opts?: { overrideSchema?: string; preservePositions?:
 
     if (usesSchemas && !nextSchema) {
       graph.value = null
-      positions.value = {}
+      positions.value = createPositionMap()
       clearSelection()
       error.value = {
         code: ErrorCode.ErrInvalidArgument,
@@ -665,7 +691,7 @@ async function loadERGraph(opts?: { overrideSchema?: string; preservePositions?:
       (graph.value!.database !== nextDb || (usesSchemas && (graph.value!.schema ?? '') !== nextSchema))
     if (scopeChanged) {
       graph.value = null
-      positions.value = {}
+      positions.value = createPositionMap()
       clearSelection()
     }
 
@@ -678,16 +704,24 @@ async function loadERGraph(opts?: { overrideSchema?: string; preservePositions?:
 
     graph.value = res
     warningsExpanded.value = false
+    externalEdgesExpanded.value = false
 
     if (opts?.preservePositions && Object.keys(positions.value).length > 0) {
       const auto = computeERLayout(res, { keysOnly: keysOnly.value })
-      const merged: ERPositionMap = {}
-      for (const t of res.tables) {
-        merged[t.name] = positions.value[t.name] ?? auto.positions[t.name]
-      }
-      positions.value = merged
+      positions.value = mergeERPositions(res.tables, positions.value, auto.positions, {
+        keysOnly: keysOnly.value,
+      })
     } else {
-      applyAutoLayout(true)
+      applyAutoLayout(false)
+      await nextTick()
+      if (!isCurrent()) return
+      const hasVisibleSize = (canvasRef.value?.clientWidth ?? 0) > 0 && (canvasRef.value?.clientHeight ?? 0) > 0
+      if (props.active || hasVisibleSize) {
+        pendingInitialFit = false
+        fitToCanvas()
+      } else {
+        pendingInitialFit = true
+      }
     }
 
     if (selectedTableName.value && !res.tables.some((t) => t.name === selectedTableName.value)) {
@@ -700,7 +734,7 @@ async function loadERGraph(opts?: { overrideSchema?: string; preservePositions?:
     if (!isCurrent()) return
     error.value = parseAppError(err)
   } finally {
-    if (isCurrent()) {
+    if (seq === loadSeq) {
       loading.value = false
     }
   }
@@ -710,7 +744,7 @@ function onSchemaChange(nextSchema: string) {
   if (nextSchema === selectedSchema.value) return
   selectedSchema.value = nextSchema
   graph.value = null
-  positions.value = {}
+  positions.value = createPositionMap()
   clearSelection()
   void loadERGraph({ overrideSchema: nextSchema, preservePositions: false })
 }
@@ -721,6 +755,34 @@ watch(
     if (next && next !== selectedSchema.value) {
       selectedSchema.value = next
     }
+  },
+)
+
+watch(
+  () => connStore.getConnectionEpoch(props.tab.connectionId),
+  (nextEpoch, prevEpoch) => {
+    if (nextEpoch === prevEpoch) return
+    if (connectingInternally && nextEpoch === connectingBeforeEpoch + 1) return
+    loadSeq++
+    loading.value = false
+    pendingInitialFit = false
+    graph.value = null
+    positions.value = createPositionMap()
+    clearSelection()
+    error.value = null
+    configChangedStale.value = true
+  },
+  { flush: 'sync' },
+)
+
+watch(
+  () => props.active,
+  async (isActive) => {
+    if (!isActive || !pendingInitialFit) return
+    await nextTick()
+    if (!props.active || !pendingInitialFit) return
+    pendingInitialFit = false
+    fitToCanvas()
   },
 )
 
@@ -994,12 +1056,12 @@ onBeforeUnmount(() => {
     <div
       v-if="externalEdges.length > 0"
       data-testid="er-external-fk-banner"
-      class="px-3.5 py-1.5 border-b border-border bg-surface/80 text-xs text-ink-secondary flex flex-wrap items-center gap-1.5 shrink-0"
+      class="px-3.5 py-1.5 border-b border-border bg-surface/80 text-xs text-ink-secondary flex flex-wrap items-center gap-1.5 shrink-0 max-h-24 overflow-y-auto"
     >
       <ExternalLink class="w-3.5 h-3.5 text-accent shrink-0" />
       <span>检测到 {{ externalEdges.length }} 条跨 Schema 或外部表外键:</span>
       <button
-        v-for="ext in externalEdges"
+        v-for="ext in externalEdgesExpanded ? externalEdges : externalEdges.slice(0, 6)"
         :key="ext.id"
         type="button"
         data-testid="er-external-fk-chip"
@@ -1013,13 +1075,52 @@ onBeforeUnmount(() => {
       >
         {{ ext.sourceTable }} -&gt; {{ formatEdgeTarget(ext) }}
       </button>
+      <button
+        v-if="externalEdges.length > 6"
+        type="button"
+        data-testid="er-external-fk-toggle-btn"
+        class="btn btn-xs btn-ghost shrink-0"
+        @click="externalEdgesExpanded = !externalEdgesExpanded"
+      >
+        {{ externalEdgesExpanded ? '收起' : `展开全部 (${externalEdges.length})` }}
+      </button>
     </div>
 
     <!-- Main Interactive Canvas Area -->
     <div class="flex-1 min-h-0 relative flex flex-col overflow-hidden">
+      <!-- Stale Connection Config State -->
+      <div
+        v-if="configChangedStale"
+        data-testid="er-stale-state"
+        class="flex-1 flex items-center justify-center p-6"
+      >
+        <div class="max-w-md w-full rounded-xl border border-warning/35 bg-elevated p-5 space-y-3 shadow-sm">
+          <div class="flex items-start gap-2.5">
+            <AlertTriangle class="w-5 h-5 text-warning shrink-0 mt-0.5" />
+            <div class="min-w-0 space-y-1">
+              <div class="text-sm font-semibold text-ink">连接配置已更新，请重新加载 ER 图</div>
+              <div class="text-xs text-ink-muted">
+                当前连接配置或会话代次已发生变化，已清空旧版 ER 图缓存以避免跨目标误读。
+              </div>
+            </div>
+          </div>
+          <div class="flex justify-end">
+            <button
+              type="button"
+              data-testid="er-stale-reload-btn"
+              class="btn btn-sm btn-primary"
+              @click="loadERGraph({ preservePositions: false })"
+            >
+              <RefreshCw class="w-3.5 h-3.5" />
+              重新加载
+            </button>
+          </div>
+        </div>
+      </div>
+
       <!-- Initial Loading State -->
       <div
-        v-if="loading && !graph"
+        v-else-if="loading && !graph"
         data-testid="er-loading-state"
         class="flex-1 flex flex-col items-center justify-center gap-2.5 text-ink-muted"
       >
@@ -1027,9 +1128,9 @@ onBeforeUnmount(() => {
         <span class="text-xs">正在只读探测表结构与外键关系...</span>
       </div>
 
-      <!-- Error State -->
+      <!-- Error State (also shown when refreshing an empty schema fails) -->
       <div
-        v-else-if="error && !graph"
+        v-else-if="error && (!graph || tables.length === 0)"
         data-testid="er-error-state"
         class="flex-1 flex items-center justify-center p-6"
       >
@@ -1245,13 +1346,21 @@ onBeforeUnmount(() => {
               :title="t.comment ? `${t.name} - ${t.comment}` : t.name"
               @pointerdown.stop="onCardPointerDown($event, t.name)"
             >
-              <div class="flex items-center gap-1.5 min-w-0">
-                <Table2 class="w-3.5 h-3.5 text-accent shrink-0" />
-                <span class="text-xs font-semibold text-ink truncate">{{ t.name }}</span>
+              <div class="flex items-center gap-1.5 min-w-0 flex-1">
+                <button
+                  type="button"
+                  data-testid="er-card-select-btn"
+                  class="flex items-center gap-1.5 min-w-0 flex-1 border-0 bg-transparent p-0 text-left text-inherit cursor-pointer rounded focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent"
+                  :aria-label="`查看表 ${t.name} 详情`"
+                  @click.stop="onCardClick(t.name)"
+                >
+                  <Table2 class="w-3.5 h-3.5 text-accent shrink-0" />
+                  <span class="text-xs font-semibold text-ink truncate">{{ t.name }}</span>
+                </button>
                 <span
-                  v-if="externalEdgesByTable[t.name]?.length"
+                  v-if="externalEdgesByTable.get(t.name)?.length"
                   class="px-1 rounded bg-accent-soft text-accent-text text-[9px] font-mono-tabular shrink-0"
-                  :title="`包含 ${externalEdgesByTable[t.name].length} 条外部/跨 Schema 外键`"
+                  :title="`包含 ${externalEdgesByTable.get(t.name)?.length} 条外部/跨 Schema 外键`"
                 >
                   EXT
                 </span>

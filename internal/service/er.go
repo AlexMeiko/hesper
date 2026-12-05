@@ -17,7 +17,9 @@ import (
 	"hesper/internal/session"
 )
 
-const erInspectWorkers = 3
+// erInspectWorkers is intentionally capped to 2 (strictly below defaultMetaPoolConcurrency=3)
+// so at least 1 Track A metadata/control slot always remains free for bypass cancel or interactive calls.
+const erInspectWorkers = 2
 
 // ERService orchestrates read-only 5-engine ER graph inspection over Track A metadata
 // connections (MetaInspector + TableDesignInspector). It works on both read-only and
@@ -44,12 +46,15 @@ func (s *ERService) SetSSHSecretPreparer(fn func(ctx context.Context, connID str
 }
 
 type resolvedEREndpoint struct {
-	connID        string
-	engine        dto.EngineType
-	database      string
-	schema        string
-	rawDB         string
-	configVersion uint64
+	connID         string
+	engine         dto.EngineType
+	database       string
+	schema         string // exact, untrimmed schema name
+	rawDB          string
+	rawSchema      string // exact, untrimmed caller schema
+	configVersion  uint64
+	lifecycleEpoch uint64
+	hasSnapshot    bool
 }
 
 type erTableInspectSlot struct {
@@ -57,6 +62,54 @@ type erTableInspectSlot struct {
 	spec     *dto.TableDesignSpec
 	fallback *dto.ERTableNode
 	warning  string
+}
+
+type erCaseRules struct {
+	foldTableASCII bool // SQLite: ASCII-only case folding (asciiFoldLower)
+	foldTableFull  bool // MySQL / MariaDB when @@lower_case_table_names IN (1, 2)
+	foldColASCII   bool // SQLite: ASCII-only case folding (asciiFoldLower)
+	foldColFull    bool // MySQL / MariaDB: column names are always case-insensitive
+}
+
+func newERCaseRules(engine dto.EngineType, mysqlFoldTables bool) erCaseRules {
+	switch engine {
+	case dto.EngineSQLite:
+		return erCaseRules{
+			foldTableASCII: true,
+			foldColASCII:   true,
+		}
+	case dto.EngineMySQL, dto.EngineMariaDB:
+		return erCaseRules{
+			foldTableFull: mysqlFoldTables,
+			foldColFull:   true,
+		}
+	default:
+		// PostgreSQL, Oracle, and others: case-sensitive for schemas, tables, and columns.
+		return erCaseRules{}
+	}
+}
+
+func (r erCaseRules) canFoldTable() bool { return r.foldTableASCII || r.foldTableFull }
+func (r erCaseRules) canFoldCol() bool   { return r.foldColASCII || r.foldColFull }
+
+func (r erCaseRules) tableKey(s string) string {
+	if r.foldTableASCII {
+		return asciiFoldLower(s)
+	}
+	if r.foldTableFull {
+		return strings.ToLower(s)
+	}
+	return s
+}
+
+func (r erCaseRules) colKey(s string) string {
+	if r.foldColASCII {
+		return asciiFoldLower(s)
+	}
+	if r.foldColFull {
+		return strings.ToLower(s)
+	}
+	return s
 }
 
 // GetSchemaERGraph inspects table metadata and foreign key relationships for one database/schema
@@ -70,7 +123,7 @@ func (s *ERService) GetSchemaERGraph(ctx context.Context, req dto.ERGraphRequest
 	}
 
 	rawDB := strings.TrimSpace(req.Database)
-	rawSchema := strings.TrimSpace(req.Schema)
+	rawSchema := req.Schema // preserve exact whitespace-bearing schema identifiers verbatim
 
 	maxTables := req.MaxTables
 	if maxTables <= 0 {
@@ -85,21 +138,28 @@ func (s *ERService) GetSchemaERGraph(ctx context.Context, req dto.ERGraphRequest
 		return nil, err
 	}
 
-	if s.prepareSSHSecret != nil {
-		s.prepareSSHSecret(ctx, ep.connID, nil)
+	expectedLifecycle := ep.lifecycleEpoch
+	if !ep.hasSnapshot {
+		expectedLifecycle = s.sessMgr.CurrentLifecycleEpoch(ep.connID)
 	}
+	expectedConfigVer := ep.configVersion
 
 	reqCtx := ctx
-	if ep.configVersion > 0 {
-		reqCtx = withExpectedConfigVersion(reqCtx, ep.configVersion)
+	if expectedConfigVer > 0 {
+		reqCtx = withExpectedConfigVersion(reqCtx, expectedConfigVer)
 	}
 
-	// Step 1: Discover tables and authoritative live dialect on Track A.
+	if s.prepareSSHSecret != nil && s.sessMgr.CurrentLifecycleEpoch(ep.connID) == expectedLifecycle {
+		s.prepareSSHSecret(reqCtx, ep.connID, nil)
+	}
+
+	// Step 1: Discover tables, authoritative live dialect, and MySQL lower_case_table_names on Track A.
 	var (
-		detectedEngine dto.EngineType
-		summaries      []dto.TableSummary
+		detectedEngine  dto.EngineType
+		mysqlFoldTables bool
+		summaries       []dto.TableSummary
 	)
-	err = s.sessMgr.WithMetaConn(reqCtx, ep.connID, ep.database, func(conn driver.Conn) error {
+	err = s.sessMgr.WithMetaConnPinned(reqCtx, ep.connID, ep.database, expectedLifecycle, expectedConfigVer, func(conn driver.Conn) error {
 		var fact driver.ServerFact
 		if f, ferr := conn.ServerFact(reqCtx); ferr == nil {
 			fact = f
@@ -141,6 +201,7 @@ func (s *ERService) GetSchemaERGraph(ctx context.Context, req dto.ERGraphRequest
 				return dto.NewAppError(dto.ErrInvalidArgument, "MySQL / MariaDB ER 图必须指定数据库名称", "")
 			}
 			ep.schema = ""
+			mysqlFoldTables = probeMySQLLowerCaseTableNames(reqCtx, conn)
 		}
 
 		if _, ok := conn.(driver.TableDesignInspector); !ok {
@@ -165,9 +226,10 @@ func (s *ERService) GetSchemaERGraph(ctx context.Context, req dto.ERGraphRequest
 	if detectedEngine == "" {
 		detectedEngine = ep.engine
 	}
+	rules := newERCaseRules(detectedEngine, mysqlFoldTables)
 
 	// Step 2: Deduplicate, filter, deterministically sort, and apply MaxTables cap.
-	candidates, filterWarnings := selectERTables(detectedEngine, summaries, req.Tables)
+	candidates, filterWarnings := selectERTables(rules, summaries, req.Tables)
 	totalTables := len(candidates)
 
 	var warnings []string
@@ -185,6 +247,9 @@ func (s *ERService) GetSchemaERGraph(ctx context.Context, req dto.ERGraphRequest
 	}
 
 	if len(selected) == 0 {
+		if pinErr := s.verifyERPin(ctx, ep, expectedLifecycle, expectedConfigVer); pinErr != nil {
+			return nil, pinErr
+		}
 		return &dto.ERGraphResult{
 			Engine:      detectedEngine,
 			Database:    ep.database,
@@ -198,7 +263,8 @@ func (s *ERService) GetSchemaERGraph(ctx context.Context, req dto.ERGraphRequest
 		}, nil
 	}
 
-	// Step 3: Inspect selected tables concurrently on Track A with per-table fault tolerance.
+	// Step 3: Inspect selected tables concurrently on Track A with pinned lifecycle/configVersion
+	// and per-table fault tolerance.
 	workers := erInspectWorkers
 	if workers > len(selected) {
 		workers = len(selected)
@@ -240,7 +306,7 @@ func (s *ERService) GetSchemaERGraph(ctx context.Context, req dto.ERGraphRequest
 					recordFatal(workCtx.Err())
 					return
 				}
-				slot, fatalErr := s.inspectOneERTable(workCtx, ep, detectedEngine, selected[idx])
+				slot, fatalErr := s.inspectOneERTable(workCtx, ep, detectedEngine, expectedLifecycle, expectedConfigVer, selected[idx])
 				if fatalErr != nil {
 					recordFatal(fatalErr)
 					return
@@ -255,8 +321,12 @@ func (s *ERService) GetSchemaERGraph(ctx context.Context, req dto.ERGraphRequest
 		return nil, wrapErr(firstErr, dto.ErrInternal, "探测 ER 图表结构失败")
 	}
 
+	if pinErr := s.verifyERPin(ctx, ep, expectedLifecycle, expectedConfigVer); pinErr != nil {
+		return nil, pinErr
+	}
+
 	// Step 4: Assemble deterministic ERTableNode list and EREdge list.
-	nodes, edges, inspectWarnings := buildERGraph(detectedEngine, ep.database, ep.schema, slots)
+	nodes, edges, inspectWarnings := buildERGraph(detectedEngine, rules, ep.database, ep.schema, slots)
 	warnings = append(warnings, inspectWarnings...)
 
 	return &dto.ERGraphResult{
@@ -272,15 +342,57 @@ func (s *ERService) GetSchemaERGraph(ctx context.Context, req dto.ERGraphRequest
 	}, nil
 }
 
+func (s *ERService) verifyERPin(
+	ctx context.Context,
+	ep resolvedEREndpoint,
+	expectedLifecycle, expectedConfigVer uint64,
+) error {
+	if s.sessMgr.CurrentLifecycleEpoch(ep.connID) != expectedLifecycle {
+		return dto.NewAppError(dto.ErrPlanInvalidated, "连接配置已变更或会话已重置，ER 图探测结果已失效，请重试", "")
+	}
+	if s.inspectSnapshot != nil && expectedConfigVer > 0 {
+		info, err := s.inspectSnapshot(ctx, ep.connID, ep.rawDB, ep.rawSchema)
+		if err != nil {
+			return dto.NewAppError(dto.ErrPlanInvalidated, "连接配置已变更或不可用，ER 图探测结果已失效，请重试", err.Error())
+		}
+		if info.Snapshot.ConfigVersion != expectedConfigVer || info.Snapshot.LifecycleEpoch != expectedLifecycle {
+			return dto.NewAppError(dto.ErrPlanInvalidated, "连接配置已变更，ER 图探测结果已失效，请重试", "")
+		}
+	}
+	return nil
+}
+
+func probeMySQLLowerCaseTableNames(ctx context.Context, conn driver.Conn) bool {
+	qe, ok := conn.(driver.QueryExecutor)
+	if !ok {
+		return false
+	}
+	stream, err := qe.Query(ctx, driver.BoundStatement{SQL: "SELECT @@lower_case_table_names"})
+	if err != nil || stream == nil {
+		return false
+	}
+	defer func() { _ = stream.Close() }()
+	row, hasRow, err := stream.Next(nil)
+	if err != nil || !hasRow || len(row) == 0 || row[0].Kind == dto.KindNull {
+		return false
+	}
+	val, convErr := strconv.Atoi(strings.TrimSpace(row[0].Text))
+	if convErr != nil {
+		return false
+	}
+	return val == 1 || val == 2
+}
+
 func (s *ERService) resolveEndpoint(
 	ctx context.Context,
 	connID, rawDB, rawSchema string,
 ) (resolvedEREndpoint, error) {
 	ep := resolvedEREndpoint{
-		connID:   connID,
-		database: rawDB,
-		schema:   rawSchema,
-		rawDB:    rawDB,
+		connID:    connID,
+		database:  rawDB,
+		schema:    rawSchema,
+		rawDB:     rawDB,
+		rawSchema: rawSchema,
 	}
 
 	if s.inspectSnapshot != nil {
@@ -294,11 +406,13 @@ func (s *ERService) resolveEndpoint(
 		}
 		ep.database = info.Snapshot.Database
 		ep.configVersion = info.Snapshot.ConfigVersion
+		ep.lifecycleEpoch = info.Snapshot.LifecycleEpoch
+		ep.hasSnapshot = true
 
 		// Validate explicit schema requirement for PostgreSQL and Oracle BEFORE applying any fallback.
 		if ep.engine == dto.EnginePostgres || ep.engine == dto.EngineOracle ||
 			info.Snapshot.Engine == dto.EnginePostgres || info.Snapshot.Engine == dto.EngineOracle {
-			if rawSchema == "" {
+			if strings.TrimSpace(rawSchema) == "" {
 				return resolvedEREndpoint{}, dto.NewAppError(
 					dto.ErrInvalidArgument,
 					"PostgreSQL / Oracle ER 图必须指定 Schema",
@@ -334,7 +448,7 @@ func (s *ERService) resolveEndpoint(
 }
 
 func validateSQLiteERDB(db string) *dto.AppError {
-	if db == "" || strings.EqualFold(db, "main") {
+	if db == "" || asciiFoldLower(db) == "main" {
 		return nil
 	}
 	return dto.NewAppError(dto.ErrInvalidArgument, fmt.Sprintf("SQLite ER 图仅支持 main 数据库，不支持 %q", db), db)
@@ -344,10 +458,11 @@ func (s *ERService) inspectOneERTable(
 	ctx context.Context,
 	ep resolvedEREndpoint,
 	detectedEngine dto.EngineType,
+	expectedLifecycle, expectedConfigVer uint64,
 	sm dto.TableSummary,
 ) (erTableInspectSlot, error) {
 	slot := erTableInspectSlot{summary: sm}
-	err := s.sessMgr.WithMetaConn(ctx, ep.connID, ep.database, func(conn driver.Conn) error {
+	err := s.sessMgr.WithMetaConnPinned(ctx, ep.connID, ep.database, expectedLifecycle, expectedConfigVer, func(conn driver.Conn) error {
 		insp, ok := conn.(driver.TableDesignInspector)
 		if !ok {
 			return dto.NewAppError(dto.ErrUnsupported, "当前数据库驱动不支持 ER 图表结构探测", string(detectedEngine))
@@ -408,7 +523,7 @@ func isFatalERInspectErr(ctx context.Context, err error) bool {
 	var ae *dto.AppError
 	if errors.As(err, &ae) {
 		switch ae.Code {
-		case dto.ErrStatementCanceled, dto.ErrSessionLost, dto.ErrConnectionFailed, dto.ErrTunnelFailed:
+		case dto.ErrStatementCanceled, dto.ErrSessionLost, dto.ErrConnectionFailed, dto.ErrTunnelFailed, dto.ErrPlanInvalidated:
 			return true
 		}
 	}
@@ -423,22 +538,6 @@ func formatERErrorReason(err error) string {
 	return strings.TrimSpace(err.Error())
 }
 
-func erIdentFoldAllowed(engine dto.EngineType) bool {
-	switch engine {
-	case dto.EngineMySQL, dto.EngineMariaDB, dto.EngineSQLite:
-		return true
-	default:
-		return false
-	}
-}
-
-func erIdentKey(engine dto.EngineType, ident string) string {
-	if erIdentFoldAllowed(engine) {
-		return strings.ToLower(ident)
-	}
-	return ident
-}
-
 func compareERTableName(a, b string) bool {
 	la := strings.ToLower(a)
 	lb := strings.ToLower(b)
@@ -449,11 +548,11 @@ func compareERTableName(a, b string) bool {
 }
 
 func selectERTables(
-	engine dto.EngineType,
+	rules erCaseRules,
 	summaries []dto.TableSummary,
 	filter []string,
 ) ([]dto.TableSummary, []string) {
-	foldAllowed := erIdentFoldAllowed(engine)
+	foldAllowed := rules.canFoldTable()
 
 	// Preserve exact catalog names (including whitespace-bearing names like " ").
 	all := make([]dto.TableSummary, 0, len(summaries))
@@ -472,7 +571,7 @@ func selectERTables(
 		byExact[sm.Name] = sm
 		all = append(all, sm)
 		if foldAllowed {
-			k := strings.ToLower(sm.Name)
+			k := rules.tableKey(sm.Name)
 			byFolded[k] = append(byFolded[k], sm)
 		}
 	}
@@ -502,7 +601,7 @@ func selectERTables(
 			continue
 		}
 		if foldAllowed {
-			matches := byFolded[strings.ToLower(reqName)]
+			matches := byFolded[rules.tableKey(reqName)]
 			if len(matches) == 1 {
 				sm := matches[0]
 				if !seenSelected[sm.Name] {
@@ -533,11 +632,12 @@ func selectERTables(
 
 func buildERGraph(
 	engine dto.EngineType,
+	rules erCaseRules,
 	database string,
 	schema string,
 	slots []erTableInspectSlot,
 ) ([]dto.ERTableNode, []dto.EREdge, []string) {
-	foldAllowed := erIdentFoldAllowed(engine)
+	foldAllowed := rules.canFoldTable()
 
 	nodes := make([]dto.ERTableNode, 0, len(slots))
 	var warnings []string
@@ -564,7 +664,7 @@ func buildERGraph(
 			pairs = append(pairs, nodeSpecPair{node: n})
 			nodeByExact[n.Name] = n
 			if foldAllowed {
-				k := strings.ToLower(n.Name)
+				k := rules.tableKey(n.Name)
 				nodesByFolded[k] = append(nodesByFolded[k], n)
 			}
 			continue
@@ -573,7 +673,7 @@ func buildERGraph(
 			continue
 		}
 
-		n := buildERTableNode(engine, schema, slot.summary, slot.spec)
+		n := buildERTableNode(rules, schema, slot.summary, slot.spec)
 		if len(n.Columns) == 0 && len(n.UnsupportedReasons) > 0 {
 			warnings = append(warnings, fmt.Sprintf("表 %s 受限于对象类型，仅展示基础节点: %s", n.Name, strings.Join(n.UnsupportedReasons, "; ")))
 		}
@@ -581,7 +681,7 @@ func buildERGraph(
 		pairs = append(pairs, nodeSpecPair{node: n, spec: slot.spec})
 		nodeByExact[n.Name] = n
 		if foldAllowed {
-			k := strings.ToLower(n.Name)
+			k := rules.tableKey(n.Name)
 			nodesByFolded[k] = append(nodesByFolded[k], n)
 		}
 	}
@@ -591,7 +691,7 @@ func buildERGraph(
 			return n, true
 		}
 		if foldAllowed {
-			matches := nodesByFolded[strings.ToLower(tableName)]
+			matches := nodesByFolded[rules.tableKey(tableName)]
 			if len(matches) == 1 {
 				return matches[0], true
 			}
@@ -615,8 +715,9 @@ func buildERGraph(
 				continue
 			}
 
-			refSchema := strings.TrimSpace(fk.RefSchema)
-			crossSchema := isCrossSchemaRef(engine, ownScope, refSchema)
+			// Preserve fk.RefSchema verbatim (never trim leading/trailing spaces).
+			refSchema := fk.RefSchema
+			crossSchema := isCrossSchemaRef(rules, ownScope, refSchema)
 
 			targetSchema := schema
 			if crossSchema {
@@ -636,17 +737,17 @@ func buildERGraph(
 			}
 			externalTarget := crossSchema || !targetFound
 
-			srcCols := canonicalizeERColumnList(engine, fk.Columns, srcNode.Columns)
+			srcCols := canonicalizeERColumnList(rules, fk.Columns, srcNode.Columns)
 			var tgtCols []string
 			if !externalTarget {
-				tgtCols = canonicalizeERColumnList(engine, fk.RefColumns, targetNode.Columns)
+				tgtCols = canonicalizeERColumnList(rules, fk.RefColumns, targetNode.Columns)
 			} else {
 				tgtCols = make([]string, len(fk.RefColumns))
 				copy(tgtCols, fk.RefColumns)
 			}
 
 			cardinality := dto.ERCardinalityOneToMany
-			if isOneToOneFK(engine, srcCols, srcNode.PrimaryKeys, pair.spec.Indexes) {
+			if isOneToOneFK(rules, srcCols, srcNode.PrimaryKeys, pair.spec.Indexes) {
 				cardinality = dto.ERCardinalityOneToOne
 			}
 
@@ -686,7 +787,7 @@ func buildERGraph(
 }
 
 func buildERTableNode(
-	engine dto.EngineType,
+	rules erCaseRules,
 	defaultSchema string,
 	sm dto.TableSummary,
 	spec *dto.TableDesignSpec,
@@ -711,7 +812,7 @@ func buildERTableNode(
 	for _, fk := range spec.ForeignKeys {
 		for _, c := range fk.Columns {
 			if c != "" {
-				fkColKeys[erIdentKey(engine, c)] = true
+				fkColKeys[rules.colKey(c)] = true
 			}
 		}
 	}
@@ -723,7 +824,7 @@ func buildERTableNode(
 			continue
 		}
 		if len(idx.Columns) == 1 && idx.Columns[0] != "" {
-			uniqueColKeys[erIdentKey(engine, idx.Columns[0])] = true
+			uniqueColKeys[rules.colKey(idx.Columns[0])] = true
 		}
 	}
 
@@ -735,7 +836,7 @@ func buildERTableNode(
 	pkEntries := make([]pkEntry, 0)
 	cols := make([]dto.ERColumn, 0, len(spec.Columns))
 	for i, c := range spec.Columns {
-		key := erIdentKey(engine, c.Name)
+		key := rules.colKey(c.Name)
 		var defPtr *string
 		if c.DefaultExpr != nil {
 			v := *c.DefaultExpr
@@ -780,14 +881,14 @@ func buildERTableNode(
 	if len(primaryKeys) == 0 {
 		for _, idx := range spec.Indexes {
 			if idx.IsPrimary && !idx.IsExpression && len(idx.Columns) > 0 {
-				pkCols := canonicalizeERColumnList(engine, idx.Columns, cols)
+				pkCols := canonicalizeERColumnList(rules, idx.Columns, cols)
 				primaryKeys = append(primaryKeys, pkCols...)
 				pkSet := make(map[string]bool, len(pkCols))
 				for _, pk := range pkCols {
-					pkSet[erIdentKey(engine, pk)] = true
+					pkSet[rules.colKey(pk)] = true
 				}
 				for i := range cols {
-					if pkSet[erIdentKey(engine, cols[i].Name)] {
+					if pkSet[rules.colKey(cols[i].Name)] {
 						cols[i].IsPrimaryKey = true
 					}
 				}
@@ -812,25 +913,22 @@ func buildERTableNode(
 	}
 }
 
-func isCrossSchemaRef(engine dto.EngineType, ownScope, refSchema string) bool {
+func isCrossSchemaRef(rules erCaseRules, ownScope, refSchema string) bool {
 	if refSchema == "" {
 		return false
 	}
 	if ownScope == "" {
 		return true
 	}
-	if erIdentFoldAllowed(engine) {
-		return !strings.EqualFold(refSchema, ownScope)
-	}
-	return refSchema != ownScope
+	return rules.tableKey(refSchema) != rules.tableKey(ownScope)
 }
 
-func canonicalizeERColumnList(engine dto.EngineType, raw []string, tableCols []dto.ERColumn) []string {
+func canonicalizeERColumnList(rules erCaseRules, raw []string, tableCols []dto.ERColumn) []string {
 	out := make([]string, 0, len(raw))
 	if len(raw) == 0 {
 		return out
 	}
-	foldAllowed := erIdentFoldAllowed(engine)
+	foldAllowed := rules.canFoldCol()
 	exact := make(map[string]string, len(tableCols))
 	var folded map[string][]string
 	if foldAllowed {
@@ -839,7 +937,7 @@ func canonicalizeERColumnList(engine dto.EngineType, raw []string, tableCols []d
 	for _, c := range tableCols {
 		exact[c.Name] = c.Name
 		if foldAllowed {
-			k := strings.ToLower(c.Name)
+			k := rules.colKey(c.Name)
 			folded[k] = append(folded[k], c.Name)
 		}
 	}
@@ -850,7 +948,7 @@ func canonicalizeERColumnList(engine dto.EngineType, raw []string, tableCols []d
 			continue
 		}
 		if foldAllowed {
-			if matches := folded[strings.ToLower(col)]; len(matches) == 1 {
+			if matches := folded[rules.colKey(col)]; len(matches) == 1 {
 				out = append(out, matches[0])
 				continue
 			}
@@ -863,16 +961,16 @@ func canonicalizeERColumnList(engine dto.EngineType, raw []string, tableCols []d
 // isOneToOneFK returns true ONLY when fkCols (as a column set) matches the source table's
 // Primary Key OR a non-partial (WhereClause == ""), non-expression (!IsExpression) UNIQUE index.
 func isOneToOneFK(
-	engine dto.EngineType,
+	rules erCaseRules,
 	fkCols []string,
 	primaryKeys []string,
 	indexes []dto.DesignerIndex,
 ) bool {
-	fkSet := columnNameSet(engine, fkCols)
+	fkSet := columnNameSet(rules, fkCols)
 	if len(fkSet) == 0 {
 		return false
 	}
-	if len(primaryKeys) > 0 && columnSetsEqual(fkSet, columnNameSet(engine, primaryKeys)) {
+	if len(primaryKeys) > 0 && columnSetsEqual(fkSet, columnNameSet(rules, primaryKeys)) {
 		return true
 	}
 	for _, idx := range indexes {
@@ -882,20 +980,20 @@ func isOneToOneFK(
 		if len(idx.Columns) == 0 {
 			continue
 		}
-		if columnSetsEqual(fkSet, columnNameSet(engine, idx.Columns)) {
+		if columnSetsEqual(fkSet, columnNameSet(rules, idx.Columns)) {
 			return true
 		}
 	}
 	return false
 }
 
-func columnNameSet(engine dto.EngineType, cols []string) map[string]struct{} {
+func columnNameSet(rules erCaseRules, cols []string) map[string]struct{} {
 	set := make(map[string]struct{}, len(cols))
 	for _, c := range cols {
 		if c == "" {
 			continue
 		}
-		set[erIdentKey(engine, c)] = struct{}{}
+		set[rules.colKey(c)] = struct{}{}
 	}
 	return set
 }

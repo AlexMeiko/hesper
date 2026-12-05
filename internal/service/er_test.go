@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"hesper/internal/binding"
@@ -23,19 +25,22 @@ import (
 )
 
 type erMockBehavior struct {
-	engine      dto.EngineType
-	currentDB   string
-	tables      []dto.TableSummary
-	listErr     error
-	specs       map[string]*dto.TableDesignSpec
-	inspectErrs map[string]error
-	onInspect   func(ctx context.Context, db, schema, table string) (*dto.TableDesignSpec, error)
+	engine              dto.EngineType
+	currentDB           string
+	lowerCaseTableNames *int // nil => query fails/unavailable (defaults to case-sensitive)
+	tables              []dto.TableSummary
+	listErr             error
+	onListTables        func(ctx context.Context, db, schema string) ([]dto.TableSummary, error)
+	specs               map[string]*dto.TableDesignSpec
+	inspectErrs         map[string]error
+	onInspect           func(ctx context.Context, db, schema, table string) (*dto.TableDesignSpec, error)
 }
 
 type erMockOpener struct {
 	engine dto.EngineType
 	mu     sync.Mutex
 	beh    erMockBehavior
+	opened atomic.Int32
 }
 
 func newERMockOpener(engine dto.EngineType, beh erMockBehavior) *erMockOpener {
@@ -46,6 +51,7 @@ func newERMockOpener(engine dto.EngineType, beh erMockBehavior) *erMockOpener {
 func (o *erMockOpener) Type() dto.EngineType { return o.engine }
 
 func (o *erMockOpener) Open(_ context.Context, cfg driver.ResolvedConfig) (driver.Conn, error) {
+	o.opened.Add(1)
 	o.mu.Lock()
 	b := o.beh
 	o.mu.Unlock()
@@ -71,7 +77,46 @@ var (
 	_ driver.Conn                 = (*erMockConn)(nil)
 	_ driver.MetaInspector        = (*erMockConn)(nil)
 	_ driver.TableDesignInspector = (*erMockConn)(nil)
+	_ driver.QueryExecutor        = (*erMockConn)(nil)
 )
+
+type erMockRowStream struct {
+	cols   []dto.ColumnMeta
+	rows   [][]dto.CellValue
+	idx    int
+	closed bool
+}
+
+func (s *erMockRowStream) Columns() []dto.ColumnMeta { return s.cols }
+func (s *erMockRowStream) Close() error              { s.closed = true; return nil }
+func (s *erMockRowStream) Next(_ driver.BlobRegistrar) ([]dto.CellValue, bool, error) {
+	if s.idx >= len(s.rows) {
+		return nil, false, nil
+	}
+	r := s.rows[s.idx]
+	s.idx++
+	return r, true, nil
+}
+
+func (c *erMockConn) Query(ctx context.Context, stmt driver.BoundStatement) (driver.RowStream, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if strings.Contains(strings.ToLower(stmt.SQL), "@@lower_case_table_names") {
+		if c.beh.lowerCaseTableNames == nil {
+			return nil, dto.NewAppError(dto.ErrUnsupported, "lower_case_table_names unavailable", "")
+		}
+		return &erMockRowStream{
+			cols: []dto.ColumnMeta{{Name: "@@lower_case_table_names", DatabaseType: "INT", Kind: dto.KindInt}},
+			rows: [][]dto.CellValue{{{Kind: dto.KindInt, Text: strconv.Itoa(*c.beh.lowerCaseTableNames)}}},
+		}, nil
+	}
+	return nil, dto.NewAppError(dto.ErrUnsupported, "unexpected mock query", stmt.SQL)
+}
+
+func (c *erMockConn) Exec(context.Context, driver.BoundStatement) (driver.ExecFact, error) {
+	return driver.ExecFact{}, dto.NewAppError(dto.ErrUnsupported, "read-only mock", "")
+}
 
 func (c *erMockConn) Ping(ctx context.Context) error { return ctx.Err() }
 func (c *erMockConn) Close() error                   { return nil }
@@ -113,9 +158,12 @@ func (c *erMockConn) ListSchemas(context.Context, string) ([]string, error) {
 	return []string{"public"}, nil
 }
 
-func (c *erMockConn) ListTables(ctx context.Context, _, _ string) ([]dto.TableSummary, error) {
+func (c *erMockConn) ListTables(ctx context.Context, db, schema string) ([]dto.TableSummary, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if c.beh.onListTables != nil {
+		return c.beh.onListTables(ctx, db, schema)
 	}
 	if c.beh.listErr != nil {
 		return nil, c.beh.listErr
@@ -684,49 +732,160 @@ func TestERService_CrossSchemaCaseSensitivityPerDialect(t *testing.T) {
 		t.Fatalf("PG case-differing RefSchema 'Public' vs 'public' must be CrossSchema=true ExternalTarget=true, got %+v", e)
 	}
 
-	// MySQL: case-insensitive scope ("SHOP" == "shop" => CrossSchema=false, ExternalTarget=false).
-	myOp := newERMockOpener(dto.EngineMySQL, erMockBehavior{
-		currentDB: "shop",
-		tables: []dto.TableSummary{
-			{Database: "shop", Name: "users"},
-			{Database: "shop", Name: "orders"},
-		},
-		specs: map[string]*dto.TableDesignSpec{
-			"users": {
-				Database: "shop", Table: "users", Dialect: dto.EngineMySQL,
-				Columns: []dto.DesignerColumn{{Name: "id", DataType: "bigint", PrimaryKey: true}},
+	// MySQL with lower_case_table_names=0 (Linux default): DB & table names are case-sensitive
+	// ("SHOP" != "shop" => CrossSchema=true ExternalTarget=true; "USERS" != "users" => ExternalTarget=true),
+	// while column names remain case-insensitive!
+	intPtr := func(v int) *int { return &v }
+	t.Run("MySQL_LowerCaseTableNames0_CaseSensitiveDBAndTables", func(t *testing.T) {
+		myOp := newERMockOpener(dto.EngineMySQL, erMockBehavior{
+			currentDB:           "shop",
+			lowerCaseTableNames: intPtr(0),
+			tables: []dto.TableSummary{
+				{Database: "shop", Name: "users"},
+				{Database: "shop", Name: "orders"},
 			},
-			"orders": {
-				Database: "shop", Table: "orders", Dialect: dto.EngineMySQL,
-				Columns: []dto.DesignerColumn{
-					{Name: "id", DataType: "bigint", PrimaryKey: true},
-					{Name: "user_id", DataType: "bigint"},
+			specs: map[string]*dto.TableDesignSpec{
+				"users": {
+					Database: "shop", Table: "users", Dialect: dto.EngineMySQL,
+					Columns: []dto.DesignerColumn{{Name: "id", DataType: "bigint", PrimaryKey: true}},
 				},
-				ForeignKeys: []dto.DesignerForeignKey{
-					{Name: "fk_same_case_fold", Columns: []string{"user_id"}, RefSchema: "SHOP", RefTable: "USERS", RefColumns: []string{"ID"}},
+				"orders": {
+					Database: "shop", Table: "orders", Dialect: dto.EngineMySQL,
+					Columns: []dto.DesignerColumn{
+						{Name: "id", DataType: "bigint", PrimaryKey: true},
+						{Name: "user_id", DataType: "bigint"},
+						{Name: "other_user_id", DataType: "bigint"},
+					},
+					Indexes: []dto.DesignerIndex{
+						{Name: "uq_user_id", Unique: true, Columns: []string{"user_id"}},
+					},
+					ForeignKeys: []dto.DesignerForeignKey{
+						{Name: "fk_cross_db_case", Columns: []string{"USER_ID"}, RefSchema: "SHOP", RefTable: "users", RefColumns: []string{"id"}},
+						{Name: "fk_diff_table_case", Columns: []string{"other_user_id"}, RefSchema: "", RefTable: "USERS", RefColumns: []string{"id"}},
+					},
 				},
 			},
-		},
+		})
+		stMy := newERTestStack(t, myOp)
+		myConn, err := stMy.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+			Name:   "my-lctn-0",
+			Driver: dto.EngineMySQL,
+			Params: dto.ConnectionParams{Host: "127.0.0.1", Port: 3306, Username: "root", DefaultDatabase: "shop"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		myRes, err := stMy.erSvc.GetSchemaERGraph(ctx, dto.ERGraphRequest{
+			ConnectionID: myConn.ID,
+			Database:     "shop",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if e := findEREdge(t, myRes, "orders", "fk_cross_db_case"); !e.CrossSchema || !e.ExternalTarget || e.TargetSchema != "SHOP" || e.Cardinality != dto.ERCardinalityOneToOne || !reflect.DeepEqual(e.SourceColumns, []string{"user_id"}) {
+			t.Fatalf("MySQL lctn=0 must treat 'SHOP' vs 'shop' as CrossSchema+External while keeping columns case-insensitive (1:1), got %+v", e)
+		}
+		if e := findEREdge(t, myRes, "orders", "fk_diff_table_case"); e.CrossSchema || !e.ExternalTarget || e.TargetTable != "USERS" {
+			t.Fatalf("MySQL lctn=0 must treat 'USERS' vs 'users' as distinct (ExternalTarget=true), got %+v", e)
+		}
+		if c := findERColumn(t, findERNode(t, myRes, "orders"), "user_id"); !c.IsForeignKey || !c.IsUnique {
+			t.Fatalf("MySQL columns must stay case-insensitive even under lctn=0, got %+v", c)
+		}
 	})
-	stMy := newERTestStack(t, myOp)
-	myConn, err := stMy.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
-		Name:   "my-case",
-		Driver: dto.EngineMySQL,
-		Params: dto.ConnectionParams{Host: "127.0.0.1", Port: 3306, Username: "root", DefaultDatabase: "shop"},
+
+	// MySQL with lower_case_table_names=1: DB & table names fold ("SHOP" == "shop" => local, "USERS" -> "users").
+	t.Run("MySQL_LowerCaseTableNames1_CaseInsensitiveDBAndTables", func(t *testing.T) {
+		myOp := newERMockOpener(dto.EngineMySQL, erMockBehavior{
+			currentDB:           "shop",
+			lowerCaseTableNames: intPtr(1),
+			tables: []dto.TableSummary{
+				{Database: "shop", Name: "users"},
+				{Database: "shop", Name: "orders"},
+			},
+			specs: map[string]*dto.TableDesignSpec{
+				"users": {
+					Database: "shop", Table: "users", Dialect: dto.EngineMySQL,
+					Columns: []dto.DesignerColumn{{Name: "id", DataType: "bigint", PrimaryKey: true}},
+				},
+				"orders": {
+					Database: "shop", Table: "orders", Dialect: dto.EngineMySQL,
+					Columns: []dto.DesignerColumn{
+						{Name: "id", DataType: "bigint", PrimaryKey: true},
+						{Name: "user_id", DataType: "bigint"},
+					},
+					ForeignKeys: []dto.DesignerForeignKey{
+						{Name: "fk_same_case_fold", Columns: []string{"user_id"}, RefSchema: "SHOP", RefTable: "USERS", RefColumns: []string{"ID"}},
+					},
+				},
+			},
+		})
+		stMy := newERTestStack(t, myOp)
+		myConn, err := stMy.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+			Name:   "my-lctn-1",
+			Driver: dto.EngineMySQL,
+			Params: dto.ConnectionParams{Host: "127.0.0.1", Port: 3306, Username: "root", DefaultDatabase: "shop"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		myRes, err := stMy.erSvc.GetSchemaERGraph(ctx, dto.ERGraphRequest{
+			ConnectionID: myConn.ID,
+			Database:     "shop",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if e := findEREdge(t, myRes, "orders", "fk_same_case_fold"); e.CrossSchema || e.ExternalTarget || e.TargetTable != "users" || !reflect.DeepEqual(e.TargetColumns, []string{"id"}) {
+			t.Fatalf("MySQL lctn=1 must resolve 'SHOP'.'USERS'('ID') locally and canonicalize names, got %+v", e)
+		}
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	myRes, err := stMy.erSvc.GetSchemaERGraph(ctx, dto.ERGraphRequest{
-		ConnectionID: myConn.ID,
-		Database:     "shop",
+
+	// MySQL when @@lower_case_table_names probe is unavailable: defaults safely to case-sensitive (0).
+	t.Run("MySQL_LowerCaseTableNamesUnavailable_DefaultsCaseSensitive", func(t *testing.T) {
+		myOp := newERMockOpener(dto.EngineMySQL, erMockBehavior{
+			currentDB:           "shop",
+			lowerCaseTableNames: nil,
+			tables: []dto.TableSummary{
+				{Database: "shop", Name: "users"},
+				{Database: "shop", Name: "orders"},
+			},
+			specs: map[string]*dto.TableDesignSpec{
+				"users": {
+					Database: "shop", Table: "users", Dialect: dto.EngineMySQL,
+					Columns: []dto.DesignerColumn{{Name: "id", DataType: "bigint", PrimaryKey: true}},
+				},
+				"orders": {
+					Database: "shop", Table: "orders", Dialect: dto.EngineMySQL,
+					Columns: []dto.DesignerColumn{
+						{Name: "id", DataType: "bigint", PrimaryKey: true},
+						{Name: "user_id", DataType: "bigint"},
+					},
+					ForeignKeys: []dto.DesignerForeignKey{
+						{Name: "fk_probe_fallback", Columns: []string{"user_id"}, RefSchema: "SHOP", RefTable: "users", RefColumns: []string{"id"}},
+					},
+				},
+			},
+		})
+		stMy := newERTestStack(t, myOp)
+		myConn, err := stMy.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+			Name:   "my-lctn-nil",
+			Driver: dto.EngineMySQL,
+			Params: dto.ConnectionParams{Host: "127.0.0.1", Port: 3306, Username: "root", DefaultDatabase: "shop"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		myRes, err := stMy.erSvc.GetSchemaERGraph(ctx, dto.ERGraphRequest{
+			ConnectionID: myConn.ID,
+			Database:     "shop",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if e := findEREdge(t, myRes, "orders", "fk_probe_fallback"); !e.CrossSchema || !e.ExternalTarget || e.TargetSchema != "SHOP" {
+			t.Fatalf("MySQL unavailable lctn probe must default to case-sensitive (CrossSchema=true), got %+v", e)
+		}
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if e := findEREdge(t, myRes, "orders", "fk_same_case_fold"); e.CrossSchema || e.ExternalTarget || e.TargetTable != "users" || !reflect.DeepEqual(e.TargetColumns, []string{"id"}) {
-		t.Fatalf("MySQL case-folded same DB/table must resolve locally and canonicalize names, got %+v", e)
-	}
 }
 
 func TestERService_TruncationSubsetFilterAndHardCap(t *testing.T) {
@@ -914,4 +1073,303 @@ func TestERService_PerTableErrorToleranceAndContextCancel(t *testing.T) {
 	if err == nil {
 		t.Fatalf("expected error on canceled context")
 	}
+}
+
+func TestERService_SpacedSchemaAndRefSchemaPreserved(t *testing.T) {
+	ctx := context.Background()
+	const spacedSchema = " sales "
+
+	var (
+		mu              sync.Mutex
+		listedSchemas   []string
+		inspectedSchema []string
+	)
+	pgOp := newERMockOpener(dto.EnginePostgres, erMockBehavior{
+		currentDB: "app",
+		onListTables: func(_ context.Context, db, schema string) ([]dto.TableSummary, error) {
+			mu.Lock()
+			listedSchemas = append(listedSchemas, schema)
+			mu.Unlock()
+			return []dto.TableSummary{
+				{Database: db, Schema: schema, Name: "customers"},
+				{Database: db, Schema: schema, Name: "orders"},
+			}, nil
+		},
+		onInspect: func(_ context.Context, db, schema, table string) (*dto.TableDesignSpec, error) {
+			mu.Lock()
+			inspectedSchema = append(inspectedSchema, schema)
+			mu.Unlock()
+			if table == "customers" {
+				return &dto.TableDesignSpec{
+					Database: db, Schema: schema, Table: "customers", Dialect: dto.EnginePostgres,
+					Columns: []dto.DesignerColumn{{Name: "id", DataType: "bigint", PrimaryKey: true}},
+				}, nil
+			}
+			return &dto.TableDesignSpec{
+				Database: db, Schema: schema, Table: "orders", Dialect: dto.EnginePostgres,
+				Columns: []dto.DesignerColumn{
+					{Name: "id", DataType: "bigint", PrimaryKey: true},
+					{Name: "same_cust_id", DataType: "bigint"},
+					{Name: "trimmed_cust_id", DataType: "bigint"},
+					{Name: "spaced_auth_id", DataType: "bigint"},
+				},
+				ForeignKeys: []dto.DesignerForeignKey{
+					{Name: "fk_same_spaced", Columns: []string{"same_cust_id"}, RefSchema: spacedSchema, RefTable: "customers", RefColumns: []string{"id"}},
+					{Name: "fk_trimmed_diff", Columns: []string{"trimmed_cust_id"}, RefSchema: "sales", RefTable: "customers", RefColumns: []string{"id"}},
+					{Name: "fk_spaced_ext", Columns: []string{"spaced_auth_id"}, RefSchema: " auth ", RefTable: "accounts", RefColumns: []string{"id"}},
+				},
+			}, nil
+		},
+	})
+	st := newERTestStack(t, pgOp)
+	conn, err := st.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+		Name:   "pg-spaced",
+		Driver: dto.EnginePostgres,
+		Params: dto.ConnectionParams{Host: "127.0.0.1", Port: 5432, Username: "pg", DefaultDatabase: "app"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Whitespace-only schema is still blank and must be rejected.
+	_, err = st.erSvc.GetSchemaERGraph(ctx, dto.ERGraphRequest{
+		ConnectionID: conn.ID,
+		Database:     "app",
+		Schema:       "   ",
+	})
+	var ae *dto.AppError
+	if !errors.As(err, &ae) || ae.Code != dto.ErrInvalidArgument {
+		t.Fatalf("expected ErrInvalidArgument for blank whitespace-only schema, got: %v", err)
+	}
+
+	res, err := st.erSvc.GetSchemaERGraph(ctx, dto.ERGraphRequest{
+		ConnectionID: conn.ID,
+		Database:     "app",
+		Schema:       spacedSchema,
+	})
+	if err != nil {
+		t.Fatalf("GetSchemaERGraph on spaced schema failed: %v", err)
+	}
+	if res.Schema != spacedSchema {
+		t.Fatalf("expected exact schema %q, got %q", spacedSchema, res.Schema)
+	}
+	if len(listedSchemas) != 1 || listedSchemas[0] != spacedSchema {
+		t.Fatalf("expected ListTables to receive exact %q, got %q", spacedSchema, listedSchemas)
+	}
+	for _, s := range inspectedSchema {
+		if s != spacedSchema {
+			t.Fatalf("expected InspectTableDesign to receive exact %q, got %q", spacedSchema, s)
+		}
+	}
+	if e := findEREdge(t, res, "orders", "fk_same_spaced"); e.CrossSchema || e.ExternalTarget || e.TargetSchema != spacedSchema {
+		t.Fatalf("RefSchema %q matching graph schema must stay local with verbatim TargetSchema, got %+v", spacedSchema, e)
+	}
+	if e := findEREdge(t, res, "orders", "fk_trimmed_diff"); !e.CrossSchema || !e.ExternalTarget || e.TargetSchema != "sales" {
+		t.Fatalf("RefSchema 'sales' vs graph schema %q must be CrossSchema=true ExternalTarget=true, got %+v", spacedSchema, e)
+	}
+	if e := findEREdge(t, res, "orders", "fk_spaced_ext"); !e.CrossSchema || !e.ExternalTarget || e.TargetSchema != " auth " {
+		t.Fatalf("RefSchema ' auth ' must be preserved verbatim without trimming, got %+v", e)
+	}
+}
+
+func TestERService_SQLiteNonASCIICaseStaysDistinct(t *testing.T) {
+	ctx := context.Background()
+
+	sqOp := newERMockOpener(dto.EngineSQLite, erMockBehavior{
+		currentDB: "main",
+		tables: []dto.TableSummary{
+			{Database: "main", Name: "parent"},
+			{Database: "main", Name: "child_non_ascii"},
+			{Database: "main", Name: "child_ascii"},
+		},
+		specs: map[string]*dto.TableDesignSpec{
+			"parent": {
+				Database: "main", Table: "parent", Dialect: dto.EngineSQLite,
+				Columns: []dto.DesignerColumn{{Name: "id", DataType: "INTEGER", PrimaryKey: true}},
+			},
+			// SQLite folds ASCII only: "Ä" != "ä"! PK("Ä") and UNIQUE("Ä") must NOT match FK("ä").
+			"child_non_ascii": {
+				Database: "main", Table: "child_non_ascii", Dialect: dto.EngineSQLite,
+				Columns: []dto.DesignerColumn{
+					{Name: "Ä", DataType: "INTEGER", PrimaryKey: true, PrimaryKeyOrdinal: 1},
+					{Name: "ä", DataType: "INTEGER"},
+				},
+				Indexes: []dto.DesignerIndex{
+					{Name: "uq_upper_umlaut", Unique: true, Columns: []string{"Ä"}},
+				},
+				ForeignKeys: []dto.DesignerForeignKey{
+					{Name: "fk_lower_umlaut", Columns: []string{"ä"}, RefTable: "parent", RefColumns: []string{"id"}},
+				},
+			},
+			// ASCII case folding STILL applies on SQLite: FK("USER_ID") matches PK("user_id") => 1:1.
+			"child_ascii": {
+				Database: "main", Table: "child_ascii", Dialect: dto.EngineSQLite,
+				Columns: []dto.DesignerColumn{
+					{Name: "user_id", DataType: "INTEGER", PrimaryKey: true, PrimaryKeyOrdinal: 1},
+				},
+				ForeignKeys: []dto.DesignerForeignKey{
+					{Name: "fk_ascii_fold", Columns: []string{"USER_ID"}, RefTable: "PARENT", RefColumns: []string{"ID"}},
+				},
+			},
+		},
+	})
+	st := newERTestStack(t, sqOp)
+	conn, err := st.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+		Name:   "sq-ascii-fold",
+		Driver: dto.EngineSQLite,
+		Params: dto.ConnectionParams{FilePath: filepath.Join(st.tmpDir, "ascii.db")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := st.erSvc.GetSchemaERGraph(ctx, dto.ERGraphRequest{
+		ConnectionID: conn.ID,
+		Database:     "main",
+	})
+	if err != nil {
+		t.Fatalf("SQLite non-ASCII ER failed: %v", err)
+	}
+
+	nonASCII := findERNode(t, res, "child_non_ascii")
+	if c := findERColumn(t, nonASCII, "Ä"); !c.IsPrimaryKey || c.IsForeignKey || !c.IsUnique {
+		t.Fatalf("expected 'Ä' to be PK+Unique and NOT FK, got %+v", c)
+	}
+	if c := findERColumn(t, nonASCII, "ä"); c.IsPrimaryKey || !c.IsForeignKey || c.IsUnique {
+		t.Fatalf("expected 'ä' to be FK only (distinct from 'Ä'), got %+v", c)
+	}
+	if e := findEREdge(t, res, "child_non_ascii", "fk_lower_umlaut"); e.Cardinality != dto.ERCardinalityOneToMany {
+		t.Fatalf("SQLite 'Ä' vs 'ä' must stay distinct (1:N, not 1:1), got %+v", e)
+	}
+	if e := findEREdge(t, res, "child_ascii", "fk_ascii_fold"); e.Cardinality != dto.ERCardinalityOneToOne || e.TargetTable != "parent" || !reflect.DeepEqual(e.SourceColumns, []string{"user_id"}) || !reflect.DeepEqual(e.TargetColumns, []string{"id"}) {
+		t.Fatalf("SQLite ASCII fold should still resolve 1:1 and canonicalize names, got %+v", e)
+	}
+}
+
+func TestERService_PinnedLifecycleAndConfigVersionGuards(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("MidFlightSaveConnectionInvalidatesERGraph", func(t *testing.T) {
+		var (
+			once    sync.Once
+			connDTO dto.ConnectionDTO
+			st      *erTestStack
+			saveErr error
+		)
+		pgOp := newERMockOpener(dto.EnginePostgres, erMockBehavior{
+			currentDB: "app",
+			tables: []dto.TableSummary{
+				{Database: "app", Schema: "public", Name: "t_a"},
+				{Database: "app", Schema: "public", Name: "t_b"},
+			},
+			onInspect: func(_ context.Context, db, schema, table string) (*dto.TableDesignSpec, error) {
+				once.Do(func() {
+					// Simulate editing the connection config mid-flight while ER inspection is running.
+					_, saveErr = st.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+						ID:     connDTO.ID,
+						Name:   "pg-edited-midflight",
+						Driver: dto.EnginePostgres,
+						Params: dto.ConnectionParams{Host: "127.0.0.2", Port: 5432, Username: "pg", DefaultDatabase: "app"},
+					})
+				})
+				return &dto.TableDesignSpec{
+					Database: db, Schema: schema, Table: table, Dialect: dto.EnginePostgres,
+					Columns: []dto.DesignerColumn{{Name: "id", DataType: "bigint", PrimaryKey: true}},
+				}, nil
+			},
+		})
+		st = newERTestStack(t, pgOp)
+		var err error
+		connDTO, err = st.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+			Name:   "pg-initial",
+			Driver: dto.EnginePostgres,
+			Params: dto.ConnectionParams{Host: "127.0.0.1", Port: 5432, Username: "pg", DefaultDatabase: "app"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		_, err = st.erSvc.GetSchemaERGraph(ctx, dto.ERGraphRequest{
+			ConnectionID: connDTO.ID,
+			Database:     "app",
+			Schema:       "public",
+		})
+		if saveErr != nil {
+			t.Fatalf("mid-flight SaveConnection failed: %v", saveErr)
+		}
+		var ae *dto.AppError
+		if !errors.As(err, &ae) || ae.Code != dto.ErrPlanInvalidated {
+			t.Fatalf("expected ErrPlanInvalidated when connection config changes mid-flight, got: %v", err)
+		}
+	})
+
+	t.Run("WarmedIdlePoolFromNewerConfigRejectedByWithMetaConnPinned", func(t *testing.T) {
+		op := newERMockOpener(dto.EnginePostgres, erMockBehavior{currentDB: "app"})
+		reg := driver.NewRegistry()
+		reg.Register(op)
+
+		var liveCfgVer atomic.Uint64
+		liveCfgVer.Store(2) // Config B is active and warms the idle pool on lifecycle 0.
+
+		mgr := session.NewManager(reg, func(_ context.Context, connID, overrideDB string) (driver.ResolvedConfig, error) {
+			return driver.ResolvedConfig{
+				ConnectionID:  connID,
+				Engine:        dto.EnginePostgres,
+				Database:      overrideDB,
+				ConfigVersion: liveCfgVer.Load(),
+			}, nil
+		})
+		t.Cleanup(mgr.CloseAll)
+
+		const connID = "conn-cfg-mix"
+		life := mgr.CurrentLifecycleEpoch(connID)
+
+		// Warm the Track A idle pool with a Config B (version=2) connection.
+		if err := mgr.WithMetaConnPinned(ctx, connID, "app", life, 2, func(driver.Conn) error { return nil }); err != nil {
+			t.Fatalf("warm config B pool: %v", err)
+		}
+		if got := op.opened.Load(); got != 1 {
+			t.Fatalf("expected 1 opened conn after warmup, got %d", got)
+		}
+
+		// Stale caller pinned to Config A (expectedConfigVer=1) MUST be rejected with ErrPlanInvalidated
+		// without invoking fn, without opening a new conn, and without evicting Config B's idle conn!
+		fnCalled := false
+		err := mgr.WithMetaConnPinned(ctx, connID, "app", life, 1, func(driver.Conn) error {
+			fnCalled = true
+			return nil
+		})
+		var ae *dto.AppError
+		if !errors.As(err, &ae) || ae.Code != dto.ErrPlanInvalidated {
+			t.Fatalf("expected ErrPlanInvalidated for stale configVer=1 against warmed configVer=2 idle conn, got: %v", err)
+		}
+		if fnCalled {
+			t.Fatalf("callback must NOT run when idle pool configVer mismatches expectedConfigVer")
+		}
+		if got := op.opened.Load(); got != 1 {
+			t.Fatalf("expected no extra connection opened on mismatch, got %d", got)
+		}
+
+		// Subsequent Config B (expectedConfigVer=2) call still cleanly reuses the intact warmed idle conn!
+		if err := mgr.WithMetaConnPinned(ctx, connID, "app", life, 2, func(driver.Conn) error { return nil }); err != nil {
+			t.Fatalf("reuse warmed config B conn failed: %v", err)
+		}
+		if got := op.opened.Load(); got != 1 {
+			t.Fatalf("expected warmed config B idle conn reused (opens=1), got %d", got)
+		}
+
+		// Advancing lifecycle rejects stale expectedLifecycle immediately without creating a next-lifecycle pool or dialing.
+		mgr.AdvanceConnectionLifecycle(connID)
+		staleCalled := false
+		err = mgr.WithMetaConnPinned(ctx, connID, "app", life, 2, func(driver.Conn) error {
+			staleCalled = true
+			return nil
+		})
+		if !errors.As(err, &ae) || ae.Code != dto.ErrPlanInvalidated {
+			t.Fatalf("expected ErrPlanInvalidated on stale lifecycle epoch, got: %v", err)
+		}
+		if staleCalled || op.opened.Load() != 1 {
+			t.Fatalf("stale lifecycle must not invoke fn or dial new connection (called=%v opens=%d)", staleCalled, op.opened.Load())
+		}
+	})
 }

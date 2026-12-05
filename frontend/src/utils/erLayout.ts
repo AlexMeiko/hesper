@@ -88,6 +88,40 @@ function compareStrings(a: string, b: string): number {
 }
 
 /**
+ * Creates a prototype-free position dictionary so table names like `__proto__` or `constructor`
+ * never collide with `Object.prototype`.
+ */
+export function createPositionMap(initial?: ERPositionMap | null): ERPositionMap {
+  const map: ERPositionMap = Object.create(null)
+  if (initial) {
+    for (const key of Object.keys(initial)) {
+      const pos = initial[key]
+      if (pos && typeof pos.x === 'number' && typeof pos.y === 'number') {
+        map[key] = { x: pos.x, y: pos.y }
+      }
+    }
+  }
+  return map
+}
+
+export function hasPosition(map: ERPositionMap | null | undefined, table: string): boolean {
+  if (!map) return false
+  if (!Object.prototype.hasOwnProperty.call(map, table)) return false
+  const pos = map[table]
+  return Boolean(pos && typeof pos.x === 'number' && typeof pos.y === 'number')
+}
+
+export function getPosition(map: ERPositionMap | null | undefined, table: string): ERPosition | undefined {
+  return hasPosition(map, table) ? map![table] : undefined
+}
+
+export function setPosition(map: ERPositionMap | null | undefined, table: string, pos: ERPosition): ERPositionMap {
+  const next = createPositionMap(map)
+  next[table] = { x: pos.x, y: pos.y }
+  return next
+}
+
+/**
  * Returns columns visible inside a table card according to the keys-only filter.
  */
 export function getVisibleColumns(table: ERTableNode, keysOnly = false): ERColumn[] {
@@ -151,8 +185,8 @@ export function computeERLayout(
 
   if (tables.length === 0) {
     return {
-      boxes: {},
-      positions: {},
+      boxes: Object.create(null) as Record<string, ERNodeBox>,
+      positions: createPositionMap(),
       bounds: { minX: 0, minY: 0, maxX: 0, maxY: 0, width: 0, height: 0 },
     }
   }
@@ -267,8 +301,8 @@ export function computeERLayout(
   }
 
   const rankInLayer = new Map<string, number>()
-  const boxes: Record<string, ERNodeBox> = {}
-  const positions: ERPositionMap = {}
+  const boxes: Record<string, ERNodeBox> = Object.create(null)
+  const positions: ERPositionMap = createPositionMap()
 
   let curX = padding
   let connectedMaxBottom = padding
@@ -376,7 +410,7 @@ export function computeGraphBounds(
   let maxY = Number.NEGATIVE_INFINITY
 
   for (const t of tables) {
-    const pos = positions[t.name]
+    const pos = getPosition(positions, t.name)
     if (!pos) continue
     const h = computeNodeHeight(t, keysOnly)
     minX = Math.min(minX, pos.x)
@@ -401,6 +435,106 @@ export function computeGraphBounds(
     width: Math.max(0, bMaxX - bMinX),
     height: Math.max(0, bMaxY - bMinY),
   }
+}
+
+/**
+ * Merges preserved user-dragged card positions with freshly loaded tables on refresh.
+ * Keeps every existing table at its exact coordinates; places newly added tables at their
+ * auto-layout coordinates when unoccupied, or deterministically into a non-overlapping grid
+ * slot below occupied cards when the auto-layout slot collides with an already-occupied card.
+ */
+export function mergeERPositions(
+  tables: ERTableNode[],
+  existingPositions: ERPositionMap,
+  autoPositions: ERPositionMap,
+  options: {
+    keysOnly?: boolean
+    cardWidth?: number
+    layerGapX?: number
+    nodeGapY?: number
+    padding?: number
+  } = {},
+): ERPositionMap {
+  const keysOnly = Boolean(options.keysOnly)
+  const cardWidth = options.cardWidth ?? ER_CARD_WIDTH
+  const layerGapX = options.layerGapX ?? ER_LAYER_GAP_X
+  const nodeGapY = options.nodeGapY ?? ER_NODE_GAP_Y
+  const padding = options.padding ?? ER_CANVAS_PADDING
+
+  const merged = createPositionMap()
+  const occupied: Array<{ x: number; y: number; width: number; height: number }> = []
+  const newTables: ERTableNode[] = []
+
+  for (const t of tables) {
+    const existing = getPosition(existingPositions, t.name)
+    if (existing) {
+      merged[t.name] = { x: existing.x, y: existing.y }
+      occupied.push({
+        x: existing.x,
+        y: existing.y,
+        width: cardWidth,
+        height: computeNodeHeight(t, keysOnly),
+      })
+    } else {
+      newTables.push(t)
+    }
+  }
+
+  if (newTables.length === 0) {
+    return merged
+  }
+
+  const gapX = 24
+  const gapY = 20
+  const overlapsAny = (x: number, y: number, w: number, h: number): boolean => {
+    for (const r of occupied) {
+      const hitX = x - gapX < r.x + r.width && x + w + gapX > r.x
+      const hitY = y - gapY < r.y + r.height && y + h + gapY > r.y
+      if (hitX && hitY) return true
+    }
+    return false
+  }
+
+  newTables.sort((a, b) => compareStrings(a.name, b.name))
+
+  const minOccupiedX = occupied.length > 0 ? Math.min(...occupied.map((r) => r.x)) : padding
+  let nextSlotY =
+    occupied.length > 0 ? Math.max(...occupied.map((r) => r.y + r.height)) + nodeGapY : padding
+  let nextSlotCol = 0
+  let currentRowMaxH = 0
+  const gridCols = 3
+
+  for (const t of newTables) {
+    const h = computeNodeHeight(t, keysOnly)
+    const candidate = getPosition(autoPositions, t.name)
+    if (candidate && !overlapsAny(candidate.x, candidate.y, cardWidth, h)) {
+      merged[t.name] = { x: candidate.x, y: candidate.y }
+      occupied.push({ x: candidate.x, y: candidate.y, width: cardWidth, height: h })
+      continue
+    }
+
+    // Place deterministically in the next unoccupied slot below existing cards.
+    let placed: ERPosition | null = null
+    for (let guard = 0; guard < 1000 && !placed; guard++) {
+      const sx = minOccupiedX + nextSlotCol * (cardWidth + layerGapX)
+      const sy = nextSlotY
+      if (!overlapsAny(sx, sy, cardWidth, h)) {
+        placed = { x: sx, y: sy }
+        currentRowMaxH = Math.max(currentRowMaxH, h)
+      }
+      nextSlotCol++
+      if (nextSlotCol >= gridCols) {
+        nextSlotCol = 0
+        nextSlotY += Math.max(currentRowMaxH, h) + nodeGapY
+        currentRowMaxH = 0
+      }
+    }
+    const finalPos = placed ?? { x: minOccupiedX, y: nextSlotY }
+    merged[t.name] = finalPos
+    occupied.push({ x: finalPos.x, y: finalPos.y, width: cardWidth, height: h })
+  }
+
+  return merged
 }
 
 /**
@@ -564,8 +698,8 @@ export function computeEREdgeRoutes(
       !e.externalTarget &&
       tableMap.has(e.sourceTable) &&
       tableMap.has(e.targetTable) &&
-      Boolean(positions[e.sourceTable]) &&
-      Boolean(positions[e.targetTable]),
+      hasPosition(positions, e.sourceTable) &&
+      hasPosition(positions, e.targetTable),
   )
 
   // Group parallel edges between the same unordered table pair to fan out overlapping Bezier curves.
@@ -590,8 +724,8 @@ export function computeEREdgeRoutes(
       edge,
       tableMap.get(edge.sourceTable)!,
       tableMap.get(edge.targetTable)!,
-      positions[edge.sourceTable],
-      positions[edge.targetTable],
+      getPosition(positions, edge.sourceTable)!,
+      getPosition(positions, edge.targetTable)!,
       {
         keysOnly: options.keysOnly,
         cardWidth: options.cardWidth,
@@ -738,11 +872,12 @@ export function exportERToSVG(
 
   const tables = graph.tables ?? []
   const layout = computeERLayout(graph, { keysOnly, cardWidth })
-  const effectivePositions: ERPositionMap = { ...layout.positions }
+  const effectivePositions: ERPositionMap = createPositionMap(layout.positions)
   if (positions) {
     for (const t of tables) {
-      if (positions[t.name]) {
-        effectivePositions[t.name] = positions[t.name]
+      const custom = getPosition(positions, t.name)
+      if (custom) {
+        effectivePositions[t.name] = custom
       }
     }
   }
@@ -867,7 +1002,7 @@ export function exportERToSVG(
   // Table nodes layer
   lines.push('  <g class="er-nodes">')
   for (const t of tables) {
-    const pos = effectivePositions[t.name]
+    const pos = getPosition(effectivePositions, t.name)
     if (!pos) continue
     const h = computeNodeHeight(t, keysOnly)
     const cols = getVisibleColumns(t, keysOnly)
@@ -1033,7 +1168,10 @@ export function exportERToMermaid(graph: ERGraphResult): string {
     const usedColNames = new Set<string>()
     for (const col of t.columns ?? []) {
       const colType = sanitizeMermaidType(col.dataType)
-      const baseColName = sanitizeMermaidIdent(col.name, 'col')
+      let baseColName = sanitizeMermaidIdent(col.name, 'col')
+      if (/^(pk|fk|uk)$/i.test(baseColName)) {
+        baseColName = `${baseColName}_col`
+      }
       let colName = baseColName
       let colSuffix = 2
       while (usedColNames.has(colName)) {

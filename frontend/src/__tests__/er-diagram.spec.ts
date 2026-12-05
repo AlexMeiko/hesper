@@ -26,10 +26,14 @@ import {
   computeEREdgeRoutes,
   computeERHighlights,
   computeERLayout,
+  computeGraphBounds,
+  createPositionMap,
   ER_CARD_WIDTH,
   escapeXML,
   exportERToMermaid,
   exportERToSVG,
+  getPosition,
+  mergeERPositions,
 } from '@/utils/erLayout'
 import {
   makeConn,
@@ -459,6 +463,108 @@ describe('erLayout.ts pure-TS ER layout, edge router & exporters', () => {
     expect(edgeMmd).toContain('t_2d_point col')
     expect(edgeMmd).toContain('t_-custom_type col_2')
     expect(edgeMmd).toContain('unknown col_3')
+
+    // Bare PK/FK/UK column names escaped so Mermaid lexer never mistakes them for key tokens
+    const keywordColGraph = makeSampleERGraph({
+      tables: [
+        {
+          name: 'tokens',
+          estimatedRows: 5,
+          primaryKeys: ['pk'],
+          columns: [
+            { name: 'pk', dataType: 'int', nullable: false, isPrimaryKey: true, isForeignKey: false, isUnique: true },
+            { name: 'FK', dataType: 'int', nullable: true, isPrimaryKey: false, isForeignKey: true, isUnique: false },
+            { name: 'uk', dataType: 'varchar(32)', nullable: true, isPrimaryKey: false, isForeignKey: false, isUnique: true },
+            { name: 'pk_col', dataType: 'text', nullable: true, isPrimaryKey: false, isForeignKey: false, isUnique: false },
+          ],
+        },
+      ],
+      edges: [],
+    })
+    const kwMmd = exportERToMermaid(keywordColGraph)
+    expect(kwMmd).toContain('int pk_col PK')
+    expect(kwMmd).toContain('int FK_col FK')
+    expect(kwMmd).toContain('varchar(32) uk_col UK')
+    expect(kwMmd).toContain('text pk_col_2')
+  })
+
+  it('handles __proto__ and constructor table names safely across layout, bounds, routes, SVG, and position merge', () => {
+    const protoGraph = makeSampleERGraph({
+      tables: [
+        {
+          name: '__proto__',
+          estimatedRows: 2,
+          primaryKeys: ['id'],
+          columns: [
+            { name: 'id', dataType: 'int', nullable: false, isPrimaryKey: true, isForeignKey: false, isUnique: true },
+          ],
+        },
+        {
+          name: 'constructor',
+          estimatedRows: 3,
+          primaryKeys: ['id'],
+          columns: [
+            { name: 'id', dataType: 'int', nullable: false, isPrimaryKey: true, isForeignKey: false, isUnique: true },
+            { name: 'proto_id', dataType: 'int', nullable: false, isPrimaryKey: false, isForeignKey: true, isUnique: false },
+          ],
+        },
+      ],
+      edges: [
+        {
+          id: 'e-proto',
+          name: 'fk_ctor_proto',
+          sourceTable: 'constructor',
+          sourceColumns: ['proto_id'],
+          targetTable: '__proto__',
+          targetColumns: ['id'],
+          cardinality: '1:N',
+          crossSchema: false,
+          externalTarget: false,
+        },
+      ],
+    })
+
+    const layout = computeERLayout(protoGraph)
+    expect(Object.getPrototypeOf(layout.positions)).toBeNull()
+    expect(Object.getPrototypeOf(layout.boxes)).toBeNull()
+    expect(getPosition(layout.positions, '__proto__')).toBeDefined()
+    expect(getPosition(layout.positions, 'constructor')).toBeDefined()
+
+    const bounds = computeGraphBounds(protoGraph.tables, layout.positions)
+    expect(bounds.width).toBeGreaterThan(ER_CARD_WIDTH)
+
+    const routes = computeEREdgeRoutes(protoGraph, layout.positions)
+    expect(routes.length).toBe(1)
+
+    const svg = exportERToSVG(protoGraph, layout.positions)
+    expect(svg).toContain('data-table="__proto__"')
+    expect(svg).toContain('data-table="constructor"')
+
+    // Merge preserves existing dragged card and places newly added table without overlap
+    const extraTable: ERTableNode = {
+      name: 'toString',
+      estimatedRows: 1,
+      primaryKeys: ['id'],
+      columns: [
+        { name: 'id', dataType: 'int', nullable: false, isPrimaryKey: true, isForeignKey: false, isUnique: true },
+      ],
+    }
+    const expandedGraph = makeSampleERGraph({
+      tables: [...protoGraph.tables, extraTable],
+      edges: protoGraph.edges,
+    })
+    const autoExpanded = computeERLayout(expandedGraph)
+    const collidingExisting = createPositionMap(layout.positions)
+    // Drag constructor right onto toString's auto-layout position
+    collidingExisting['constructor'] = { ...getPosition(autoExpanded.positions, 'toString')! }
+
+    const merged = mergeERPositions(expandedGraph.tables, collidingExisting, autoExpanded.positions)
+    expect(getPosition(merged, 'constructor')).toEqual(getPosition(collidingExisting, 'constructor'))
+    const ctorPos = getPosition(merged, 'constructor')!
+    const toStrPos = getPosition(merged, 'toString')!
+    const overlapsX = ctorPos.x < toStrPos.x + ER_CARD_WIDTH && ctorPos.x + ER_CARD_WIDTH > toStrPos.x
+    const overlapsY = ctorPos.y < toStrPos.y + 80 && ctorPos.y + 80 > toStrPos.y
+    expect(overlapsX && overlapsY).toBe(false)
   })
 
   it('computes 1-hop neighborhood and search highlights accurately', () => {
@@ -836,6 +942,203 @@ describe('ERDiagramView.vue interactive canvas & 5-engine integration', () => {
     expect(switchWrap.findAll('[data-testid="er-table-card"]').length).toBe(0)
     expect(switchWrap.find('[data-testid="er-error-state"]').text()).toContain('无权访问 restricted')
     switchWrap.unmount()
+
+    // 5. Refresh failure on an empty schema surfaces er-error-state instead of hiding behind er-empty-state
+    getER
+      .mockResolvedValueOnce(makeSampleERGraph({ tables: [], edges: [], totalTables: 0 }))
+      .mockRejectedValueOnce({
+        code: ErrorCode.ErrConnectionFailed,
+        message: '刷新空库时连接中断',
+        retrySafe: true,
+      })
+    const emptyErrWrap = mount(ERDiagramView, { props: { tab: makeERTab({ id: 'er-empty-refresh-err' }) } })
+    await flushPromises()
+    expect(emptyErrWrap.find('[data-testid="er-empty-state"]').exists()).toBe(true)
+
+    await emptyErrWrap.find('[data-testid="er-refresh-btn"]').trigger('click')
+    await flushPromises()
+    expect(emptyErrWrap.find('[data-testid="er-error-state"]').text()).toContain('刷新空库时连接中断')
+    emptyErrWrap.unmount()
+  })
+
+  it('handles CodeRabbit fixes: prototype table names, explicit schema preservation, vetoed disconnect loading release, epoch invalidation, constrained external banner, refresh merge, keyboard selection, and deferred initial fit', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+
+    connStore.connections = [makeConn()]
+    connStore.activeMap['conn-1'] = makeConnectResult({ currentSchema: 'public' })
+    schemaStore.schemasMap[schemaStore.dbKey('conn-1', 'app_db')] = ['public']
+
+    // A. Explicit requested schema not in cached schemasMap is preserved (never silently replaced with 'public')
+    const explicitSpy = vi.spyOn(api, 'getSchemaERGraph').mockResolvedValueOnce(
+      makeSampleERGraph({ schema: 'custom_missing', tables: [], edges: [] }),
+    )
+    const explicitWrap = mount(ERDiagramView, {
+      props: { tab: makeERTab({ id: 'er-explicit', schema: 'custom_missing' }) },
+    })
+    await flushPromises()
+    expect(explicitSpy).toHaveBeenCalledWith({
+      connectionId: 'conn-1',
+      database: 'app_db',
+      schema: 'custom_missing',
+    })
+    explicitWrap.unmount()
+
+    // B. Table named __proto__ / constructor + >6 external FKs banner toggle + keyboard card select button
+    const extEdges: EREdge[] = Array.from({ length: 8 }, (_, idx) => ({
+      id: `ext-${idx}`,
+      name: `fk_ext_${idx}`,
+      sourceTable: 'constructor',
+      sourceColumns: ['ref_id'],
+      targetSchema: 'shared',
+      targetTable: `ext_tbl_${idx}`,
+      targetColumns: ['id'],
+      cardinality: '1:N',
+      crossSchema: true,
+      externalTarget: true,
+    }))
+    const protoViewGraph = makeSampleERGraph({
+      tables: [
+        {
+          name: '__proto__',
+          estimatedRows: 1,
+          primaryKeys: ['id'],
+          columns: [
+            { name: 'id', dataType: 'int', nullable: false, isPrimaryKey: true, isForeignKey: false, isUnique: true },
+          ],
+        },
+        {
+          name: 'constructor',
+          estimatedRows: 2,
+          primaryKeys: ['id'],
+          columns: [
+            { name: 'id', dataType: 'int', nullable: false, isPrimaryKey: true, isForeignKey: false, isUnique: true },
+            { name: 'ref_id', dataType: 'int', nullable: true, isPrimaryKey: false, isForeignKey: true, isUnique: false },
+          ],
+        },
+      ],
+      edges: extEdges,
+    })
+    explicitSpy.mockResolvedValueOnce(protoViewGraph)
+    const protoWrap = mount(ERDiagramView, { props: { tab: makeERTab({ id: 'er-proto' }) } })
+    await flushPromises()
+    expect(protoWrap.findAll('[data-testid="er-table-card"]').length).toBe(2)
+    // Constrained external FK banner shows 6 chips initially and expands to 8 on toggle
+    expect(protoWrap.findAll('[data-testid="er-external-fk-chip"]').length).toBe(6)
+    await protoWrap.get('[data-testid="er-external-fk-toggle-btn"]').trigger('click')
+    expect(protoWrap.findAll('[data-testid="er-external-fk-chip"]').length).toBe(8)
+    // Keyboard focusable native button selects table into inspector
+    const selectBtn = protoWrap.find('[data-table-name="constructor"] [data-testid="er-card-select-btn"]')
+    expect(selectBtn.element.tagName).toBe('BUTTON')
+    await selectBtn.trigger('click')
+    expect(protoWrap.find('[data-testid="er-inspector-table"]').text()).toContain('constructor')
+    protoWrap.unmount()
+
+    // C. Vetoed disconnect (isPendingTeardown flips true mid-flight) releases loading cleanly without publishing stale graph
+    let resolveTeardownER!: (val: ERGraphResult) => void
+    explicitSpy.mockImplementationOnce(
+      () => new Promise<ERGraphResult>((resolve) => {
+        resolveTeardownER = resolve
+      }),
+    )
+    const pendingTeardownRef = { value: false }
+    const teardownSpy = vi.spyOn(connStore, 'isPendingTeardown').mockImplementation(() => pendingTeardownRef.value)
+    const tdWrap = mount(ERDiagramView, { props: { tab: makeERTab({ id: 'er-teardown' }) } })
+    await nextTick()
+    expect(tdWrap.find('[data-testid="er-loading-state"]').exists()).toBe(true)
+    pendingTeardownRef.value = true
+    resolveTeardownER(makeSampleERGraph())
+    await flushPromises()
+    expect(tdWrap.find('[data-testid="er-loading-state"]').exists()).toBe(false)
+    expect(tdWrap.findAll('[data-testid="er-table-card"]').length).toBe(0)
+    tdWrap.unmount()
+    teardownSpy.mockRestore()
+
+    // D. Connection epoch change discards in-flight response, shows stale prompt, and reloads cleanly; ordinary tab switches preserve graph
+    let resolveInFlight!: (val: ERGraphResult) => void
+    explicitSpy.mockImplementationOnce(
+      () => new Promise<ERGraphResult>((resolve) => {
+        resolveInFlight = resolve
+      }),
+    )
+    vi.spyOn(api, 'saveConnection').mockResolvedValue(makeConn({ name: 'prod-pg-edited' }))
+    vi.spyOn(api, 'listConnections').mockResolvedValue([makeConn({ name: 'prod-pg-edited' })])
+    vi.spyOn(api, 'connect').mockResolvedValue(makeConnectResult({ currentSchema: 'public' }))
+    vi.spyOn(api, 'listSchemaInfos').mockResolvedValue(makeSchemaInfos(['public']))
+
+    const epochWrap = mount(ERDiagramView, {
+      props: { tab: makeERTab({ id: 'er-epoch' }), active: false },
+    })
+    await nextTick()
+    // Simulate connection config edit bumping connection epoch while ER request is in flight
+    await connStore.saveConnection({
+      id: 'conn-1',
+      name: 'prod-pg-edited',
+      driver: EngineType.EnginePostgres,
+      envColor: 'red',
+      readOnly: false,
+      params: makeConn().params,
+      updatePassword: false,
+    })
+    await nextTick()
+    expect(epochWrap.find('[data-testid="er-stale-state"]').text()).toContain('连接配置已更新，请重新加载 ER 图')
+
+    // Old in-flight response arrives after epoch bump -> must be discarded
+    resolveInFlight(makeSampleERGraph())
+    await flushPromises()
+    expect(epochWrap.find('[data-testid="er-stale-state"]').exists()).toBe(true)
+    expect(epochWrap.findAll('[data-testid="er-table-card"]').length).toBe(0)
+
+    // Clicking reload loads fresh graph; hidden tab defers initial fit until active becomes true, and subsequent switches keep user zoom
+    explicitSpy.mockResolvedValueOnce(makeSampleERGraph())
+    await epochWrap.get('[data-testid="er-stale-reload-btn"]').trigger('click')
+    await flushPromises()
+    expect(epochWrap.findAll('[data-testid="er-table-card"]').length).toBe(6)
+
+    // Tab becomes active -> deferred initial fit runs once
+    await epochWrap.setProps({ active: true })
+    await flushPromises()
+    await epochWrap.get('[data-testid="er-zoom-in-btn"]').trigger('click')
+    const customZoom = epochWrap.get('[data-testid="er-zoom-readout"]').text()
+    // Ordinary tab hide & show preserves graph and user zoom without invalidation or refit
+    await epochWrap.setProps({ active: false })
+    await epochWrap.setProps({ active: true })
+    await flushPromises()
+    expect(epochWrap.find('[data-testid="er-stale-state"]').exists()).toBe(false)
+    expect(epochWrap.get('[data-testid="er-zoom-readout"]').text()).toBe(customZoom)
+
+    // E. Refresh with newly added table preserves dragged card coordinates and places new table without overlap
+    const ordersCard = epochWrap.get('[data-table-name="orders"]')
+    const ordersHeader = ordersCard.get('[data-testid="er-table-card-header"]')
+    const styleBeforeDrag = ordersCard.attributes('style')
+    await ordersHeader.trigger('pointerdown', { button: 0, clientX: 100, clientY: 100 })
+    window.dispatchEvent(new PointerEvent('pointermove', { clientX: 180, clientY: 140 }))
+    window.dispatchEvent(new PointerEvent('pointerup', { clientX: 180, clientY: 140 }))
+    await nextTick()
+    const draggedStyle = ordersCard.attributes('style')
+    expect(draggedStyle).not.toBe(styleBeforeDrag)
+
+    const refreshedWithNew = makeSampleERGraph({
+      tables: [
+        ...makeSampleERGraph().tables,
+        {
+          name: 'payments',
+          schema: 'public',
+          estimatedRows: 400,
+          primaryKeys: ['id'],
+          columns: [
+            { name: 'id', dataType: 'bigint', nullable: false, isPrimaryKey: true, isForeignKey: false, isUnique: true },
+          ],
+        },
+      ],
+    })
+    explicitSpy.mockResolvedValueOnce(refreshedWithNew)
+    await epochWrap.get('[data-testid="er-refresh-btn"]').trigger('click')
+    await flushPromises()
+    expect(epochWrap.findAll('[data-testid="er-table-card"]').length).toBe(7)
+    expect(epochWrap.get('[data-table-name="orders"]').attributes('style')).toBe(draggedStyle)
+    expect(epochWrap.find('[data-table-name="payments"]').exists()).toBe(true)
+    epochWrap.unmount()
   })
 })
 
@@ -954,8 +1257,21 @@ describe('ER workspace store, entry points & isPendingTeardown guard', () => {
       expect(wsStore.activeTab?.schema).toBe('analytics')
       sidebarWrap.unmount()
 
-      // 3. CommandPalette opens ERTab inheriting active tab context
+      // 3a. CommandPalette inherits active tab scope ('analytics') even when connection default is 'public'
       wsStore.tabs.splice(0, wsStore.tabs.length)
+      const analyticsOv: OverviewTab = reactive({
+        id: 'ov-analytics',
+        kind: 'overview',
+        title: 'app_db.analytics',
+        connectionId: 'conn-1',
+        database: 'app_db',
+        schema: 'analytics',
+        activeSection: 'tables',
+        searchQuery: '',
+      })
+      wsStore.tabs.push(analyticsOv)
+      wsStore.setActiveTab(analyticsOv.id)
+
       uiStore.openCommandPalette()
       const paletteWrap = mount(CommandPalette)
       await nextTick()
@@ -965,7 +1281,52 @@ describe('ER workspace store, entry points & isPendingTeardown guard', () => {
       expect(erCmd).toBeDefined()
       await erCmd!.trigger('click')
       expect(wsStore.activeTab?.kind).toBe('er')
+      expect(wsStore.activeTab?.connectionId).toBe('conn-1')
+      expect(wsStore.activeTab?.database).toBe('app_db')
+      expect(wsStore.activeTab?.schema).toBe('analytics')
       paletteWrap.unmount()
+
+      // 3b. CommandPalette blocks unconfirmed OverviewTab schema on schema-bearing engines instead of silently loading default
+      wsStore.tabs.splice(0, wsStore.tabs.length)
+      const unconfirmedOv: OverviewTab = reactive({
+        id: 'ov-unconfirmed',
+        kind: 'overview',
+        title: 'app_db',
+        connectionId: 'conn-1',
+        database: 'app_db',
+        schema: '',
+        desiredSchema: 'analytics',
+        activeSection: 'tables',
+        searchQuery: '',
+      })
+      wsStore.tabs.push(unconfirmedOv)
+      wsStore.setActiveTab(unconfirmedOv.id)
+      uiStore.openCommandPalette()
+      const guardPaletteWrap = mount(CommandPalette)
+      await nextTick()
+      const guardErCmd = guardPaletteWrap
+        .findAll('button')
+        .find((b) => b.text().includes('查看 ER 图'))
+      await guardErCmd!.trigger('click')
+      expect(wsStore.activeTab?.kind).toBe('overview')
+      expect(uiStore.toasts.some((t) => t.message.includes('先确认当前 Schema'))).toBe(true)
+      guardPaletteWrap.unmount()
+
+      // 3c. CommandPalette falls back to active connection default scope when no tab is open
+      wsStore.tabs.splice(0, wsStore.tabs.length)
+      wsStore.activeTabId = ''
+      uiStore.openCommandPalette()
+      const defaultPaletteWrap = mount(CommandPalette)
+      await nextTick()
+      const defaultErCmd = defaultPaletteWrap
+        .findAll('button')
+        .find((b) => b.text().includes('查看 ER 图'))
+      await defaultErCmd!.trigger('click')
+      expect(wsStore.activeTab?.kind).toBe('er')
+      expect(wsStore.activeTab?.connectionId).toBe('conn-1')
+      expect(wsStore.activeTab?.database).toBe('app_db')
+      expect(wsStore.activeTab?.schema).toBe('public')
+      defaultPaletteWrap.unmount()
 
       // 4. App.vue mounts ERDiagramView for active ERTab
       const appWrap = mount(App, {

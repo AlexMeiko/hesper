@@ -657,10 +657,9 @@ func TestRealDBER_OracleFree(t *testing.T) {
 		if len(iotNode.UnsupportedReasons) == 0 {
 			t.Fatalf("expected IOT_DOCS to report UnsupportedReasons cleanly")
 		}
-		for _, n := range qaRes.Tables {
-			if n.Name == "ORDER_ITEMS" && (len(n.Columns) == 0 || !reflect.DeepEqual(n.PrimaryKeys, []string{"ITEM_ID"})) {
-				t.Fatalf("expected ORDER_ITEMS columns & PK [ITEM_ID], got %+v", n)
-			}
+		itemsNode := findERNode(t, qaRes, "ORDER_ITEMS")
+		if len(itemsNode.Columns) == 0 || !reflect.DeepEqual(itemsNode.PrimaryKeys, []string{"ITEM_ID"}) {
+			t.Fatalf("expected ORDER_ITEMS columns & PK [ITEM_ID], got %+v", itemsNode)
 		}
 	}
 
