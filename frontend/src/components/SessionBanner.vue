@@ -53,7 +53,13 @@ const isReadOnlyDenied = computed(() => props.error?.code === ErrorCode.ErrReadO
         <div class="space-y-0.5 min-w-0">
           <div class="font-semibold text-[13px]">{{ t('wb.sessionBanner.commitUnknownTitle') }}</div>
           <p class="m-0 leading-relaxed opacity-95">
-            {{ error?.message || t('wb.sessionBanner.commitUnknownDefault') }}
+            {{ t('wb.sessionBanner.commitUnknownDefault') }}
+          </p>
+          <p
+            v-if="error?.message && error.message !== t('wb.sessionBanner.commitUnknownDefault')"
+            class="m-0 leading-relaxed text-[11px] opacity-90 break-words"
+          >
+            {{ error.message }}
           </p>
           <p v-if="error?.detail" class="m-0 font-mono-tabular text-[11px] opacity-80 break-all">
             {{ error.detail }}

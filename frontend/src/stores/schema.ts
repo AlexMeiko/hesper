@@ -13,7 +13,7 @@ import {
 } from '@/api/types'
 import { useConnectionsStore } from './connections'
 import { useUiStore } from './ui'
-import { useWorkspaceStore } from './workspace'
+import { useWorkspaceStore, type TabTitleI18n } from './workspace'
 import { t } from '@/i18n'
 
 export interface CleanupTargetRef {
@@ -644,7 +644,13 @@ export const useSchemaStore = defineStore('schema', () => {
    * bumps reactive per-schema invalidation counters, and notifies the workspace store so OverviewTab, BrowseTab,
    * drafts, commit-unknown contexts, and open preview/cleanup modals are invalidated uniformly.
    */
-  function invalidateSchemas(connId: string, db: string, schemas: Iterable<string>, reason: string) {
+  function invalidateSchemas(
+    connId: string,
+    db: string,
+    schemas: Iterable<string>,
+    reason: string,
+    reasonI18n?: TabTitleI18n,
+  ) {
     if (!connId || !db) return
     const targetSet = new Set<string>()
     for (const s of schemas) {
@@ -689,7 +695,7 @@ export const useSchemaStore = defineStore('schema', () => {
       schemaInvalidationVer[k] = (schemaInvalidationVer[k] ?? 0) + 1
     }
 
-    useWorkspaceStore().handleInvalidatedSchemas(connId, db, targetSet, reason)
+    useWorkspaceStore().handleInvalidatedSchemas(connId, db, targetSet, reason, reasonI18n)
   }
 
   /**
@@ -784,6 +790,7 @@ export const useSchemaStore = defineStore('schema', () => {
               db,
               disappeared,
               t('wb.schema.schemaRemovedStale'),
+              { key: 'wb.schema.schemaRemovedStale' },
             )
           }
           if (oidReplaced.size > 0) {
@@ -792,6 +799,7 @@ export const useSchemaStore = defineStore('schema', () => {
               db,
               oidReplaced,
               t('wb.schema.schemaRecreatedStale'),
+              { key: 'wb.schema.schemaRecreatedStale' },
             )
           }
           useWorkspaceStore().reconcileOverviewTabsForSchemas(connId, db, list)

@@ -716,7 +716,9 @@ async function confirmResolveUnknown() {
   const needsReload = !latestCtx.refreshedOnSameTarget
   gridEdit.resolveCommitUnknown(capturedTabId)
   if (needsReload && !wsStore.isBrowseTabStale(latestTab)) {
-    wsStore.markBrowseTabStale(capturedTabId, t('wb.changePlan.resolveUnknownReloadNotice'))
+    wsStore.markBrowseTabStale(capturedTabId, t('wb.changePlan.resolveUnknownReloadNotice'), {
+      key: 'wb.changePlan.resolveUnknownReloadNotice',
+    })
   }
   if (uiStore.changePlanTabId === capturedTabId) {
     uiStore.closeChangePlanModal()

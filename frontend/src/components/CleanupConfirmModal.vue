@@ -836,6 +836,7 @@ async function handleExecute() {
               capturedEffectiveDb,
               currentReq.schema,
               t('wb.cleanup.otherSchemaUncertainStale'),
+              { key: 'wb.cleanup.otherSchemaUncertainStale' },
             )
           }
           invalidateCurrentModal(t('wb.cleanup.execUncertainScopeChanged'))
@@ -874,6 +875,7 @@ async function handleExecute() {
           capturedEffectiveDb,
           currentReq.schema,
           t('wb.cleanup.otherSchemaAppliedStale'),
+          { key: 'wb.cleanup.otherSchemaAppliedStale' },
         )
       }
     }

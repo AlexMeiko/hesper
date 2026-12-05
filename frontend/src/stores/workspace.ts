@@ -223,6 +223,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   const queryExplainSeq: Record<string, number> = {}
   const syntheticBannerErrors = new WeakMap<AppError, TabTitleI18n>()
   const syntheticQueryNotices = new WeakMap<QueryTab, { spec: TabTitleI18n; rendered: string }>()
+  const syntheticBrowseStaleNotices = new WeakMap<BrowseTab, { spec: TabTitleI18n; rendered: string }>()
+  const syntheticBrowseDroppedNotices = new WeakMap<BrowseTab, { spec: TabTitleI18n; rendered: string }>()
+  const syntheticDesignerStaleNotices = new WeakMap<DesignerTab, { spec: TabTitleI18n; rendered: string }>()
 
   function makeSyntheticBannerError(base: Omit<AppError, 'message'>, spec: TabTitleI18n): AppError {
     const err: AppError = { ...base, message: formatTabI18n(spec) }
@@ -251,6 +254,42 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     tab.noticeMessage = message
   }
 
+  function setBrowseStaleNotice(tab: BrowseTab, notice: string, noticeI18n?: TabTitleI18n) {
+    const raw = toRaw(tab)
+    if (noticeI18n) {
+      const rendered = formatTabI18n(noticeI18n)
+      syntheticBrowseStaleNotices.set(raw, { spec: noticeI18n, rendered })
+      tab.staleConnectionNotice = rendered
+    } else {
+      syntheticBrowseStaleNotices.delete(raw)
+      tab.staleConnectionNotice = notice
+    }
+  }
+
+  function setBrowseDroppedNotice(tab: BrowseTab, notice: string, noticeI18n?: TabTitleI18n) {
+    const raw = toRaw(tab)
+    if (noticeI18n) {
+      const rendered = formatTabI18n(noticeI18n)
+      syntheticBrowseDroppedNotices.set(raw, { spec: noticeI18n, rendered })
+      tab.droppedNotice = rendered
+    } else {
+      syntheticBrowseDroppedNotices.delete(raw)
+      tab.droppedNotice = notice
+    }
+  }
+
+  function setDesignerStaleNotice(tab: DesignerTab, notice: string, noticeI18n?: TabTitleI18n) {
+    const raw = toRaw(tab)
+    if (noticeI18n) {
+      const rendered = formatTabI18n(noticeI18n)
+      syntheticDesignerStaleNotices.set(raw, { spec: noticeI18n, rendered })
+      tab.staleNotice = rendered
+    } else {
+      syntheticDesignerStaleNotices.delete(raw)
+      tab.staleNotice = notice
+    }
+  }
+
   watch(
     () => settingsStore.locale,
     () => {
@@ -273,6 +312,27 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             const nextNotice = formatTabI18n(noticeMeta.spec)
             noticeMeta.rendered = nextNotice
             tab.noticeMessage = nextNotice
+          }
+        } else if (tab.kind === 'browse') {
+          const rawBrowse = toRaw(tab)
+          const staleMeta = syntheticBrowseStaleNotices.get(rawBrowse)
+          if (staleMeta && tab.staleConnectionNotice === staleMeta.rendered) {
+            const nextStale = formatTabI18n(staleMeta.spec)
+            staleMeta.rendered = nextStale
+            tab.staleConnectionNotice = nextStale
+          }
+          const droppedMeta = syntheticBrowseDroppedNotices.get(rawBrowse)
+          if (droppedMeta && tab.droppedNotice === droppedMeta.rendered) {
+            const nextDropped = formatTabI18n(droppedMeta.spec)
+            droppedMeta.rendered = nextDropped
+            tab.droppedNotice = nextDropped
+          }
+        } else if (tab.kind === 'designer') {
+          const staleMeta = syntheticDesignerStaleNotices.get(toRaw(tab))
+          if (staleMeta && tab.staleNotice === staleMeta.rendered) {
+            const nextStale = formatTabI18n(staleMeta.spec)
+            staleMeta.rendered = nextStale
+            tab.staleNotice = nextStale
           }
         }
       }
@@ -505,7 +565,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     for (const tab of tabs.value) {
       if (tab.connectionId !== connectionId) continue
       if (tab.kind === 'designer') {
-        tab.staleNotice = t('wb.workspace.connUpdatedDesignerStale')
+        setDesignerStaleNotice(tab, '', { key: 'wb.workspace.connUpdatedDesignerStale' })
         continue
       }
       if (tab.kind !== 'browse') continue
@@ -516,7 +576,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       if (uiStore.changePlanTabId === tab.id && !gridEdit.isSubmitting(tab.id)) {
         uiStore.closeChangePlanModal()
       }
-      tab.staleConnectionNotice = t('wb.workspace.connUpdatedBrowseStale')
+      setBrowseStaleNotice(tab, '', { key: 'wb.workspace.connUpdatedBrowseStale' })
       if (!gridEdit.isCommitUnknown(tab.id) && !gridEdit.isSubmitting(tab.id)) {
         gridEdit.discardDrafts(tab.id, { allowWhenPostCommitError: true })
       }
@@ -528,12 +588,16 @@ export const useWorkspaceStore = defineStore('workspace', () => {
    * must explicitly reload fresh table rows before editing (e.g. after resolving an
    * unknown batch without a completed same-target readback).
    */
-  function markBrowseTabStale(tabId: string, notice: string) {
+  function markBrowseTabStale(tabId: string, notice: string, noticeI18n?: TabTitleI18n) {
     const tab = findBrowseTab(tabId)
     if (!tab) return
     browseLoadSeq[tabId] = (browseLoadSeq[tabId] ?? 0) + 1
     tab.loading = false
-    tab.staleConnectionNotice = notice
+    let resolvedI18n = noticeI18n
+    if (!resolvedI18n && notice === t('tools.dataImport.browseTabStaleAfterImport', { table: tab.table })) {
+      resolvedI18n = { key: 'tools.dataImport.browseTabStaleAfterImport', params: { table: tab.table } }
+    }
+    setBrowseStaleNotice(tab, notice, resolvedI18n)
     useGridEditStore().closeCellEditor(tabId)
   }
 
@@ -823,7 +887,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         ) {
           const reason = t('wb.workspace.unknownIdentityMismatch')
           gridEdit.invalidateCommitUnknownTarget(tabId, reason)
-          markBrowseTabStale(tabId, reason)
+          markBrowseTabStale(tabId, reason, { key: 'wb.workspace.unknownIdentityMismatch' })
           return false
         }
       }
@@ -849,8 +913,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       curTab.response = browseRes.value ? markRaw(browseRes.value) : null
       curTab.loadedConnEpoch = reqConnEpoch
       curTab.error = null
-      curTab.droppedNotice = ''
-      curTab.staleConnectionNotice = ''
+      setBrowseDroppedNotice(curTab, '')
+      setBrowseStaleNotice(curTab, '')
 
       if (opts?.forUnknownVerify) {
         // Keep commit-unknown lock & frozen summary; only record that same-target data was refreshed for comparison
@@ -1345,7 +1409,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       const uiStore = useUiStore()
       for (const tab of tabs.value) {
         if (tab.kind === 'browse' && tab.connectionId === connectionId && droppedSet.has(tab.database)) {
-          tab.droppedNotice = t('wb.workspace.droppedDbNotice', { db: tab.database })
+          setBrowseDroppedNotice(tab, '', { key: 'wb.workspace.droppedDbNotice', params: { db: tab.database } })
           if (gridEdit.isCommitUnknown(tab.id)) {
             gridEdit.invalidateCommitUnknownTarget(
               tab.id,
@@ -2523,7 +2587,13 @@ export const useWorkspaceStore = defineStore('workspace', () => {
    * - Any BrowseTab with an active commit-unknown batch keeps its frozen summary and marks the
    *   original target invalidated so automatic same-target verification is disabled.
    */
-  function handleInvalidatedSchemas(connId: string, db: string, invalidatedSchemas: Set<string>, reason: string) {
+  function handleInvalidatedSchemas(
+    connId: string,
+    db: string,
+    invalidatedSchemas: Set<string>,
+    reason: string,
+    reasonI18n?: TabTitleI18n,
+  ) {
     if (invalidatedSchemas.size === 0) return
     const gridEdit = useGridEditStore()
     for (const tab of tabs.value) {
@@ -2538,7 +2608,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         }
       } else if (tab.kind === 'browse') {
         if (tab.schema && invalidatedSchemas.has(tab.schema)) {
-          markBrowseTabStale(tab.id, reason)
+          markBrowseTabStale(tab.id, reason, reasonI18n)
           if (gridEdit.isCommitUnknown(tab.id)) {
             gridEdit.invalidateCommitUnknownTarget(tab.id, reason)
           }
@@ -2569,7 +2639,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       } else if (tab.kind === 'browse') {
         if (tab.schema && !validSet.has(tab.schema)) {
           if (!tab.staleConnectionNotice) {
-            markBrowseTabStale(tab.id, absentReason)
+            markBrowseTabStale(tab.id, absentReason, { key: 'wb.schema.schemaRemovedStale' })
           }
           if (gridEdit.isCommitUnknown(tab.id)) {
             gridEdit.invalidateCommitUnknownTarget(tab.id, absentReason)
@@ -2945,6 +3015,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
               markBrowseTabStale(
                 tab.id,
                 t('wb.workspace.cleanupDroppedStep', { name: targetName, step: step.index + 1 }),
+                { key: 'wb.workspace.cleanupDroppedStep', params: { name: targetName, step: step.index + 1 } },
               )
             } else {
               // Mark stale BEFORE auto-refreshing so if reload fails, stale rows remain locked from editing
@@ -2952,6 +3023,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
               markBrowseTabStale(
                 tab.id,
                 t('wb.workspace.cleanupTruncated', { name: targetName }),
+                { key: 'wb.workspace.cleanupTruncated', params: { name: targetName } },
               )
               if (!gridEdit.hasChanges(tab.id) && !gridEdit.isCommitUnknown(tab.id) && !gridEdit.isSubmitting(tab.id)) {
                 void refreshBrowseTab(tab.id, { force: true, reloadDetail: false })
@@ -2967,6 +3039,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             markBrowseTabStale(
               tab.id,
               t('wb.workspace.cleanupUnknown', { name: targetName }),
+              { key: 'wb.workspace.cleanupUnknown', params: { name: targetName } },
             )
           }
         }
@@ -2981,6 +3054,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             markBrowseTabStale(
               tab.id,
               t('wb.workspace.cleanupUnconfirmedTarget', { name: targetName }),
+              { key: 'wb.workspace.cleanupUnconfirmedTarget', params: { name: targetName } },
             )
           }
         }
@@ -2991,6 +3065,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
           markBrowseTabStale(
             tab.id,
             t('wb.workspace.cleanupCascadedStep', { name: targetName, step: byStep + 1 }),
+            { key: 'wb.workspace.cleanupCascadedStep', params: { name: targetName, step: byStep + 1 } },
           )
         }
       }
@@ -3001,7 +3076,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         if (tab.kind !== 'browse') continue
         if (!isSameDatabaseBrowseTab(tab, connectionId, database)) continue
         if (handledTabIds.has(tab.id) || tab.droppedNotice) continue
-        markBrowseTabStale(tab.id, t('wb.cleanup.otherSchemaAppliedStale'))
+        markBrowseTabStale(tab.id, t('wb.cleanup.otherSchemaAppliedStale'), {
+          key: 'wb.cleanup.otherSchemaAppliedStale',
+        })
       }
     }
 
@@ -3039,6 +3116,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         markBrowseTabStale(
           tab.id,
           t('wb.workspace.cleanupUncertainDispatch', { name: tab.table }),
+          { key: 'wb.workspace.cleanupUncertainDispatch', params: { name: tab.table } },
         )
       }
     }
@@ -3047,7 +3125,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         if (tab.kind !== 'browse') continue
         if (!isSameDatabaseBrowseTab(tab, connectionId, database)) continue
         if (handledTabIds.has(tab.id) || tab.droppedNotice) continue
-        markBrowseTabStale(tab.id, t('wb.cleanup.otherSchemaUncertainStale'))
+        markBrowseTabStale(tab.id, t('wb.cleanup.otherSchemaUncertainStale'), {
+          key: 'wb.cleanup.otherSchemaUncertainStale',
+        })
       }
     }
   }
@@ -3063,13 +3143,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     database: string,
     excludeSchema: string,
     notice: string,
+    noticeI18n?: TabTitleI18n,
   ) {
     if (!connectionId || !excludeSchema) return
     for (const tab of tabs.value) {
       if (tab.kind !== 'browse') continue
       if (!isSameDatabaseBrowseTab(tab, connectionId, database)) continue
       if (tab.schema === excludeSchema || tab.droppedNotice) continue
-      markBrowseTabStale(tab.id, notice)
+      markBrowseTabStale(tab.id, notice, noticeI18n)
     }
   }
 
@@ -3173,7 +3254,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       id: makeId('designer'),
       kind: 'designer',
       mode,
-      title: t(designerTitleI18n.key, designerTitleI18n.params),
+      title: formatTabI18n(designerTitleI18n),
       titleI18n: designerTitleI18n,
       connectionId,
       database: effectiveDb,
@@ -3215,7 +3296,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     if (patch.table !== undefined) tab.table = patch.table
     if (patch.titleI18n !== undefined) {
       tab.titleI18n = patch.titleI18n
-      tab.title = patch.title ?? t(patch.titleI18n.key, patch.titleI18n.params)
+      tab.title = patch.title ?? formatTabI18n(patch.titleI18n)
     } else if (patch.title !== undefined) {
       if (
         tab.table &&
@@ -3234,7 +3315,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     if (patch.dirty !== undefined) tab.dirty = patch.dirty
     if (patch.applying !== undefined) tab.applying = patch.applying
     if (patch.hasUnknownOutcome !== undefined) tab.hasUnknownOutcome = patch.hasUnknownOutcome
-    if (patch.staleNotice !== undefined) tab.staleNotice = patch.staleNotice
+    if (patch.staleNotice !== undefined) setDesignerStaleNotice(tab, patch.staleNotice)
     if (patch.loadedConnEpoch !== undefined) tab.loadedConnEpoch = patch.loadedConnEpoch
   }
 
@@ -3278,14 +3359,24 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       const isDirectTarget = tab.schema === schema && targetNames.has(tab.table)
       if (!isDirectTarget && !report.mayAffectOtherTables) continue
       if (isUnknown) {
-        markBrowseTabStale(tab.id, t('wb.workspace.designerUnknownBrowseStale', { table: tab.table }))
+        markBrowseTabStale(tab.id, t('wb.workspace.designerUnknownBrowseStale', { table: tab.table }), {
+          key: 'wb.workspace.designerUnknownBrowseStale',
+          params: { table: tab.table },
+        })
       } else if (renamed && tab.table === originalTable) {
         markBrowseTabStale(
           tab.id,
           t('wb.workspace.designerRenamedBrowseStale', { oldTable: originalTable, newTable }),
+          {
+            key: 'wb.workspace.designerRenamedBrowseStale',
+            params: { oldTable: originalTable, newTable },
+          },
         )
       } else {
-        markBrowseTabStale(tab.id, t('wb.workspace.designerUpdatedBrowseStale', { table: tab.table }))
+        markBrowseTabStale(tab.id, t('wb.workspace.designerUpdatedBrowseStale', { table: tab.table }), {
+          key: 'wb.workspace.designerUpdatedBrowseStale',
+          params: { table: tab.table },
+        })
       }
     }
 
@@ -3334,7 +3425,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const tab: SchemaDiffTab = reactive({
       id: makeId('schemadiff'),
       kind: 'schema_diff',
-      title: t(diffTitleI18n.key, diffTitleI18n.params),
+      title: formatTabI18n(diffTitleI18n),
       titleI18n: diffTitleI18n,
       connectionId: srcConnId,
       database: srcDb,
@@ -3388,7 +3479,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     if (patch.targetSchema !== undefined) tab.targetSchema = patch.targetSchema
     if (patch.titleI18n !== undefined) {
       tab.titleI18n = patch.titleI18n
-      tab.title = patch.title ?? t(patch.titleI18n.key, patch.titleI18n.params)
+      tab.title = patch.title ?? formatTabI18n(patch.titleI18n)
     } else if (patch.title !== undefined) {
       const connStore = useConnectionsStore()
       const srcConn = tab.sourceConnectionId ? connStore.getConnection(tab.sourceConnectionId) : undefined
@@ -3455,7 +3546,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const tab: ERTab = reactive({
       id: makeId('er'),
       kind: 'er',
-      title: t(erTitleI18n.key, erTitleI18n.params),
+      title: formatTabI18n(erTitleI18n),
       titleI18n: erTitleI18n,
       connectionId,
       database: effectiveDb,
@@ -3476,7 +3567,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     if (patch.schema !== undefined) tab.schema = patch.schema
     if (patch.titleI18n !== undefined) {
       tab.titleI18n = patch.titleI18n
-      tab.title = patch.title ?? t(patch.titleI18n.key, patch.titleI18n.params)
+      tab.title = patch.title ?? formatTabI18n(patch.titleI18n)
     } else if (patch.title !== undefined) {
       const conn = useConnectionsStore().getConnection(tab.connectionId)
       const scopeLabel = [tab.database || conn?.name || '', tab.schema].filter(Boolean).join('.')
