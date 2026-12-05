@@ -14,7 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -24,8 +24,9 @@ import (
 )
 
 const (
-	defaultProgressInterval    = 100 * time.Millisecond
-	DefaultDownloadIdleTimeout = 60 * time.Second
+	defaultProgressInterval       = 100 * time.Millisecond
+	DefaultDownloadAcquireTimeout = 60 * time.Second
+	DefaultDownloadIdleTimeout    = 60 * time.Second
 )
 
 // DownloaderConfig configures the SHA-256 verified release asset downloader.
@@ -37,6 +38,7 @@ type DownloaderConfig struct {
 	HTTPClient           *http.Client
 	MaxDownloadBytes     int64
 	ProgressInterval     time.Duration
+	AcquireTimeout       time.Duration
 	IdleTimeout          time.Duration
 }
 
@@ -47,9 +49,11 @@ type Downloader struct {
 	repoName             string
 	currentVersion       string
 	allowedDownloadHosts []string
+	initialDownloadHosts []string
 	client               *http.Client
 	maxDownloadBytes     int64
 	progressInterval     time.Duration
+	acquireTimeout       time.Duration
 	idleTimeout          time.Duration
 }
 
@@ -75,37 +79,44 @@ func NewDownloader(cfg DownloaderConfig) *Downloader {
 	if interval <= 0 {
 		interval = defaultProgressInterval
 	}
+	acquireTimeout := cfg.AcquireTimeout
+	if acquireTimeout <= 0 {
+		acquireTimeout = DefaultDownloadAcquireTimeout
+	}
 	idleTimeout := cfg.IdleTimeout
 	if idleTimeout <= 0 {
 		idleTimeout = DefaultDownloadIdleTimeout
 	}
 	dlHosts := normalizeAllowedHosts(cfg.AllowedDownloadHosts, DefaultDownloadHosts)
+	initialDLHosts := filterInitialDownloadHosts(dlHosts)
 
 	return &Downloader{
 		repoOwner:            owner,
 		repoName:             repo,
 		currentVersion:       curVer,
 		allowedDownloadHosts: dlHosts,
+		initialDownloadHosts: initialDLHosts,
 		client: newPinnedHTTPClient(cfg.HTTPClient, 0, dlHosts, 10, false, func(raw string) error {
 			_, err := ValidateDownloadURL(raw, dlHosts, owner, repo)
 			return err
 		}),
 		maxDownloadBytes: maxBytes,
 		progressInterval: interval,
+		acquireTimeout:   acquireTimeout,
 		idleTimeout:      idleTimeout,
 	}
 }
 
 // DownloadAndVerify downloads req.AssetURL over HTTPS from an allowed starting GitHub repo URL
 // (permitting redirects only to validated GitHub CDN hosts), computes SHA-256 while streaming
-// (bounded by MaxDownloadBytes and per-read IdleTimeout), verifies against req.ExpectedSHA256,
-// and atomically replaces req.DestPath on match. Downloaded binaries are never executed.
+// (bounded by MaxDownloadBytes, AcquireTimeout, and per-read IdleTimeout), verifies against
+// req.ExpectedSHA256, and atomically replaces req.DestPath on match. Downloaded binaries are never executed.
 func (d *Downloader) DownloadAndVerify(
 	ctx context.Context,
 	req dto.UpdateDownloadRequest,
 	onProgress func(dto.UpdateDownloadProgress),
 ) (*dto.UpdateDownloadResult, error) {
-	validURL, err := ValidateInitialDownloadURL(req.AssetURL, d.allowedDownloadHosts, d.repoOwner, d.repoName)
+	validURL, err := ValidateDownloadURL(req.AssetURL, d.initialDownloadHosts, d.repoOwner, d.repoName)
 	if err != nil {
 		return nil, err
 	}
@@ -160,8 +171,37 @@ func (d *Downloader) DownloadAndVerify(
 	}
 	httpReq.Header.Set("User-Agent", buildUserAgent(d.currentVersion))
 
+	// Mutex-retired watchdog bounding response acquisition (including redirect body drains)
+	// without imposing a whole-transfer deadline on the subsequent body stream.
+	var acquireMu sync.Mutex
+	acquireActive := true
+	acquireTimedOut := false
+	acquireTimer := time.AfterFunc(d.acquireTimeout, func() {
+		acquireMu.Lock()
+		if !acquireActive {
+			acquireMu.Unlock()
+			return
+		}
+		acquireTimedOut = true
+		acquireMu.Unlock()
+		cancelDL()
+	})
+
 	resp, err := d.client.Do(httpReq)
+
+	acquireMu.Lock()
+	acquireActive = false
+	didAcquireTimeout := acquireTimedOut
+	acquireMu.Unlock()
+	acquireTimer.Stop()
+
 	if err != nil {
+		if didAcquireTimeout && ctx.Err() == nil {
+			emit(dto.UpdateDownloadFailed, 0, req.ExpectedSize)
+			timeoutErr := dto.NewAppError(dto.ErrConnectionFailed, "下载更新安装包响应超时，请重试", "response acquisition timeout")
+			timeoutErr.RetrySafe = true
+			return nil, timeoutErr
+		}
 		mapped := mapNetworkError(ctx, dlCtx, err, "下载更新安装包失败，请检查网络连接")
 		if errors.Is(ctx.Err(), context.Canceled) {
 			emit(dto.UpdateDownloadCanceled, 0, req.ExpectedSize)
@@ -171,6 +211,12 @@ func (d *Downloader) DownloadAndVerify(
 		return nil, mapped
 	}
 	defer resp.Body.Close()
+	if didAcquireTimeout && ctx.Err() == nil {
+		emit(dto.UpdateDownloadFailed, 0, req.ExpectedSize)
+		timeoutErr := dto.NewAppError(dto.ErrConnectionFailed, "下载更新安装包响应超时，请重试", "response acquisition timeout")
+		timeoutErr.RetrySafe = true
+		return nil, timeoutErr
+	}
 
 	if resp.StatusCode != http.StatusOK {
 		emit(dto.UpdateDownloadFailed, 0, req.ExpectedSize)
@@ -223,12 +269,40 @@ func (d *Downloader) DownloadAndVerify(
 	var downloaded int64
 	lastEmit := time.Now()
 
-	var idleTimedOut atomic.Bool
-	idleTimer := time.AfterFunc(d.idleTimeout, func() {
-		idleTimedOut.Store(true)
-		cancelDL()
-	})
-	defer idleTimer.Stop()
+	// Mutex + generation-retired idle watchdog armed strictly while limitedReader.Read blocks,
+	// so slow local disk writes or progress callbacks can never trigger a network idle timeout.
+	var readMu sync.Mutex
+	readInProgress := false
+	var readGen uint64
+	idleTimedOut := false
+
+	armReadWatchdog := func() *time.Timer {
+		readMu.Lock()
+		readGen++
+		gen := readGen
+		readInProgress = true
+		readMu.Unlock()
+
+		return time.AfterFunc(d.idleTimeout, func() {
+			readMu.Lock()
+			if !readInProgress || readGen != gen {
+				readMu.Unlock()
+				return
+			}
+			idleTimedOut = true
+			readMu.Unlock()
+			cancelDL()
+		})
+	}
+
+	retireReadWatchdog := func(t *time.Timer) bool {
+		readMu.Lock()
+		readInProgress = false
+		timedOut := idleTimedOut
+		readMu.Unlock()
+		t.Stop()
+		return timedOut
+	}
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -237,16 +311,19 @@ func (d *Downloader) DownloadAndVerify(
 			canceled.RetrySafe = true
 			return nil, canceled
 		}
-		if idleTimedOut.Load() {
+
+		readTimer := armReadWatchdog()
+		n, readErr := limitedReader.Read(buf)
+		didIdleTimeout := retireReadWatchdog(readTimer)
+
+		if didIdleTimeout && ctx.Err() == nil {
 			emit(dto.UpdateDownloadFailed, downloaded, totalBytes)
 			timeoutErr := dto.NewAppError(dto.ErrConnectionFailed, "下载更新安装包长时间无响应，请重试", "body read idle timeout")
 			timeoutErr.RetrySafe = true
 			return nil, timeoutErr
 		}
 
-		n, readErr := limitedReader.Read(buf)
 		if n > 0 {
-			idleTimer.Reset(d.idleTimeout)
 			downloaded += int64(n)
 			if downloaded > d.maxDownloadBytes {
 				emit(dto.UpdateDownloadFailed, downloaded, totalBytes)
@@ -270,12 +347,6 @@ func (d *Downloader) DownloadAndVerify(
 			if errors.Is(readErr, io.EOF) {
 				break
 			}
-			if idleTimedOut.Load() && ctx.Err() == nil {
-				emit(dto.UpdateDownloadFailed, downloaded, totalBytes)
-				timeoutErr := dto.NewAppError(dto.ErrConnectionFailed, "下载更新安装包长时间无响应，请重试", "body read idle timeout")
-				timeoutErr.RetrySafe = true
-				return nil, timeoutErr
-			}
 			if errors.Is(ctx.Err(), context.Canceled) || errors.Is(readErr, context.Canceled) {
 				emit(dto.UpdateDownloadCanceled, downloaded, totalBytes)
 				canceled := dto.NewAppError(dto.ErrStatementCanceled, "更新下载已取消", readErr.Error())
@@ -286,7 +357,6 @@ func (d *Downloader) DownloadAndVerify(
 			return nil, mapNetworkError(ctx, dlCtx, readErr, "下载更新安装包中断，请重试")
 		}
 	}
-	idleTimer.Stop()
 
 	effectiveTotal := totalBytes
 	if effectiveTotal <= 0 {

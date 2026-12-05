@@ -71,6 +71,7 @@ type Checker struct {
 	apiBaseURL           string
 	allowedAPIHosts      []string
 	allowedDownloadHosts []string
+	initialDownloadHosts []string
 	apiClient            *http.Client
 	checksumClient       *http.Client
 	timeout              time.Duration
@@ -131,6 +132,7 @@ func NewChecker(cfg CheckerConfig) *Checker {
 
 	apiHosts := normalizeAllowedHosts(cfg.AllowedAPIHosts, DefaultAPIHosts)
 	dlHosts := normalizeAllowedHosts(cfg.AllowedDownloadHosts, DefaultDownloadHosts)
+	initialDLHosts := filterInitialDownloadHosts(dlHosts)
 
 	return &Checker{
 		repoOwner:            owner,
@@ -141,13 +143,14 @@ func NewChecker(cfg CheckerConfig) *Checker {
 		apiBaseURL:           strings.TrimRight(apiBase, "/"),
 		allowedAPIHosts:      apiHosts,
 		allowedDownloadHosts: dlHosts,
+		initialDownloadHosts: initialDLHosts,
 		apiClient:            newPinnedHTTPClient(cfg.HTTPClient, timeout, apiHosts, 5, true, nil),
-		checksumClient:       newPinnedHTTPClient(cfg.HTTPClient, timeout, dlHosts, 10, false, func(raw string) error {
+		checksumClient: newPinnedHTTPClient(cfg.HTTPClient, timeout, dlHosts, 10, false, func(raw string) error {
 			_, err := ValidateDownloadURL(raw, dlHosts, owner, repo)
 			return err
 		}),
-		timeout:              timeout,
-		now:                  nowFn,
+		timeout: timeout,
+		now:     nowFn,
 	}
 }
 
@@ -273,8 +276,9 @@ func (c *Checker) Check(ctx context.Context) (*dto.UpdateCheckResult, error) {
 		CheckedAt:             checkedAt,
 	}
 
-	if asset, ok := matchPlatformAsset(rel.Assets, c.goos, c.goarch); ok {
-		if validAssetURL, vErr := ValidateInitialDownloadURL(asset.BrowserDownloadURL, c.allowedDownloadHosts, c.repoOwner, c.repoName); vErr == nil {
+	releaseVer := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(rel.TagName)), "v")
+	if asset, ok := matchPlatformAsset(rel.Assets, c.goos, c.goarch, releaseVer); ok {
+		if validAssetURL, vErr := ValidateDownloadURL(asset.BrowserDownloadURL, c.initialDownloadHosts, c.repoOwner, c.repoName); vErr == nil {
 			result.AssetName = asset.Name
 			result.AssetURL = validAssetURL.String()
 			result.AssetSize = asset.Size
@@ -295,7 +299,7 @@ func (c *Checker) Check(ctx context.Context) (*dto.UpdateCheckResult, error) {
 func (c *Checker) resolveAssetSHA256(ctx context.Context, assets []githubAsset, targetAssetName string) (string, bool) {
 	candidates := matchChecksumAssets(assets, c.goos)
 	for _, checksumAsset := range candidates {
-		validURL, err := ValidateInitialDownloadURL(checksumAsset.BrowserDownloadURL, c.allowedDownloadHosts, c.repoOwner, c.repoName)
+		validURL, err := ValidateDownloadURL(checksumAsset.BrowserDownloadURL, c.initialDownloadHosts, c.repoOwner, c.repoName)
 		if err != nil {
 			continue
 		}
@@ -384,9 +388,10 @@ func ParseSHA256Sums(content string, targetAssetName string) (string, bool) {
 	return matched, true
 }
 
-func matchPlatformAsset(assets []githubAsset, goos, goarch string) (githubAsset, bool) {
+func matchPlatformAsset(assets []githubAsset, goos, goarch, releaseVersion string) (githubAsset, bool) {
 	goos = strings.ToLower(strings.TrimSpace(goos))
 	goarch = strings.ToLower(strings.TrimSpace(goarch))
+	relVer := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(releaseVersion)), "v")
 
 	bestScore := 0
 	var best githubAsset
@@ -404,7 +409,7 @@ func matchPlatformAsset(assets []githubAsset, goos, goarch string) (githubAsset,
 			continue
 		}
 
-		score := scoreAssetForPlatform(lower, goos, goarch)
+		score := scoreAssetForPlatform(lower, goos, goarch, relVer)
 		if score > bestScore {
 			bestScore = score
 			best = a
@@ -417,8 +422,8 @@ func matchPlatformAsset(assets []githubAsset, goos, goarch string) (githubAsset,
 	return best, true
 }
 
-func scoreAssetForPlatform(lowerName, goos, goarch string) int {
-	assetOS, assetArch, ext, ok := parseAssetPlatformTokens(lowerName)
+func scoreAssetForPlatform(lowerName, goos, goarch, releaseVersion string) int {
+	assetOS, assetArch, ext, ok := parseAssetPlatformTokens(lowerName, releaseVersion)
 	if !ok {
 		return 0
 	}
@@ -494,9 +499,11 @@ func scoreAssetForPlatform(lowerName, goos, goarch string) int {
 }
 
 // parseAssetPlatformTokens extracts OS, arch, and package extension strictly from the trailing
-// platform suffix after the version segment (e.g. hesper-<ver>-<os>-<arch>.zip or hesper-<ver>-<arch>.appimage),
-// so version/build metadata such as "0.6.0+arm64" never influences arch matching.
-func parseAssetPlatformTokens(lowerName string) (assetOS, assetArch, ext string, ok bool) {
+// platform suffix after the version segment (e.g. hesper-<ver>-<os>-<arch>.zip or hesper-<ver>-<arch>.appimage).
+// When releaseVersion is known and matches the leading "<releaseVersion>-" prefix, only the suffix
+// strictly after "<releaseVersion>-" is parsed so build metadata such as "+ci-windows" or "+arm64"
+// can never be mistaken for OS/arch tokens.
+func parseAssetPlatformTokens(lowerName, releaseVersion string) (assetOS, assetArch, ext string, ok bool) {
 	if !strings.HasPrefix(lowerName, "hesper-") {
 		return "", "", "", false
 	}
@@ -513,6 +520,27 @@ func parseAssetPlatformTokens(lowerName string) (assetOS, assetArch, ext string,
 		stem = strings.TrimSuffix(lowerName[len("hesper-"):], ".dmg")
 	default:
 		return "", "", "", false
+	}
+
+	relVer := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(releaseVersion)), "v")
+	if relVer != "" {
+		var suffix string
+		switch {
+		case strings.HasPrefix(stem, relVer+"-"):
+			suffix = stem[len(relVer)+1:]
+		case strings.HasPrefix(stem, "v"+relVer+"-"):
+			suffix = stem[len(relVer)+2:]
+		}
+		if suffix != "" {
+			if isKnownAssetArch(suffix) {
+				return "", suffix, ext, true
+			}
+			toks := strings.Split(suffix, "-")
+			if len(toks) == 2 && isKnownAssetOS(toks[0]) && isKnownAssetArch(toks[1]) {
+				return toks[0], toks[1], ext, true
+			}
+			return "", "", "", false
+		}
 	}
 
 	parts := strings.Split(stem, "-")
@@ -630,13 +658,19 @@ func ValidateInitialDownloadURL(rawURL string, allowedHosts []string, repoOwner,
 }
 
 func filterInitialDownloadHosts(allowedHosts []string) []string {
-	hosts := normalizeAllowedHosts(allowedHosts, DefaultDownloadHosts)
-	out := make([]string, 0, len(hosts))
-	for _, h := range hosts {
-		if _, redirectOnly := redirectOnlyDownloadHosts[h]; redirectOnly {
+	if allowedHosts == nil {
+		return append([]string(nil), DefaultInitialDownloadHosts...)
+	}
+	out := make([]string, 0, len(allowedHosts))
+	for _, h := range allowedHosts {
+		norm := strings.ToLower(strings.TrimSpace(h))
+		if norm == "" {
 			continue
 		}
-		out = append(out, h)
+		if _, redirectOnly := redirectOnlyDownloadHosts[norm]; redirectOnly {
+			continue
+		}
+		out = append(out, norm)
 	}
 	return out
 }
@@ -842,7 +876,7 @@ func truncateUTF8(s string, maxBytes int) (string, bool) {
 
 func normalizeAllowedHosts(custom, defaults []string) []string {
 	src := custom
-	if len(src) == 0 {
+	if src == nil {
 		src = defaults
 	}
 	out := make([]string, 0, len(src))

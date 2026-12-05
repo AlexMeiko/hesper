@@ -671,23 +671,142 @@ func TestCheckerEdgeCases(t *testing.T) {
 			{Name: "Hesper-0.6.0+amd64-darwin-arm64.dmg", BrowserDownloadURL: "https://github.com/AlexMeiko/hesper/releases/download/v0.6.0/Hesper-0.6.0+amd64-darwin-arm64.dmg", Size: 100},
 		}
 
-		if a, ok := matchPlatformAsset(assets, "windows", "arm64"); ok {
+		if a, ok := matchPlatformAsset(assets, "windows", "arm64", "0.6.0"); ok {
 			t.Fatalf("windows/arm64 must NOT match x86_64 asset with +arm64/-arm64 version metadata, got %+v", a)
 		}
-		if a, ok := matchPlatformAsset(assets, "windows", "amd64"); !ok || !strings.HasSuffix(a.Name, "-windows-x86_64.zip") {
+		if a, ok := matchPlatformAsset(assets, "windows", "amd64", "0.6.0"); !ok || !strings.HasSuffix(a.Name, "-windows-x86_64.zip") {
 			t.Fatalf("windows/amd64 expected x86_64 zip, got %+v ok=%v", a, ok)
 		}
-		if a, ok := matchPlatformAsset(assets, "linux", "arm64"); ok {
+		if a, ok := matchPlatformAsset(assets, "linux", "arm64", "0.6.0"); ok {
 			t.Fatalf("linux/arm64 must NOT match x86_64 AppImage with +arm64 build metadata, got %+v", a)
 		}
-		if a, ok := matchPlatformAsset(assets, "linux", "amd64"); !ok || a.Name != "Hesper-0.6.0+arm64-x86_64.AppImage" {
+		if a, ok := matchPlatformAsset(assets, "linux", "amd64", "0.6.0"); !ok || a.Name != "Hesper-0.6.0+arm64-x86_64.AppImage" {
 			t.Fatalf("linux/amd64 expected AppImage, got %+v ok=%v", a, ok)
 		}
-		if a, ok := matchPlatformAsset(assets, "darwin", "amd64"); ok {
+		if a, ok := matchPlatformAsset(assets, "darwin", "amd64", "0.6.0"); ok {
 			t.Fatalf("darwin/amd64 must NOT match darwin-arm64 dmg with +amd64 build metadata, got %+v", a)
 		}
-		if a, ok := matchPlatformAsset(assets, "darwin", "arm64"); !ok || a.Name != "Hesper-0.6.0+amd64-darwin-arm64.dmg" {
+		if a, ok := matchPlatformAsset(assets, "darwin", "arm64", "0.6.0"); !ok || a.Name != "Hesper-0.6.0+amd64-darwin-arm64.dmg" {
 			t.Fatalf("darwin/arm64 expected darwin-arm64 dmg, got %+v ok=%v", a, ok)
+		}
+
+		// Regression: build metadata containing "-windows" (e.g. "+ci-windows") must not fool
+		// Linux AppImage matching when releaseVersion is passed from rel.TagName.
+		ciAssets := []githubAsset{
+			{Name: "Hesper-0.6.0+ci-windows-x86_64.AppImage", BrowserDownloadURL: "https://github.com/AlexMeiko/hesper/releases/download/v0.6.0+ci-windows/Hesper-0.6.0+ci-windows-x86_64.AppImage", Size: 100},
+			{Name: "Hesper-0.6.0+ci-windows-windows-x86_64.zip", BrowserDownloadURL: "https://github.com/AlexMeiko/hesper/releases/download/v0.6.0+ci-windows/Hesper-0.6.0+ci-windows-windows-x86_64.zip", Size: 100},
+		}
+		if a, ok := matchPlatformAsset(ciAssets, "linux", "amd64", "0.6.0+ci-windows"); !ok || a.Name != "Hesper-0.6.0+ci-windows-x86_64.AppImage" {
+			t.Fatalf("linux/amd64 expected +ci-windows AppImage match, got %+v ok=%v", a, ok)
+		}
+		if a, ok := matchPlatformAsset(ciAssets, "linux", "arm64", "0.6.0+ci-windows"); ok {
+			t.Fatalf("linux/arm64 must NOT match x86_64 AppImage, got %+v", a)
+		}
+		if a, ok := matchPlatformAsset(ciAssets, "windows", "amd64", "0.6.0+ci-windows"); !ok || a.Name != "Hesper-0.6.0+ci-windows-windows-x86_64.zip" {
+			t.Fatalf("windows/amd64 expected +ci-windows zip match, got %+v ok=%v", a, ok)
+		}
+
+		// End-to-end Checker.Check with "+ci-windows" tag for Linux AppImage.
+		linuxHash := strings.Repeat("b", 64)
+		var ciSrv *httptest.Server
+		ciSrv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/repos/AlexMeiko/hesper/releases/latest":
+				_ = json.NewEncoder(w).Encode(githubRelease{
+					TagName: "v0.6.0+ci-windows",
+					HTMLURL: "https://github.com/AlexMeiko/hesper/releases/tag/v0.6.0+ci-windows",
+					Assets: []githubAsset{
+						{Name: "Hesper-0.6.0+ci-windows-x86_64.AppImage", BrowserDownloadURL: ciSrv.URL + "/dl/app.AppImage", Size: 2048},
+						{Name: "SHA256SUMS", BrowserDownloadURL: ciSrv.URL + "/dl/SHA256SUMS", Size: 128},
+					},
+				})
+			case "/dl/SHA256SUMS":
+				_, _ = fmt.Fprintf(w, "%s  Hesper-0.6.0+ci-windows-x86_64.AppImage\n", linuxHash)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer ciSrv.Close()
+
+		ciChecker := NewChecker(CheckerConfig{
+			CurrentVersion:       "0.5.0-dev",
+			GOOS:                 "linux",
+			GOARCH:               "amd64",
+			APIBaseURL:           ciSrv.URL,
+			AllowedAPIHosts:      []string{"127.0.0.1"},
+			AllowedDownloadHosts: []string{"127.0.0.1"},
+			HTTPClient:           ciSrv.Client(),
+		})
+		ciRes, err := ciChecker.Check(context.Background())
+		if err != nil {
+			t.Fatalf("Checker +ci-windows failed: %v", err)
+		}
+		if ciRes.AssetName != "Hesper-0.6.0+ci-windows-x86_64.AppImage" || !ciRes.SupportedAutoDownload || ciRes.ExpectedSHA256 != linuxHash {
+			t.Fatalf("unexpected +ci-windows check result: %+v", ciRes)
+		}
+	})
+
+	t.Run("empty_whitespace_allowed_download_hosts_rejects_github", func(t *testing.T) {
+		rt := &recordingRoundTripper{
+			fn: func(req *http.Request) (*http.Response, error) {
+				if req.URL.String() != "https://api.github.com/repos/AlexMeiko/hesper/releases/latest" {
+					return nil, fmt.Errorf("unexpected request to %s", req.URL.String())
+				}
+				body, _ := json.Marshal(githubRelease{
+					TagName: "v0.6.0",
+					HTMLURL: "https://github.com/AlexMeiko/hesper/releases/tag/v0.6.0",
+					Assets: []githubAsset{
+						{Name: "Hesper-0.6.0-windows-x86_64.zip", BrowserDownloadURL: "https://github.com/AlexMeiko/hesper/releases/download/v0.6.0/Hesper-0.6.0-windows-x86_64.zip", Size: 12345},
+						{Name: "SHA256SUMS", BrowserDownloadURL: "https://github.com/AlexMeiko/hesper/releases/download/v0.6.0/SHA256SUMS", Size: 128},
+					},
+				})
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(bytes.NewReader(body)),
+				}, nil
+			},
+		}
+
+		c := NewChecker(CheckerConfig{
+			CurrentVersion:       "0.5.0-dev",
+			GOOS:                 "windows",
+			GOARCH:               "amd64",
+			AllowedDownloadHosts: []string{" "},
+			HTTPClient:           &http.Client{Transport: rt},
+		})
+		res, err := c.Check(context.Background())
+		if err != nil {
+			t.Fatalf("Check: %v", err)
+		}
+		if res.AssetURL != "" || res.ExpectedSHA256 != "" || res.SupportedAutoDownload {
+			t.Fatalf("whitespace-only AllowedDownloadHosts must reject github.com, got %+v", res)
+		}
+
+		dlRT := &recordingRoundTripper{}
+		dl := NewDownloader(DownloaderConfig{
+			AllowedDownloadHosts: []string{" "},
+			HTTPClient:           &http.Client{Transport: dlRT},
+		})
+		_, dlErr := dl.DownloadAndVerify(context.Background(), dto.UpdateDownloadRequest{
+			AssetURL:       "https://github.com/AlexMeiko/hesper/releases/download/v0.6.0/Hesper-0.6.0-windows-x86_64.zip",
+			ExpectedSHA256: strings.Repeat("a", 64),
+			DestPath:       filepath.Join(t.TempDir(), "out.zip"),
+		}, nil)
+		var appErr *dto.AppError
+		if !errors.As(dlErr, &appErr) || appErr.Code != dto.ErrInvalidArgument {
+			t.Fatalf("expected ErrInvalidArgument for whitespace-only AllowedDownloadHosts, got %v", dlErr)
+		}
+		if visited := dlRT.Visited(); len(visited) != 0 {
+			t.Fatalf("expected 0 requests for whitespace-only AllowedDownloadHosts, visited=%v", visited)
+		}
+		if _, vErr := ValidateInitialDownloadURL(
+			"https://github.com/AlexMeiko/hesper/releases/download/v0.6.0/Hesper-0.6.0-windows-x86_64.zip",
+			[]string{" "},
+			"AlexMeiko",
+			"hesper",
+		); vErr == nil {
+			t.Fatalf("ValidateInitialDownloadURL with whitespace-only allowlist must reject github.com")
 		}
 	})
 
@@ -1120,7 +1239,10 @@ func TestDownloaderIdleTimeoutAndPostEOFCancel(t *testing.T) {
 			HTTPClient:           srv.Client(),
 			IdleTimeout:          60 * time.Millisecond,
 		})
-		_, err := dl.DownloadAndVerify(context.Background(), dto.UpdateDownloadRequest{
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		_, err := dl.DownloadAndVerify(ctx, dto.UpdateDownloadRequest{
 			AssetURL:       srv.URL + "/stall.zip",
 			ExpectedSHA256: strings.Repeat("a", 64),
 			DestPath:       destPath,
@@ -1130,9 +1252,12 @@ func TestDownloaderIdleTimeoutAndPostEOFCancel(t *testing.T) {
 			mu.Unlock()
 		})
 
+		if ctx.Err() != nil {
+			t.Fatalf("outer test deadline expired unexpectedly: %v", ctx.Err())
+		}
 		var appErr *dto.AppError
-		if !errors.As(err, &appErr) || appErr.Code != dto.ErrConnectionFailed || !appErr.RetrySafe {
-			t.Fatalf("expected retryable ErrConnectionFailed on idle timeout, got %v", err)
+		if !errors.As(err, &appErr) || appErr.Code != dto.ErrConnectionFailed || !appErr.RetrySafe || !strings.Contains(appErr.Detail, "body read idle timeout") {
+			t.Fatalf("expected retryable ErrConnectionFailed with body read idle timeout detail, got %v", err)
 		}
 		mu.Lock()
 		gotStatus := lastStatus
@@ -1143,6 +1268,125 @@ func TestDownloaderIdleTimeoutAndPostEOFCancel(t *testing.T) {
 		gotDest, _ := os.ReadFile(destPath)
 		if !bytes.Equal(gotDest, original) {
 			t.Fatalf("existing file must remain untouched on idle timeout")
+		}
+		assertNoTempUpdateFiles(t, dir)
+	})
+
+	t.Run("stalled_redirect_body_hits_acquire_timeout", func(t *testing.T) {
+		releaseServer := make(chan struct{})
+		var srv *httptest.Server
+		srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			flusher, _ := w.(http.Flusher)
+			w.Header().Set("Location", srv.URL+"/final.zip")
+			w.Header().Set("Content-Length", "1024")
+			w.WriteHeader(http.StatusFound)
+			_, _ = w.Write([]byte("stalled-redirect-body"))
+			if flusher != nil {
+				flusher.Flush()
+			}
+			select {
+			case <-r.Context().Done():
+			case <-releaseServer:
+			}
+		}))
+		defer func() {
+			close(releaseServer)
+			srv.Close()
+		}()
+
+		dir := t.TempDir()
+		destPath := filepath.Join(dir, "stalled-redir.zip")
+		original := []byte("keep-original")
+		if err := os.WriteFile(destPath, original, 0o600); err != nil {
+			t.Fatalf("seed dest: %v", err)
+		}
+
+		var mu sync.Mutex
+		var lastStatus dto.UpdateDownloadStatus
+		dl := NewDownloader(DownloaderConfig{
+			AllowedDownloadHosts: []string{"127.0.0.1"},
+			HTTPClient:           srv.Client(),
+			AcquireTimeout:       60 * time.Millisecond,
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		_, err := dl.DownloadAndVerify(ctx, dto.UpdateDownloadRequest{
+			AssetURL:       srv.URL + "/redir",
+			ExpectedSHA256: strings.Repeat("a", 64),
+			DestPath:       destPath,
+		}, func(evt dto.UpdateDownloadProgress) {
+			mu.Lock()
+			lastStatus = evt.Status
+			mu.Unlock()
+		})
+
+		if ctx.Err() != nil {
+			t.Fatalf("outer test deadline expired unexpectedly: %v", ctx.Err())
+		}
+		var appErr *dto.AppError
+		if !errors.As(err, &appErr) || appErr.Code != dto.ErrConnectionFailed || !appErr.RetrySafe || !strings.Contains(appErr.Detail, "response acquisition timeout") {
+			t.Fatalf("expected retryable ErrConnectionFailed with response acquisition timeout detail, got %v", err)
+		}
+		mu.Lock()
+		gotStatus := lastStatus
+		mu.Unlock()
+		if gotStatus != dto.UpdateDownloadFailed {
+			t.Fatalf("expected terminal UpdateDownloadFailed status, got %q", gotStatus)
+		}
+		gotDest, _ := os.ReadFile(destPath)
+		if !bytes.Equal(gotDest, original) {
+			t.Fatalf("existing file must remain untouched on redirect acquisition timeout")
+		}
+		assertNoTempUpdateFiles(t, dir)
+	})
+
+	t.Run("slow_progress_callback_does_not_trigger_read_idle_timeout", func(t *testing.T) {
+		chunk1 := bytes.Repeat([]byte("FAST-NETWORK-CHUNK-1-"), 1024)
+		chunk2 := bytes.Repeat([]byte("FAST-NETWORK-CHUNK-2-"), 1024)
+		payload := append(append([]byte(nil), chunk1...), chunk2...)
+		wantHash := sha256Hex(payload)
+
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			flusher, _ := w.(http.Flusher)
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(payload)))
+			_, _ = w.Write(chunk1)
+			if flusher != nil {
+				flusher.Flush()
+			}
+			time.Sleep(10 * time.Millisecond)
+			_, _ = w.Write(chunk2)
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}))
+		defer srv.Close()
+
+		dir := t.TempDir()
+		destPath := filepath.Join(dir, "slow-cb.zip")
+		dl := NewDownloader(DownloaderConfig{
+			AllowedDownloadHosts: []string{"127.0.0.1"},
+			HTTPClient:           srv.Client(),
+			ProgressInterval:     time.Millisecond,
+			IdleTimeout:          50 * time.Millisecond,
+		})
+
+		var paused atomic.Bool
+		res, err := dl.DownloadAndVerify(context.Background(), dto.UpdateDownloadRequest{
+			AssetURL:       srv.URL + "/fast.zip",
+			ExpectedSHA256: wantHash,
+			DestPath:       destPath,
+		}, func(evt dto.UpdateDownloadProgress) {
+			if evt.Status == dto.UpdateDownloadRunning && evt.BytesDownloaded > 0 && paused.CompareAndSwap(false, true) {
+				// Pause longer than IdleTimeout while Read is NOT active.
+				time.Sleep(90 * time.Millisecond)
+			}
+		})
+		if err != nil {
+			t.Fatalf("slow local callback must NOT trigger network read idle timeout, got %v", err)
+		}
+		if res.VerifiedSHA256 != wantHash || !paused.Load() {
+			t.Fatalf("unexpected result=%+v paused=%v", res, paused.Load())
 		}
 		assertNoTempUpdateFiles(t, dir)
 	})

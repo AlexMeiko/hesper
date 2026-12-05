@@ -24,6 +24,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
+      - name: Validate release tag SemVer
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          semver_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)(\.(0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*))*))?(\+([0-9a-zA-Z-]+(\.[0-9a-zA-Z-]+)*))?$'
+          if [[ ! "${GITHUB_REF_NAME}" =~ ${semver_re} ]]; then
+            echo "::error::Invalid SemVer 2.0.0 release tag: ${GITHUB_REF_NAME}"
+            exit 1
+          fi
+
       - name: Set up pnpm
         uses: pnpm/action-setup@v6
         with:
@@ -102,6 +112,16 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+
+      - name: Validate release tag SemVer
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        run: |
+          $semverRe = '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)(\.(0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*))*))?(\+([0-9a-zA-Z-]+(\.[0-9a-zA-Z-]+)*))?$'
+          if ($env:GITHUB_REF_NAME -cnotmatch $semverRe) {
+            Write-Error "Invalid SemVer 2.0.0 release tag: $env:GITHUB_REF_NAME"
+            exit 1
+          }
 
       - name: Set up pnpm
         uses: pnpm/action-setup@v6
