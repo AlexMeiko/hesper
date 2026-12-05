@@ -6,11 +6,11 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"hesper/internal/binding"
 	"hesper/internal/driver"
@@ -25,15 +25,15 @@ import (
 )
 
 type erMockBehavior struct {
-	engine              dto.EngineType
-	currentDB           string
-	lowerCaseTableNames *int // nil => query fails/unavailable (defaults to case-sensitive)
-	tables              []dto.TableSummary
-	listErr             error
-	onListTables        func(ctx context.Context, db, schema string) ([]dto.TableSummary, error)
-	specs               map[string]*dto.TableDesignSpec
-	inspectErrs         map[string]error
-	onInspect           func(ctx context.Context, db, schema, table string) (*dto.TableDesignSpec, error)
+	engine                    dto.EngineType
+	currentDB                 string
+	tableNamesCaseInsensitive bool
+	tables                    []dto.TableSummary
+	listErr                   error
+	onListTables              func(ctx context.Context, db, schema string) ([]dto.TableSummary, error)
+	specs                     map[string]*dto.TableDesignSpec
+	inspectErrs               map[string]error
+	onInspect                 func(ctx context.Context, db, schema, table string) (*dto.TableDesignSpec, error)
 }
 
 type erMockOpener struct {
@@ -77,46 +77,7 @@ var (
 	_ driver.Conn                 = (*erMockConn)(nil)
 	_ driver.MetaInspector        = (*erMockConn)(nil)
 	_ driver.TableDesignInspector = (*erMockConn)(nil)
-	_ driver.QueryExecutor        = (*erMockConn)(nil)
 )
-
-type erMockRowStream struct {
-	cols   []dto.ColumnMeta
-	rows   [][]dto.CellValue
-	idx    int
-	closed bool
-}
-
-func (s *erMockRowStream) Columns() []dto.ColumnMeta { return s.cols }
-func (s *erMockRowStream) Close() error              { s.closed = true; return nil }
-func (s *erMockRowStream) Next(_ driver.BlobRegistrar) ([]dto.CellValue, bool, error) {
-	if s.idx >= len(s.rows) {
-		return nil, false, nil
-	}
-	r := s.rows[s.idx]
-	s.idx++
-	return r, true, nil
-}
-
-func (c *erMockConn) Query(ctx context.Context, stmt driver.BoundStatement) (driver.RowStream, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if strings.Contains(strings.ToLower(stmt.SQL), "@@lower_case_table_names") {
-		if c.beh.lowerCaseTableNames == nil {
-			return nil, dto.NewAppError(dto.ErrUnsupported, "lower_case_table_names unavailable", "")
-		}
-		return &erMockRowStream{
-			cols: []dto.ColumnMeta{{Name: "@@lower_case_table_names", DatabaseType: "INT", Kind: dto.KindInt}},
-			rows: [][]dto.CellValue{{{Kind: dto.KindInt, Text: strconv.Itoa(*c.beh.lowerCaseTableNames)}}},
-		}, nil
-	}
-	return nil, dto.NewAppError(dto.ErrUnsupported, "unexpected mock query", stmt.SQL)
-}
-
-func (c *erMockConn) Exec(context.Context, driver.BoundStatement) (driver.ExecFact, error) {
-	return driver.ExecFact{}, dto.NewAppError(dto.ErrUnsupported, "read-only mock", "")
-}
 
 func (c *erMockConn) Ping(ctx context.Context) error { return ctx.Err() }
 func (c *erMockConn) Close() error                   { return nil }
@@ -137,9 +98,10 @@ func (c *erMockConn) ServerFact(ctx context.Context) (driver.ServerFact, error) 
 		return driver.ServerFact{}, err
 	}
 	return driver.ServerFact{
-		DetectedType:  c.engine,
-		ServerVersion: "mock-1.0",
-		CurrentDB:     c.beh.currentDB,
+		DetectedType:              c.engine,
+		ServerVersion:             "mock-1.0",
+		CurrentDB:                 c.beh.currentDB,
+		TableNamesCaseInsensitive: c.beh.tableNamesCaseInsensitive,
 	}, nil
 }
 
@@ -732,14 +694,13 @@ func TestERService_CrossSchemaCaseSensitivityPerDialect(t *testing.T) {
 		t.Fatalf("PG case-differing RefSchema 'Public' vs 'public' must be CrossSchema=true ExternalTarget=true, got %+v", e)
 	}
 
-	// MySQL with lower_case_table_names=0 (Linux default): DB & table names are case-sensitive
-	// ("SHOP" != "shop" => CrossSchema=true ExternalTarget=true; "USERS" != "users" => ExternalTarget=true),
+	// MySQL with lower_case_table_names=0 (TableNamesCaseInsensitive=false, Linux default): DB & table names
+	// are case-sensitive ("SHOP" != "shop" => CrossSchema=true ExternalTarget=true; "USERS" != "users" => ExternalTarget=true),
 	// while column names remain case-insensitive!
-	intPtr := func(v int) *int { return &v }
 	t.Run("MySQL_LowerCaseTableNames0_CaseSensitiveDBAndTables", func(t *testing.T) {
 		myOp := newERMockOpener(dto.EngineMySQL, erMockBehavior{
-			currentDB:           "shop",
-			lowerCaseTableNames: intPtr(0),
+			currentDB:                 "shop",
+			tableNamesCaseInsensitive: false,
 			tables: []dto.TableSummary{
 				{Database: "shop", Name: "users"},
 				{Database: "shop", Name: "orders"},
@@ -793,11 +754,12 @@ func TestERService_CrossSchemaCaseSensitivityPerDialect(t *testing.T) {
 		}
 	})
 
-	// MySQL with lower_case_table_names=1: DB & table names fold ("SHOP" == "shop" => local, "USERS" -> "users").
+	// MySQL with lower_case_table_names=1/2 (TableNamesCaseInsensitive=true): DB & table names fold
+	// ("SHOP" == "shop" => local, "USERS" -> "users").
 	t.Run("MySQL_LowerCaseTableNames1_CaseInsensitiveDBAndTables", func(t *testing.T) {
 		myOp := newERMockOpener(dto.EngineMySQL, erMockBehavior{
-			currentDB:           "shop",
-			lowerCaseTableNames: intPtr(1),
+			currentDB:                 "shop",
+			tableNamesCaseInsensitive: true,
 			tables: []dto.TableSummary{
 				{Database: "shop", Name: "users"},
 				{Database: "shop", Name: "orders"},
@@ -840,11 +802,10 @@ func TestERService_CrossSchemaCaseSensitivityPerDialect(t *testing.T) {
 		}
 	})
 
-	// MySQL when @@lower_case_table_names probe is unavailable: defaults safely to case-sensitive (0).
+	// MySQL with default zero-value ServerFact (unavailable lctn): defaults safely to case-sensitive (false).
 	t.Run("MySQL_LowerCaseTableNamesUnavailable_DefaultsCaseSensitive", func(t *testing.T) {
 		myOp := newERMockOpener(dto.EngineMySQL, erMockBehavior{
-			currentDB:           "shop",
-			lowerCaseTableNames: nil,
+			currentDB: "shop",
 			tables: []dto.TableSummary{
 				{Database: "shop", Name: "users"},
 				{Database: "shop", Name: "orders"},
@@ -1372,4 +1333,199 @@ func TestERService_PinnedLifecycleAndConfigVersionGuards(t *testing.T) {
 			t.Fatalf("stale lifecycle must not invoke fn or dial new connection (called=%v opens=%d)", staleCalled, op.opened.Load())
 		}
 	})
+
+	t.Run("PreReadLifecycleAdvanceDuringResolveRejectedWithoutDialing", func(t *testing.T) {
+		pgOp := newERMockOpener(dto.EnginePostgres, erMockBehavior{
+			currentDB: "app",
+			tables:    []dto.TableSummary{{Database: "app", Schema: "public", Name: "t1"}},
+			specs: map[string]*dto.TableDesignSpec{
+				"t1": {
+					Database: "app", Schema: "public", Table: "t1", Dialect: dto.EnginePostgres,
+					Columns: []dto.DesignerColumn{{Name: "id", DataType: "bigint", PrimaryKey: true}},
+				},
+			},
+		})
+		st := newERTestStack(t, pgOp)
+		conn, err := st.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+			Name:   "pg-preread-race",
+			Driver: dto.EnginePostgres,
+			Params: dto.ConnectionParams{Host: "127.0.0.1", Port: 5432, Username: "pg", DefaultDatabase: "app"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Simulate Disconnect/SaveConnection advancing lifecycle DURING resolveEndpoint (profile read).
+		st.erSvc.SetTargetSnapshotInspector(func(ctx context.Context, connID, overrideDB, schema string) (service.TargetSnapshotInfo, error) {
+			st.sessMgr.AdvanceConnectionLifecycle(connID)
+			return st.connSvc.InspectTargetSnapshot(ctx, connID, overrideDB, schema)
+		})
+
+		_, err = st.erSvc.GetSchemaERGraph(ctx, dto.ERGraphRequest{
+			ConnectionID: conn.ID,
+			Database:     "app",
+			Schema:       "public",
+		})
+		var ae *dto.AppError
+		if !errors.As(err, &ae) || ae.Code != dto.ErrPlanInvalidated {
+			t.Fatalf("expected ErrPlanInvalidated when lifecycle advances during profile read, got: %v", err)
+		}
+		if got := pgOp.opened.Load(); got != 0 {
+			t.Fatalf("expected 0 DB connections opened when pre-read lifecycle advanced, got %d", got)
+		}
+	})
+}
+
+func TestERService_SQLiteUnicodePartialIndexNoCollision(t *testing.T) {
+	ctx := context.Background()
+	st := newERTestStack(t) // uses real sqlitedrv.NewOpener()
+
+	dbPath := filepath.Join(st.tmpDir, "unicode_idx.db")
+	seedSQLiteFile(t, dbPath, `
+		PRAGMA foreign_keys = ON;
+		CREATE TABLE parents (
+			id INTEGER PRIMARY KEY
+		);
+		CREATE TABLE children (
+			id INTEGER PRIMARY KEY,
+			parent_id INTEGER NOT NULL REFERENCES parents(id),
+			active INTEGER NOT NULL DEFAULT 1
+		);
+		CREATE UNIQUE INDEX "Ä" ON children (parent_id) WHERE active = 1;
+		CREATE INDEX "ä" ON children (active);
+	`)
+
+	conn, err := st.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+		Name:     "sqlite-unicode-idx",
+		Driver:   dto.EngineSQLite,
+		ReadOnly: true,
+		Params:   dto.ConnectionParams{FilePath: dbPath},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := st.erSvc.GetSchemaERGraph(ctx, dto.ERGraphRequest{
+		ConnectionID: conn.ID,
+		Database:     "main",
+	})
+	if err != nil {
+		t.Fatalf("GetSchemaERGraph failed: %v", err)
+	}
+
+	edge := findEREdgeByTarget(t, res, "children", "parents")
+	if edge.Cardinality != dto.ERCardinalityOneToMany {
+		t.Fatalf("partial unique index 'Ä' must NOT collide with non-unique index 'ä' and strip WHERE clause (expected 1:N), got %+v", edge)
+	}
+	if col := findERColumn(t, findERNode(t, res, "children"), "parent_id"); col.IsUnique || !col.IsForeignKey {
+		t.Fatalf("expected children.parent_id IsUnique=false IsForeignKey=true, got %+v", col)
+	}
+}
+
+func TestERService_GlobalSemaphoreCapsOverlappingRequests(t *testing.T) {
+	ctx := context.Background()
+
+	var (
+		active        atomic.Int32
+		maxConcurrent atomic.Int32
+		twoBusyOnce   sync.Once
+		twoBusyCh     = make(chan struct{})
+		releaseCh     = make(chan struct{})
+	)
+
+	tables := []dto.TableSummary{
+		{Database: "app", Schema: "public", Name: "t1"},
+		{Database: "app", Schema: "public", Name: "t2"},
+		{Database: "app", Schema: "public", Name: "t3"},
+	}
+
+	pgOp := newERMockOpener(dto.EnginePostgres, erMockBehavior{
+		currentDB: "app",
+		tables:    tables,
+		onInspect: func(ctx context.Context, db, schema, table string) (*dto.TableDesignSpec, error) {
+			cur := active.Add(1)
+			for {
+				prev := maxConcurrent.Load()
+				if cur <= prev || maxConcurrent.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			if cur >= 2 {
+				twoBusyOnce.Do(func() { close(twoBusyCh) })
+			}
+			select {
+			case <-releaseCh:
+			case <-ctx.Done():
+				active.Add(-1)
+				return nil, ctx.Err()
+			}
+			active.Add(-1)
+			return &dto.TableDesignSpec{
+				Database: db, Schema: schema, Table: table, Dialect: dto.EnginePostgres,
+				Columns: []dto.DesignerColumn{{Name: "id", DataType: "bigint", PrimaryKey: true}},
+			}, nil
+		},
+	})
+
+	st := newERTestStack(t, pgOp)
+	conn, err := st.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+		Name:   "pg-sem",
+		Driver: dto.EnginePostgres,
+		Params: dto.ConnectionParams{Host: "127.0.0.1", Port: 5432, Username: "pg", DefaultDatabase: "app"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const overlapping = 4
+	errCh := make(chan error, overlapping)
+	for i := 0; i < overlapping; i++ {
+		go func() {
+			_, rerr := st.erSvc.GetSchemaERGraph(ctx, dto.ERGraphRequest{
+				ConnectionID: conn.ID,
+				Database:     "app",
+				Schema:       "public",
+			})
+			errCh <- rerr
+		}()
+	}
+
+	select {
+	case <-twoBusyCh:
+	case <-time.After(3 * time.Second):
+		close(releaseCh)
+		t.Fatalf("timed out waiting for 2 concurrent ER inspect slots")
+	}
+
+	// While 2 ER slots are busy across overlapping requests, AcquireBypassControlConn MUST still
+	// acquire the reserved 3rd Track A metadata pool slot immediately without blocking!
+	bypassCtx, cancelBypass := context.WithTimeout(ctx, 1*time.Second)
+	defer cancelBypass()
+	ctrlConn, releaseCtrl, bypassErr := st.sessMgr.AcquireBypassControlConn(bypassCtx, conn.ID, "app")
+	if bypassErr != nil {
+		close(releaseCh)
+		t.Fatalf("AcquireBypassControlConn must not be starved by overlapping ER requests: %v", bypassErr)
+	}
+	if ctrlConn == nil {
+		close(releaseCh)
+		t.Fatalf("expected non-nil bypass control connection")
+	}
+	releaseCtrl(false)
+
+	// Give other overlapping goroutines a moment to prove they stay blocked at the global semaphore cap.
+	time.Sleep(25 * time.Millisecond)
+	if peak := maxConcurrent.Load(); peak > 2 {
+		close(releaseCh)
+		t.Fatalf("overlapping ER requests exceeded global per-(connID, db) cap 2: peak=%d", peak)
+	}
+
+	close(releaseCh)
+	for i := 0; i < overlapping; i++ {
+		if rerr := <-errCh; rerr != nil {
+			t.Fatalf("overlapping ER request %d failed: %v", i, rerr)
+		}
+	}
+	if peak := maxConcurrent.Load(); peak > 2 {
+		t.Fatalf("expected peak concurrent ER inspections <= 2 across all overlapping requests, got %d", peak)
+	}
 }

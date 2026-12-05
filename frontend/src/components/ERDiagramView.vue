@@ -110,6 +110,7 @@ const externalEdgesExpanded = ref(false)
 
 let loadSeq = 0
 let pendingInitialFit = false
+let fixedDbSwitched = false
 let connectingInternally = false
 let connectingBeforeEpoch = 0
 let cleanupActivePointer: (() => void) | null = null
@@ -137,9 +138,22 @@ const hasSchemas = computed(() =>
     : conn.value?.driver === EngineType.EnginePostgres || conn.value?.driver === EngineType.EngineOracle,
 )
 
+const isFixedDatabase = computed(() =>
+  Boolean(activeConn.value?.capabilities.fixedDatabase || conn.value?.driver === EngineType.EngineOracle),
+)
+
 const effectiveDb = computed(() => {
   if (!hasDatabases.value) {
     return schemaStore.resolveEffectiveDatabase(props.tab.connectionId, selectedDb.value || props.tab.database || 'main')
+  }
+  if (isFixedDatabase.value) {
+    return (
+      conn.value?.params.defaultDatabase ||
+      activeConn.value?.currentDb ||
+      selectedDb.value ||
+      props.tab.database ||
+      ''
+    )
   }
   return selectedDb.value || props.tab.database || activeConn.value?.currentDb || conn.value?.params.defaultDatabase || ''
 })
@@ -628,10 +642,17 @@ async function loadERGraph(opts?: { overrideSchema?: string; preservePositions?:
 
     const usesDbs = active.capabilities.hasDatabases !== false
     const usesSchemas = Boolean(active.capabilities.hasSchemas)
+    const fixedDb = Boolean(active.capabilities.fixedDatabase || conn.value?.driver === EngineType.EngineOracle)
+    const prevDb = selectedDb.value || props.tab.database
 
     let nextDb = usesDbs
-      ? selectedDb.value || props.tab.database || active.currentDb || conn.value?.params.defaultDatabase || ''
+      ? fixedDb
+        ? conn.value?.params.defaultDatabase || active.currentDb || ''
+        : selectedDb.value || props.tab.database || active.currentDb || conn.value?.params.defaultDatabase || ''
       : schemaStore.resolveEffectiveDatabase(connId, selectedDb.value || props.tab.database || 'main')
+
+    const didSwitchFixedDb = fixedDb && (fixedDbSwitched || (Boolean(prevDb) && Boolean(nextDb) && prevDb !== nextDb))
+    fixedDbSwitched = false
 
     if (usesDbs && !nextDb) {
       try {
@@ -661,7 +682,9 @@ async function loadERGraph(opts?: { overrideSchema?: string; preservePositions?:
       }
       const requested =
         opts?.overrideSchema !== undefined ? opts.overrideSchema : selectedSchema.value || props.tab.schema
-      if (requested) {
+      const keepRequested =
+        Boolean(requested) && (!didSwitchFixedDb || schList.length === 0 || schList.includes(requested))
+      if (keepRequested) {
         nextSchema = requested
       } else {
         nextSchema =
@@ -771,6 +794,14 @@ watch(
     clearSelection()
     error.value = null
     configChangedStale.value = true
+    if (isFixedDatabase.value) {
+      const updatedDb = conn.value?.params.defaultDatabase || activeConn.value?.currentDb || ''
+      if (updatedDb && updatedDb !== selectedDb.value) {
+        fixedDbSwitched = true
+        selectedDb.value = updatedDb
+        syncTabMetadata(updatedDb, selectedSchema.value)
+      }
+    }
   },
   { flush: 'sync' },
 )

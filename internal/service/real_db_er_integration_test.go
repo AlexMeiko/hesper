@@ -602,9 +602,11 @@ func TestRealDBER_OracleFree(t *testing.T) {
 	ctx := context.Background()
 	st := newRealERStack(t)
 
-	// 1. Minimal-privilege HESPER_QA read-only inspection of HESPER_OWNER fixtures (including IOT tolerance).
+	// 1. Minimal-privilege HESPER_QA read-only inspection of HESPER_OWNER fixtures guaranteed by
+	// test/oracle/init_fixture.sql (ORDERS, KEYLESS_LOGS, IOT_DOCS).
+	var qaConn dto.ConnectionDTO
 	if qaUser != "" && qaPass != "" {
-		qaConn := saveERConn(t, st.connSvc, dto.SaveConnectionRequest{
+		qaConn = saveERConn(t, st.connSvc, dto.SaveConnectionRequest{
 			Name:     "oracle-er-qa-ro",
 			Driver:   dto.EngineOracle,
 			ReadOnly: true,
@@ -641,7 +643,7 @@ func TestRealDBER_OracleFree(t *testing.T) {
 			ConnectionID: qaConn.ID,
 			Database:     svc,
 			Schema:       owner1,
-			Tables:       []string{"ORDERS", "ORDER_ITEMS", "KEYLESS_LOGS", "IOT_DOCS"},
+			Tables:       []string{"ORDERS", "KEYLESS_LOGS", "IOT_DOCS"},
 		})
 		if err != nil {
 			t.Fatalf("Oracle QA GetSchemaERGraph failed: %v", err)
@@ -653,13 +655,13 @@ func TestRealDBER_OracleFree(t *testing.T) {
 		if len(ordersNode.Columns) == 0 || len(ordersNode.PrimaryKeys) == 0 {
 			t.Fatalf("expected ORDERS columns & PK, got %+v", ordersNode)
 		}
+		keylessNode := findERNode(t, qaRes, "KEYLESS_LOGS")
+		if len(keylessNode.Columns) == 0 || len(keylessNode.PrimaryKeys) != 0 {
+			t.Fatalf("expected KEYLESS_LOGS columns with 0 PKs, got %+v", keylessNode)
+		}
 		iotNode := findERNode(t, qaRes, "IOT_DOCS")
 		if len(iotNode.UnsupportedReasons) == 0 {
 			t.Fatalf("expected IOT_DOCS to report UnsupportedReasons cleanly")
-		}
-		itemsNode := findERNode(t, qaRes, "ORDER_ITEMS")
-		if len(itemsNode.Columns) == 0 || !reflect.DeepEqual(itemsNode.PrimaryKeys, []string{"ITEM_ID"}) {
-			t.Fatalf("expected ORDER_ITEMS columns & PK [ITEM_ID], got %+v", itemsNode)
 		}
 	}
 
@@ -774,5 +776,39 @@ func TestRealDBER_OracleFree(t *testing.T) {
 	}
 	if e := findEREdgeByTarget(t, subRes, itmTbl, ordTbl); e.CrossSchema || !e.ExternalTarget {
 		t.Fatalf("expected Oracle subset excluded parent ExternalTarget=true, got %+v", e)
+	}
+
+	// Self-contained minimal-privilege QA verification across all 4 scratch tables & 3 FK edges.
+	if qaConn.ID != "" {
+		qaGrantee := strings.ToUpper(strings.TrimSpace(qaUser))
+		if qaGrantee != "" && !strings.EqualFold(qaGrantee, strings.TrimSpace(ownerUser)) {
+			for _, tbl := range []string{ordTbl, itmTbl, prfTbl, catTbl} {
+				grantSQL := fmt.Sprintf(`GRANT READ ON "%s"."%s" TO "%s"`, owner1, tbl, qaGrantee)
+				if _, gErr := adminDB.ExecContext(ctx, grantSQL); gErr != nil {
+					t.Fatalf("Oracle %s failed: %v", grantSQL, gErr)
+				}
+			}
+		}
+		qaScratchRes, err := st.erBinding.GetSchemaERGraph(ctx, dto.ERGraphRequest{
+			ConnectionID: qaConn.ID,
+			Database:     svc,
+			Schema:       owner1,
+			Tables:       []string{ordTbl, itmTbl, prfTbl, catTbl},
+		})
+		if err != nil {
+			t.Fatalf("Oracle QA scratch GetSchemaERGraph failed: %v", err)
+		}
+		if len(qaScratchRes.Tables) != 4 || len(qaScratchRes.Edges) != 3 {
+			t.Fatalf("unexpected Oracle QA scratch ER graph: tables=%d edges=%d (%+v)", len(qaScratchRes.Tables), len(qaScratchRes.Edges), qaScratchRes.Edges)
+		}
+		if e := findEREdgeByTarget(t, qaScratchRes, itmTbl, ordTbl); e.Cardinality != dto.ERCardinalityOneToMany || e.CrossSchema || e.ExternalTarget {
+			t.Fatalf("expected Oracle QA 1:N %s -> %s edge, got %+v", itmTbl, ordTbl, e)
+		}
+		if e := findEREdgeByTarget(t, qaScratchRes, prfTbl, ordTbl); e.Cardinality != dto.ERCardinalityOneToOne || e.CrossSchema || e.ExternalTarget {
+			t.Fatalf("expected Oracle QA 1:1 %s -> %s edge, got %+v", prfTbl, ordTbl, e)
+		}
+		if e := findEREdgeByTarget(t, qaScratchRes, catTbl, catTbl); e.Cardinality != dto.ERCardinalityOneToMany || e.CrossSchema || e.ExternalTarget {
+			t.Fatalf("expected Oracle QA self-ref %s edge, got %+v", catTbl, e)
+		}
 	}
 }

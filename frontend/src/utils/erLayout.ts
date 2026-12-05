@@ -1167,7 +1167,10 @@ export function exportERToMermaid(graph: ERGraphResult): string {
     lines.push(`    ${entityId} {`)
     const usedColNames = new Set<string>()
     for (const col of t.columns ?? []) {
-      const colType = sanitizeMermaidType(col.dataType)
+      let colType = sanitizeMermaidType(col.dataType)
+      if (/^(pk|fk|uk)$/i.test(colType)) {
+        colType = `${colType}_type`
+      }
       let baseColName = sanitizeMermaidIdent(col.name, 'col')
       if (/^(pk|fk|uk)$/i.test(baseColName)) {
         baseColName = `${baseColName}_col`

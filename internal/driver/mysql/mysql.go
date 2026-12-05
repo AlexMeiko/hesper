@@ -202,6 +202,21 @@ func (o *Opener) Open(ctx context.Context, cfg driver.ResolvedConfig) (driver.Co
 		}
 	}
 
+	// Capture server-wide @@lower_case_table_names once during connect handshake under bounded ctx
+	// so callers (e.g. ER graph) know whether database & table identifiers are case-insensitive (1/2)
+	// or case-sensitive (0 / unavailable) without issuing an uncancelable per-request query.
+	var tableNamesCaseInsensitive bool
+	var rawLCTN sql.NullInt64
+	if lctnErr := conn.QueryRowContext(ctx, "SELECT @@lower_case_table_names").Scan(&rawLCTN); lctnErr != nil {
+		if errors.Is(lctnErr, context.Canceled) || errors.Is(lctnErr, context.DeadlineExceeded) || ctx.Err() != nil {
+			_ = conn.Close()
+			_ = db.Close()
+			return nil, classifyMySQLError(lctnErr, false)
+		}
+	} else if rawLCTN.Valid && (rawLCTN.Int64 == 1 || rawLCTN.Int64 == 2) {
+		tableNamesCaseInsensitive = true
+	}
+
 	// Enable protocol-level session schema tracking, state-change tracking, and guard sysvars BEFORE any user SQL runs
 	// so USE, DROP DATABASE, CALL, and EXECUTE report authoritative state changes in OK/EOF packets with zero extra queries.
 	// If enabling fails due to context cancellation/timeout, abort Open; otherwise keep tracking
@@ -224,20 +239,21 @@ func (o *Opener) Open(ctx context.Context, cfg driver.ResolvedConfig) (driver.Co
 	connCtx, connCancel := context.WithCancel(context.Background())
 
 	return &Conn{
-		db:             db,
-		conn:           conn,
-		tracked:        slot.trackedConn,
-		sessionTrack:   slot.sessionTrack,
-		connCtx:        connCtx,
-		connCancel:     connCancel,
-		detectedType:   detected,
-		version:        versionStr,
-		serverConnID:   serverConnID,
-		serverUUID:     serverUUID,
-		serverThreadID: serverThreadID,
-		sessionNonce:   sessionNonce,
-		currentDB:      currentDB.String,
-		readOnly:       cfg.ReadOnly,
+		db:                        db,
+		conn:                      conn,
+		tracked:                   slot.trackedConn,
+		sessionTrack:              slot.sessionTrack,
+		connCtx:                   connCtx,
+		connCancel:                connCancel,
+		detectedType:              detected,
+		version:                   versionStr,
+		serverConnID:              serverConnID,
+		serverUUID:                serverUUID,
+		serverThreadID:            serverThreadID,
+		sessionNonce:              sessionNonce,
+		currentDB:                 currentDB.String,
+		tableNamesCaseInsensitive: tableNamesCaseInsensitive,
+		readOnly:                  cfg.ReadOnly,
 	}, nil
 }
 
@@ -264,23 +280,24 @@ func configureTLS(mc *mysqldriver.Config, tlsCfg dto.TLSConfig, host string) err
 // Conn represents one dedicated physical MySQL / MariaDB connection.
 // Implements driver.Conn, QueryExecutor, ExecutionCanceler, DatabaseSwitcher, ProtocolDatabaseTracker, MetaInspector, TableBrowser.
 type Conn struct {
-	mu                 sync.Mutex
-	db                 *sql.DB
-	conn               *sql.Conn
-	tracked            *driver.TrackedConn
-	sessionTrack       *sessionTrackConn
-	connCtx            context.Context
-	connCancel         context.CancelFunc
-	detectedType       dto.EngineType
-	version            string
-	serverConnID       uint64
-	serverUUID         string
-	serverThreadID     uint64
-	sessionNonce       string
-	currentDB          string
-	readOnly           bool
-	closed             bool
-	controlVerifyQuery func(ctx context.Context, ctrl *Conn, id mysqlControlIdentity) ([]controlVerifyRow, error)
+	mu                        sync.Mutex
+	db                        *sql.DB
+	conn                      *sql.Conn
+	tracked                   *driver.TrackedConn
+	sessionTrack              *sessionTrackConn
+	connCtx                   context.Context
+	connCancel                context.CancelFunc
+	detectedType              dto.EngineType
+	version                   string
+	serverConnID              uint64
+	serverUUID                string
+	serverThreadID            uint64
+	sessionNonce              string
+	currentDB                 string
+	tableNamesCaseInsensitive bool
+	readOnly                  bool
+	closed                    bool
+	controlVerifyQuery        func(ctx context.Context, ctrl *Conn, id mysqlControlIdentity) ([]controlVerifyRow, error)
 }
 
 func (c *Conn) Ping(ctx context.Context) error {
@@ -316,10 +333,11 @@ func (c *Conn) ServerFact(_ context.Context) (driver.ServerFact, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return driver.ServerFact{
-		DetectedType:  c.detectedType,
-		ServerVersion: c.version,
-		CurrentDB:     c.currentDB,
-		ServerConnID:  strconv.FormatUint(c.serverConnID, 10),
+		DetectedType:              c.detectedType,
+		ServerVersion:             c.version,
+		CurrentDB:                 c.currentDB,
+		ServerConnID:              strconv.FormatUint(c.serverConnID, 10),
+		TableNamesCaseInsensitive: c.tableNamesCaseInsensitive,
 	}, nil
 }
 

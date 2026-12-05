@@ -47,15 +47,16 @@ type BoundStatement struct {
 
 // ServerFact reports raw server identity facts obtained from the database after handshake.
 type ServerFact struct {
-	DetectedType      dto.EngineType
-	ServerVersion     string
-	CurrentDB         string
-	CurrentSchema     string
-	CurrentSearchPath string
-	ServerConnID      string
-	ServerService     string
-	ServerPDB         string
-	TransportMode     string
+	DetectedType              dto.EngineType
+	ServerVersion             string
+	CurrentDB                 string
+	CurrentSchema             string
+	CurrentSearchPath         string
+	ServerConnID              string
+	ServerService             string
+	ServerPDB                 string
+	TransportMode             string
+	TableNamesCaseInsensitive bool
 }
 
 // ExecFact reports raw execution outcomes from non-row-returning statements.

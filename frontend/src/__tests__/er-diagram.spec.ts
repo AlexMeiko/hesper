@@ -27,6 +27,7 @@ import {
   computeERHighlights,
   computeERLayout,
   computeGraphBounds,
+  computeNodeHeight,
   createPositionMap,
   ER_CARD_WIDTH,
   escapeXML,
@@ -476,6 +477,9 @@ describe('erLayout.ts pure-TS ER layout, edge router & exporters', () => {
             { name: 'FK', dataType: 'int', nullable: true, isPrimaryKey: false, isForeignKey: true, isUnique: false },
             { name: 'uk', dataType: 'varchar(32)', nullable: true, isPrimaryKey: false, isForeignKey: false, isUnique: true },
             { name: 'pk_col', dataType: 'text', nullable: true, isPrimaryKey: false, isForeignKey: false, isUnique: false },
+            { name: 'typed_pk', dataType: 'PK', nullable: true, isPrimaryKey: false, isForeignKey: false, isUnique: false },
+            { name: 'typed_fk', dataType: 'fk', nullable: true, isPrimaryKey: false, isForeignKey: false, isUnique: false },
+            { name: 'typed_uk', dataType: 'Uk', nullable: true, isPrimaryKey: false, isForeignKey: false, isUnique: false },
           ],
         },
       ],
@@ -486,6 +490,9 @@ describe('erLayout.ts pure-TS ER layout, edge router & exporters', () => {
     expect(kwMmd).toContain('int FK_col FK')
     expect(kwMmd).toContain('varchar(32) uk_col UK')
     expect(kwMmd).toContain('text pk_col_2')
+    expect(kwMmd).toContain('PK_type typed_pk')
+    expect(kwMmd).toContain('fk_type typed_fk')
+    expect(kwMmd).toContain('Uk_type typed_uk')
   })
 
   it('handles __proto__ and constructor table names safely across layout, bounds, routes, SVG, and position merge', () => {
@@ -562,8 +569,10 @@ describe('erLayout.ts pure-TS ER layout, edge router & exporters', () => {
     expect(getPosition(merged, 'constructor')).toEqual(getPosition(collidingExisting, 'constructor'))
     const ctorPos = getPosition(merged, 'constructor')!
     const toStrPos = getPosition(merged, 'toString')!
+    const ctorHeight = computeNodeHeight(protoGraph.tables[1])
+    const toStrHeight = computeNodeHeight(extraTable)
     const overlapsX = ctorPos.x < toStrPos.x + ER_CARD_WIDTH && ctorPos.x + ER_CARD_WIDTH > toStrPos.x
-    const overlapsY = ctorPos.y < toStrPos.y + 80 && ctorPos.y + 80 > toStrPos.y
+    const overlapsY = ctorPos.y < toStrPos.y + toStrHeight && ctorPos.y + ctorHeight > toStrPos.y
     expect(overlapsX && overlapsY).toBe(false)
   })
 
@@ -1139,6 +1148,61 @@ describe('ERDiagramView.vue interactive canvas & 5-engine integration', () => {
     expect(epochWrap.get('[data-table-name="orders"]').attributes('style')).toBe(draggedStyle)
     expect(epochWrap.find('[data-table-name="payments"]').exists()).toBe(true)
     epochWrap.unmount()
+
+    // F. Oracle fixedDatabase service edit FREEPDB1 -> OTHERPDB reloads against OTHERPDB and syncs tab metadata
+    const oraInitial = makeOracleConn('ora-edit', true)
+    const oraEdited = makeOracleConn('ora-edit', true)
+    oraEdited.params.defaultDatabase = 'OTHERPDB'
+    connStore.connections = [oraInitial]
+    connStore.activeMap['ora-edit'] = makeOracleConnectResult('ora-edit')
+    schemaStore.schemasMap[schemaStore.dbKey('ora-edit', 'FREEPDB1')] = ['HESPER_OWNER']
+
+    const oraER = vi
+      .spyOn(api, 'getSchemaERGraph')
+      .mockResolvedValueOnce(makeSampleERGraph({ engine: EngineType.EngineOracle, database: 'FREEPDB1', schema: 'HESPER_OWNER' }))
+      .mockResolvedValueOnce(makeSampleERGraph({ engine: EngineType.EngineOracle, database: 'OTHERPDB', schema: 'HESPER_OWNER' }))
+    vi.spyOn(api, 'saveConnection').mockResolvedValue(oraEdited)
+    vi.spyOn(api, 'listConnections').mockResolvedValue([oraEdited])
+    vi.spyOn(api, 'connect').mockResolvedValue({
+      ...makeOracleConnectResult('ora-edit'),
+      currentDb: 'OTHERPDB',
+      currentSchema: 'HESPER_OWNER',
+    })
+    vi.spyOn(api, 'listSchemaInfos').mockResolvedValue(makeSchemaInfos(['HESPER_OWNER']))
+
+    const wsStore = useWorkspaceStore()
+    const oraTab = wsStore.openERDiagram('ora-edit', 'FREEPDB1', 'HESPER_OWNER')!
+    const oraWrap = mount(ERDiagramView, { props: { tab: oraTab } })
+    await flushPromises()
+    expect(oraER).toHaveBeenCalledWith({
+      connectionId: 'ora-edit',
+      database: 'FREEPDB1',
+      schema: 'HESPER_OWNER',
+    })
+
+    await connStore.saveConnection({
+      id: 'ora-edit',
+      name: oraEdited.name,
+      driver: EngineType.EngineOracle,
+      envColor: 'amber',
+      readOnly: true,
+      params: oraEdited.params,
+      updatePassword: false,
+    })
+    await nextTick()
+    expect(oraWrap.find('[data-testid="er-stale-state"]').exists()).toBe(true)
+
+    await oraWrap.get('[data-testid="er-stale-reload-btn"]').trigger('click')
+    await flushPromises()
+    expect(oraER).toHaveBeenLastCalledWith({
+      connectionId: 'ora-edit',
+      database: 'OTHERPDB',
+      schema: 'HESPER_OWNER',
+    })
+    expect(oraTab.database).toBe('OTHERPDB')
+    expect(oraTab.title).toContain('OTHERPDB')
+    expect(oraWrap.findAll('[data-testid="er-table-card"]').length).toBe(6)
+    oraWrap.unmount()
   })
 })
 

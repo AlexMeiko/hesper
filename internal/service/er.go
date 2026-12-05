@@ -28,10 +28,43 @@ type ERService struct {
 	sessMgr          *session.Manager
 	inspectSnapshot  func(ctx context.Context, connID, overrideDB, schema string) (TargetSnapshotInfo, error)
 	prepareSSHSecret func(ctx context.Context, connID string, carrier *runtimeSSHSecret)
+
+	erSemMu sync.Mutex
+	erSems  map[string]chan struct{}
 }
 
 func NewERService(sessMgr *session.Manager) *ERService {
-	return &ERService{sessMgr: sessMgr}
+	return &ERService{
+		sessMgr: sessMgr,
+		erSems:  make(map[string]chan struct{}),
+	}
+}
+
+// acquireERSemaphore bounds combined concurrent ER Track A metadata pool slots per (connID, db)
+// across ALL overlapping GetSchemaERGraph calls to erInspectWorkers (2), ensuring at least 1 slot
+// of defaultMetaPoolConcurrency (3) always stays free for AcquireBypassControlConn / interactive calls.
+func (s *ERService) acquireERSemaphore(ctx context.Context, connID, db string) (func(), error) {
+	key := connID + "\x00" + db
+	s.erSemMu.Lock()
+	if s.erSems == nil {
+		s.erSems = make(map[string]chan struct{})
+	}
+	sem, ok := s.erSems[key]
+	if !ok {
+		sem = make(chan struct{}, erInspectWorkers)
+		s.erSems[key] = sem
+	}
+	s.erSemMu.Unlock()
+
+	select {
+	case sem <- struct{}{}:
+		var once sync.Once
+		return func() {
+			once.Do(func() { <-sem })
+		}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // SetTargetSnapshotInspector wires ConnectionService.InspectTargetSnapshot so ERService
@@ -133,15 +166,20 @@ func (s *ERService) GetSchemaERGraph(ctx context.Context, req dto.ERGraphRequest
 		maxTables = dto.HardMaxERTables
 	}
 
+	// Capture lifecycle epoch BEFORE reading saved profile so a Disconnect/SaveConnection racing
+	// during resolveEndpoint is caught immediately before opening any pool in the next lifecycle.
+	preReadLifecycle := s.sessMgr.CurrentLifecycleEpoch(connID)
+
 	ep, err := s.resolveEndpoint(ctx, connID, rawDB, rawSchema)
 	if err != nil {
 		return nil, err
 	}
 
-	expectedLifecycle := ep.lifecycleEpoch
-	if !ep.hasSnapshot {
-		expectedLifecycle = s.sessMgr.CurrentLifecycleEpoch(ep.connID)
+	if (ep.hasSnapshot && ep.lifecycleEpoch != preReadLifecycle) ||
+		s.sessMgr.CurrentLifecycleEpoch(ep.connID) != preReadLifecycle {
+		return nil, dto.NewAppError(dto.ErrPlanInvalidated, "连接配置已变更或会话已重置，ER 图请求已失效，请重试", "")
 	}
+	expectedLifecycle := preReadLifecycle
 	expectedConfigVer := ep.configVersion
 
 	reqCtx := ctx
@@ -153,12 +191,16 @@ func (s *ERService) GetSchemaERGraph(ctx context.Context, req dto.ERGraphRequest
 		s.prepareSSHSecret(reqCtx, ep.connID, nil)
 	}
 
-	// Step 1: Discover tables, authoritative live dialect, and MySQL lower_case_table_names on Track A.
+	// Step 1: Discover tables, authoritative live dialect, and table-name case sensitivity on Track A.
 	var (
 		detectedEngine  dto.EngineType
 		mysqlFoldTables bool
 		summaries       []dto.TableSummary
 	)
+	step1Release, semErr := s.acquireERSemaphore(reqCtx, ep.connID, ep.database)
+	if semErr != nil {
+		return nil, wrapErr(semErr, dto.ErrInternal, "获取 ER 图表列表失败")
+	}
 	err = s.sessMgr.WithMetaConnPinned(reqCtx, ep.connID, ep.database, expectedLifecycle, expectedConfigVer, func(conn driver.Conn) error {
 		var fact driver.ServerFact
 		if f, ferr := conn.ServerFact(reqCtx); ferr == nil {
@@ -201,7 +243,7 @@ func (s *ERService) GetSchemaERGraph(ctx context.Context, req dto.ERGraphRequest
 				return dto.NewAppError(dto.ErrInvalidArgument, "MySQL / MariaDB ER 图必须指定数据库名称", "")
 			}
 			ep.schema = ""
-			mysqlFoldTables = probeMySQLLowerCaseTableNames(reqCtx, conn)
+			mysqlFoldTables = fact.TableNamesCaseInsensitive
 		}
 
 		if _, ok := conn.(driver.TableDesignInspector); !ok {
@@ -219,6 +261,7 @@ func (s *ERService) GetSchemaERGraph(ctx context.Context, req dto.ERGraphRequest
 		summaries = listed
 		return nil
 	})
+	step1Release()
 	if err != nil {
 		return nil, wrapErr(err, dto.ErrInternal, "获取 ER 图表列表失败")
 	}
@@ -362,27 +405,6 @@ func (s *ERService) verifyERPin(
 	return nil
 }
 
-func probeMySQLLowerCaseTableNames(ctx context.Context, conn driver.Conn) bool {
-	qe, ok := conn.(driver.QueryExecutor)
-	if !ok {
-		return false
-	}
-	stream, err := qe.Query(ctx, driver.BoundStatement{SQL: "SELECT @@lower_case_table_names"})
-	if err != nil || stream == nil {
-		return false
-	}
-	defer func() { _ = stream.Close() }()
-	row, hasRow, err := stream.Next(nil)
-	if err != nil || !hasRow || len(row) == 0 || row[0].Kind == dto.KindNull {
-		return false
-	}
-	val, convErr := strconv.Atoi(strings.TrimSpace(row[0].Text))
-	if convErr != nil {
-		return false
-	}
-	return val == 1 || val == 2
-}
-
 func (s *ERService) resolveEndpoint(
 	ctx context.Context,
 	connID, rawDB, rawSchema string,
@@ -461,6 +483,12 @@ func (s *ERService) inspectOneERTable(
 	expectedLifecycle, expectedConfigVer uint64,
 	sm dto.TableSummary,
 ) (erTableInspectSlot, error) {
+	releaseSem, semErr := s.acquireERSemaphore(ctx, ep.connID, ep.database)
+	if semErr != nil {
+		return erTableInspectSlot{}, semErr
+	}
+	defer releaseSem()
+
 	slot := erTableInspectSlot{summary: sm}
 	err := s.sessMgr.WithMetaConnPinned(ctx, ep.connID, ep.database, expectedLifecycle, expectedConfigVer, func(conn driver.Conn) error {
 		insp, ok := conn.(driver.TableDesignInspector)
