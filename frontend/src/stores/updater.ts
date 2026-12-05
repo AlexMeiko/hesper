@@ -10,6 +10,7 @@ import {
   type UpdateDownloadProgress,
   type UpdateDownloadResult,
 } from '@/api/types'
+import { t } from '@/i18n'
 import { useSettingsStore } from './settings'
 import { useUiStore } from './ui'
 
@@ -100,6 +101,9 @@ export const useUpdaterStore = defineStore('updater', () => {
       .getAppInfo()
       .then((info) => {
         appInfo.value = info
+        if (info?.systemLocale) {
+          settings.setOsSystemLocale(info.systemLocale)
+        }
         return info
       })
       .catch(() => null)
@@ -245,18 +249,18 @@ export const useUpdaterStore = defineStore('updater', () => {
         percent: 100,
       }
       downloadError.value = null
-      uiStore.notify('success', '更新包下载并校验完成', result.savedPath)
+      uiStore.notify('success', t('core.updater.downloadComplete'), result.savedPath)
       return result
     } catch (err) {
       const appErr = parseAppError(err)
       if (appErr.code === ErrorCode.ErrStatementCanceled) {
         downloadStatus.value = UpdateDownloadStatus.UpdateDownloadCanceled
         downloadError.value = null
-        uiStore.notify('info', '已取消更新包下载')
+        uiStore.notify('info', t('core.updater.downloadCanceled'))
       } else {
         downloadStatus.value = UpdateDownloadStatus.UpdateDownloadFailed
         downloadError.value = appErr
-        uiStore.notify('error', '更新包下载失败', appErr.message)
+        uiStore.notify('error', t('core.updater.downloadFailed'), appErr.message)
       }
       return null
     } finally {
@@ -297,7 +301,7 @@ export const useUpdaterStore = defineStore('updater', () => {
       await api.openReleaseURL(url)
     } catch (err) {
       const appErr = parseAppError(err)
-      uiStore.notify('error', '无法打开发布页', appErr.message)
+      uiStore.notify('error', t('core.updater.openReleaseFailed'), appErr.message)
     }
   }
 

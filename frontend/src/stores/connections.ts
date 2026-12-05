@@ -2,6 +2,7 @@ import { defineStore } from 'pinia'
 import { reactive, ref } from 'vue'
 import { api, parseAppError } from '@/api/client'
 import { EngineType, type ConnectionDTO, type ConnectResult, type SaveConnectionRequest } from '@/api/types'
+import { t } from '@/i18n'
 import { runWithSSHChallenges } from '@/utils/sshChallenge'
 import { useSchemaStore } from './schema'
 import { useTransferStore } from './transfer'
@@ -162,7 +163,7 @@ export const useConnectionsStore = defineStore('connections', () => {
       connections.value = await api.listConnections()
     } catch (err) {
       const e = parseAppError(err)
-      uiStore.notify('error', '加载连接列表失败', e.message)
+      uiStore.notify('error', t('core.connStore.loadFailed'), e.message)
     }
   }
 
@@ -211,7 +212,7 @@ export const useConnectionsStore = defineStore('connections', () => {
       }
     }
     await loadConnections()
-    uiStore.notify('success', req.id ? '连接配置已更新' : '连接配置已保存', saved.name)
+    uiStore.notify('success', req.id ? t('core.connStore.updated') : t('core.connStore.saved'), saved.name)
     return saved
   }
 
@@ -221,7 +222,7 @@ export const useConnectionsStore = defineStore('connections', () => {
   ): Promise<boolean> {
     const uiStore = useUiStore()
     if (useWorkspaceStore().hasSubmittingTabs(id) || (opts?.canProceed && !opts.canProceed())) {
-      uiStore.notify('warning', '该连接有变更正在提交中', '请等待当前提交结果返回后再删除连接')
+      uiStore.notify('warning', t('core.connStore.submittingTitle'), t('core.connStore.waitBeforeDelete'))
       return false
     }
     const usePendingTeardown = Boolean(opts?.beforeDelete || opts?.canProceed || isPendingTeardown(id))
@@ -251,7 +252,7 @@ export const useConnectionsStore = defineStore('connections', () => {
           if (usePendingTeardown) {
             if (useWorkspaceStore().hasSubmittingTabs(id) || (opts?.canProceed && !opts.canProceed())) {
               abortedByBeforeDelete = true
-              uiStore.notify('warning', '该连接有变更正在提交中', '请等待当前提交结果返回后再删除连接')
+              uiStore.notify('warning', t('core.connStore.submittingTitle'), t('core.connStore.waitBeforeDelete'))
               return
             }
             if (opts?.beforeDelete) {
@@ -278,14 +279,14 @@ export const useConnectionsStore = defineStore('connections', () => {
         return false
       }
       await loadConnections()
-      uiStore.notify('info', '已删除连接配置')
+      uiStore.notify('info', t('core.connStore.deleted'))
       return true
     } catch (err) {
       if (rpcDispatched && delEpoch >= 0 && getConnectionEpoch(id) === delEpoch) {
         useSchemaStore().clearConnectionCache(id)
       }
       const e = parseAppError(err)
-      uiStore.notify('error', '删除连接失败', e.message)
+      uiStore.notify('error', t('core.connStore.deleteFailed'), e.message)
       return false
     } finally {
       releaseTeardown()
@@ -338,7 +339,7 @@ export const useConnectionsStore = defineStore('connections', () => {
           }
           if (outcome.error) {
             const e = outcome.error
-            uiStore.notify('error', '连接数据库失败', e.detail ? `${e.message} (${e.detail})` : e.message, 5500)
+            uiStore.notify('error', t('core.connStore.connectFailed'), e.detail ? `${e.message} (${e.detail})` : e.message, 5500)
           }
           return null
         }
@@ -363,7 +364,7 @@ export const useConnectionsStore = defineStore('connections', () => {
           return null
         }
         const e = parseAppError(err)
-        uiStore.notify('error', '连接数据库失败', e.detail ? `${e.message} (${e.detail})` : e.message, 5500)
+        uiStore.notify('error', t('core.connStore.connectFailed'), e.detail ? `${e.message} (${e.detail})` : e.message, 5500)
         return null
       } finally {
         if (inflightConnects.get(connId) === promise) {
@@ -393,17 +394,17 @@ export const useConnectionsStore = defineStore('connections', () => {
     if (opts?.confirmActiveTransfer && transferStore.hasActiveTransfers(connId)) {
       const conn = getConnection(connId)
       const confirmed = await uiStore.requestConfirm({
-        title: '断开含运行中 SQL 传输的连接',
-        message: `连接「${conn?.name ?? connId}」当前有正在进行的 SQL 文件导出或导入任务，断开连接将请求取消并中断传输，确认继续断开吗？`,
+        title: t('core.connStore.disconnectTransferTitle'),
+        message: t('core.connStore.disconnectTransferMsg', { name: conn?.name ?? connId }),
         tone: 'danger',
-        confirmLabel: '取消任务并断开',
-        cancelLabel: '保留连接',
+        confirmLabel: t('core.connStore.cancelTransferAndDisconnect'),
+        cancelLabel: t('core.connStore.keepConnection'),
       })
       if (!confirmed) return false
       shouldCancelTransfers = true
     }
     if (wsStore.hasSubmittingTabs(connId) || (opts?.canProceed && !opts.canProceed())) {
-      uiStore.notify('warning', '该连接有变更正在提交中', '请等待当前提交结果返回后再断开连接')
+      uiStore.notify('warning', t('core.connStore.submittingTitle'), t('core.connStore.waitBeforeDisconnect'))
       return false
     }
     const usePendingTeardown = Boolean(
@@ -435,14 +436,14 @@ export const useConnectionsStore = defineStore('connections', () => {
           if (usePendingTeardown) {
             if (wsStore.hasSubmittingTabs(connId) || (opts?.canProceed && !opts.canProceed())) {
               abortedByBeforeClose = true
-              uiStore.notify('warning', '该连接有变更正在提交中', '请等待当前提交结果返回后再断开连接')
+              uiStore.notify('warning', t('core.connStore.submittingTitle'), t('core.connStore.waitBeforeDisconnect'))
               return
             }
             if (shouldCancelTransfers) {
               await transferStore.cancelActiveTransfers(connId)
               if (wsStore.hasSubmittingTabs(connId) || (opts?.canProceed && !opts.canProceed())) {
                 abortedByBeforeClose = true
-                uiStore.notify('warning', '该连接有变更正在提交中', '请等待当前提交结果返回后再断开连接')
+                uiStore.notify('warning', t('core.connStore.submittingTitle'), t('core.connStore.waitBeforeDisconnect'))
                 return
               }
             }
@@ -470,7 +471,7 @@ export const useConnectionsStore = defineStore('connections', () => {
         // Never wipe state/caches belonging to a newer reconnect that started after this disconnect!
         delete activeMap.value[connId]
         schemaStore.clearConnectionCache(connId)
-        uiStore.notify('info', '已断开连接并释放会话与缓存')
+        uiStore.notify('info', t('core.connStore.disconnected'))
       }
     }
     return !abortedByBeforeClose

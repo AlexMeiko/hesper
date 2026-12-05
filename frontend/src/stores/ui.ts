@@ -16,6 +16,7 @@ import { useGridEditStore } from './gridEdit'
 import { useSettingsStore } from './settings'
 import { useTransferStore } from './transfer'
 import { TransferKind } from '@/api/types'
+import { t } from '@/i18n'
 
 export interface ToastItem {
   id: number
@@ -359,8 +360,8 @@ export const useUiStore = defineStore('ui', () => {
     confirmDialog.value = {
       ...opts,
       tone: opts.tone ?? 'default',
-      confirmLabel: opts.confirmLabel ?? '确定',
-      cancelLabel: opts.cancelLabel ?? '取消',
+      confirmLabel: opts.confirmLabel ?? t('core.common.confirm'),
+      cancelLabel: opts.cancelLabel ?? t('core.common.cancel'),
     }
     return new Promise<boolean>((resolve) => {
       confirmResolver = resolve

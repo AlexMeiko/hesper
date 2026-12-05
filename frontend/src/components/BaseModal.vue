@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import { nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { X } from 'lucide-vue-next'
+import { useI18n } from '@/i18n'
+
+const { t } = useI18n()
 
 const props = withDefaults(
   defineProps<{
@@ -154,7 +157,7 @@ function onDialogKeydown(ev: KeyboardEvent) {
         <button
           type="button"
           class="btn btn-ghost btn-icon-sm shrink-0"
-          title="关闭 (Esc)"
+          :title="t('core.common.closeEsc')"
           @click="emit('close')"
         >
           <X class="w-4 h-4" />

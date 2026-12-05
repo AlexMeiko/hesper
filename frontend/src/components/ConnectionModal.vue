@@ -3,10 +3,11 @@ import { computed, reactive, ref, watch } from 'vue'
 import { CheckCircle2, FolderOpen, KeyRound, Loader2, Lock, Shield, XCircle } from 'lucide-vue-next'
 import { api, parseAppError } from '@/api/client'
 import { EngineType, ErrorCode, type SaveConnectionRequest, type TestConnectionResult } from '@/api/types'
+import { useI18n } from '@/i18n'
 import { useConnectionsStore } from '@/stores/connections'
 import { useUiStore } from '@/stores/ui'
 import { useWorkspaceStore } from '@/stores/workspace'
-import { engineLabel, envColorHex, envColorLabel, fileBaseName } from '@/utils/format'
+import { engineLabel, envColorHex, fileBaseName } from '@/utils/format'
 import { buildHostKeyConfirmOptions } from '@/utils/sshChallenge'
 import { defaultPortForEngine } from '@/utils/tableMeta'
 import BaseModal from './BaseModal.vue'
@@ -14,6 +15,7 @@ import BaseModal from './BaseModal.vue'
 const connStore = useConnectionsStore()
 const uiStore = useUiStore()
 const wsStore = useWorkspaceStore()
+const { t } = useI18n()
 
 const form = reactive({
   id: '',
@@ -93,11 +95,24 @@ const driverOptions: { value: EngineType; label: string }[] = [
   { value: EngineType.EngineOracle, label: 'Oracle' },
 ]
 
-const sshAuthOptions: { value: 'password' | 'key' | 'agent'; label: string }[] = [
-  { value: 'password', label: '密码' },
-  { value: 'key', label: '私钥文件' },
-  { value: 'agent', label: 'SSH Agent' },
-]
+const sshAuthOptions = computed<{ value: 'password' | 'key' | 'agent'; label: string }[]>(() => [
+  { value: 'password', label: t('core.connModal.sshAuthPassword') },
+  { value: 'key', label: t('core.connModal.sshAuthKey') },
+  { value: 'agent', label: t('core.connModal.sshAuthAgent') },
+])
+
+function localizedEnvColorLabel(color: (typeof envColors)[number]): string {
+  switch (color) {
+    case 'red':
+      return t('core.envColor.red')
+    case 'amber':
+      return t('core.envColor.amber')
+    case 'green':
+      return t('core.envColor.green')
+    default:
+      return t('core.envColor.default')
+  }
+}
 
 let testSeq = 0
 const testTargetKey = computed(() =>
@@ -267,13 +282,13 @@ function onDriverChange(drv: EngineType) {
 
 function validateTransportForm(): string {
   if (isOracleUnsupportedTls.value) {
-    return 'Oracle 仅支持 disable (TCP) 与 verify-full (TCPS / mTLS) 模式，请先切换 TLS 加密模式'
+    return t('core.connModal.errOracleTls')
   }
   if (isOracle.value && showTLSMtls.value) {
     const hasCert = Boolean(form.tlsCertPath.trim())
     const hasKey = Boolean(form.tlsKeyPath.trim())
     if (hasCert !== hasKey) {
-      return '启用 Oracle mTLS 双向认证时，客户端证书路径与客户端私钥路径必须成对填写'
+      return t('core.connModal.errOracleMtlsPair')
     }
   }
   return ''
@@ -476,17 +491,16 @@ async function onSubmit() {
   }
   if (form.id) {
     if (wsStore.hasSubmittingTabs(form.id)) {
-      formError.value = '该连接有表格变更正在提交中，请等待提交结果返回后再修改连接配置'
+      formError.value = t('core.connModal.errSubmitting')
       return
     }
     if (wsStore.hasBrowseDraftsForConnection(form.id)) {
       const confirmed = await uiStore.requestConfirm({
-        title: '保存连接配置并使旧草稿失效',
-        message:
-          '该连接下存在未提交或待核对的表格草稿。保存连接配置后，原有表浏览页与旧预览将立即失效，需重新读取表数据后再继续写入，确认保存吗？',
+        title: t('core.connModal.invalidateDraftsTitle'),
+        message: t('core.connModal.invalidateDraftsMsg'),
         tone: 'warning',
-        confirmLabel: '保存连接配置',
-        cancelLabel: '取消',
+        confirmLabel: t('core.connModal.invalidateDraftsConfirm'),
+        cancelLabel: t('core.common.cancel'),
       })
       if (!confirmed) return
     }
@@ -513,7 +527,7 @@ const envColors = ['default', 'green', 'amber', 'red'] as const
 <template>
   <BaseModal
     :open="uiStore.connectionModalOpen"
-    :title="form.id ? '编辑数据库连接' : '新建数据库连接'"
+    :title="form.id ? t('core.connModal.editTitle') : t('core.connModal.newTitle')"
     max-width-class="max-w-xl"
     max-height-class="max-h-[92vh]"
     test-id="connection-modal"
@@ -539,18 +553,18 @@ const envColors = ['default', 'green', 'amber', 'red'] as const
 
       <!-- Name -->
       <label class="flex flex-col gap-1.5 text-xs">
-        <span class="text-ink-secondary">连接名称</span>
+        <span class="text-ink-secondary">{{ t('core.connModal.nameLabel') }}</span>
         <input
           v-model="form.name"
           type="text"
           class="input-field"
-          :placeholder="isSQLite ? '例如：本地业务库 (app.db)' : '例如：生产订单库 (只读)'"
+          :placeholder="isSQLite ? t('core.connModal.namePlaceholderSqlite') : t('core.connModal.namePlaceholderNet')"
         />
       </label>
 
       <!-- Environment Color -->
       <div class="flex flex-col gap-1.5 text-xs">
-        <span class="text-ink-secondary">环境色标识</span>
+        <span class="text-ink-secondary">{{ t('core.connModal.envColorLabel') }}</span>
         <div class="grid grid-cols-4 gap-2">
           <button
             v-for="c in envColors"
@@ -562,24 +576,24 @@ const envColors = ['default', 'green', 'amber', 'red'] as const
             @click="form.envColor = c"
           >
             <span class="w-2.5 h-2.5 rounded-full shrink-0" :style="{ background: envColorHex(c) }" />
-            <span>{{ envColorLabel(c) }}</span>
+            <span>{{ localizedEnvColorLabel(c) }}</span>
           </button>
         </div>
         <div v-if="form.envColor === 'red'" class="text-[11px] text-danger">
-          生产环境连接在执行 DROP、TRUNCATE 或无 WHERE 的 UPDATE / DELETE 前将弹出二次确认。
+          {{ t('core.connModal.prodWarning') }}
         </div>
       </div>
 
       <!-- SQLite Local File Mode -->
       <template v-if="isSQLite">
         <div class="flex flex-col gap-1.5 text-xs">
-          <span class="text-ink-secondary">SQLite 数据库文件路径</span>
+          <span class="text-ink-secondary">{{ t('core.connModal.sqlitePathLabel') }}</span>
           <div class="flex items-center gap-2">
             <input
               v-model="form.filePath"
               type="text"
               class="input-field font-mono-tabular flex-1"
-              placeholder="例如 /path/to/database.db (支持 .db / .sqlite / .sqlite3)"
+              :placeholder="t('core.connModal.sqlitePathPlaceholder')"
               required
             />
             <button
@@ -590,11 +604,11 @@ const envColors = ['default', 'green', 'amber', 'red'] as const
             >
               <Loader2 v-if="pickingFile === 'sqlite'" class="w-3.5 h-3.5 animate-spin" />
               <FolderOpen v-else class="w-3.5 h-3.5" />
-              选择文件...
+              {{ t('core.connModal.pickFileBtn') }}
             </button>
           </div>
           <div class="text-[11px] text-ink-muted">
-            直接读取已存在的本地 SQLite 文件；若路径不存在将直接报错，不会静默创建空库文件。
+            {{ t('core.connModal.sqlitePathHint') }}
           </div>
         </div>
       </template>
@@ -603,11 +617,11 @@ const envColors = ['default', 'green', 'amber', 'red'] as const
       <template v-else>
         <div class="grid grid-cols-12 gap-3">
           <label class="col-span-8 flex flex-col gap-1 text-xs">
-            <span class="text-ink-secondary">主机地址 (Host)</span>
+            <span class="text-ink-secondary">{{ t('core.connModal.hostLabel') }}</span>
             <input v-model="form.host" type="text" class="input-field font-mono-tabular" required />
           </label>
           <label class="col-span-4 flex flex-col gap-1 text-xs">
-            <span class="text-ink-secondary">端口 (Port)</span>
+            <span class="text-ink-secondary">{{ t('core.connModal.portLabel') }}</span>
             <input
               v-model.number="form.port"
               type="number"
@@ -621,49 +635,49 @@ const envColors = ['default', 'green', 'amber', 'red'] as const
 
         <div class="grid grid-cols-2 gap-3">
           <label class="flex flex-col gap-1 text-xs">
-            <span class="text-ink-secondary">用户名</span>
+            <span class="text-ink-secondary">{{ t('core.connModal.usernameLabel') }}</span>
             <input v-model="form.username" type="text" class="input-field font-mono-tabular" required />
           </label>
           <label class="flex flex-col gap-1 text-xs">
             <span class="text-ink-secondary">
-              密码
-              <span v-if="form.id" class="text-[11px] text-ink-faint">(留空则保持原密码)</span>
+              {{ t('core.connModal.passwordLabel') }}
+              <span v-if="form.id" class="text-[11px] text-ink-faint">{{ t('core.connModal.passwordKeepHint') }}</span>
             </span>
             <input
               v-model="form.password"
               type="password"
               class="input-field font-mono-tabular"
-              :placeholder="form.id ? '•••••••• (未修改)' : '输入密码'"
+              :placeholder="form.id ? t('core.connModal.passwordUnchangedPlaceholder') : t('core.connModal.passwordInputPlaceholder')"
             />
           </label>
         </div>
 
         <div class="grid grid-cols-2 gap-3">
           <label class="flex flex-col gap-1 text-xs">
-            <span class="text-ink-secondary">{{ isOracle ? 'Service name' : '默认数据库 (可选)' }}</span>
+            <span class="text-ink-secondary">{{ isOracle ? t('core.connModal.serviceNameLabel') : t('core.connModal.defaultDbLabel') }}</span>
             <input
               v-model="form.defaultDatabase"
               type="text"
               class="input-field font-mono-tabular"
               :required="isOracle"
-              :placeholder="isOracle ? '例如 FREEPDB1' : form.driver === EngineType.EnginePostgres ? 'postgres' : '例如 app_db'"
+              :placeholder="isOracle ? t('core.connModal.serviceNamePlaceholder') : form.driver === EngineType.EnginePostgres ? 'postgres' : t('core.connModal.defaultDbPlaceholder')"
             />
           </label>
           <label class="flex flex-col gap-1 text-xs">
-            <span class="text-ink-secondary">TLS 加密模式</span>
+            <span class="text-ink-secondary">{{ t('core.connModal.tlsModeLabel') }}</span>
             <select v-model="form.tlsMode" data-testid="tls-mode-select" class="input-field">
-              <option value="disable">{{ isOracle ? '关闭 - TCP (disable)' : '关闭 (disable)' }}</option>
+              <option value="disable">{{ isOracle ? t('core.connModal.tlsDisableOracle') : t('core.connModal.tlsDisable') }}</option>
               <option value="prefer" :disabled="isOracle">
-                {{ isOracle ? '优先 (prefer - Oracle 不支持)' : '优先 (prefer)' }}
+                {{ isOracle ? t('core.connModal.tlsPreferOracle') : t('core.connModal.tlsPrefer') }}
               </option>
               <option value="require" :disabled="isOracle">
-                {{ isOracle ? '强制加密 (require - Oracle 不支持)' : '强制加密 (require)' }}
+                {{ isOracle ? t('core.connModal.tlsRequireOracle') : t('core.connModal.tlsRequire') }}
               </option>
               <option value="verify-ca" :disabled="isOracle">
-                {{ isOracle ? '校验 CA 证书链 (verify-ca - Oracle 不支持)' : '校验 CA 证书链 (verify-ca)' }}
+                {{ isOracle ? t('core.connModal.tlsVerifyCaOracle') : t('core.connModal.tlsVerifyCa') }}
               </option>
               <option value="verify-full">
-                {{ isOracle ? 'TCPS 严格校验 CA 与主机名 / mTLS (verify-full)' : '严格校验 CA 与主机名 (verify-full)' }}
+                {{ isOracle ? t('core.connModal.tlsVerifyFullOracle') : t('core.connModal.tlsVerifyFull') }}
               </option>
             </select>
           </label>
@@ -680,10 +694,10 @@ const envColors = ['default', 'green', 'amber', 'red'] as const
           "
         >
           <template v-if="isOracleUnsupportedTls">
-            当前配置的 TLS 模式 ({{ form.tlsMode }}) 不受 Oracle 支持，请切换为关闭 (disable / TCP) 或严格校验 (verify-full / TCPS)。
+            {{ t('core.connModal.oracleTlsUnsupported', { mode: form.tlsMode }) }}
           </template>
           <template v-else>
-            Oracle 仅开放关闭 (TCP / disable) 与 TCPS 严格校验 (verify-full，支持自定义 CA 与可选客户端证书 mTLS)，不支持 prefer / require / verify-ca。启用 verify-full 时严格校验服务端证书链与上方 Oracle 主机名 (即使经 SSH 隧道转发也校验数据库主机名)，校验失败绝不降级为 TCP。
+            {{ t('core.connModal.oracleTlsHelper') }}
           </template>
         </div>
 
@@ -697,17 +711,19 @@ const envColors = ['default', 'green', 'amber', 'red'] as const
             <Lock class="w-3.5 h-3.5 text-accent" />
             <span>{{
               isOracle
-                ? 'Oracle TCPS 证书配置 (verify-full CA 校验 / 可选双向 mTLS)'
-                : `TLS 证书配置 (${showTLSCa ? 'CA 校验 / 可选双向 mTLS' : '可选双向 mTLS 客户端证书'})`
+                ? t('core.connModal.tlsSectionOracle')
+                : showTLSCa
+                  ? t('core.connModal.tlsSectionCaMtls')
+                  : t('core.connModal.tlsSectionMtlsOnly')
             }}</span>
           </div>
 
           <div v-if="isOracle && form.sshEnabled" data-testid="oracle-ssh-tcps-note" class="text-[11px] text-ink-muted">
-            SSH 隧道 + TCPS 模式下，TLS 证书主机名仍严格校验上方 Oracle 主机地址 ({{ form.host.trim() || 'Host' }})，不会使用 SSH 跳板机地址。
+            {{ t('core.connModal.oracleSshTcpsNote', { host: form.host.trim() || 'Host' }) }}
           </div>
 
           <div v-if="showTLSCa" class="flex flex-col gap-1">
-            <span class="text-ink-secondary">CA 根证书路径 (留空则使用系统根证书)</span>
+            <span class="text-ink-secondary">{{ t('core.connModal.tlsCaLabel') }}</span>
             <div class="flex items-center gap-2">
               <input
                 v-model="form.tlsCaCertPath"
@@ -723,14 +739,14 @@ const envColors = ['default', 'green', 'amber', 'red'] as const
                 @click="pickLocalFile('tls_ca')"
               >
                 <FolderOpen class="w-3.5 h-3.5" />
-                浏览
+                {{ t('core.common.browse') }}
               </button>
             </div>
           </div>
 
           <div v-if="showTLSMtls" class="grid grid-cols-1 gap-2">
             <div class="flex flex-col gap-1">
-              <span class="text-ink-secondary">客户端证书路径 (mTLS，可选)</span>
+              <span class="text-ink-secondary">{{ t('core.connModal.tlsCertLabel') }}</span>
               <div class="flex items-center gap-2">
                 <input
                   v-model="form.tlsCertPath"
@@ -746,12 +762,12 @@ const envColors = ['default', 'green', 'amber', 'red'] as const
                   @click="pickLocalFile('tls_cert')"
                 >
                   <FolderOpen class="w-3.5 h-3.5" />
-                  浏览
+                  {{ t('core.common.browse') }}
                 </button>
               </div>
             </div>
             <div class="flex flex-col gap-1">
-              <span class="text-ink-secondary">客户端私钥路径 (mTLS，与客户端证书成对填写)</span>
+              <span class="text-ink-secondary">{{ t('core.connModal.tlsKeyLabel') }}</span>
               <div class="flex items-center gap-2">
                 <input
                   v-model="form.tlsKeyPath"
@@ -767,7 +783,7 @@ const envColors = ['default', 'green', 'amber', 'red'] as const
                   @click="pickLocalFile('tls_key')"
                 >
                   <FolderOpen class="w-3.5 h-3.5" />
-                  浏览
+                  {{ t('core.common.browse') }}
                 </button>
               </div>
             </div>
@@ -779,7 +795,7 @@ const envColors = ['default', 'green', 'amber', 'red'] as const
           <label class="px-3 py-2.5 flex items-center justify-between gap-2 cursor-pointer select-none">
             <span class="flex items-center gap-1.5 font-medium text-ink">
               <KeyRound class="w-3.5 h-3.5 text-accent" />
-              <span>SSH 隧道</span>
+              <span>{{ t('core.connModal.sshTunnelTitle') }}</span>
             </span>
             <span class="flex items-center gap-1.5">
               <input
@@ -788,14 +804,14 @@ const envColors = ['default', 'green', 'amber', 'red'] as const
                 data-testid="ssh-enabled-checkbox"
                 class="accent-accent"
               />
-              <span class="text-ink-secondary">启用</span>
+              <span class="text-ink-secondary">{{ t('core.common.enable') }}</span>
             </span>
           </label>
 
           <div v-if="form.sshEnabled" class="px-3 pb-3 pt-1 border-t border-border space-y-3">
             <div class="grid grid-cols-12 gap-2.5">
               <label class="col-span-8 flex flex-col gap-1">
-                <span class="text-ink-secondary">SSH 主机</span>
+                <span class="text-ink-secondary">{{ t('core.connModal.sshHostLabel') }}</span>
                 <input
                   v-model="form.sshHost"
                   type="text"
@@ -806,7 +822,7 @@ const envColors = ['default', 'green', 'amber', 'red'] as const
                 />
               </label>
               <label class="col-span-4 flex flex-col gap-1">
-                <span class="text-ink-secondary">SSH 端口</span>
+                <span class="text-ink-secondary">{{ t('core.connModal.sshPortLabel') }}</span>
                 <input
                   v-model.number="form.sshPort"
                   type="number"
@@ -821,7 +837,7 @@ const envColors = ['default', 'green', 'amber', 'red'] as const
 
             <div class="grid grid-cols-12 gap-2.5">
               <label class="col-span-5 flex flex-col gap-1">
-                <span class="text-ink-secondary">SSH 用户名</span>
+                <span class="text-ink-secondary">{{ t('core.connModal.sshUsernameLabel') }}</span>
                 <input
                   v-model="form.sshUsername"
                   type="text"
@@ -832,7 +848,7 @@ const envColors = ['default', 'green', 'amber', 'red'] as const
                 />
               </label>
               <div class="col-span-7 flex flex-col gap-1">
-                <span class="text-ink-secondary">认证方式</span>
+                <span class="text-ink-secondary">{{ t('core.connModal.sshAuthLabel') }}</span>
                 <div class="grid grid-cols-3 gap-1.5">
                   <button
                     v-for="opt in sshAuthOptions"
@@ -862,17 +878,17 @@ const envColors = ['default', 'green', 'amber', 'red'] as const
                   data-testid="ssh-save-credential-checkbox"
                   class="accent-accent"
                 />
-                <span class="text-ink font-medium">记住 SSH 密码 (保存到系统钥匙串 / 加密库)</span>
+                <span class="text-ink font-medium">{{ t('core.connModal.sshRememberPassword') }}</span>
               </label>
 
               <label class="flex flex-col gap-1">
                 <span class="text-ink-secondary">
-                  SSH 密码
+                  {{ t('core.connModal.sshPasswordLabel') }}
                   <span v-if="!form.sshSaveCredential" class="text-[11px] text-ink-faint">
-                    (未勾选记住，保存时不落盘；仅用于当前测试，每次新建连接弹窗输入)
+                    {{ t('core.connModal.sshPasswordUnsavedHint') }}
                   </span>
                   <span v-else-if="form.id && form.hasSavedSshPassword" class="text-[11px] text-ink-faint">
-                    (留空则保持已保存密码)
+                    {{ t('core.connModal.sshPasswordKeepHint') }}
                   </span>
                 </span>
                 <input
@@ -882,10 +898,10 @@ const envColors = ['default', 'green', 'amber', 'red'] as const
                   class="input-field font-mono-tabular"
                   :placeholder="
                     form.sshSaveCredential && form.id && form.hasSavedSshPassword
-                      ? '•••••••• (未修改)'
+                      ? t('core.connModal.passwordUnchangedPlaceholder')
                       : form.sshSaveCredential
-                        ? '输入 SSH 登录密码'
-                        : '测试连接可临时填写，保存时不存储'
+                        ? t('core.connModal.sshPasswordPlaceholder')
+                        : t('core.connModal.sshPasswordTempPlaceholder')
                   "
                 />
               </label>
@@ -894,7 +910,7 @@ const envColors = ['default', 'green', 'amber', 'red'] as const
             <!-- Private Key Auth -->
             <template v-else-if="form.sshAuthMethod === 'key'">
               <div class="flex flex-col gap-1">
-                <span class="text-ink-secondary">SSH 私钥文件路径</span>
+                <span class="text-ink-secondary">{{ t('core.connModal.sshKeyPathLabel') }}</span>
                 <div class="flex items-center gap-2">
                   <input
                     v-model="form.sshPrivateKeyPath"
@@ -911,7 +927,7 @@ const envColors = ['default', 'green', 'amber', 'red'] as const
                     @click="pickLocalFile('ssh_key')"
                   >
                     <FolderOpen class="w-3.5 h-3.5" />
-                    浏览
+                    {{ t('core.common.browse') }}
                   </button>
                 </div>
               </div>
@@ -923,17 +939,17 @@ const envColors = ['default', 'green', 'amber', 'red'] as const
                   data-testid="ssh-save-credential-checkbox"
                   class="accent-accent"
                 />
-                <span class="text-ink font-medium">记住私钥口令 (未加密私钥可留空)</span>
+                <span class="text-ink font-medium">{{ t('core.connModal.sshRememberPassphrase') }}</span>
               </label>
 
               <label class="flex flex-col gap-1">
                 <span class="text-ink-secondary">
-                  私钥口令 (Passphrase，可选)
+                  {{ t('core.connModal.sshPassphraseLabel') }}
                   <span v-if="!form.sshSaveCredential" class="text-[11px] text-ink-faint">
-                    (未勾选记住，保存时不落盘，需要时弹窗输入)
+                    {{ t('core.connModal.sshPassphraseUnsavedHint') }}
                   </span>
                   <span v-else-if="form.id && form.hasSavedSshPassphrase" class="text-[11px] text-ink-faint">
-                    (留空则保持已保存口令)
+                    {{ t('core.connModal.sshPassphraseKeepHint') }}
                   </span>
                 </span>
                 <input
@@ -943,8 +959,8 @@ const envColors = ['default', 'green', 'amber', 'red'] as const
                   class="input-field font-mono-tabular"
                   :placeholder="
                     form.sshSaveCredential && form.id && form.hasSavedSshPassphrase
-                      ? '•••••••• (未修改)'
-                      : '若私钥无口令可留空'
+                      ? t('core.connModal.passwordUnchangedPlaceholder')
+                      : t('core.connModal.sshPassphrasePlaceholder')
                   "
                 />
               </label>
@@ -952,14 +968,14 @@ const envColors = ['default', 'green', 'amber', 'red'] as const
 
             <!-- SSH Agent Auth -->
             <div v-else class="rounded-md border border-border bg-canvas px-3 py-2 text-[11px] text-ink-muted leading-relaxed">
-              将自动连接本机 SSH Agent (Linux / macOS 使用 <code class="font-mono-tabular">SSH_AUTH_SOCK</code>，Windows 使用 OpenSSH Authentication Agent 命名管道)。
+              {{ t('core.connModal.sshAgentHintBefore') }}<code class="font-mono-tabular">SSH_AUTH_SOCK</code>{{ t('core.connModal.sshAgentHintAfter') }}
             </div>
           </div>
         </div>
 
         <label v-if="form.driver === EngineType.EnginePostgres" class="flex flex-col gap-1.5 text-xs">
-          <span class="text-ink-secondary">连接报错编码 (可选)</span>
-          <input v-model="form.errorCharset" type="text" class="input-field font-mono-tabular" placeholder="例如 GBK 或 Windows-1252" />
+          <span class="text-ink-secondary">{{ t('core.connModal.errorCharsetLabel') }}</span>
+          <input v-model="form.errorCharset" type="text" class="input-field font-mono-tabular" :placeholder="t('core.connModal.errorCharsetPlaceholder')" />
         </label>
       </template>
 
@@ -975,29 +991,29 @@ const envColors = ['default', 'green', 'amber', 'red'] as const
           <div class="font-medium text-ink flex items-center gap-1.5">
             <Shield class="w-3.5 h-3.5 text-warning" />
             <template v-if="isOracle">
-              {{ form.readOnly ? '只读模式 (默认勾选，拦截网格写入与对象清理)' : '已开启 Oracle 可写模式 (网格写入与对象清理可用)' }}
+              {{ form.readOnly ? t('core.connModal.readOnlyOracleOn') : t('core.connModal.readOnlyOracleOff') }}
             </template>
             <template v-else-if="isSQLite">
-              以只读模式打开文件 (引擎级 mode=ro + query_only=ON)
+              {{ t('core.connModal.readOnlySqlite') }}
             </template>
             <template v-else>
-              启用客户端只读保护 (防误写提示与只读会话)
+              {{ t('core.connModal.readOnlyDefault') }}
             </template>
           </div>
           <div data-testid="oracle-readonly-helper" class="text-[11px] leading-relaxed text-ink-muted">
             <template v-if="isOracle">
               <template v-if="form.readOnly">
-                默认以只读模式保护：全部表网格写入 (新增/修改/删除) 与对象清理 (TRUNCATE/DROP) 均在前后端拦截。取消勾选后可启用参数化事务网格编辑与对象清理 (受数据库账号权限约束)；SQL 查询工作台始终保持受限只读查询。
+                {{ t('core.connModal.readOnlyOracleOnHelper') }}
               </template>
               <template v-else>
-                已开放参数化事务网格编辑 (INSERT/UPDATE/DELETE) 与对象清理 (TRUNCATE/DROP)，实际权限始终由数据库账号决定；SQL 查询工作台仍保持受限只读查询 (不支持自由 DML/DDL/PLSQL)。
+                {{ t('core.connModal.readOnlyOracleOffHelper') }}
               </template>
             </template>
             <template v-else-if="isSQLite">
-              SQLite 引擎将以只读权限打开文件并启用 query_only，从底层拦截所有写入与 DDL 操作。
+              {{ t('core.connModal.readOnlySqliteHelper') }}
             </template>
             <template v-else>
-              客户端会自动拦截显式写语句并设置会话只读；生产环境的强只读约束请始终以数据库账号实际权限为准。
+              {{ t('core.connModal.readOnlyDefaultHelper') }}
             </template>
           </div>
         </div>
@@ -1018,7 +1034,13 @@ const envColors = ['default', 'green', 'amber', 'red'] as const
         <div class="min-w-0">
           <template v-if="testResult.success">
             <div class="font-medium">
-              连接成功 · {{ engineLabel(testResult.detectedType) }} {{ testResult.serverVersion }} ({{ testResult.latencyMs }} ms)
+              {{
+                t('core.connModal.testSuccess', {
+                  engine: engineLabel(testResult.detectedType),
+                  version: testResult.serverVersion,
+                  latency: testResult.latencyMs,
+                })
+              }}
             </div>
             <div
               v-if="testResult.serverPdb || testResult.serverService || testResult.currentSchema || testResult.transportMode"
@@ -1030,7 +1052,7 @@ const envColors = ['default', 'green', 'amber', 'red'] as const
                   testResult.serverPdb ? `PDB: ${testResult.serverPdb}` : '',
                   testResult.serverService ? `Service: ${testResult.serverService}` : '',
                   testResult.currentSchema ? `Owner: ${testResult.currentSchema}` : '',
-                  testResult.transportMode ? `传输: ${testResult.transportMode}` : '',
+                  testResult.transportMode ? t('core.connModal.transportPrefix', { mode: testResult.transportMode }) : '',
                 ]
                   .filter(Boolean)
                   .join(' · ')
@@ -1038,7 +1060,7 @@ const envColors = ['default', 'green', 'amber', 'red'] as const
             </div>
           </template>
           <template v-if="!testResult.success">
-            <div class="font-medium">{{ testResult.error?.message || '连接测试失败' }}</div>
+            <div class="font-medium">{{ testResult.error?.message || t('core.connModal.testFailedDefault') }}</div>
             <div v-if="testResult.error?.detail" class="font-mono-tabular text-[11px] opacity-85 break-all mt-0.5">
               {{ testResult.error.detail }}
             </div>
@@ -1054,14 +1076,14 @@ const envColors = ['default', 'green', 'amber', 'red'] as const
       <div class="pt-2 flex items-center justify-between gap-2">
         <button type="button" data-testid="test-connection-btn" class="btn" :disabled="testing" @click="runTest">
           <Loader2 v-if="testing" class="w-3.5 h-3.5 animate-spin" />
-          测试连接
+          {{ t('core.connModal.testBtn') }}
         </button>
 
         <div class="flex items-center gap-2">
-          <button type="button" class="btn" @click="uiStore.closeConnectionModal()">取消</button>
+          <button type="button" class="btn" @click="uiStore.closeConnectionModal()">{{ t('core.common.cancel') }}</button>
           <button type="submit" data-testid="save-connection-btn" class="btn btn-primary" :disabled="saving">
             <Loader2 v-if="saving" class="w-3.5 h-3.5 animate-spin" />
-            {{ form.id ? '保存修改' : '保存并连接' }}
+            {{ form.id ? t('core.connModal.saveEditBtn') : t('core.connModal.saveConnectBtn') }}
           </button>
         </div>
       </div>

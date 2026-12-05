@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 
 	"hesper/internal/dto"
+	"hesper/internal/platform"
 	"hesper/internal/updater"
 	"hesper/internal/version"
 )
@@ -152,7 +153,9 @@ func (s *UpdaterService) SetURLOpener(fn func(string) error) {
 
 // GetAppInfo returns build metadata and platform info for the running binary.
 func (s *UpdaterService) GetAppInfo() dto.AppInfo {
-	return s.appInfo
+	info := s.appInfo
+	info.SystemLocale = platform.DetectSystemLocale()
+	return info
 }
 
 // CheckForUpdates checks GitHub Releases for a newer version, deduplicating concurrent in-flight requests.

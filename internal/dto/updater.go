@@ -5,9 +5,10 @@ type AppInfo struct {
 	Version   string `json:"version"`
 	Commit    string `json:"commit,omitempty"`
 	BuildDate string `json:"buildDate,omitempty"`
-	OS        string `json:"os"`
-	Arch      string `json:"arch"`
-	RepoURL   string `json:"repoUrl"`
+	OS           string `json:"os"`
+	Arch         string `json:"arch"`
+	RepoURL      string `json:"repoUrl"`
+	SystemLocale string `json:"systemLocale,omitempty"`
 }
 
 // UpdateCheckResult describes the outcome of checking GitHub Releases for a newer Hesper version.

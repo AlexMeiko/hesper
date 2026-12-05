@@ -2239,6 +2239,7 @@ export interface AppInfo {
     "os": string;
     "arch": string;
     "repoUrl": string;
+    "systemLocale"?: string;
 }
 
 /**

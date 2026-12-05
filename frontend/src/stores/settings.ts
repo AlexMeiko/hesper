@@ -1,6 +1,18 @@
 import { defineStore } from 'pinia'
 import { computed, ref, watch } from 'vue'
+import {
+  normalizeLocaleTag,
+  readBrowserLocaleCandidates,
+  resolveSystemLocaleDetail,
+} from '@/i18n/detect'
+import {
+  LOCALE_STORAGE_KEY,
+  VALID_LOCALE_PREFERENCES,
+  type Locale,
+  type LocalePreference,
+} from '@/i18n/types'
 
+export type { Locale, LocalePreference }
 export type ThemeMode = 'light' | 'dark'
 export type ThemePreference = 'system' | 'light' | 'dark'
 export type FontScale = 'compact' | 'standard' | 'comfortable'
@@ -17,6 +29,20 @@ const VALID_THEME_PREFS: ThemePreference[] = ['system', 'light', 'dark']
 const VALID_SCALES: FontScale[] = ['compact', 'standard', 'comfortable']
 const VALID_DRAFT_POSITIONS: DraftInsertPosition[] = ['top', 'bottom']
 const VALID_EDIT_SURFACES: GridEditSurface[] = ['popover', 'drawer']
+
+// Single window-level listener shared across store instances to react to runtime
+// OS/browser language changes without leaking listeners across test runs.
+const browserLocaleTick = ref<number>(0)
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('languagechange', () => {
+    browserLocaleTick.value += 1
+  })
+}
+
+function readStoredLocalePreference(): LocalePreference {
+  const stored = localStorage.getItem(LOCALE_STORAGE_KEY) as LocalePreference | null
+  return stored && VALID_LOCALE_PREFERENCES.includes(stored) ? stored : 'system'
+}
 
 function readSystemPrefersDark(): boolean {
   if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
@@ -36,6 +62,10 @@ export const useSettingsStore = defineStore('settings', () => {
     storedTheme && VALID_THEME_PREFS.includes(storedTheme) ? storedTheme : 'system',
   )
   const systemPrefersDark = ref<boolean>(readSystemPrefersDark())
+
+  const localePreference = ref<LocalePreference>(readStoredLocalePreference())
+  const osSystemLocale = ref<string>('')
+  const osLocaleAtTick = ref<number>(-1)
 
   const storedScale = localStorage.getItem('sqlm:fontScale') as FontScale | null
   const fontScale = ref<FontScale>(storedScale && VALID_SCALES.includes(storedScale) ? storedScale : 'standard')
@@ -81,6 +111,29 @@ export const useSettingsStore = defineStore('settings', () => {
     return themePreference.value
   })
 
+  // Effective OS/browser system locale and winning matched tag, updated reactively
+  // when Go AppInfo.systemLocale arrives or when the runtime dispatches `languagechange`.
+  const detectedSystemLocaleDetail = computed(() => {
+    const tick = browserLocaleTick.value
+    const preferBrowser = osLocaleAtTick.value >= 0 && tick > osLocaleAtTick.value
+    return resolveSystemLocaleDetail({
+      osSystemLocale: osSystemLocale.value,
+      browserLanguages: readBrowserLocaleCandidates(),
+      preferBrowser,
+    })
+  })
+
+  const detectedSystemLocale = computed<Locale>(() => detectedSystemLocaleDetail.value.locale)
+  const detectedSystemLocaleTag = computed<string>(() => detectedSystemLocaleDetail.value.matchedTag)
+
+  // Active UI locale consumed by i18n `t(...)`, DOM `<html lang>`, and components.
+  const locale = computed<Locale>(() => {
+    if (localePreference.value === 'system') {
+      return detectedSystemLocale.value
+    }
+    return localePreference.value
+  })
+
   // Centralized row/node heights per fontScale consumed by DataGrid and ExplorerSidebar
   const densityMetrics = computed<DensityMetrics>(() => {
     switch (fontScale.value) {
@@ -95,6 +148,24 @@ export const useSettingsStore = defineStore('settings', () => {
 
   function applyTheme(mode: ThemeMode) {
     document.documentElement.setAttribute('data-theme', mode)
+  }
+
+  function applyLocale(resolved: Locale) {
+    if (typeof document !== 'undefined') {
+      document.documentElement.lang = resolved
+    }
+  }
+
+  function setLocalePreference(pref: LocalePreference) {
+    if (!VALID_LOCALE_PREFERENCES.includes(pref)) return
+    localePreference.value = pref
+    localStorage.setItem(LOCALE_STORAGE_KEY, pref)
+  }
+
+  function setOsSystemLocale(raw?: string | null) {
+    const normalized = normalizeLocaleTag(raw)
+    osSystemLocale.value = normalized
+    osLocaleAtTick.value = normalized ? browserLocaleTick.value : -1
   }
 
   function applyFontScale(scale: FontScale) {
@@ -173,6 +244,22 @@ export const useSettingsStore = defineStore('settings', () => {
   )
 
   watch(
+    localePreference,
+    (val) => {
+      localStorage.setItem(LOCALE_STORAGE_KEY, val)
+    },
+    { flush: 'sync' },
+  )
+
+  watch(
+    locale,
+    (resolved) => {
+      applyLocale(resolved)
+    },
+    { immediate: true, flush: 'sync' },
+  )
+
+  watch(
     fontScale,
     (val) => {
       localStorage.setItem('sqlm:fontScale', val)
@@ -218,6 +305,11 @@ export const useSettingsStore = defineStore('settings', () => {
     theme,
     themePreference,
     systemPrefersDark,
+    locale,
+    localePreference,
+    osSystemLocale,
+    detectedSystemLocale,
+    detectedSystemLocaleTag,
     fontScale,
     draftInsertPosition,
     gridEditSurface,
@@ -230,6 +322,8 @@ export const useSettingsStore = defineStore('settings', () => {
     ignoredUpdateVersion,
     setThemePreference,
     toggleTheme,
+    setLocalePreference,
+    setOsSystemLocale,
     setFontScale,
     setDraftInsertPosition,
     setGridEditSurface,
