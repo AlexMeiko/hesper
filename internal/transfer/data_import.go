@@ -62,6 +62,7 @@ type BoundedDataPreview struct {
 	DetectedDelimiter string
 	DetectedColumns   []string
 	SampleRows        [][]string
+	Warnings          []string
 	PreviewTruncated  bool
 }
 
@@ -292,12 +293,13 @@ func ReadBoundedDataPreview(
 		}
 
 	case dto.DataFormatNDJSON:
-		cols, samples, truncated, pErr := previewNDJSONBounded(data, prefixTruncated)
+		cols, samples, truncated, warnings, pErr := previewNDJSONBounded(data, prefixTruncated)
 		if pErr != nil {
 			return BoundedDataPreview{}, pErr
 		}
 		out.DetectedColumns = cols
 		out.SampleRows = samples
+		out.Warnings = warnings
 		if truncated {
 			out.PreviewTruncated = true
 		}
@@ -512,13 +514,10 @@ func previewCSVBounded(data []byte, comma rune, hasHeader, prefixTruncated bool)
 			}
 			return nil, nil, false, dto.NewAppError(dto.ErrInvalidArgument, "解析 CSV 表头失败", err.Error())
 		}
-		cols = make([]string, len(hdr))
-		for i, h := range hdr {
-			if h == "" {
-				cols[i] = fmt.Sprintf("col_%d", i+1)
-			} else {
-				cols[i] = h
-			}
+		var dupErr *dto.AppError
+		cols, _, dupErr = normalizeAndValidateCSVHeaders(hdr)
+		if dupErr != nil {
+			return nil, nil, false, dupErr
 		}
 	}
 
@@ -559,6 +558,27 @@ func previewCSVBounded(data []byte, comma rune, hasHeader, prefixTruncated bool)
 		}
 	}
 	return cols, samples, truncated, nil
+}
+
+func normalizeAndValidateCSVHeaders(hdr []string) ([]string, map[string]int, *dto.AppError) {
+	cols := make([]string, len(hdr))
+	hdrIndex := make(map[string]int, len(hdr))
+	for i, h := range hdr {
+		name := h
+		if name == "" {
+			name = fmt.Sprintf("col_%d", i+1)
+		}
+		if prevIdx, exists := hdrIndex[name]; exists {
+			return nil, nil, dto.NewAppError(
+				dto.ErrInvalidArgument,
+				fmt.Sprintf("CSV 表头存在重复列名 %q (第 %d 列与第 %d 列冲突)，请修正表头或取消勾选首行表头后重试", name, prevIdx+1, i+1),
+				name,
+			)
+		}
+		hdrIndex[name] = i
+		cols[i] = name
+	}
+	return cols, hdrIndex, nil
 }
 
 type orderedJSONField struct {
@@ -622,14 +642,16 @@ func previewJSONArrayBounded(data []byte, prefixTruncated bool) ([]string, [][]s
 	return cols, samples, truncated, nil
 }
 
-func previewNDJSONBounded(data []byte, prefixTruncated bool) ([]string, [][]string, bool, error) {
+func previewNDJSONBounded(data []byte, prefixTruncated bool) ([]string, [][]string, bool, []string, error) {
 	if len(bytes.TrimSpace(data)) == 0 {
-		return nil, nil, prefixTruncated, nil
+		return nil, nil, prefixTruncated, nil, nil
 	}
 	src := data
+	trailingPartialDropped := false
 	if prefixTruncated {
 		if lastNL := bytes.LastIndexByte(src, '\n'); lastNL >= 0 {
 			src = src[:lastNL+1]
+			trailingPartialDropped = true
 		}
 	}
 
@@ -637,10 +659,19 @@ func previewNDJSONBounded(data []byte, prefixTruncated bool) ([]string, [][]stri
 	colIdx := make(map[string]int)
 	var rawRows []map[string]string
 	truncated := prefixTruncated
+	var (
+		lineNum          int
+		invalidLines     int
+		firstInvalidLine int
+		firstInvalidErr  string
+	)
 
 	br := bufio.NewReader(bytes.NewReader(src))
 	for {
 		line, err := br.ReadBytes('\n')
+		if len(line) > 0 {
+			lineNum++
+		}
 		if len(bytes.TrimSpace(line)) > 0 {
 			if len(rawRows) >= DataPreviewMaxRows {
 				truncated = true
@@ -648,7 +679,9 @@ func previewNDJSONBounded(data []byte, prefixTruncated bool) ([]string, [][]stri
 			}
 			fields, decErr := decodeSingleNDJSONLine(line)
 			if decErr != nil {
-				if prefixTruncated {
+				// If a single NDJSON object exceeded the 64 KiB preview cap with no newline,
+				// salvage any keys already decoded from its prefix instead of failing preview.
+				if prefixTruncated && !trailingPartialDropped {
 					for _, f := range fields {
 						if _, exists := colIdx[f.Key]; !exists {
 							colIdx[f.Key] = len(cols)
@@ -658,28 +691,49 @@ func previewNDJSONBounded(data []byte, prefixTruncated bool) ([]string, [][]stri
 					truncated = true
 					break
 				}
-				return nil, nil, false, dto.NewAppError(dto.ErrInvalidArgument, "解析 NDJSON 预览行失败", decErr.Error())
-			}
-			rowMap := make(map[string]string, len(fields))
-			for _, f := range fields {
-				if _, exists := colIdx[f.Key]; !exists {
-					colIdx[f.Key] = len(cols)
-					cols = append(cols, f.Key)
+				invalidLines++
+				if firstInvalidLine == 0 {
+					firstInvalidLine = lineNum
+					firstInvalidErr = decErr.Error()
 				}
-				rowMap[f.Key] = formatParsedCellForPreview(f.Val)
+			} else {
+				rowMap := make(map[string]string, len(fields))
+				for _, f := range fields {
+					if _, exists := colIdx[f.Key]; !exists {
+						colIdx[f.Key] = len(cols)
+						cols = append(cols, f.Key)
+					}
+					rowMap[f.Key] = formatParsedCellForPreview(f.Val)
+				}
+				rawRows = append(rawRows, rowMap)
 			}
-			rawRows = append(rawRows, rowMap)
 		}
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
-			return nil, nil, false, dto.NewAppError(dto.ErrInternal, "读取 NDJSON 预览行失败", err.Error())
+			return nil, nil, false, nil, dto.NewAppError(dto.ErrInternal, "读取 NDJSON 预览行失败", err.Error())
 		}
 	}
 
+	if len(rawRows) == 0 && invalidLines > 0 && len(cols) == 0 {
+		return nil, nil, false, nil, dto.NewAppError(
+			dto.ErrInvalidArgument,
+			fmt.Sprintf("解析 NDJSON 预览失败: 第 %d 行起共 %d 行不是有效 JSON 对象", firstInvalidLine, invalidLines),
+			firstInvalidErr,
+		)
+	}
+
+	var warnings []string
+	if invalidLines > 0 {
+		warnings = append(warnings, fmt.Sprintf(
+			"NDJSON 预览窗口中检测到 %d 行格式异常 (首个错误位于第 %d 行)；若需跳过异常行请启用遇错继续，或先修复源文件",
+			invalidLines, firstInvalidLine,
+		))
+	}
+
 	samples := materializePreviewMatrix(cols, rawRows)
-	return cols, samples, truncated, nil
+	return cols, samples, truncated, warnings, nil
 }
 
 func materializePreviewMatrix(cols []string, rawRows []map[string]string) [][]string {
@@ -982,9 +1036,9 @@ func ImportTableData(ctx context.Context, conn driver.Conn, opts ImportDataOptio
 	}
 
 	// Validate target columns against live table metadata BEFORE starting any write transaction!
-	// Rejects missing tables, views, read-only tables, generated columns (VIRTUAL/STORED),
-	// and GENERATED ALWAYS identity columns upfront.
-	targetCols, metaErr := inspectAndValidateImportTargetColumns(ctx, conn, dialect, db, schema, opts.Table, activeMappings)
+	// Rejects missing tables, views, read-only tables, non-transactional tables in atomic mode,
+	// generated columns (VIRTUAL/STORED), and GENERATED ALWAYS identity columns upfront.
+	targetCols, metaErr := inspectAndValidateImportTargetColumns(ctx, conn, dialect, db, schema, opts.Table, activeMappings, opts.ContinueOnError)
 	if metaErr != nil {
 		if isCanceled() {
 			result.Status = dto.TransferStatusCanceled
@@ -1036,14 +1090,9 @@ func ImportTableData(ctx context.Context, conn driver.Conn, opts ImportDataOptio
 				}
 				return result, dto.NewAppError(dto.ErrInvalidArgument, "解析 CSV 表头行失败", hErr.Error())
 			}
-			hdrIndex := make(map[string]int, len(hdr))
-			for i, name := range hdr {
-				if name == "" {
-					name = fmt.Sprintf("col_%d", i+1)
-				}
-				if _, exists := hdrIndex[name]; !exists {
-					hdrIndex[name] = i
-				}
+			_, hdrIndex, dupErr := normalizeAndValidateCSVHeaders(hdr)
+			if dupErr != nil {
+				return result, dupErr
 			}
 			csvColIdx = make([]int, len(activeMappings))
 			for i, m := range activeMappings {
@@ -1066,6 +1115,22 @@ func ImportTableData(ctx context.Context, conn driver.Conn, opts ImportDataOptio
 				}
 				csvColIdx[i] = idx
 			}
+		}
+	}
+
+	// PostgreSQL COPY FROM rejects tables with active row-level security (SQLSTATE 0A000).
+	// Probe pg_catalog.row_security_active(oid) before starting the write transaction and fall
+	// back to atomic parameterized batch INSERT when RLS is active for the current role.
+	if dialect == dto.EnginePostgres && useFastCopy {
+		rlsActive, rlsErr := isPostgresRowSecurityActive(ctx, qExec, schema, opts.Table)
+		if rlsErr != nil {
+			if isCanceled() {
+				result.Status = dto.TransferStatusCanceled
+				result.DurationMs = time.Since(start).Milliseconds()
+				return result, nil
+			}
+		} else if rlsActive {
+			useFastCopy = false
 		}
 	}
 
@@ -1340,6 +1405,69 @@ func ImportTableData(ctx context.Context, conn driver.Conn, opts ImportDataOptio
 		return nil
 	}
 
+	// handleTxControlFailure handles failures of transaction/savepoint control statements
+	// (SAVEPOINT, ROLLBACK TO SAVEPOINT, RELEASE SAVEPOINT). Unlike per-row data errors under
+	// ContinueOnError, a tx-control failure leaves savepoint/transaction state untrustworthy
+	// and must ALWAYS abort and roll back (or mark outcome_unknown), never continue to later rows.
+	handleTxControlFailure := func(meta importRowMeta, execErr error, writeSent bool, countFailedRow bool) error {
+		classified := conn.ClassifyError(execErr, inTx)
+		fallbackAborted := wasAbortedFallback()
+		definitive := isDefinitiveImportServerOutcome(dialect, execErr, classified, fallbackAborted)
+
+		// Priority 1: outcome_unknown (STRICTLY higher priority than canceled!).
+		if writeSent && !definitive {
+			if countFailedRow {
+				failedRows++
+			}
+			result.Status = dto.TransferStatusOutcomeUnknown
+			result.RequireInspectDDL = true
+			result.UnknownStmtIndex = int(meta.RowNumber)
+			result.UnknownStmtLine = int(meta.Line)
+			msg := "事务控制语句已发送至数据库但未收到明确最终结果，请先核对目标表状态，切勿盲目重试"
+			if classified != nil && classified.Message != "" {
+				msg = classified.Message
+			}
+			appendRowErr(meta.RowNumber, meta.Line, dto.ErrCommitOutcomeUnknown, msg, dto.StepOutcomeUnknown)
+			inTx = false
+			stopped = true
+			return errStopDataImport
+		}
+
+		// Priority 2: canceled (pre-send cancel or server-confirmed cancel).
+		if isCanceled() && (!writeSent || (definitive && classified != nil && classified.Code == dto.ErrStatementCanceled)) {
+			if rollbackTx() {
+				result.UncommittedTxRolledBack = true
+			}
+			rowsImported = 0
+			result.Status = dto.TransferStatusCanceled
+			stopped = true
+			return errStopDataImport
+		}
+
+		// Priority 3: definitive tx-control failure -> abort & roll back enclosing transaction.
+		errCode, errMsg := extractImportErrorInfo(execErr, classified)
+		if countFailedRow {
+			failedRows++
+		}
+		connHealthy := !fallbackAborted &&
+			errCode != dto.ErrSessionLost &&
+			errCode != dto.ErrConnectionFailed &&
+			errCode != dto.ErrTunnelFailed &&
+			errCode != dto.ErrCommitOutcomeUnknown
+		outcome := dto.StepFailed
+		if connHealthy && rollbackTx() {
+			result.TxRolledBackOnError = true
+			outcome = dto.StepRolledBack
+		} else {
+			inTx = false
+		}
+		rowsImported = 0
+		appendRowErr(meta.RowNumber, meta.Line, errCode, errMsg, outcome)
+		result.Status = dto.TransferStatusFailed
+		stopped = true
+		return errStopDataImport
+	}
+
 	flushBatch := func() error {
 		if len(batchVals) == 0 {
 			return nil
@@ -1416,7 +1544,7 @@ func ImportTableData(ctx context.Context, conn driver.Conn, opts ImportDataOptio
 		if dialect == dto.EnginePostgres {
 			conn.ResetWireTracker()
 			if _, spErr := qExec.Exec(ctx, driver.BoundStatement{SQL: "SAVEPOINT hesper_row_ins"}); spErr != nil {
-				return handleWriteFailure(meta, spErr, conn.WriteSent())
+				return handleTxControlFailure(meta, spErr, conn.WriteSent(), true)
 			}
 			stmt := buildSingleInsertStatement(dialect, qualTable, joinedCols, vals)
 			conn.ResetWireTracker()
@@ -1429,38 +1557,18 @@ func ImportTableData(ctx context.Context, conn driver.Conn, opts ImportDataOptio
 				}
 				conn.ResetWireTracker()
 				if _, rbErr := qExec.Exec(ctx, driver.BoundStatement{SQL: "ROLLBACK TO SAVEPOINT hesper_row_ins"}); rbErr != nil {
-					outcome := dto.StepFailed
-					if rollbackTx() {
-						result.TxRolledBackOnError = true
-						outcome = dto.StepRolledBack
-					}
-					rowsImported = 0
-					code, msg := extractImportErrorInfo(rbErr, conn.ClassifyError(rbErr, true))
-					appendRowErr(meta.RowNumber, meta.Line, code, msg, outcome)
-					result.Status = dto.TransferStatusFailed
-					stopped = true
-					return errStopDataImport
+					return handleTxControlFailure(meta, rbErr, conn.WriteSent(), false)
 				}
 				conn.ResetWireTracker()
 				if _, relErr := qExec.Exec(ctx, driver.BoundStatement{SQL: "RELEASE SAVEPOINT hesper_row_ins"}); relErr != nil {
-					outcome := dto.StepFailed
-					if rollbackTx() {
-						result.TxRolledBackOnError = true
-						outcome = dto.StepRolledBack
-					}
-					rowsImported = 0
-					code, msg := extractImportErrorInfo(relErr, conn.ClassifyError(relErr, true))
-					appendRowErr(meta.RowNumber, meta.Line, code, msg, outcome)
-					result.Status = dto.TransferStatusFailed
-					stopped = true
-					return errStopDataImport
+					return handleTxControlFailure(meta, relErr, conn.WriteSent(), false)
 				}
 				emitProgress(dto.TransferStatusRunning, false)
 				return nil
 			}
 			conn.ResetWireTracker()
 			if _, relErr := qExec.Exec(ctx, driver.BoundStatement{SQL: "RELEASE SAVEPOINT hesper_row_ins"}); relErr != nil {
-				return handleWriteFailure(meta, relErr, conn.WriteSent())
+				return handleTxControlFailure(meta, relErr, conn.WriteSent(), true)
 			}
 			rowsImported++
 			emitProgress(dto.TransferStatusRunning, false)
@@ -1691,9 +1799,23 @@ func ImportTableData(ctx context.Context, conn driver.Conn, opts ImportDataOptio
 				}
 			} else {
 				conn.ResetWireTracker()
-				_, commitErr := qExec.Exec(ctx, driver.BoundStatement{SQL: "COMMIT"})
+				commitFact, commitErr := qExec.Exec(ctx, driver.BoundStatement{SQL: "COMMIT"})
 				commitWriteSent := conn.WriteSent()
-				if commitErr == nil {
+				if commitErr == nil && dialect == dto.EnginePostgres && strings.EqualFold(strings.TrimSpace(commitFact.CommandTag), "ROLLBACK") {
+					inTx = false
+					rowsImported = 0
+					failedRows++
+					result.TxRolledBackOnError = true
+					appendRowErr(
+						rowsProcessed,
+						currentLine,
+						dto.ErrTxAborted,
+						"PostgreSQL 在 COMMIT 时返回 ROLLBACK，事务已回滚，数据未持久化",
+						dto.StepRolledBack,
+					)
+					result.Status = dto.TransferStatusFailed
+					stopped = true
+				} else if commitErr == nil {
 					inTx = false
 					committed = true
 				} else {
@@ -2094,12 +2216,39 @@ func parseHeaderlessCSVColumnIndex(sourceCol string) (int, bool) {
 	return n - 1, true
 }
 
+func isPostgresRowSecurityActive(ctx context.Context, qExec driver.QueryExecutor, schema, table string) (bool, error) {
+	if qExec == nil || strings.TrimSpace(table) == "" {
+		return false, nil
+	}
+	const rlsSQL = `SELECT COALESCE(pg_catalog.row_security_active(cls.oid), false)
+FROM pg_catalog.pg_class cls
+JOIN pg_catalog.pg_namespace n ON n.oid = cls.relnamespace
+WHERE (($1 <> '' AND n.nspname = $1) OR ($1 = '' AND pg_catalog.pg_table_is_visible(cls.oid)))
+  AND cls.relname = $2
+  AND cls.relkind IN ('r', 'p')
+LIMIT 1`
+	stream, err := qExec.Query(ctx, driver.BoundStatement{SQL: rlsSQL, Args: []any{schema, table}})
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = stream.Close() }()
+	row, ok, nextErr := stream.Next(nil)
+	if nextErr != nil {
+		return false, nextErr
+	}
+	if !ok || len(row) == 0 || row[0].Kind == dto.KindNull {
+		return false, nil
+	}
+	return isTruthyBoolText(row[0].Text), nil
+}
+
 func inspectAndValidateImportTargetColumns(
 	ctx context.Context,
 	conn driver.Conn,
 	dialect dto.EngineType,
 	db, schema, table string,
 	activeMappings []dto.DataColumnMapping,
+	continueOnError bool,
 ) ([]importTargetCol, error) {
 	type colInfo struct {
 		col           importTargetCol
@@ -2123,6 +2272,13 @@ func inspectAndValidateImportTargetColumns(
 			}
 			if reason == "read_only_connection" || reason == "table_read_only" {
 				return nil, dto.NewAppError(dto.ErrReadOnlyDenied, "目标表或当前连接为只读状态，禁止导入写入", reason)
+			}
+			if !continueOnError && strings.HasPrefix(reason, "non_transactional_engine:") {
+				return nil, dto.NewAppError(
+					dto.ErrUnsupported,
+					fmt.Sprintf("目标表 %s 使用非事务存储引擎 (%s)，无法保证原子回滚；请迁移至事务引擎或勾选“遇错继续”后再导入", table, reason),
+					reason,
+				)
 			}
 		}
 		for _, wc := range ws.Columns {
@@ -2170,6 +2326,14 @@ func inspectAndValidateImportTargetColumns(
 		}
 		if spec == nil {
 			return nil, dto.NewAppError(dto.ErrNotFound, fmt.Sprintf("表 %s 不存在", table), table)
+		}
+		if !continueOnError && !spec.IsTransactional && strings.TrimSpace(spec.StorageEngine) != "" {
+			reason := "non_transactional_engine:" + strings.TrimSpace(spec.StorageEngine)
+			return nil, dto.NewAppError(
+				dto.ErrUnsupported,
+				fmt.Sprintf("目标表 %s 使用非事务存储引擎 (%s)，无法保证原子回滚；请迁移至事务引擎或勾选“遇错继续”后再导入", table, reason),
+				reason,
+			)
 		}
 		for _, c := range spec.Columns {
 			genKind := ""

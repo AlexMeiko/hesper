@@ -57,12 +57,23 @@ type mockDataConn struct {
 
 	execWithArgsFn func(stmt driver.BoundStatement) (driver.ExecFact, bool, error)
 	execArgsLog    []driver.BoundStatement
+	queryFn        func(stmt driver.BoundStatement) (driver.RowStream, error)
 }
 
 func newMockDataConn(dialect dto.EngineType) *mockDataConn {
 	return &mockDataConn{
 		mockTransferConn: newMockTransferConn(dialect),
 	}
+}
+
+func (c *mockDataConn) Query(ctx context.Context, stmt driver.BoundStatement) (driver.RowStream, error) {
+	c.mu.Lock()
+	fn := c.queryFn
+	c.mu.Unlock()
+	if fn != nil {
+		return fn(stmt)
+	}
+	return c.mockTransferConn.Query(ctx, stmt)
 }
 
 func (c *mockDataConn) Exec(ctx context.Context, stmt driver.BoundStatement) (driver.ExecFact, error) {
@@ -1465,4 +1476,488 @@ type commitCancelingOracleTx struct {
 func (t *commitCancelingOracleTx) Commit(ctx context.Context) driver.CommitResult {
 	t.cancelFlag.Store(true)
 	return t.OracleDataImportTx.Commit(ctx)
+}
+
+func TestDataTransfer_CodeRabbitReviewFixes(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Single-column empty string CSV export emits explicit "" so csv.Reader preserves every row.
+	t.Run("csv_single_column_empty_string_roundtrip", func(t *testing.T) {
+		c := newMockDataConn(dto.EngineSQLite)
+		c.specs["notes"] = &driver.ExportTableSpec{
+			Database:        "main",
+			Table:           "notes",
+			IsTransactional: true,
+			Columns:         []driver.ExportColumnSpec{{Name: "note", DatabaseType: "TEXT", Kind: dto.KindString}},
+		}
+		c.streams["notes"] = &mockTransferRowStream{
+			cols: []dto.ColumnMeta{{Name: "note", DatabaseType: "TEXT", Kind: dto.KindString}},
+			rows: [][]dto.CellValue{
+				{{Kind: dto.KindString, Text: ""}},
+				{{Kind: dto.KindString, Text: "hello"}},
+				{{Kind: dto.KindString, Text: ""}},
+			},
+		}
+		csvPath := filepath.Join(dir, "single_empty.csv")
+		expRes, err := ExportTableData(context.Background(), c, ExportDataOptions{
+			Dialect:       dto.EngineSQLite,
+			Database:      "main",
+			Table:         "notes",
+			FilePath:      csvPath,
+			Format:        dto.DataFormatCSV,
+			IncludeHeader: true,
+			NullToken:     `\N`,
+		})
+		if err != nil || expRes.Status != dto.TransferStatusSucceeded || expRes.RowsExported != 3 {
+			t.Fatalf("single-col CSV export failed: res=%+v err=%v", expRes, err)
+		}
+		raw, err := os.ReadFile(csvPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		recs, err := csv.NewReader(bytes.NewReader(raw)).ReadAll()
+		if err != nil {
+			t.Fatalf("csv.Reader failed: %v (raw=%q)", err, string(raw))
+		}
+		if len(recs) != 4 || recs[0][0] != "note" || recs[1][0] != "" || recs[2][0] != "hello" || recs[3][0] != "" {
+			t.Fatalf("expected header + 3 rows including both empty strings, got %#v (raw=%q)", recs, string(raw))
+		}
+
+		// Re-import and verify all 3 bound values match ["", "hello", ""].
+		var importedVals []any
+		c.execWithArgsFn = func(stmt driver.BoundStatement) (driver.ExecFact, bool, error) {
+			if strings.HasPrefix(stmt.SQL, "INSERT INTO ") {
+				importedVals = append(importedVals, stmt.Args...)
+			}
+			return driver.ExecFact{AffectedRows: 3}, true, nil
+		}
+		impRes, err := ImportTableData(context.Background(), c, ImportDataOptions{
+			Dialect:   dto.EngineSQLite,
+			Database:  "main",
+			Table:     "notes",
+			FilePath:  csvPath,
+			Format:    dto.DataFormatCSV,
+			HasHeader: true,
+			NullToken: `\N`,
+			Mappings:  []dto.DataColumnMapping{{SourceColumn: "note", TargetColumn: "note"}},
+		})
+		if err != nil || impRes.Status != dto.TransferStatusSucceeded || impRes.RowsImported != 3 {
+			t.Fatalf("single-col empty CSV re-import failed: res=%+v err=%v", impRes, err)
+		}
+		if len(importedVals) != 3 || importedVals[0] != "" || importedVals[1] != "hello" || importedVals[2] != "" {
+			t.Fatalf("single-col empty CSV re-import bound values mismatch: %#v", importedVals)
+		}
+	})
+
+	// 2. JSON scalar documents (JSON null, JSON "null", number) stay distinct from SQL NULL in JSON Array & NDJSON.
+	t.Run("json_null_document_vs_sql_null_roundtrip", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			format dto.DataFileFormat
+			ext    string
+		}{
+			{name: "json_array", format: dto.DataFormatJSONArray, ext: ".json"},
+			{name: "ndjson", format: dto.DataFormatNDJSON, ext: ".ndjson"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				c := newMockDataConn(dto.EnginePostgres)
+				c.specs["docs"] = &driver.ExportTableSpec{
+					Database:        "app",
+					Schema:          "public",
+					Table:           "docs",
+					IsTransactional: true,
+					Columns: []driver.ExportColumnSpec{
+						{Name: "id", DatabaseType: "bigint", Kind: dto.KindBigInt},
+						{Name: "meta", DatabaseType: "jsonb", Kind: dto.KindJSON},
+					},
+				}
+				c.streams["docs"] = &mockTransferRowStream{
+					cols: []dto.ColumnMeta{
+						{Name: "id", DatabaseType: "bigint", Kind: dto.KindBigInt},
+						{Name: "meta", DatabaseType: "jsonb", Kind: dto.KindJSON},
+					},
+					rows: [][]dto.CellValue{
+						{{Kind: dto.KindBigInt, Text: "1"}, {Kind: dto.KindNull}},
+						{{Kind: dto.KindBigInt, Text: "2"}, {Kind: dto.KindJSON, Text: "null"}},
+						{{Kind: dto.KindBigInt, Text: "3"}, {Kind: dto.KindJSON, Text: `"null"`}},
+						{{Kind: dto.KindBigInt, Text: "4"}, {Kind: dto.KindJSON, Text: `{"k": 1}`}},
+						{{Kind: dto.KindBigInt, Text: "5"}, {Kind: dto.KindJSON, Text: "42"}},
+					},
+				}
+				fPath := filepath.Join(dir, "json_null_"+tc.name+tc.ext)
+				expRes, err := ExportTableData(context.Background(), c, ExportDataOptions{
+					Dialect:  dto.EnginePostgres,
+					Database: "app",
+					Schema:   "public",
+					Table:    "docs",
+					FilePath: fPath,
+					Format:   tc.format,
+				})
+				if err != nil || expRes.Status != dto.TransferStatusSucceeded || expRes.RowsExported != 5 {
+					t.Fatalf("export (%s) failed: res=%+v err=%v", tc.name, expRes, err)
+				}
+				rawBytes, err := os.ReadFile(fPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rawStr := string(rawBytes)
+				if !strings.Contains(rawStr, `"meta":null`) ||
+					!strings.Contains(rawStr, `"meta":"null"`) ||
+					!strings.Contains(rawStr, `"meta":"\"null\""`) ||
+					!strings.Contains(rawStr, `"meta":{"k":1}`) ||
+					!strings.Contains(rawStr, `"meta":"42"`) {
+					t.Fatalf("exported %s did not distinguish SQL NULL / JSON null / JSON \"null\" / object / number:\n%s", tc.name, rawStr)
+				}
+
+				// Re-import and assert exact bound values for all 5 rows!
+				pgBulk := &pgBulkMockConn{mockDataConn: c}
+				impRes, err := ImportTableData(context.Background(), pgBulk, ImportDataOptions{
+					Dialect:  dto.EnginePostgres,
+					Database: "app",
+					Schema:   "public",
+					Table:    "docs",
+					FilePath: fPath,
+					Format:   tc.format,
+					Mappings: []dto.DataColumnMapping{
+						{SourceColumn: "id", TargetColumn: "id"},
+						{SourceColumn: "meta", TargetColumn: "meta"},
+					},
+				})
+				if err != nil || impRes.Status != dto.TransferStatusSucceeded || impRes.RowsImported != 5 {
+					t.Fatalf("re-import (%s) failed: res=%+v err=%v", tc.name, impRes, err)
+				}
+				if len(c.copiedRows) != 5 {
+					t.Fatalf("expected 5 copied rows, got %d", len(c.copiedRows))
+				}
+				if c.copiedRows[0][1] != nil {
+					t.Fatalf("row 1 SQL NULL must bind nil, got %#v", c.copiedRows[0][1])
+				}
+				if c.copiedRows[1][1] != "null" {
+					t.Fatalf("row 2 JSON null must bind string \"null\", got %#v", c.copiedRows[1][1])
+				}
+				if c.copiedRows[2][1] != `"null"` {
+					t.Fatalf("row 3 JSON \"null\" must bind string `\"null\"`, got %#v", c.copiedRows[2][1])
+				}
+				if c.copiedRows[3][1] != `{"k":1}` {
+					t.Fatalf("row 4 JSON object must bind `{\"k\":1}`, got %#v", c.copiedRows[3][1])
+				}
+				if c.copiedRows[4][1] != "42" {
+					t.Fatalf("row 5 JSON scalar 42 must bind string \"42\", got %#v", c.copiedRows[4][1])
+				}
+			})
+		}
+	})
+
+	// 3. NDJSON preview tolerates malformed lines when valid lines exist (emitting warning),
+	//    and still rejects files where all lines are invalid.
+	t.Run("ndjson_preview_tolerates_malformed_lines_with_warning", func(t *testing.T) {
+		mixedPath := filepath.Join(dir, "mixed.ndjson")
+		if err := os.WriteFile(mixedPath, []byte("{\"id\":1,\"name\":\"a\"}\n{bad json\n{\"id\":2,\"name\":\"b\"}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		prev, err := ReadBoundedDataPreview(mixedPath, dto.DataFormatNDJSON, "", true)
+		if err != nil {
+			t.Fatalf("mixed NDJSON preview should succeed with warning, got %v", err)
+		}
+		if len(prev.DetectedColumns) != 2 || len(prev.SampleRows) != 2 {
+			t.Fatalf("expected 2 columns and 2 valid sample rows, got cols=%v rows=%v", prev.DetectedColumns, prev.SampleRows)
+		}
+		if len(prev.Warnings) == 0 || !strings.Contains(prev.Warnings[0], "2") {
+			t.Fatalf("expected warning mentioning line 2, got %+v", prev.Warnings)
+		}
+
+		allBadPath := filepath.Join(dir, "all_bad.ndjson")
+		if err := os.WriteFile(allBadPath, []byte("not json\nalso bad\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err = ReadBoundedDataPreview(allBadPath, dto.DataFormatNDJSON, "", true)
+		var ae *dto.AppError
+		if !errors.As(err, &ae) || ae.Code != dto.ErrInvalidArgument {
+			t.Fatalf("all-invalid NDJSON preview must fail with ErrInvalidArgument, got %v", err)
+		}
+	})
+
+	// 4. PostgreSQL active Row-Level Security falls back from COPY FROM to atomic parameterized INSERT.
+	t.Run("postgres_rls_active_falls_back_from_copy_to_atomic_insert", func(t *testing.T) {
+		csvPath := filepath.Join(dir, "pg_rls.csv")
+		if err := os.WriteFile(csvPath, []byte("id,name\n1,alice\n2,bob\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		base := newMockDataConn(dto.EnginePostgres)
+		base.specs["tenant_rows"] = &driver.ExportTableSpec{
+			Database:        "app",
+			Schema:          "public",
+			Table:           "tenant_rows",
+			IsTransactional: true,
+			Columns: []driver.ExportColumnSpec{
+				{Name: "id", DatabaseType: "bigint", Kind: dto.KindBigInt},
+				{Name: "name", DatabaseType: "text", Kind: dto.KindString},
+			},
+		}
+		base.queryFn = func(stmt driver.BoundStatement) (driver.RowStream, error) {
+			if strings.Contains(stmt.SQL, "row_security_active") {
+				return &mockTransferRowStream{
+					cols: []dto.ColumnMeta{{Name: "row_security_active", Kind: dto.KindBool}},
+					rows: [][]dto.CellValue{{{Kind: dto.KindBool, Text: "t"}}},
+				}, nil
+			}
+			return nil, dto.NewAppError(dto.ErrUnsupported, "unexpected query", stmt.SQL)
+		}
+		sawInsert := false
+		base.execWithArgsFn = func(stmt driver.BoundStatement) (driver.ExecFact, bool, error) {
+			if strings.HasPrefix(stmt.SQL, "INSERT INTO ") {
+				sawInsert = true
+			}
+			return driver.ExecFact{AffectedRows: 2}, true, nil
+		}
+		pgBulk := &pgBulkMockConn{mockDataConn: base}
+		res, err := ImportTableData(context.Background(), pgBulk, ImportDataOptions{
+			Dialect:         dto.EnginePostgres,
+			Database:        "app",
+			Schema:          "public",
+			Table:           "tenant_rows",
+			FilePath:        csvPath,
+			Format:          dto.DataFormatCSV,
+			HasHeader:       true,
+			ContinueOnError: false,
+			Mappings: []dto.DataColumnMapping{
+				{SourceColumn: "id", TargetColumn: "id"},
+				{SourceColumn: "name", TargetColumn: "name"},
+			},
+		})
+		if err != nil || res.Status != dto.TransferStatusSucceeded || res.RowsImported != 2 {
+			t.Fatalf("PG RLS fallback import failed: res=%+v err=%v", res, err)
+		}
+		if res.UsedFastCopy || base.copyCalls != 0 || !sawInsert {
+			t.Fatalf("PG RLS active must bypass CopyFrom and use atomic INSERT: UsedFastCopy=%v copyCalls=%d sawInsert=%v",
+				res.UsedFastCopy, base.copyCalls, sawInsert)
+		}
+	})
+
+	// 5. Duplicate CSV headers (explicit duplicates and empty-cell col_N collisions) are rejected
+	//    upfront in both ReadBoundedDataPreview and ImportTableData.
+	t.Run("csv_duplicate_headers_rejected_in_preview_and_import", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			content string
+			srcCol  string
+		}{
+			{name: "explicit_dup", content: "id,name,id\n1,a,2\n", srcCol: "id"},
+			{name: "empty_after_col2", content: "col_2,\n1,2\n", srcCol: "col_2"},
+			{name: "empty_before_col1", content: ",col_1\n1,2\n", srcCol: "col_1"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				p := filepath.Join(dir, "dup_"+tc.name+".csv")
+				if err := os.WriteFile(p, []byte(tc.content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				_, err := ReadBoundedDataPreview(p, dto.DataFormatCSV, ",", true)
+				var ae *dto.AppError
+				if !errors.As(err, &ae) || ae.Code != dto.ErrInvalidArgument {
+					t.Fatalf("preview %s must reject duplicate header with ErrInvalidArgument, got %v", tc.name, err)
+				}
+
+				c := newMockDataConn(dto.EngineSQLite)
+				c.specs["t"] = &driver.ExportTableSpec{
+					Database: "main", Table: "t", IsTransactional: true,
+					Columns: []driver.ExportColumnSpec{{Name: "id", DatabaseType: "TEXT", Kind: dto.KindString}},
+				}
+				_, err = ImportTableData(context.Background(), c, ImportDataOptions{
+					Dialect:   dto.EngineSQLite,
+					Database:  "main",
+					Table:     "t",
+					FilePath:  p,
+					Format:    dto.DataFormatCSV,
+					HasHeader: true,
+					Mappings:  []dto.DataColumnMapping{{SourceColumn: tc.srcCol, TargetColumn: "id"}},
+				})
+				if !errors.As(err, &ae) || ae.Code != dto.ErrInvalidArgument {
+					t.Fatalf("import %s must reject duplicate header with ErrInvalidArgument, got %v", tc.name, err)
+				}
+				if len(c.executed) != 0 {
+					t.Fatalf("duplicate CSV header must fail before starting tx, executed=%v", c.executed)
+				}
+			})
+		}
+	})
+
+	// 6. PG savepoint-control failures (SAVEPOINT and post-insert RELEASE SAVEPOINT) under
+	//    ContinueOnError=true MUST abort & roll back the tx and NEVER continue to later rows.
+	t.Run("pg_savepoint_control_failure_aborts_tx_never_continues", func(t *testing.T) {
+		csvPath := filepath.Join(dir, "pg_sp_ctrl.csv")
+		if err := os.WriteFile(csvPath, []byte("id\n1\n2\n3\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// 6a. SAVEPOINT fails on row 2 -> must abort & roll back, never execute row 2/3 INSERT!
+		t.Run("savepoint_create_failure", func(t *testing.T) {
+			c := newMockDataConn(dto.EnginePostgres)
+			c.specs["nums"] = &driver.ExportTableSpec{
+				Database: "app", Schema: "public", Table: "nums", IsTransactional: true,
+				Columns: []driver.ExportColumnSpec{{Name: "id", DatabaseType: "bigint", Kind: dto.KindBigInt}},
+			}
+			spCalls := 0
+			inserts := 0
+			c.execWithArgsFn = func(stmt driver.BoundStatement) (driver.ExecFact, bool, error) {
+				switch {
+				case stmt.SQL == "SAVEPOINT hesper_row_ins":
+					spCalls++
+					if spCalls == 2 {
+						return driver.ExecFact{}, true, &pgconn.PgError{Code: "53200", Message: "out of memory for savepoint"}
+					}
+				case strings.HasPrefix(stmt.SQL, "INSERT INTO "):
+					inserts++
+				}
+				return driver.ExecFact{AffectedRows: 1}, true, nil
+			}
+			res, err := ImportTableData(context.Background(), c, ImportDataOptions{
+				Dialect:         dto.EnginePostgres,
+				Database:        "app",
+				Schema:          "public",
+				Table:           "nums",
+				FilePath:        csvPath,
+				Format:          dto.DataFormatCSV,
+				HasHeader:       true,
+				ContinueOnError: true,
+				Mappings:        []dto.DataColumnMapping{{SourceColumn: "id", TargetColumn: "id"}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Status != dto.TransferStatusFailed || !res.TxRolledBackOnError || res.RowsImported != 0 || inserts != 1 {
+				t.Fatalf("SAVEPOINT failure must abort & roll back without continuing: res=%+v inserts=%d", res, inserts)
+			}
+		})
+
+		// 6b. RELEASE SAVEPOINT after successful row 1 INSERT fails -> must abort & roll back, never attempt row 2!
+		t.Run("release_savepoint_after_insert_failure", func(t *testing.T) {
+			c := newMockDataConn(dto.EnginePostgres)
+			c.specs["nums"] = &driver.ExportTableSpec{
+				Database: "app", Schema: "public", Table: "nums", IsTransactional: true,
+				Columns: []driver.ExportColumnSpec{{Name: "id", DatabaseType: "bigint", Kind: dto.KindBigInt}},
+			}
+			inserts := 0
+			c.execWithArgsFn = func(stmt driver.BoundStatement) (driver.ExecFact, bool, error) {
+				switch {
+				case strings.HasPrefix(stmt.SQL, "INSERT INTO "):
+					inserts++
+				case stmt.SQL == "RELEASE SAVEPOINT hesper_row_ins":
+					return driver.ExecFact{}, true, &pgconn.PgError{Code: "25P02", Message: "release savepoint rejected"}
+				}
+				return driver.ExecFact{AffectedRows: 1}, true, nil
+			}
+			res, err := ImportTableData(context.Background(), c, ImportDataOptions{
+				Dialect:         dto.EnginePostgres,
+				Database:        "app",
+				Schema:          "public",
+				Table:           "nums",
+				FilePath:        csvPath,
+				Format:          dto.DataFormatCSV,
+				HasHeader:       true,
+				ContinueOnError: true,
+				Mappings:        []dto.DataColumnMapping{{SourceColumn: "id", TargetColumn: "id"}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Status != dto.TransferStatusFailed || !res.TxRolledBackOnError || res.RowsImported != 0 || inserts != 1 {
+				t.Fatalf("post-insert RELEASE SAVEPOINT failure must abort & roll back without continuing: res=%+v inserts=%d", res, inserts)
+			}
+		})
+	})
+
+	// 7. PostgreSQL COMMIT returning CommandTag="ROLLBACK" with nil error reports failed + rolled back + 0 rows.
+	t.Run("pg_commit_rollback_tag_reports_failed", func(t *testing.T) {
+		csvPath := filepath.Join(dir, "pg_commit_rb.csv")
+		if err := os.WriteFile(csvPath, []byte("id\n1\n2\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c := newMockDataConn(dto.EnginePostgres)
+		c.specs["nums"] = &driver.ExportTableSpec{
+			Database: "app", Schema: "public", Table: "nums", IsTransactional: true,
+			Columns: []driver.ExportColumnSpec{{Name: "id", DatabaseType: "bigint", Kind: dto.KindBigInt}},
+		}
+		c.execWithArgsFn = func(stmt driver.BoundStatement) (driver.ExecFact, bool, error) {
+			if stmt.SQL == "COMMIT" {
+				return driver.ExecFact{CommandTag: "ROLLBACK"}, true, nil
+			}
+			return driver.ExecFact{AffectedRows: 2}, true, nil
+		}
+		res, err := ImportTableData(context.Background(), c, ImportDataOptions{
+			Dialect:   dto.EnginePostgres,
+			Database:  "app",
+			Schema:    "public",
+			Table:     "nums",
+			FilePath:  csvPath,
+			Format:    dto.DataFormatCSV,
+			HasHeader: true,
+			Mappings:  []dto.DataColumnMapping{{SourceColumn: "id", TargetColumn: "id"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Status != dto.TransferStatusFailed || !res.TxRolledBackOnError || res.RowsImported != 0 || res.FailedRows != 1 {
+			t.Fatalf("PG COMMIT returning ROLLBACK tag must report failed/rolled back/0 rows, got %+v", res)
+		}
+		if len(res.RowErrors) != 1 || res.RowErrors[0].ErrorCode != dto.ErrTxAborted || res.RowErrors[0].Outcome != dto.StepRolledBack {
+			t.Fatalf("expected ErrTxAborted/StepRolledBack in RowErrors, got %+v", res.RowErrors)
+		}
+	})
+
+	// 8. Nontransactional storage engines (e.g. MyISAM) are rejected in atomic mode (!ContinueOnError)
+	//    before writing any rows, and allowed when ContinueOnError == true.
+	t.Run("nontransactional_engine_rejected_in_atomic_mode", func(t *testing.T) {
+		csvPath := filepath.Join(dir, "myisam.csv")
+		if err := os.WriteFile(csvPath, []byte("id\n1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c := newMockDataConn(dto.EngineMySQL)
+		c.writeSchema = &driver.WriteSchema{
+			Dialect:  dto.EngineMySQL,
+			Database: "app",
+			Table:    "legacy_myisam",
+			Columns: []driver.WriteColumn{
+				{Detail: dto.ColumnDetail{Name: "id", DataType: "bigint", ColumnType: "bigint"}, NativeType: "bigint"},
+			},
+			Editability: dto.TableEditability{
+				CanWrite:           true,
+				BatchTransactional: false,
+				Reasons:            []string{"non_transactional_engine:MyISAM"},
+			},
+		}
+
+		// Atomic mode (!ContinueOnError): rejected upfront with ErrUnsupported and 0 SQL executed.
+		_, err := ImportTableData(context.Background(), c, ImportDataOptions{
+			Dialect:         dto.EngineMySQL,
+			Database:        "app",
+			Table:           "legacy_myisam",
+			FilePath:        csvPath,
+			Format:          dto.DataFormatCSV,
+			HasHeader:       true,
+			ContinueOnError: false,
+			Mappings:        []dto.DataColumnMapping{{SourceColumn: "id", TargetColumn: "id"}},
+		})
+		var ae *dto.AppError
+		if !errors.As(err, &ae) || ae.Code != dto.ErrUnsupported {
+			t.Fatalf("MyISAM in atomic mode must return ErrUnsupported, got %v", err)
+		}
+		if len(c.executed) != 0 {
+			t.Fatalf("MyISAM rejection must execute zero SQL statements, got %v", c.executed)
+		}
+
+		// ContinueOnError == true: permitted!
+		res, err := ImportTableData(context.Background(), c, ImportDataOptions{
+			Dialect:         dto.EngineMySQL,
+			Database:        "app",
+			Table:           "legacy_myisam",
+			FilePath:        csvPath,
+			Format:          dto.DataFormatCSV,
+			HasHeader:       true,
+			ContinueOnError: true,
+			Mappings:        []dto.DataColumnMapping{{SourceColumn: "id", TargetColumn: "id"}},
+		})
+		if err != nil || res.Status != dto.TransferStatusSucceeded || res.RowsImported != 1 {
+			t.Fatalf("MyISAM with ContinueOnError=true should succeed, got res=%+v err=%v", res, err)
+		}
+	})
 }

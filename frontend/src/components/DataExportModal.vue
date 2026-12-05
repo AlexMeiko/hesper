@@ -141,6 +141,7 @@ function clearAllColumns() {
 function setFormat(nextFmt: DataFileFormat) {
   if (isRunning.value || format.value === nextFmt) return
   format.value = nextFmt
+  filePath.value = ''
   result.value = null
   runError.value = null
 }
@@ -198,10 +199,9 @@ async function loadPreview(preserveSelection = false) {
   if (outcome.ok) {
     preview.value = outcome.value
     const cols = (outcome.value.columns ?? []).map((c) => c.name)
-    if (preserveSelection && selectedColumns.value.length > 0) {
+    if (preserveSelection) {
       const validSet = new Set(cols)
-      const kept = selectedColumns.value.filter((c) => validSet.has(c))
-      selectedColumns.value = kept.length > 0 ? kept : cols
+      selectedColumns.value = selectedColumns.value.filter((c) => validSet.has(c))
     } else {
       selectedColumns.value = cols
     }

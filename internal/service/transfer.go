@@ -301,13 +301,7 @@ func (s *TransferService) PreviewImportSQL(ctx context.Context, req dto.ImportSQ
 		return dto.ImportSQLPreview{}, asAppError(err, dto.ErrInternal, "读取 SQL 文件预览失败")
 	}
 
-	confirmTarget := info.Snapshot.Database
-	if info.EffectiveDialect == dto.EngineSQLite && strings.TrimSpace(info.ConnectionName) != "" {
-		confirmTarget = strings.TrimSpace(info.ConnectionName)
-	}
-	if confirmTarget == "" {
-		confirmTarget = strings.TrimSpace(info.ConnectionName)
-	}
+	confirmTarget := deriveImportConfirmTarget(info)
 
 	warnings := []string{
 		"脚本中显式限定的库名或 Schema 对象名将按原名执行，不做 Schema 重映射；脚本内的 USE / SET search_path 可能作用于其他库或 Schema",
@@ -1064,15 +1058,12 @@ func (s *TransferService) PreviewImportData(ctx context.Context, req dto.ImportD
 		req.HasHeader,
 	)
 
-	confirmTarget := info.Snapshot.Database
-	if info.EffectiveDialect == dto.EngineSQLite && strings.TrimSpace(info.ConnectionName) != "" {
-		confirmTarget = strings.TrimSpace(info.ConnectionName)
-	}
-	if confirmTarget == "" {
-		confirmTarget = strings.TrimSpace(info.ConnectionName)
-	}
+	confirmTarget := deriveImportConfirmTarget(info)
 
 	var warnings []string
+	if len(filePrev.Warnings) > 0 {
+		warnings = append(warnings, filePrev.Warnings...)
+	}
 	if metaWarning != "" {
 		warnings = append(warnings, metaWarning)
 	} else if !usedIdleMeta || len(targetCols) == 0 {
@@ -1172,6 +1163,17 @@ func loadIdleImportTargetColumns(ctx context.Context, conn driver.Conn, db, sche
 	return nil, nil
 }
 
+func deriveImportConfirmTarget(info TargetSnapshotInfo) string {
+	confirmTarget := info.Snapshot.Database
+	if info.EffectiveDialect == dto.EngineSQLite && strings.TrimSpace(info.ConnectionName) != "" {
+		confirmTarget = strings.TrimSpace(info.ConnectionName)
+	}
+	if confirmTarget == "" {
+		confirmTarget = strings.TrimSpace(info.ConnectionName)
+	}
+	return confirmTarget
+}
+
 // ImportTableData streams CSV, JSON Array, or NDJSON data into req.Table on a dedicated physical connection
 // after verifying TargetSnapshot, ReadOnly status, and live target column metadata.
 func (s *TransferService) ImportTableData(ctx context.Context, req dto.ImportDataRequest) (dto.TransferResult, error) {
@@ -1250,6 +1252,18 @@ func (s *TransferService) importTableDataInternal(
 			appErr := dto.NewAppError(dto.ErrPlanInvalidated, "连接配置在预览后已被修改，为确保目标安全已拒绝导入，请重新预览", "")
 			attachSaveOutcomeToError(appErr, carrier)
 			return dto.TransferResult{}, appErr
+		}
+		if strings.EqualFold(strings.TrimSpace(liveInfo.EnvColor), "red") {
+			expectedConfirm := deriveImportConfirmTarget(liveInfo)
+			if expectedConfirm == "" || req.ConfirmTarget != expectedConfirm {
+				appErr := dto.NewAppError(
+					dto.ErrInvalidArgument,
+					"生产环境 (红色) 数据导入必须提供与目标库/连接完全匹配的确认名称",
+					"confirm_target_mismatch",
+				)
+				attachSaveOutcomeToError(appErr, carrier)
+				return dto.TransferResult{}, appErr
+			}
 		}
 	}
 

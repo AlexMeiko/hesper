@@ -290,6 +290,43 @@ func TestOracleBeginDataImportSafetyAndLifecycle(t *testing.T) {
 		// Transaction must be marked done.
 		requireCode(t, tx.InsertRow(ctx, []any{int64(1), "after-rb", "1.0"}), dto.ErrTxAborted)
 	})
+
+	t.Run("Rollback with canceled ctx on OPEN conn still rolls back, releases active slot, and lets Close finish", func(t *testing.T) {
+		fix := defaultScriptedOrdersFixture()
+		c := newScriptedOracleConn(t, fix, false)
+
+		tx, err := c.BeginDataImport(ctx, defaultTarget, false)
+		if err != nil {
+			t.Fatalf("BeginDataImport: %v", err)
+		}
+
+		canceledCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		if rbErr := tx.Rollback(canceledCtx); rbErr != nil {
+			t.Fatalf("Rollback(canceledCtx) on open conn: got %v, want nil", rbErr)
+		}
+		if fix.rollbackCount != 1 {
+			t.Fatalf("expected underlying sql.Tx rollback on open conn, got %d", fix.rollbackCount)
+		}
+		select {
+		case c.active <- struct{}{}:
+			<-c.active
+		default:
+			t.Fatalf("expected c.active slot released after Rollback(canceledCtx) on open conn")
+		}
+		requireCode(t, tx.InsertRow(ctx, []any{int64(1), "after-rb", "1.0"}), dto.ErrTxAborted)
+
+		closeDone := make(chan error, 1)
+		go func() { closeDone <- c.Close() }()
+		select {
+		case closeErr := <-closeDone:
+			if closeErr != nil {
+				t.Fatalf("Close after Rollback(canceledCtx): %v", closeErr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("Conn.Close deadlocked after Rollback(canceledCtx) on open conn")
+		}
+	})
 }
 
 func TestBuildOracleDataInsertStmtTypedConversions(t *testing.T) {
@@ -467,12 +504,12 @@ func TestOracleRealDataImportRoundTripAndAtomicity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BeginDataImport: %v", err)
 	}
+	t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
 	inserted, failedIdx, err := tx.InsertRows(ctx, [][]any{
 		{driver.OracleNumberParam(bigID), driver.OracleNumberParam(exactAmt), "row-one", "2026-12-05 14:30:00", "2026-12-05T14:30:00.123456", "0xDEADBEEF", longClob, longBlob},
 		{int64(9007199254740994), nil, nil, nil, nil, nil, "", []byte{}},
 	})
 	if err != nil || inserted != 2 || failedIdx != -1 {
-		_ = tx.Rollback(ctx)
 		t.Fatalf("InsertRows: inserted=%d failedIdx=%d err=%v", inserted, failedIdx, err)
 	}
 	res := tx.Commit(ctx)
@@ -535,6 +572,7 @@ func TestOracleRealDataImportRoundTripAndAtomicity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BeginDataImport 2: %v", err)
 	}
+	t.Cleanup(func() { _ = tx2.Rollback(context.Background()) })
 	ins2, failIdx2, err2 := tx2.InsertRows(ctx, [][]any{
 		{int64(9007199254740995), "1", "temp", nil, nil, nil, nil, nil},
 		{driver.OracleNumberParam(bigID), "2", "dup", nil, nil, nil, nil, nil},
@@ -552,9 +590,9 @@ func TestOracleRealDataImportRoundTripAndAtomicity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BeginDataImport 3: %v", err)
 	}
+	t.Cleanup(func() { _ = tx3.Rollback(context.Background()) })
 	requireCode(t, tx3.InsertRow(ctx, []any{driver.OracleNumberParam(bigID), "2", "dup", nil, nil, nil, nil, nil}), dto.ErrInvalidArgument)
 	if err := tx3.InsertRow(ctx, []any{int64(9007199254740996), "99.5", "ok-after-dup", nil, nil, nil, nil, nil}); err != nil {
-		_ = tx3.Rollback(ctx)
 		t.Fatalf("InsertRow after ORA-00001 failed: %v", err)
 	}
 	if cRes := tx3.Commit(ctx); cRes.Outcome != driver.CommitOutcomeCommitted {

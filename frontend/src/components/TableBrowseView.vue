@@ -58,6 +58,12 @@ const isDrawerOpen = computed(() => gridEdit.isDrawerOpen(props.tab.id))
 const conn = computed(() => connStore.getConnection(props.tab.connectionId))
 const activeConn = computed(() => connStore.getActive(props.tab.connectionId))
 const isReadOnly = computed(() => Boolean(conn.value?.readOnly))
+const isDataImportDisabled = computed(() => isReadOnly.value || Boolean(props.tab.droppedNotice))
+const dataImportDisabledTitle = computed(() => {
+  if (isReadOnly.value) return '当前连接处于只读模式，已禁用 CSV/JSON 数据导入'
+  if (props.tab.droppedNotice) return '当前表对象状态已失效，请先重新读取表数据后再执行导入'
+  return '从本地 CSV / JSON / NDJSON 文件流式导入数据到当前表'
+})
 const isRestrictedReadOnly = computed(() => Boolean(activeConn.value?.capabilities.restrictedReadOnlyQuery))
 const dialect = computed<EngineType>(
   () => activeConn.value?.detectedType ?? conn.value?.driver ?? EngineType.EngineMySQL,
@@ -309,7 +315,7 @@ function openDataExport() {
 }
 
 function openDataImport() {
-  if (isReadOnly.value) return
+  if (isDataImportDisabled.value) return
   uiStore.openDataImportModal({
     connectionId: props.tab.connectionId,
     database: props.tab.database,
@@ -455,8 +461,8 @@ function onGridCopied(notice: GridCopyNotice) {
           type="button"
           data-testid="browse-import-data-btn"
           class="btn"
-          :disabled="isReadOnly"
-          :title="isReadOnly ? '当前连接处于只读模式，已禁用 CSV/JSON 数据导入' : '从本地 CSV / JSON / NDJSON 文件流式导入数据到当前表'"
+          :disabled="isDataImportDisabled"
+          :title="dataImportDisabledTitle"
           @click="openDataImport"
         >
           <FileUp class="w-3.5 h-3.5" />

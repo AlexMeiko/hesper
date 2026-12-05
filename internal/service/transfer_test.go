@@ -983,4 +983,130 @@ func TestTransferServiceDataTransfer_OfflinePreviewSnapshotReadOnlyAndCancelRace
 			t.Fatalf("expected 1 AbortInFlight fallback call, got %d", pgOp.abortCalls.Load())
 		}
 	})
+
+	// 4. Red-env (production) backend ConfirmTarget enforcement: rejects missing/wrong ConfirmTarget
+	//    pre-dial (openCount == 0), and allows exact ConfirmTarget match for both PG and SQLite.
+	t.Run("red_prod_confirm_target_enforcement", func(t *testing.T) {
+		pgOp := &blockingTransferOpener{dialect: dto.EnginePostgres}
+		connSvc, transferSvc, _, tmp := newTransferTestEnv(t, pgOp)
+
+		redConn, err := connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+			Name: "prod-pg", Driver: dto.EnginePostgres, EnvColor: "red", ReadOnly: false,
+			Params:   dto.ConnectionParams{Host: "127.0.0.1", Port: 5432, Username: "postgres", DefaultDatabase: "prod_db"},
+			Password: "pw", UpdatePassword: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		csvPath := filepath.Join(tmp, "prod.csv")
+		if err := os.WriteFile(csvPath, []byte("tag\nok\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		prev, err := transferSvc.PreviewImportData(ctx, dto.ImportDataPreviewRequest{
+			ConnectionID: redConn.ID, Database: "prod_db", Schema: "public", Table: "events",
+			FilePath: csvPath, HasHeader: true,
+		})
+		if err != nil {
+			t.Fatalf("PreviewImportData red conn: %v", err)
+		}
+		if prev.ConfirmTarget != "prod_db" {
+			t.Fatalf("expected ConfirmTarget=prod_db, got %q", prev.ConfirmTarget)
+		}
+
+		// Missing ConfirmTarget rejected pre-dial!
+		_, err = transferSvc.ImportTableData(ctx, dto.ImportDataRequest{
+			ConnectionID:   redConn.ID,
+			Database:       "prod_db",
+			Schema:         "public",
+			Table:          "events",
+			FilePath:       csvPath,
+			Format:         dto.DataFormatCSV,
+			HasHeader:      true,
+			Mappings:       []dto.DataColumnMapping{{SourceColumn: "tag", TargetColumn: "tag"}},
+			TargetSnapshot: prev.TargetSnapshot,
+		})
+		var ae *dto.AppError
+		if !errors.As(err, &ae) || ae.Code != dto.ErrInvalidArgument {
+			t.Fatalf("expected ErrInvalidArgument for missing ConfirmTarget on red env, got %v", err)
+		}
+		if pgOp.openCount.Load() != 0 {
+			t.Fatalf("missing ConfirmTarget must fail before dialing DB, opens=%d", pgOp.openCount.Load())
+		}
+
+		// Wrong ConfirmTarget rejected pre-dial!
+		_, err = transferSvc.ImportTableData(ctx, dto.ImportDataRequest{
+			ConnectionID:   redConn.ID,
+			Database:       "prod_db",
+			Schema:         "public",
+			Table:          "events",
+			FilePath:       csvPath,
+			Format:         dto.DataFormatCSV,
+			HasHeader:      true,
+			Mappings:       []dto.DataColumnMapping{{SourceColumn: "tag", TargetColumn: "tag"}},
+			ConfirmTarget:  "wrong_db",
+			TargetSnapshot: prev.TargetSnapshot,
+		})
+		if !errors.As(err, &ae) || ae.Code != dto.ErrInvalidArgument {
+			t.Fatalf("expected ErrInvalidArgument for wrong ConfirmTarget on red env, got %v", err)
+		}
+		if pgOp.openCount.Load() != 0 {
+			t.Fatalf("wrong ConfirmTarget must fail before dialing DB, opens=%d", pgOp.openCount.Load())
+		}
+
+		// Exact ConfirmTarget succeeds!
+		res, err := transferSvc.ImportTableData(ctx, dto.ImportDataRequest{
+			ConnectionID:   redConn.ID,
+			Database:       "prod_db",
+			Schema:         "public",
+			Table:          "events",
+			FilePath:       csvPath,
+			Format:         dto.DataFormatCSV,
+			HasHeader:      true,
+			Mappings:       []dto.DataColumnMapping{{SourceColumn: "tag", TargetColumn: "tag"}},
+			ConfirmTarget:  prev.ConfirmTarget,
+			TargetSnapshot: prev.TargetSnapshot,
+		})
+		if err != nil || res.Status != dto.TransferStatusSucceeded || res.RowsImported != 1 {
+			t.Fatalf("exact ConfirmTarget on red env must succeed, got res=%+v err=%v", res, err)
+		}
+	})
+
+	// 5. Malformed NDJSON line warning from ReadBoundedDataPreview is surfaced in PreviewImportData.Warnings.
+	t.Run("ndjson_malformed_line_warning_forwarded_in_preview", func(t *testing.T) {
+		pgOp := &blockingTransferOpener{dialect: dto.EnginePostgres}
+		connSvc, transferSvc, _, tmp := newTransferTestEnv(t, pgOp)
+
+		saved, err := connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+			Name: "pg-ndjson-warn", Driver: dto.EnginePostgres, ReadOnly: false,
+			Params:   dto.ConnectionParams{Host: "127.0.0.1", Port: 5432, Username: "postgres", DefaultDatabase: "app"},
+			Password: "pw", UpdatePassword: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ndjsonPath := filepath.Join(tmp, "mixed.ndjson")
+		if err := os.WriteFile(ndjsonPath, []byte("{\"tag\":\"ok1\"}\n{malformed\n{\"tag\":\"ok2\"}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		prev, err := transferSvc.PreviewImportData(ctx, dto.ImportDataPreviewRequest{
+			ConnectionID: saved.ID, Database: "app", Schema: "public", Table: "events",
+			FilePath: ndjsonPath, HasHeader: true,
+		})
+		if err != nil {
+			t.Fatalf("PreviewImportData mixed NDJSON should succeed with warning, got %v", err)
+		}
+		if len(prev.SampleRows) != 2 {
+			t.Fatalf("expected 2 valid sample rows, got %+v", prev.SampleRows)
+		}
+		foundWarn := false
+		for _, w := range prev.Warnings {
+			if strings.Contains(w, "NDJSON") && strings.Contains(w, "2") {
+				foundWarn = true
+				break
+			}
+		}
+		if !foundWarn {
+			t.Fatalf("expected NDJSON malformed-line warning forwarded in PreviewImportData.Warnings, got %+v", prev.Warnings)
+		}
+	})
 }

@@ -197,6 +197,30 @@ func TestNormalizePGCopyRowsAndLosslessBinaryEncoding(t *testing.T) {
 	if emptyBuf := encodeViaPGXPath(pgtype.TextOID, norm[0][7]); emptyBuf == nil || len(emptyBuf) != 0 {
 		t.Fatalf("empty string should encode non-nil 0-byte buffer, got %#v", emptyBuf)
 	}
+
+	// 6. Custom ENUM + ENUM[] array registered via pgtype.Map (mirrors Conn.LoadTypes registration)
+	enumType := &pgtype.Type{Name: "copy_status", OID: 50001, Codec: &pgtype.EnumCodec{}}
+	enumArrType := &pgtype.Type{Name: "_copy_status", OID: 50002, Codec: &pgtype.ArrayCodec{ElementType: enumType}}
+	m.RegisterTypes([]*pgtype.Type{enumType, enumArrType})
+
+	enumBin := encodeViaPGXPath(enumType.OID, "paid")
+	var gotEnum string
+	if err := m.Scan(enumType.OID, pgtype.BinaryFormatCode, enumBin, &gotEnum); err != nil || gotEnum != "paid" {
+		t.Fatalf("ENUM round-trip = (%q, %v), want %q", gotEnum, err, "paid")
+	}
+	var scannedArr pgtype.Array[any]
+	if err := m.Scan(enumArrType.OID, pgtype.TextFormatCode, []byte("{new,paid}"), &scannedArr); err != nil {
+		t.Fatalf("ENUM[] text scan: %v", err)
+	}
+	enumArrBin, err := m.Encode(enumArrType.OID, pgtype.BinaryFormatCode, scannedArr, make([]byte, 0))
+	if err != nil {
+		t.Fatalf("ENUM[] binary encode: %v", err)
+	}
+	var gotArr []string
+	if err := m.Scan(enumArrType.OID, pgtype.BinaryFormatCode, enumArrBin, &gotArr); err != nil ||
+		len(gotArr) != 2 || gotArr[0] != "new" || gotArr[1] != "paid" {
+		t.Fatalf("ENUM[] round-trip = (%v, %v), want [new paid]", gotArr, err)
+	}
 }
 
 func TestClassifyPGCopyErrorMatrix(t *testing.T) {
@@ -356,6 +380,7 @@ func TestPGRealCopyFromRowsRoundTripAndAtomicity(t *testing.T) {
 			payload BYTEA,
 			active BOOLEAN,
 			status ` + qEnum + `,
+			statuses ` + qEnum + `[],
 			meta JSONB
 		)`,
 	})
@@ -366,15 +391,15 @@ func TestPGRealCopyFromRowsRoundTripAndAtomicity(t *testing.T) {
 	const bigID = "9007199254740993"
 	const exactAmount = "12345678901234567890.1234567891"
 
-	// 1. Atomic CopyFromRows inside BEGIN -> COMMIT
+	// 1. Atomic CopyFromRows inside BEGIN -> COMMIT (including custom ENUM and ENUM[] array)
 	if _, err := pgConn.Exec(ctx, driver.BoundStatement{SQL: "BEGIN"}); err != nil {
 		t.Fatalf("BEGIN: %v", err)
 	}
 	copied, err := pgConn.CopyFromRows(ctx, schemaName, tableName,
-		[]string{"id", "amount", "label", "payload", "active", "status", "meta"},
+		[]string{"id", "amount", "label", "payload", "active", "status", "statuses", "meta"},
 		[][]any{
-			{json.Number(bigID), json.Number(exactAmount), "", []byte{0xde, 0xad, 0xbe, 0xef}, true, "paid", `{"k":"v"}`},
-			{int64(9007199254740994), nil, nil, []byte{}, false, "new", nil},
+			{json.Number(bigID), json.Number(exactAmount), "", []byte{0xde, 0xad, 0xbe, 0xef}, true, "paid", "{new,paid}", `{"k":"v"}`},
+			{int64(9007199254740994), nil, nil, []byte{}, false, "new", nil, nil},
 		},
 	)
 	if err != nil || copied != 2 {
@@ -389,7 +414,7 @@ func TestPGRealCopyFromRowsRoundTripAndAtomicity(t *testing.T) {
 
 	// Verify exact lossless readback
 	stream, err := pgConn.Query(ctx, driver.BoundStatement{
-		SQL: `SELECT id, amount, label, payload, active, status, meta FROM ` + qTable + ` ORDER BY id`,
+		SQL: `SELECT id, amount, label, payload, active, status, statuses, meta FROM ` + qTable + ` ORDER BY id`,
 	})
 	if err != nil {
 		t.Fatalf("verify SELECT: %v", err)
@@ -398,14 +423,16 @@ func TestPGRealCopyFromRowsRoundTripAndAtomicity(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("row1: ok=%v err=%v", ok, err)
 	}
-	if row1[0].Text != bigID || row1[1].Text != exactAmount || row1[2].Kind != dto.KindString || row1[2].Text != "" || row1[3].Text != "0xDEADBEEF" || row1[4].Text != "t" || row1[5].Text != "paid" {
+	if row1[0].Text != bigID || row1[1].Text != exactAmount || row1[2].Kind != dto.KindString || row1[2].Text != "" ||
+		row1[3].Text != "0xDEADBEEF" || row1[4].Text != "t" || row1[5].Text != "paid" || row1[6].Text != "{new,paid}" {
 		t.Fatalf("unexpected row1 values: %+v", row1)
 	}
 	row2, ok, err := stream.Next(nil)
 	if err != nil || !ok {
 		t.Fatalf("row2: ok=%v err=%v", ok, err)
 	}
-	if row2[1].Kind != dto.KindNull || row2[2].Kind != dto.KindNull || row2[3].ByteLength != 0 || row2[5].Text != "new" {
+	if row2[1].Kind != dto.KindNull || row2[2].Kind != dto.KindNull || row2[3].ByteLength != 0 ||
+		row2[5].Text != "new" || row2[6].Kind != dto.KindNull {
 		t.Fatalf("unexpected row2 values: %+v", row2)
 	}
 	_ = stream.Close()

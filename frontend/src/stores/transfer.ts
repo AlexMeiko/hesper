@@ -38,6 +38,25 @@ export interface StartTransferTaskOptions {
   totalBytes?: number
 }
 
+export interface ImportOutcomeUnknownRecord {
+  targetKey: string
+  connectionId: string
+  database: string
+  schema: string
+  table: string
+  filePath: string
+  recordedAt: number
+}
+
+export function makeImportTargetKey(
+  connectionId: string,
+  database: string,
+  schema: string,
+  table: string,
+): string {
+  return JSON.stringify([connectionId, database, schema, table])
+}
+
 function isTerminalTransferStatus(status: TransferStatus | undefined): boolean {
   return (
     status === TransferStatus.TransferStatusSucceeded ||
@@ -70,6 +89,7 @@ function makeTaskId(kind: TransferKind): string {
 export const useTransferStore = defineStore('transfer', () => {
   const tasks = reactive<Record<string, ActiveTransferTask>>({})
   const lastCompletedTaskId = ref<string>('')
+  const unknownImportTargets = reactive<Record<string, ImportOutcomeUnknownRecord>>({})
 
   const activeTasks = computed<ActiveTransferTask[]>(() =>
     Object.values(tasks).filter((t) => t.status === TransferStatus.TransferStatusRunning),
@@ -255,10 +275,50 @@ export const useTransferStore = defineStore('transfer', () => {
     }
   }
 
+  function markImportTargetUnknown(target: {
+    connectionId: string
+    database: string
+    schema: string
+    table: string
+    filePath?: string
+  }) {
+    const targetKey = makeImportTargetKey(target.connectionId, target.database, target.schema, target.table)
+    unknownImportTargets[targetKey] = {
+      targetKey,
+      connectionId: target.connectionId,
+      database: target.database,
+      schema: target.schema,
+      table: target.table,
+      filePath: target.filePath ?? '',
+      recordedAt: Date.now(),
+    }
+  }
+
+  function getImportTargetUnknown(target: {
+    connectionId: string
+    database: string
+    schema: string
+    table: string
+  }): ImportOutcomeUnknownRecord | undefined {
+    const targetKey = makeImportTargetKey(target.connectionId, target.database, target.schema, target.table)
+    return unknownImportTargets[targetKey]
+  }
+
+  function clearImportTargetUnknown(target: {
+    connectionId: string
+    database: string
+    schema: string
+    table: string
+  }) {
+    const targetKey = makeImportTargetKey(target.connectionId, target.database, target.schema, target.table)
+    delete unknownImportTargets[targetKey]
+  }
+
   return {
     tasks,
     activeTasks,
     lastCompletedTask,
+    unknownImportTargets,
     generateTaskId,
     startTask,
     applyProgressEvent,
@@ -272,5 +332,8 @@ export const useTransferStore = defineStore('transfer', () => {
     hasActiveTransfersByKind,
     hasActiveTransfersForScope,
     clearTask,
+    markImportTargetUnknown,
+    getImportTargetUnknown,
+    clearImportTargetUnknown,
   }
 })

@@ -366,8 +366,8 @@ func TestRealDBDataTransfer_Postgres16FastCopyAndSavepointIsolation(t *testing.T
 			t.Fatalf("pg setup %q: %v", q, err)
 		}
 	}
-	// Insert small row first so the 64 KiB bounded preview captures all column keys cleanly
-	// alongside the >64 KiB long-text + binary row!
+	// Insert small rows first so the 64 KiB bounded preview captures all column keys cleanly
+	// alongside the >64 KiB long-text + binary row, and verify SQL NULL vs JSON null vs JSON "null"!
 	if _, err := adminConn.Exec(ctx,
 		fmt.Sprintf(`INSERT INTO %s.src_items (id, amount, active, note, raw_bin, meta) VALUES ($1, $2, $3, $4, $5, $6)`, schemaName),
 		int64(42), nil, false, "", nil, nil,
@@ -375,10 +375,22 @@ func TestRealDBDataTransfer_Postgres16FastCopyAndSavepointIsolation(t *testing.T
 		t.Fatalf("seed pg row 1: %v", err)
 	}
 	if _, err := adminConn.Exec(ctx,
+		fmt.Sprintf(`INSERT INTO %s.src_items (id, amount, active, note, raw_bin, meta) VALUES ($1, $2, $3, $4, $5, 'null'::jsonb)`, schemaName),
+		int64(43), nil, false, "json-null", nil,
+	); err != nil {
+		t.Fatalf("seed pg row 2 (JSON null): %v", err)
+	}
+	if _, err := adminConn.Exec(ctx,
+		fmt.Sprintf(`INSERT INTO %s.src_items (id, amount, active, note, raw_bin, meta) VALUES ($1, $2, $3, $4, $5, '"null"'::jsonb)`, schemaName),
+		int64(44), nil, false, "json-str-null", nil,
+	); err != nil {
+		t.Fatalf("seed pg row 3 (JSON string null): %v", err)
+	}
+	if _, err := adminConn.Exec(ctx,
 		fmt.Sprintf(`INSERT INTO %s.src_items (id, amount, active, note, raw_bin, meta) VALUES ($1, $2, $3, $4, $5, $6)`, schemaName),
 		bigIntVal, dec38Val, true, longText, rawBin, `{"k":1,"tags":["pg","copy"]}`,
 	); err != nil {
-		t.Fatalf("seed pg row 2: %v", err)
+		t.Fatalf("seed pg row 4: %v", err)
 	}
 
 	pgConn := saveTransferConn(t, st.connSvc, dto.SaveConnectionRequest{
@@ -426,7 +438,7 @@ func TestRealDBDataTransfer_Postgres16FastCopyAndSavepointIsolation(t *testing.T
 				NullToken:      tc.nullToken,
 				TargetSnapshot: expPrev.TargetSnapshot,
 			})
-			if err != nil || expRes.Status != dto.TransferStatusSucceeded || expRes.RowsExported != 2 {
+			if err != nil || expRes.Status != dto.TransferStatusSucceeded || expRes.RowsExported != 4 {
 				t.Fatalf("PG ExportTableData (%s): res=%+v err=%v", tc.name, expRes, err)
 			}
 
@@ -456,8 +468,8 @@ func TestRealDBDataTransfer_Postgres16FastCopyAndSavepointIsolation(t *testing.T
 				ContinueOnError: false,
 				TargetSnapshot:  impPrev.TargetSnapshot,
 			})
-			if err != nil || impRes.Status != dto.TransferStatusSucceeded || impRes.RowsImported != 2 || !impRes.UsedFastCopy {
-				t.Fatalf("PG fast CopyFrom import (%s) MUST set UsedFastCopy=true and import 2 rows, got res=%+v err=%v", tc.name, impRes, err)
+			if err != nil || impRes.Status != dto.TransferStatusSucceeded || impRes.RowsImported != 4 || !impRes.UsedFastCopy {
+				t.Fatalf("PG fast CopyFrom import (%s) MUST set UsedFastCopy=true and import 4 rows, got res=%+v err=%v", tc.name, impRes, err)
 			}
 
 			var id, doubled int64
@@ -475,16 +487,38 @@ func TestRealDBDataTransfer_Postgres16FastCopyAndSavepointIsolation(t *testing.T
 					tc.name, id, amt, active, len(note), len(longText), bytes.Equal(bin, rawBin))
 			}
 
-			var amt2, note2 *string
+			var amt2, note2, meta2 *string
 			var active2 *bool
 			var bin2 []byte
 			if err := adminConn.QueryRow(ctx,
-				fmt.Sprintf(`SELECT amount::text, active, note, raw_bin FROM %s.dst_items WHERE id = 42`, schemaName),
-			).Scan(&amt2, &active2, &note2, &bin2); err != nil {
+				fmt.Sprintf(`SELECT amount::text, active, note, raw_bin, meta::text FROM %s.dst_items WHERE id = 42`, schemaName),
+			).Scan(&amt2, &active2, &note2, &bin2, &meta2); err != nil {
 				t.Fatalf("verify PG row 2 (%s): %v", tc.name, err)
 			}
-			if amt2 != nil || active2 == nil || *active2 || note2 == nil || *note2 != "" || bin2 != nil {
-				t.Fatalf("PG (%s) row 2 NULL/empty mismatch: amt2=%v active2=%v note2=%v bin2=%v", tc.name, amt2, active2, note2, bin2)
+			if amt2 != nil || active2 == nil || *active2 || note2 == nil || *note2 != "" || bin2 != nil || meta2 != nil {
+				t.Fatalf("PG (%s) row 2 SQL NULL/empty mismatch: amt2=%v active2=%v note2=%v bin2=%v meta2=%v", tc.name, amt2, active2, note2, bin2, meta2)
+			}
+
+			var meta43 *string
+			var isNull43 bool
+			if err := adminConn.QueryRow(ctx,
+				fmt.Sprintf(`SELECT meta::text, meta IS NULL FROM %s.dst_items WHERE id = 43`, schemaName),
+			).Scan(&meta43, &isNull43); err != nil {
+				t.Fatalf("verify PG row 43 JSON null (%s): %v", tc.name, err)
+			}
+			if isNull43 || meta43 == nil || *meta43 != "null" {
+				t.Fatalf("PG (%s) row 43 must preserve JSON null document distinct from SQL NULL, got isNull=%v meta=%v", tc.name, isNull43, meta43)
+			}
+
+			var meta44 *string
+			var isNull44 bool
+			if err := adminConn.QueryRow(ctx,
+				fmt.Sprintf(`SELECT meta::text, meta IS NULL FROM %s.dst_items WHERE id = 44`, schemaName),
+			).Scan(&meta44, &isNull44); err != nil {
+				t.Fatalf("verify PG row 44 JSON \"null\" (%s): %v", tc.name, err)
+			}
+			if isNull44 || meta44 == nil || *meta44 != `"null"` {
+				t.Fatalf("PG (%s) row 44 must preserve JSON string \"null\", got isNull=%v meta=%v", tc.name, isNull44, meta44)
 			}
 		})
 	}

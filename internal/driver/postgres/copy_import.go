@@ -162,7 +162,11 @@ func normalizePGCopyValue(val any) any {
 }
 
 // ensureCopyColumnTypes loads any unregistered user-defined PostgreSQL types (OID >= 16384,
-// such as ENUMs or DOMAINs) for the target columns into conn.TypeMap().
+// such as ENUMs, ENUM arrays, DOMAINs, COMPOSITEs, or RANGEs) for the target columns into
+// conn.TypeMap() using pgx v5's dependency-aware Conn.LoadTypes.
+//
+// Returns a clear error instead of starting binary COPY when a required custom codec cannot
+// be loaded.
 func (c *Conn) ensureCopyColumnTypes(
 	ctx context.Context,
 	conn *pgx.Conn,
@@ -217,7 +221,7 @@ func (c *Conn) ensureCopyColumnTypes(
 		if ctx.Err() != nil || conn.IsClosed() || isPGTransportErr(err) {
 			return err
 		}
-		// Best-effort only: let CopyFrom itself report any table/permission error cleanly.
+		// Best-effort only on catalog lookup errors: let CopyFrom report missing table/permission cleanly.
 		return nil
 	}
 
@@ -245,16 +249,64 @@ func (c *Conn) ensureCopyColumnTypes(
 	}
 	pgRows.Close()
 
+	if len(missing) == 0 {
+		return nil
+	}
+
+	// pgx Conn.LoadTypes matches against unquoted `nspname || '.' || typname` and resolves
+	// element/base/composite dependencies topologically (e.g. enum element before enum[] array).
+	missingNames := make([]string, 0, len(missing))
+	seenNames := make(map[string]struct{}, len(missing))
 	for _, ref := range missing {
-		qualified := QuoteIdent(ref.typeSchema) + "." + QuoteIdent(ref.typeName)
-		dt, loadErr := conn.LoadType(ctx, qualified)
-		if loadErr != nil {
-			if ctx.Err() != nil || conn.IsClosed() || isPGTransportErr(loadErr) {
-				return loadErr
-			}
+		name := ref.typeName
+		if ref.typeSchema != "" {
+			name = ref.typeSchema + "." + ref.typeName
+		}
+		if _, dup := seenNames[name]; !dup {
+			seenNames[name] = struct{}{}
+			missingNames = append(missingNames, name)
+		}
+	}
+
+	loaded, loadErr := conn.LoadTypes(ctx, missingNames)
+	if loadErr != nil {
+		if ctx.Err() != nil || conn.IsClosed() || isPGTransportErr(loadErr) {
+			return loadErr
+		}
+		return dto.NewAppError(
+			dto.ErrUnsupported,
+			fmt.Sprintf("PostgreSQL COPY 无法加载目标表的自定义类型编解码器 (%s)", strings.Join(missingNames, ", ")),
+			loadErr.Error(),
+		).WithCause(loadErr)
+	}
+	typeMap.RegisterTypes(loaded)
+
+	// Verify every missing column OID now has a registered codec; fall back to single-type
+	// quoted LoadType for edge-case schema/type names, and fail closed if still unresolved.
+	for _, ref := range missing {
+		if _, exists := typeMap.TypeForOID(ref.oid); exists {
 			continue
 		}
+		qualified := QuoteIdent(ref.typeSchema) + "." + QuoteIdent(ref.typeName)
+		dt, singleErr := conn.LoadType(ctx, qualified)
+		if singleErr != nil {
+			if ctx.Err() != nil || conn.IsClosed() || isPGTransportErr(singleErr) {
+				return singleErr
+			}
+			return dto.NewAppError(
+				dto.ErrUnsupported,
+				fmt.Sprintf("PostgreSQL COPY 暂不支持目标列的自定义类型 %s.%s", ref.typeSchema, ref.typeName),
+				singleErr.Error(),
+			).WithCause(singleErr)
+		}
 		typeMap.RegisterType(dt)
+		if _, exists := typeMap.TypeForOID(ref.oid); !exists {
+			return dto.NewAppError(
+				dto.ErrUnsupported,
+				fmt.Sprintf("PostgreSQL COPY 无法注册目标列的自定义类型 %s.%s (OID=%d)", ref.typeSchema, ref.typeName, ref.oid),
+				"",
+			)
+		}
 	}
 	return nil
 }

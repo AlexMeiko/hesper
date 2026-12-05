@@ -669,7 +669,18 @@ func ExportTableData(ctx context.Context, conn driver.Conn, opts ExportDataOptio
 				csvRecord[i] = val
 			}
 			rowBlobs = nil
-			if wErr := csvWriter.Write(csvRecord); wErr != nil {
+			if len(csvRecord) == 1 && csvRecord[0] == "" {
+				// encoding/csv.Writer emits a bare newline for []string{""}, which
+				// encoding/csv.Reader skips as a blank line. Emit an explicit quoted
+				// empty field so single-column empty rows round-trip losslessly.
+				csvWriter.Flush()
+				if wErr := csvWriter.Error(); wErr != nil {
+					return result, dto.NewAppError(dto.ErrInternal, "写入 CSV 数据行失败", wErr.Error())
+				}
+				if _, wErr := bw.WriteString(`""` + eol); wErr != nil {
+					return result, dto.NewAppError(dto.ErrInternal, "写入 CSV 数据行失败", wErr.Error())
+				}
+			} else if wErr := csvWriter.Write(csvRecord); wErr != nil {
 				return result, dto.NewAppError(dto.ErrInternal, "写入 CSV 数据行失败", wErr.Error())
 			}
 
@@ -1103,8 +1114,17 @@ func appendJSONCellValue(
 		}
 		raw := []byte(strings.TrimSpace(text))
 		if len(raw) > 0 && json.Valid(raw) {
-			if cErr := json.Compact(buf, raw); cErr == nil {
-				return nil
+			var compacted bytes.Buffer
+			if cErr := json.Compact(&compacted, raw); cErr == nil {
+				cBytes := compacted.Bytes()
+				if len(cBytes) > 0 && (cBytes[0] == '{' || cBytes[0] == '[') {
+					buf.Write(cBytes)
+					return nil
+				}
+				// Emit JSON scalar documents (e.g. JSON null, "null", numbers, booleans)
+				// as JSON strings so JSON null ("null") stays distinct from SQL NULL (null)
+				// and JSON "null" ("\"null\"") round-trips losslessly.
+				return appendJSONString(buf, compacted.String())
 			}
 		}
 		return appendJSONString(buf, text)

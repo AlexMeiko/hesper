@@ -1666,6 +1666,7 @@ export interface ImportDataRequest {
     "batchRows"?: number;
     "continueOnError"?: boolean;
     "targetSnapshot": OperationTargetSnapshot;
+    "confirmTarget"?: string;
     "expectedFileSizeBytes"?: number;
     "expectedFileModTimeNs"?: string;
     "expectedFileHeadSha256"?: string;

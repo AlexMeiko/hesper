@@ -303,12 +303,19 @@ describe('Phase 4 Streaming CSV/JSON Export & Import UI', () => {
     expect(modal.get('[data-testid="data-export-result-panel"]').text()).toContain('导出完成')
     expect(modal.get('[data-testid="data-export-result-panel"]').text()).toContain('2,000')
 
-    // Switch to JSON Array with prettyJson -> trigger ERR_PLAN_INVALIDATED -> re-preview guidance
+    // Switch to JSON Array -> clears stale CSV filePath so orders.csv can never be overwritten with JSON
     await modal.get('[data-testid="data-export-fmt-json-array"]').trigger('click')
+    await nextTick()
+    expect((modal.get('[data-testid="data-export-file-path-input"]').element as HTMLInputElement).value).toBe('')
+    expect((modal.get('[data-testid="data-export-submit-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+
     await modal.get('[data-testid="data-export-json-pretty"]').setValue(true)
     await modal.get('[data-testid="data-export-pick-path-btn"]').trigger('click')
     await flushPromises()
     expect(pickPathSpy).toHaveBeenLastCalledWith('orders.json', DataFileFormat.DataFormatJSONArray)
+    // Clicking the already-active format does NOT clear filePath
+    await modal.get('[data-testid="data-export-fmt-json-array"]').trigger('click')
+    expect((modal.get('[data-testid="data-export-file-path-input"]').element as HTMLInputElement).value).toBe('/tmp/orders.json')
 
     await modal.get('[data-testid="data-export-submit-btn"]').trigger('click')
     await flushPromises()
@@ -519,6 +526,7 @@ describe('Phase 4 Streaming CSV/JSON Export & Import UI', () => {
 
     expect(importSpy).toHaveBeenCalledTimes(1)
     expect(importSpy.mock.calls[0][0].continueOnError).toBe(false)
+    expect(importSpy.mock.calls[0][0].confirmTarget).toBe('app.orders')
     expect(importSpy.mock.calls[0][0].expectedFileModTimeNs).toBe('1733400000123456789')
     expect(importSpy.mock.calls[0][0].mappings).toEqual([
       { sourceColumn: 'id', targetColumn: '', skip: true },
@@ -859,5 +867,281 @@ describe('Phase 4 Streaming CSV/JSON Export & Import UI', () => {
     expect(transferStore.hasActiveTransfersByKind(TransferKind.TransferKindImportData, connId)).toBe(false)
     expect(transferStore.getTask(impId)?.progress.rowsProcessed).toBe(18)
     expect(transferStore.getTask(impId)?.progress.failedRows).toBe(2)
+  })
+
+  it('covers CodeRabbit fixes: empty column intersection on re-preview, in-flight parse option reload, persistent outcome_unknown per target, exact spaced/cased metadata column names, and dropped/refreshing write locks', async () => {
+    const conns = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const transferStore = useTransferStore()
+    const ui = useUiStore()
+    const connId = 'pg-cr-1'
+
+    conns.connections = [
+      makeConn({
+        id: connId,
+        name: 'PG Dev',
+        driver: EngineType.EnginePostgres,
+        envColor: 'green',
+        readOnly: false,
+      }),
+    ]
+    conns.activeMap[connId] = makeConnectResult({
+      connectionId: connId,
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'app_db',
+      currentSchema: 'app',
+    })
+    schemaStore.setDatabases(connId, [{ name: 'app_db', isSystem: false }])
+    vi.spyOn(api, 'listDatabases').mockResolvedValue([{ name: 'app_db', isSystem: false }])
+    vi.spyOn(api, 'listSchemaInfos').mockResolvedValue([{ name: 'app' }])
+    vi.spyOn(api, 'listTables').mockResolvedValue([
+      { database: 'app_db', schema: 'app', name: 'items', oid: 501, engine: 'heap', estimatedRows: 10 },
+    ])
+    vi.spyOn(api, 'listViews').mockResolvedValue([])
+    vi.spyOn(api, 'listSequences').mockResolvedValue([])
+    vi.spyOn(api, 'fetchCompletionCatalog').mockResolvedValue({ database: 'app_db', schema: 'app', tables: {} })
+    await schemaStore.loadSchemas(connId, 'app_db', true)
+    schemaStore.objectsMap[schemaStore.objKey(connId, 'app_db', 'app')] = {
+      tables: [{ database: 'app_db', schema: 'app', name: 'items', oid: 501, engine: 'heap', estimatedRows: 10 }],
+      views: [],
+      sequences: [],
+      loaded: true,
+      loading: false,
+    }
+
+    // 1. DataExportModal re-preview with preserveSelection keeps empty intersection instead of re-selecting excluded columns
+    vi.spyOn(api, 'previewExportData')
+      .mockResolvedValueOnce({
+        targetSnapshot: pgSnapshot({ connectionId: connId }),
+        columns: [
+          makeColumn({ name: 'id', dataType: 'bigint', ordinalPos: 1 }),
+          makeColumn({ name: 'secret', dataType: 'text', ordinalPos: 2 }),
+          makeColumn({ name: 'legacy_col', dataType: 'text', ordinalPos: 3 }),
+        ],
+        canExport: true,
+      })
+      .mockResolvedValueOnce({
+        targetSnapshot: pgSnapshot({ connectionId: connId, configVersion: 2 }),
+        columns: [
+          makeColumn({ name: 'id', dataType: 'bigint', ordinalPos: 1 }),
+          makeColumn({ name: 'secret', dataType: 'text', ordinalPos: 2 }),
+        ],
+        canExport: true,
+      })
+    vi.spyOn(api, 'pickExportDataPath').mockResolvedValueOnce('/tmp/items.csv')
+
+    const expModal = mount(DataExportModal, { global: { stubs: { teleport: true } } })
+    ui.openDataExportModal({ connectionId: connId, database: 'app_db', schema: 'app', table: 'items' })
+    await flushPromises()
+    // Keep only legacy_col selected (exclude id & secret)
+    await expModal.get('[data-testid="data-export-cols-clear"]').trigger('click')
+    await expModal.get('[data-testid="data-export-col-check-legacy_col"]').trigger('change')
+    await expModal.get('[data-testid="data-export-pick-path-btn"]').trigger('click')
+    await flushPromises()
+
+    // Trigger epoch invalidation & re-preview where legacy_col no longer exists -> must keep [] (NOT re-select id/secret!)
+    vi.spyOn(api, 'saveConnection').mockResolvedValueOnce({ ...conns.connections[0], updatedAt: Date.now() })
+    vi.spyOn(api, 'listConnections').mockResolvedValueOnce([...conns.connections])
+    await conns.saveConnection({
+      id: connId,
+      name: 'PG Dev',
+      driver: EngineType.EnginePostgres,
+      envColor: 'green',
+      readOnly: false,
+      params: conns.connections[0].params,
+      updatePassword: false,
+    })
+    await flushPromises()
+    await expModal.get('[data-testid="data-export-repreview-btn"]').trigger('click')
+    await flushPromises()
+    expect((expModal.get('[data-testid="data-export-col-check-id"]').element as HTMLInputElement).checked).toBe(false)
+    expect((expModal.get('[data-testid="data-export-col-check-secret"]').element as HTMLInputElement).checked).toBe(false)
+    expect((expModal.get('[data-testid="data-export-submit-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+    ui.closeDataExportModal()
+    expModal.unmount()
+
+    // 2. DataImportModal: in-flight parse option change invalidates stale preview + preserves exact spaced/cased metadata col names + persistent outcome_unknown per target
+    let resolvePreview1!: (res: ImportDataPreview) => void
+    let resolvePreview2!: (res: ImportDataPreview) => void
+    const exactMetaCols: ColumnDetail[] = [
+      makeColumn({ name: ' name ', dataType: 'text', ordinalPos: 1 }),
+      makeColumn({ name: 'Name', dataType: 'text', ordinalPos: 2 }),
+      makeColumn({ name: 'name', dataType: 'text', ordinalPos: 3 }),
+    ]
+    const freshPreview: ImportDataPreview = {
+      targetSnapshot: pgSnapshot({ connectionId: connId }),
+      filePath: '/tmp/exact.csv',
+      fileSizeBytes: 256,
+      detectedFormat: DataFileFormat.DataFormatCSV,
+      detectedDelimiter: ',',
+      detectedColumns: ['col_1', 'col_2', 'col_3'],
+      sampleRows: [['a', 'b', 'c']],
+      targetColumns: exactMetaCols,
+      suggestedMappings: [
+        { sourceColumn: 'col_1', targetColumn: ' name ', skip: false },
+        { sourceColumn: 'col_2', targetColumn: 'Name', skip: false },
+        { sourceColumn: 'col_3', targetColumn: 'name', skip: false },
+      ],
+      confirmTarget: 'app.items',
+      previewTruncated: false,
+    }
+    vi.spyOn(api, 'pickImportDataFile').mockResolvedValue('/tmp/exact.csv')
+    const impPreviewSpy = vi
+      .spyOn(api, 'previewImportData')
+      .mockImplementationOnce(
+        () =>
+          new Promise<ImportDataPreview>((resolve) => {
+            resolvePreview1 = resolve
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<ImportDataPreview>((resolve) => {
+            resolvePreview2 = resolve
+          }),
+      )
+      .mockResolvedValue(freshPreview)
+
+    const impExecSpy = vi
+      .spyOn(api, 'importTableData')
+      .mockResolvedValueOnce({
+        taskId: 'unk-1',
+        kind: TransferKind.TransferKindImportData,
+        status: TransferStatus.TransferStatusOutcomeUnknown,
+        format: DataFileFormat.DataFormatCSV,
+        filePath: '/tmp/exact.csv',
+        durationMs: 30,
+        requireInspectDdl: true,
+      })
+      .mockResolvedValueOnce({
+        taskId: 'ok-2',
+        kind: TransferKind.TransferKindImportData,
+        status: TransferStatus.TransferStatusSucceeded,
+        format: DataFileFormat.DataFormatCSV,
+        filePath: '/tmp/exact.csv',
+        durationMs: 25,
+        rowsImported: 1,
+      })
+
+    const impModal = mount(DataImportModal, { global: { stubs: { teleport: true } } })
+    ui.openDataImportModal({ connectionId: connId, database: 'app_db', schema: 'app', table: 'items' })
+    await flushPromises()
+
+    // Start initial preview (stays in-flight) -> toggle hasHeader while loading -> fires 2nd preview immediately
+    const pickPromise = impModal.get('[data-testid="data-import-pick-file-btn"]').trigger('click')
+    await nextTick()
+    await nextTick()
+    expect(impPreviewSpy).toHaveBeenCalledTimes(1)
+    expect(impPreviewSpy.mock.calls[0][0].hasHeader).toBe(true)
+
+    await impModal.get('[data-testid="data-import-has-header"]').setValue(false)
+    await nextTick()
+    expect(impPreviewSpy).toHaveBeenCalledTimes(2)
+    expect(impPreviewSpy.mock.calls[1][0].hasHeader).toBe(false)
+
+    // Stale 1st preview resolving late MUST be ignored (submit remains disabled)
+    resolvePreview1({ ...freshPreview, detectedColumns: ['stale_col'] })
+    await pickPromise
+    await flushPromises()
+    expect(impModal.find('[data-testid="data-import-sample-table"]').exists()).toBe(false)
+    expect((impModal.get('[data-testid="data-import-submit-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    // Matching 2nd preview resolves -> exact spaced & case-distinct metadata column names validate with ZERO errors!
+    resolvePreview2(freshPreview)
+    await flushPromises()
+    expect(impModal.find('[data-testid="data-import-mapping-errors"]').exists()).toBe(false)
+    expect((impModal.get('[data-testid="data-import-submit-btn"]').element as HTMLButtonElement).disabled).toBe(false)
+
+    // Submit -> sends verbatim ' name ', 'Name', 'name' and undefined confirmTarget (non-prod) -> returns outcome_unknown
+    await impModal.get('[data-testid="data-import-submit-btn"]').trigger('click')
+    await flushPromises()
+    expect(impExecSpy.mock.calls[0][0].confirmTarget).toBeUndefined()
+    expect(impExecSpy.mock.calls[0][0].mappings).toEqual([
+      { sourceColumn: 'col_1', targetColumn: ' name ', skip: false },
+      { sourceColumn: 'col_2', targetColumn: 'Name', skip: false },
+      { sourceColumn: 'col_3', targetColumn: 'name', skip: false },
+    ])
+    expect(transferStore.getImportTargetUnknown({ connectionId: connId, database: 'app_db', schema: 'app', table: 'items' })).toBeTruthy()
+
+    // Close & reopen on DIFFERENT target -> NOT blocked
+    ui.closeDataImportModal()
+    await nextTick()
+    ui.openDataImportModal({ connectionId: connId, database: 'app_db', schema: 'app', table: 'other_tbl' })
+    await nextTick()
+    expect(impModal.find('[data-testid="data-import-outcome-unknown-banner"]').exists()).toBe(false)
+
+    // Close & reopen on SAME target -> STILL shows persistent outcome_unknown alert & blocks submit even after re-picking file!
+    ui.closeDataImportModal()
+    await nextTick()
+    ui.openDataImportModal({ connectionId: connId, database: 'app_db', schema: 'app', table: 'items' })
+    await nextTick()
+    expect(impModal.get('[data-testid="data-import-outcome-unknown-banner"]').text()).toContain('/tmp/exact.csv')
+    await impModal.get('[data-testid="data-import-pick-file-btn"]').trigger('click')
+    await flushPromises()
+    expect((impModal.get('[data-testid="data-import-submit-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    // Explicitly check ack -> unlocks submit & clears persisted unknown state on subsequent import
+    await impModal.get('[data-testid="data-import-outcome-unknown-ack"]').setValue(true)
+    expect((impModal.get('[data-testid="data-import-submit-btn"]').element as HTMLButtonElement).disabled).toBe(false)
+    await impModal.get('[data-testid="data-import-submit-btn"]').trigger('click')
+    await flushPromises()
+    expect(transferStore.getImportTargetUnknown({ connectionId: connId, database: 'app_db', schema: 'app', table: 'items' })).toBeUndefined()
+    ui.closeDataImportModal()
+    impModal.unmount()
+
+    // 3. TableBrowseView disables Import CSV/JSON when droppedNotice is set (even on RW) while Export stays enabled
+    const droppedBrowseTab = makeBrowseTab({
+      id: 'browse-dropped',
+      connectionId: connId,
+      database: 'app_db',
+      schema: 'app',
+      table: 'items',
+      droppedNotice: '表 items 原对象已被删除，请重新读取',
+    })
+    const droppedBrowse = mount(TableBrowseView, {
+      props: { tab: droppedBrowseTab, active: true },
+      global: { stubs: { DataGrid: true, PaginationBar: true, SessionBanner: true } },
+    })
+    expect((droppedBrowse.get('[data-testid="browse-export-data-btn"]').element as HTMLButtonElement).disabled).toBe(false)
+    const droppedImportBtn = droppedBrowse.get('[data-testid="browse-import-data-btn"]')
+    expect((droppedImportBtn.element as HTMLButtonElement).disabled).toBe(true)
+    expect(droppedImportBtn.attributes('title')).toContain('重新读取')
+    droppedBrowse.unmount()
+
+    // 4. ExplorerSidebar disables Import CSV/JSON during catalog refreshing while keeping Export CSV/JSON enabled
+    schemaStore.setDatabases(connId, [{ name: 'app_db', isSystem: false }])
+    await schemaStore.loadSchemas(connId, 'app_db', true)
+    schemaStore.objectsMap[schemaStore.objKey(connId, 'app_db', 'app')] = {
+      tables: [{ database: 'app_db', schema: 'app', name: 'items', oid: 501, engine: 'heap', estimatedRows: 10 }],
+      views: [],
+      sequences: [],
+      loaded: true,
+      loading: false,
+    }
+    const sidebar = mount(ExplorerSidebar)
+    await flushPromises()
+    await sidebar.get('[data-testid="explorer-conn-chevron"]').trigger('click')
+    await flushPromises()
+    await sidebar.get('[data-testid="explorer-db-chevron"]').trigger('click')
+    await flushPromises()
+    const schChevrons = sidebar.findAll('[data-testid="explorer-schema-chevron"]')
+    if (schChevrons[0] && schChevrons[0].attributes('aria-expanded') !== 'true') {
+      await schChevrons[0].trigger('click')
+      await flushPromises()
+    }
+    const itemRow = sidebar.findAll('[title]').find((el) => el.attributes('title')?.startsWith('items - '))
+    expect(itemRow).toBeTruthy()
+    await itemRow!.trigger('contextmenu')
+    await nextTick()
+    expect((sidebar.get('[data-testid="explorer-ctx-import-data"]').element as HTMLButtonElement).disabled).toBe(false)
+
+    // Flip catalog to refreshing -> Import disabled with refreshing tooltip, Export stays enabled
+    schemaStore.objectsMap[schemaStore.objKey(connId, 'app_db', 'app')].loading = true
+    await nextTick()
+    expect((sidebar.get('[data-testid="explorer-ctx-export-data"]').element as HTMLButtonElement).disabled).toBe(false)
+    const refreshingImportBtn = sidebar.get('[data-testid="explorer-ctx-import-data"]')
+    expect((refreshingImportBtn.element as HTMLButtonElement).disabled).toBe(true)
+    expect(refreshingImportBtn.attributes('title')).toContain('刷新')
+    sidebar.unmount()
   })
 })

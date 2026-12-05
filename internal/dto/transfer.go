@@ -211,6 +211,7 @@ type ImportDataRequest struct {
 	Mappings               []DataColumnMapping     `json:"mappings"`
 	BatchRows              int                     `json:"batchRows,omitempty"`              // Default 500, max 2000
 	ContinueOnError        bool                    `json:"continueOnError,omitempty"`        // false: single atomic tx; true: row-isolated continue
+	ConfirmTarget          string                  `json:"confirmTarget,omitempty"`          // Required for production (red) connections
 	TargetSnapshot         OperationTargetSnapshot `json:"targetSnapshot"`                   // Required, verified via AcquireOperation
 	ExpectedFileSizeBytes  int64                   `json:"expectedFileSizeBytes,omitempty"`  // Optional staleness check
 	ExpectedFileModTimeNs  string                  `json:"expectedFileModTimeNs,omitempty"`  // Optional staleness check (lossless decimal string)

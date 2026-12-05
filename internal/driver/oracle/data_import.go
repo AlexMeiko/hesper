@@ -325,6 +325,9 @@ func (t *oracleDataImportTx) InsertRows(ctx context.Context, rows [][]any) (int6
 }
 
 // Rollback rolls back the active Oracle data import transaction and releases c.active.
+// Even when ctx is already canceled, Rollback finishes the underlying transaction using a
+// bounded cleanup context (falling back to AbortInFlight on timeout/failure) so c.active
+// is always released and Conn.Close() can never deadlock.
 func (t *oracleDataImportTx) Rollback(ctx context.Context) error {
 	if t.done {
 		return nil
@@ -337,14 +340,14 @@ func (t *oracleDataImportTx) Rollback(ctx context.Context) error {
 		t.releaseActive()
 		return nil
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return err
+	rbCtx := ctx
+	var rbCancel context.CancelFunc
+	if rbCtx == nil || rbCtx.Err() != nil {
+		rbCtx, rbCancel = context.WithTimeout(context.Background(), oracleRollbackCleanupTimeout)
+		defer rbCancel()
 	}
 
-	err := t.conn.withInterrupt(ctx, func() error {
+	err := t.conn.withInterrupt(rbCtx, func() error {
 		return t.tx.Rollback()
 	})
 	if err == nil || errors.Is(err, sql.ErrTxDone) {
@@ -354,6 +357,7 @@ func (t *oracleDataImportTx) Rollback(ctx context.Context) error {
 	}
 
 	t.conn.AbortInFlight()
+	_ = t.tx.Rollback()
 	t.done = true
 	t.releaseActive()
 	return classify(err, false)

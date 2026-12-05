@@ -45,6 +45,13 @@ interface TargetColumnGuard {
   reason: string
 }
 
+interface ImportPreviewParseKey {
+  filePath: string
+  format: '' | DataFileFormat
+  delimiter: string
+  hasHeader: boolean
+}
+
 const uiStore = useUiStore()
 const connStore = useConnectionsStore()
 const schemaStore = useSchemaStore()
@@ -72,6 +79,7 @@ const continueOnError = ref(false)
 const mappings = ref<DataColumnMapping[]>([])
 
 const preview = ref<ImportDataPreview | null>(null)
+const previewedKey = ref<ImportPreviewParseKey | null>(null)
 const previewLoading = ref(false)
 const previewError = ref<AppError | null>(null)
 const typedConfirm = ref('')
@@ -174,10 +182,11 @@ const mappingValidationErrors = computed<string[]>(() => {
     return errors
   }
 
+  const hasMetadata = targetColumns.value.length > 0
   const usedTargets = new Set<string>()
   for (const m of active) {
-    const target = m.targetColumn.trim()
-    if (!target) {
+    const target = hasMetadata ? m.targetColumn : m.targetColumn.trim()
+    if (target === '') {
       errors.push(`源列「${m.sourceColumn}」尚未选择目标列 (可选择目标列或勾选跳过)。`)
       continue
     }
@@ -188,7 +197,7 @@ const mappingValidationErrors = computed<string[]>(() => {
         errors.push(`目标列「${target}」为 ${guard.badge}，不可导入写入，请更换映射或跳过该源列。`)
       }
     }
-    const dupKey = target.toLowerCase()
+    const dupKey = hasMetadata ? target : target.toLowerCase()
     if (usedTargets.has(dupKey)) {
       errors.push(`目标列「${target}」被多个源列重复映射，请调整映射关系。`)
     } else {
@@ -198,9 +207,31 @@ const mappingValidationErrors = computed<string[]>(() => {
   return errors
 })
 
-const isPreviewMatchingPath = computed(() => {
+const currentTargetRef = computed(() => {
+  if (!req.value) return null
+  return {
+    connectionId: req.value.connectionId,
+    database: schemaStore.resolveEffectiveDatabase(req.value.connectionId, req.value.database),
+    schema: req.value.schema,
+    table: req.value.table,
+  }
+})
+
+const persistedOutcomeUnknown = computed(() =>
+  currentTargetRef.value ? transferStore.getImportTargetUnknown(currentTargetRef.value) : undefined,
+)
+
+const isPreviewMatchingInputs = computed(() => {
   const trimmed = filePath.value.trim()
-  return Boolean(trimmed && preview.value && trimmed === preview.value.filePath)
+  const key = previewedKey.value
+  if (!trimmed || !preview.value || !key) return false
+  return (
+    trimmed === preview.value.filePath &&
+    trimmed === key.filePath &&
+    formatOverride.value === key.format &&
+    delimiterOverride.value === key.delimiter &&
+    hasHeader.value === key.hasHeader
+  )
 })
 
 const isConfirmTextValid = computed(() => {
@@ -212,14 +243,15 @@ const isConfirmTextValid = computed(() => {
 
 const isOutcomeUnknown = computed(() =>
   Boolean(
-    result.value &&
-      (result.value.status === TransferStatus.TransferStatusOutcomeUnknown || result.value.requireInspectDdl),
+    persistedOutcomeUnknown.value ||
+      (result.value &&
+        (result.value.status === TransferStatus.TransferStatusOutcomeUnknown || result.value.requireInspectDdl)),
   ),
 )
 
 const canStartImport = computed(() => {
   if (!req.value || isRunning.value || isReadOnly.value || previewLoading.value) return false
-  if (!isPreviewMatchingPath.value) return false
+  if (!isPreviewMatchingInputs.value) return false
   if (invalidatedNotice.value) return false
   if (mappingValidationErrors.value.length > 0) return false
   if (!isConfirmTextValid.value) return false
@@ -333,14 +365,19 @@ async function loadPreview() {
     previewingPath = ''
     previewLoading.value = false
     preview.value = null
+    previewedKey.value = null
     mappings.value = []
     previewError.value = null
     return
   }
 
   const seq = ++previewSeq
+  const reqFormat = formatOverride.value
+  const reqDelimiter = delimiterOverride.value
+  const reqHasHeader = hasHeader.value
   previewingPath = path
   previewLoading.value = true
+  previewedKey.value = null
   previewError.value = null
   invalidatedNotice.value = ''
   typedConfirm.value = ''
@@ -355,16 +392,32 @@ async function loadPreview() {
       schema: curReq.schema,
       table: curReq.table,
       filePath: path,
-      format: formatOverride.value || undefined,
-      delimiter: delimiterOverride.value || undefined,
-      hasHeader: hasHeader.value,
+      format: reqFormat || undefined,
+      delimiter: reqDelimiter || undefined,
+      hasHeader: reqHasHeader,
     })
-    if (seq !== previewSeq || !req.value || filePath.value.trim() !== path) return
+    if (
+      seq !== previewSeq ||
+      !req.value ||
+      filePath.value.trim() !== path ||
+      formatOverride.value !== reqFormat ||
+      delimiterOverride.value !== reqDelimiter ||
+      hasHeader.value !== reqHasHeader
+    ) {
+      return
+    }
+    const resolvedPath = res.filePath || path
     if (res.filePath && res.filePath !== filePath.value) {
       previewingPath = res.filePath
       filePath.value = res.filePath
     }
     preview.value = res
+    previewedKey.value = {
+      filePath: resolvedPath,
+      format: reqFormat,
+      delimiter: reqDelimiter,
+      hasHeader: reqHasHeader,
+    }
     mappings.value = buildInitialMappings(res)
     if (connStore.getConnectionEpoch(curReq.connectionId) !== capturedConnEpoch) {
       invalidatedNotice.value = '连接配置或连接状态已变化，旧导入预览已失效，请重新预览确认后再执行。'
@@ -376,8 +429,18 @@ async function loadPreview() {
       }
     }
   } catch (err) {
-    if (seq !== previewSeq || !req.value || filePath.value.trim() !== path) return
+    if (
+      seq !== previewSeq ||
+      !req.value ||
+      filePath.value.trim() !== path ||
+      formatOverride.value !== reqFormat ||
+      delimiterOverride.value !== reqDelimiter ||
+      hasHeader.value !== reqHasHeader
+    ) {
+      return
+    }
     preview.value = null
+    previewedKey.value = null
     mappings.value = []
     previewError.value = parseAppError(err)
   } finally {
@@ -415,6 +478,16 @@ async function handleStartImport() {
   const clampedBatch = Math.max(1, Math.min(2000, Math.floor(Number(batchRows.value) || 500)))
   batchRows.value = clampedBatch
 
+  const targetRef = {
+    connectionId: curReq.connectionId,
+    database: schemaStore.resolveEffectiveDatabase(curReq.connectionId, curReq.database),
+    schema: curReq.schema,
+    table: curReq.table,
+  }
+  if (persistedOutcomeUnknown.value && outcomeUnknownAck.value) {
+    transferStore.clearImportTargetUnknown(targetRef)
+  }
+
   const taskId = transferStore.generateTaskId(TransferKind.TransferKindImportData)
   activeTaskId.value = taskId
   result.value = null
@@ -423,6 +496,7 @@ async function handleStartImport() {
   outcomeUnknownAck.value = false
 
   const isCsv = effectiveFormat.value === DataFileFormat.DataFormatCSV
+  const hasMetadata = targetColumns.value.length > 0
 
   const importPayload = {
     taskId,
@@ -438,12 +512,13 @@ async function handleStartImport() {
     emptyStringAsNull: isCsv ? emptyStringAsNull.value : undefined,
     mappings: mappings.value.map((m) => ({
       sourceColumn: m.sourceColumn,
-      targetColumn: m.skip ? '' : m.targetColumn.trim(),
+      targetColumn: m.skip ? '' : hasMetadata ? m.targetColumn : m.targetColumn.trim(),
       skip: m.skip,
     })),
     batchRows: clampedBatch,
     continueOnError: continueOnError.value,
     targetSnapshot: curPreview.targetSnapshot,
+    confirmTarget: isProduction.value ? typedConfirm.value : undefined,
     expectedFileSizeBytes: curPreview.fileSizeBytes,
     expectedFileModTimeNs: curPreview.fileModTimeNs,
     expectedFileHeadSha256: curPreview.fileHeadSha256,
@@ -474,6 +549,15 @@ async function handleStartImport() {
 
   if (outcome.ok) {
     transferStore.finishTask(taskId, outcome.value)
+    if (
+      outcome.value.status === TransferStatus.TransferStatusOutcomeUnknown ||
+      outcome.value.requireInspectDdl
+    ) {
+      transferStore.markImportTargetUnknown({
+        ...targetRef,
+        filePath: outcome.value.filePath || importPayload.filePath,
+      })
+    }
     if (activeTaskId.value === taskId) {
       result.value = outcome.value
     }
@@ -521,6 +605,7 @@ async function handleStartImport() {
   if (err.code === ErrorCode.ErrPlanInvalidated) {
     invalidatedNotice.value = err.message || '连接配置、目标表或文件在预览后已变化，为防止误导入已拦截，请重新预览。'
     preview.value = null
+    previewedKey.value = null
   } else {
     runError.value = err
   }
@@ -533,14 +618,17 @@ async function handleCancelTransfer() {
 
 async function copyErrorDetails() {
   const res = result.value
-  if (!res) return
   const lines: string[] = []
-  if (res.status === TransferStatus.TransferStatusOutcomeUnknown || res.requireInspectDdl) {
+  if (
+    isOutcomeUnknown.value ||
+    res?.status === TransferStatus.TransferStatusOutcomeUnknown ||
+    res?.requireInspectDdl
+  ) {
     lines.push(
       '[OUTCOME_UNKNOWN] 写入数据已发送到数据库，但在收到服务端明确回执前连接中断或被打断，请先人工核对目标表数据现状',
     )
   }
-  for (const item of res.rowErrors ?? []) {
+  for (const item of res?.rowErrors ?? []) {
     lines.push(
       `Row #${item.rowNumber} (Line ${item.line}) [${item.outcome}] ${item.errorCode}: ${item.message}`,
     )
@@ -570,6 +658,7 @@ watch(
     continueOnError.value = false
     mappings.value = []
     preview.value = null
+    previewedKey.value = null
     previewError.value = null
     typedConfirm.value = ''
     outcomeUnknownAck.value = false
@@ -593,6 +682,7 @@ watch(filePath, (nextPath) => {
     previewingPath = ''
     previewLoading.value = false
     preview.value = null
+    previewedKey.value = null
     mappings.value = []
     previewError.value = null
     typedConfirm.value = ''
@@ -605,10 +695,20 @@ watch(filePath, (nextPath) => {
 
 watch([formatOverride, delimiterOverride, hasHeader], () => {
   if (!req.value || isRunning.value) return
-  if (!filePath.value.trim()) return
-  if (!preview.value && !previewError.value) return
+  const shouldReload = Boolean(previewLoading.value || preview.value || previewError.value)
+  if (!shouldReload) return
+  previewSeq++
+  preview.value = null
+  previewedKey.value = null
+  mappings.value = []
+  previewError.value = null
   result.value = null
   runError.value = null
+  if (!filePath.value.trim()) {
+    previewLoading.value = false
+    previewingPath = ''
+    return
+  }
   void loadPreview()
 })
 
@@ -720,6 +820,33 @@ function handleClose() {
           <RefreshCw class="w-3 h-3" />
           重新预览
         </button>
+      </div>
+
+      <!-- Outcome Unknown High-Severity Persistent Alert -->
+      <div
+        v-if="isOutcomeUnknown"
+        data-testid="data-import-outcome-unknown-banner"
+        class="rounded-lg border border-danger bg-danger-soft text-danger px-3 py-2.5 space-y-1"
+      >
+        <div class="font-semibold flex items-center gap-1.5">
+          <HelpCircle class="w-4 h-4 shrink-0" />
+          写入请求最终结果未知，请先人工核对目标表数据现状
+        </div>
+        <p class="m-0 leading-relaxed">
+          对当前目标表的上一次导入写入或提交请求已发送到数据库，但在收到服务端明确回执前连接中断或被强制打断。请先核对目标表真实行数与数据，切勿直接重复导入。
+        </p>
+        <p v-if="persistedOutcomeUnknown?.filePath" class="m-0 font-mono-tabular text-[11px] opacity-90 break-all">
+          上次未知文件：{{ persistedOutcomeUnknown.filePath }}
+        </p>
+        <label class="inline-flex items-center gap-1.5 pt-1 cursor-pointer select-none font-medium text-danger">
+          <input
+            v-model="outcomeUnknownAck"
+            data-testid="data-import-outcome-unknown-ack"
+            type="checkbox"
+            :disabled="isRunning"
+          />
+          <span>我已人工核对目标表数据现状，知晓重复导入风险</span>
+        </label>
       </div>
 
       <!-- File Picker -->
@@ -1184,30 +1311,6 @@ function handleClose() {
           <span class="text-[11px] font-mono-tabular text-ink-muted">
             耗时 {{ formatDuration(result.durationMs) }}
           </span>
-        </div>
-
-        <!-- Outcome Unknown High-Severity Alert -->
-        <div
-          v-if="isOutcomeUnknown"
-          data-testid="data-import-outcome-unknown-banner"
-          class="rounded-lg border border-danger bg-danger-soft text-danger px-3 py-2.5 space-y-1"
-        >
-          <div class="font-semibold flex items-center gap-1.5">
-            <HelpCircle class="w-4 h-4 shrink-0" />
-            写入请求最终结果未知，请先人工核对目标表数据现状
-          </div>
-          <p class="m-0 leading-relaxed">
-            数据写入或提交请求已发送到数据库，但在收到服务端明确回执前连接中断或被强制打断。请先核对目标表真实行数与数据，切勿直接重复导入。
-          </p>
-          <label class="inline-flex items-center gap-1.5 pt-1 cursor-pointer select-none font-medium text-danger">
-            <input
-              v-model="outcomeUnknownAck"
-              data-testid="data-import-outcome-unknown-ack"
-              type="checkbox"
-              :disabled="isRunning"
-            />
-            <span>我已人工核对目标表数据现状，知晓重复导入风险</span>
-          </label>
         </div>
 
         <!-- Rollback Notice -->
