@@ -89,15 +89,16 @@ function makeExplainResult(overrides: Partial<ExplainResult> = {}): ExplainResul
     summary: 'Hash Join (cost 1.20..248.50, rows 420)',
     durationMs: 14,
     warnings: ['全表扫描: orders', 'Using filesort', 'Using temporary', 'TEMP B-TREE'],
-    rawPlan: JSON.stringify([
-      {
-        Plan: {
-          'Node Type': 'Hash Join',
-          'Total Cost': 248.5,
-          'Plan Rows': 420,
-        },
-      },
-    ]),
+    rawPlan: `[
+  {
+    "Plan": {
+      "Node Type": "Hash Join",
+      "Total Cost": 248.5,
+      "Plan Rows": 420,
+      "ExactBigInt": 9007199254740993
+    }
+  }
+]`,
     root: {
       id: 'n1',
       nodeType: 'Hash Join',
@@ -372,23 +373,43 @@ describe('Phase 5 EXPLAIN Tree Analyzer & 5-Engine Schema Diff UI', () => {
       await wrapper.get('[data-testid="explain-collapse-all-btn"]').trigger('click')
       expect(wrapper.find('[data-testid="explain-node-n2"]').exists()).toBe(false)
 
-      // Switch to raw plan view & verify pretty-printed JSON
+      // Switch to raw plan view & verify verbatim rawPlan (preserving >2^53 integer precision)
       await wrapper.get('[data-testid="explain-view-raw"]').trigger('click')
       expect(wrapper.find('[data-testid="explain-tree-view"]').exists()).toBe(false)
       const rawText = wrapper.get('[data-testid="explain-raw-plan"]').text()
-      expect(rawText).toContain('"Node Type": "Hash Join"')
-      expect(rawText).toContain('"Total Cost": 248.5')
+      expect(rawText).toBe(res.rawPlan)
+      expect(rawText).toContain('9007199254740993')
 
-      // Copy raw plan
+      // Copy raw plan verbatim
       await wrapper.get('[data-testid="explain-copy-raw-btn"]').trigger('click')
       await flushPromises()
       expect(copySpy).toHaveBeenCalledTimes(1)
-      expect(copySpy.mock.calls[0][0]).toContain('"Node Type": "Hash Join"')
+      expect(copySpy.mock.calls[0][0]).toBe(res.rawPlan)
+      expect(copySpy.mock.calls[0][0]).toContain('9007199254740993')
       expect(uiStore.toasts.some((t) => t.message.includes('已复制原始执行计划'))).toBe(true)
 
       // Switch back to tree view
       await wrapper.get('[data-testid="explain-view-tree"]').trigger('click')
       expect(wrapper.find('[data-testid="explain-tree-view"]').exists()).toBe(true)
+    })
+
+    it('renders deep plan trees (>64 levels) iteratively without truncating nodes', () => {
+      // Build a 72-level deep chain (depth 0..71)
+      let current = { id: 'deep-71', nodeType: 'Seq Scan', relation: 'leaf_tbl' }
+      for (let d = 70; d >= 0; d--) {
+        current = { id: `deep-${d}`, nodeType: `NestLoop-${d}`, relation: '', children: [current] } as typeof current & {
+          children: typeof current[]
+        }
+      }
+      const deepRes = makeExplainResult({
+        root: current,
+        warnings: [],
+      })
+
+      const wrapper = mount(ExplainPlanTree, { props: { result: deepRes } })
+      expect(wrapper.text()).toContain('72 个节点')
+      expect(wrapper.find('[data-testid="explain-node-deep-0"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="explain-node-deep-71"]').exists()).toBe(true)
     })
   })
 
@@ -406,6 +427,7 @@ describe('Phase 5 EXPLAIN Tree Analyzer & 5-Engine Schema Diff UI', () => {
         connectionId: 'pg-1',
         database: 'app_db',
         schema: 'public',
+        schemaExplicit: true,
         sql: 'SELECT * FROM users;',
         statements: [
           {
@@ -472,6 +494,94 @@ describe('Phase 5 EXPLAIN Tree Analyzer & 5-Engine Schema Diff UI', () => {
 
       await wrapper.get('[data-testid="query-result-tab-explain"]').trigger('click')
       expect(wrapper.find('[data-testid="explain-plan-tree"]').exists()).toBe(true)
+    })
+
+    it('sends empty schema on default-scope PG tabs to preserve inherited search_path, explicit schema after switch, and clears/discards stale explain on DB/schema switch', async () => {
+      const connStore = useConnectionsStore()
+      const wsStore = useWorkspaceStore()
+
+      const pgConn = makeConn({ id: 'pg-1', name: 'pg-dev', driver: EngineType.EnginePostgres })
+      connStore.connections = [pgConn]
+      connStore.activeMap['pg-1'] = makeConnectResult({ connectionId: 'pg-1' })
+
+      // 1. Default-scope PG tab (schemaExplicit = false) sends schema: ''
+      const tab = reactive(makeQueryTab({
+        id: 'q-pg-default',
+        connectionId: 'pg-1',
+        database: 'app_db',
+        schema: 'public',
+        schemaExplicit: false,
+        schemaKnown: true,
+        sql: 'SELECT * FROM events;',
+      }))
+      wsStore.tabs.push(tab)
+      wsStore.activeTabId = tab.id
+
+      const explainSpy = vi.spyOn(api, 'explainSQL').mockResolvedValue(makeExplainResult())
+      await wsStore.explainQuery(tab.id, { runMode: 'current', cursorOffset: 0 })
+      expect(explainSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({ database: 'app_db', schema: '' }),
+      )
+      expect(tab.explainResult).not.toBeNull()
+
+      // 2. Switching schema sets schemaExplicit=true, clears previous explainResult, and subsequent explain sends explicit schema
+      vi.spyOn(api, 'switchTabSchema').mockResolvedValue({
+        tabId: tab.id,
+        connectionId: 'pg-1',
+        currentDb: 'app_db',
+        currentDbKnown: true,
+        currentSchema: 'analytics',
+        currentSchemaKnown: true,
+        contextVersion: 2,
+        sessionState: SessionState.SessionAliveIdle,
+        sessionEpoch: 1,
+        serverConnId: '100',
+        readOnly: false,
+      })
+      vi.spyOn(api, 'fetchCompletionCatalog').mockResolvedValue({ database: 'app_db', tables: {} })
+
+      await wsStore.switchQuerySchema(tab.id, 'analytics')
+      expect(tab.schemaExplicit).toBe(true)
+      expect(tab.explainResult).toBeNull()
+
+      await wsStore.explainQuery(tab.id, { runMode: 'current', cursorOffset: 0 })
+      expect(explainSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({ database: 'app_db', schema: 'analytics' }),
+      )
+
+      // 3. In-flight explain discarded & schemaExplicit reset when switching database
+      let resolveInflight!: (val: ExplainResult) => void
+      explainSpy.mockImplementationOnce(
+        () => new Promise<ExplainResult>((resolve) => {
+          resolveInflight = resolve
+        }),
+      )
+      vi.spyOn(api, 'switchTabDatabase').mockResolvedValue({
+        tabId: tab.id,
+        connectionId: 'pg-1',
+        currentDb: 'other_db',
+        currentDbKnown: true,
+        currentSchema: 'public',
+        currentSchemaKnown: true,
+        contextVersion: 3,
+        sessionState: SessionState.SessionAliveIdle,
+        sessionEpoch: 2,
+        serverConnId: '101',
+        readOnly: false,
+      })
+      vi.spyOn(api, 'listSchemas').mockResolvedValue(['public'])
+      vi.spyOn(api, 'listSchemaInfos').mockResolvedValue(makeSchemaInfos(['public']))
+
+      const pendingExplain = wsStore.explainQuery(tab.id, { runMode: 'current', cursorOffset: 0 })
+      await wsStore.switchQueryDatabase(tab.id, 'other_db')
+      expect(tab.schemaExplicit).toBe(false)
+      expect(tab.explainResult).toBeNull()
+
+      resolveInflight(makeExplainResult({ summary: 'stale-plan' }))
+      await pendingExplain
+      // Stale response from app_db must NOT overwrite state after switching to other_db
+      expect(tab.explainResult).toBeNull()
+      expect(tab.explainLoading).toBe(false)
     })
 
     it('renders structured error cleanly when api.explainSQL rejects non-SELECT SQL', async () => {
@@ -723,6 +833,16 @@ describe('Phase 5 EXPLAIN Tree Analyzer & 5-Engine Schema Diff UI', () => {
       expect(wrapper.get('[data-testid="schemadiff-sync-sql-cross-engine-msg"]').text()).toContain('仅支持同方言目标')
       expect((wrapper.get('[data-testid="schemadiff-copy-sync-sql"]').element as HTMLButtonElement).disabled).toBe(true)
       expect((wrapper.get('[data-testid="schemadiff-open-in-query"]').element as HTMLButtonElement).disabled).toBe(true)
+
+      // Cross-engine OnlyInSource / OnlyInTarget banners must NOT claim sync CREATE/DROP SQL was generated
+      await wrapper.get('[data-testid="schemadiff-filter-only_in_source"]').trigger('click')
+      expect(wrapper.get('[data-testid="schemadiff-detail-pane"]').text()).toContain('未自动生成同步')
+      await wrapper.get('[data-testid="schemadiff-filter-only_in_target"]').trigger('click')
+      expect(wrapper.get('[data-testid="schemadiff-detail-pane"]').text()).toContain('未生成同步删除语句')
+
+      // Distinct aria-labels on source/target selectors
+      expect(wrapper.get('[data-testid="schemadiff-source-conn"]').attributes('aria-label')).toBe('源端连接')
+      expect(wrapper.get('[data-testid="schemadiff-target-conn"]').attributes('aria-label')).toBe('目标端连接')
     })
 
     it('keeps Oracle Sync DDL preview copyable while disabling open-in-query with restricted read-only notice', async () => {
@@ -847,14 +967,102 @@ describe('Phase 5 EXPLAIN Tree Analyzer & 5-Engine Schema Diff UI', () => {
       await wrapper.get('[data-testid="schemadiff-open-in-query"]').trigger('click')
       expect(openQuerySpy).not.toHaveBeenCalled()
 
-      // 3. Switch back to staging-pg, then remove staging connection -> both canCompare & open-in-query disable
+      // 3. Switch back to staging-pg, then edit/save staging connection (bumps connection epoch) -> marks stale and blocks open-in-query
       await wrapper.get('[data-testid="schemadiff-target-conn"]').setValue('pg-stg')
       await flushPromises()
       expect(wrapper.find('[data-testid="schemadiff-stale-banner"]').exists()).toBe(false)
+
+      vi.spyOn(api, 'saveConnection').mockResolvedValue({ ...stgPg, updatedAt: Date.now() })
+      vi.spyOn(api, 'listConnections').mockResolvedValue([devPg, stgPg, prodPg])
+      await connStore.saveConnection({
+        id: stgPg.id,
+        name: stgPg.name,
+        driver: stgPg.driver,
+        envColor: stgPg.envColor,
+        readOnly: stgPg.readOnly,
+        updatePassword: false,
+        params: { ...stgPg.params, host: '10.0.0.99' },
+      })
+      await nextTick()
+      expect(wrapper.find('[data-testid="schemadiff-stale-banner"]').exists()).toBe(true)
+      expect((wrapper.get('[data-testid="schemadiff-open-in-query"]').element as HTMLButtonElement).disabled).toBe(true)
+      await wrapper.get('[data-testid="schemadiff-open-in-query"]').trigger('click')
+      expect(openQuerySpy).not.toHaveBeenCalled()
+
+      // 4. Re-compare, then start a second failing refresh -> old Sync DDL stays locked!
+      await wrapper.get('[data-testid="schemadiff-run-btn"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.find('[data-testid="schemadiff-stale-banner"]').exists()).toBe(false)
+      expect((wrapper.get('[data-testid="schemadiff-open-in-query"]').element as HTMLButtonElement).disabled).toBe(false)
+
+      vi.spyOn(api, 'compareSchemas').mockRejectedValueOnce({
+        code: ErrorCode.ErrInternal,
+        message: '临时超时',
+        retrySafe: true,
+      })
+      await wrapper.get('[data-testid="schemadiff-run-btn"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.find('[data-testid="schemadiff-stale-banner"]').exists()).toBe(true)
+      expect((wrapper.get('[data-testid="schemadiff-open-in-query"]').element as HTMLButtonElement).disabled).toBe(true)
+
+      // 5. Removing staging connection disables both canCompare & open-in-query
       connStore.connections = [devPg, prodPg]
       await nextTick()
       expect((wrapper.get('[data-testid="schemadiff-open-in-query"]').element as HTMLButtonElement).disabled).toBe(true)
       expect((wrapper.get('[data-testid="schemadiff-run-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+    })
+
+    it('disables Swap button while target metadata is loading and preserves target scope via CommandPalette', async () => {
+      const connStore = useConnectionsStore()
+      const schemaStore = useSchemaStore()
+      const wsStore = useWorkspaceStore()
+      const uiStore = useUiStore()
+
+      const pgA = makeConn({ id: 'pg-a', name: 'pg-a', driver: EngineType.EnginePostgres })
+      const pgB = makeConn({ id: 'pg-b', name: 'pg-b', driver: EngineType.EnginePostgres })
+      connStore.connections = [pgA, pgB]
+      connStore.activeMap['pg-a'] = makeConnectResult({ connectionId: 'pg-a', currentDb: 'db_a' })
+      connStore.activeMap['pg-b'] = makeConnectResult({ connectionId: 'pg-b', currentDb: 'db_b' })
+      schemaStore.databasesMap['pg-a'] = [{ name: 'db_a', isSystem: false }]
+      schemaStore.schemasMap[schemaStore.dbKey('pg-a', 'db_a')] = ['public']
+
+      let resolveDbs!: (dbs: Array<{ name: string; isSystem: boolean }>) => void
+      vi.spyOn(api, 'listDatabases').mockImplementationOnce(
+        () => new Promise((resolve) => {
+          resolveDbs = resolve
+        }),
+      )
+      vi.spyOn(api, 'listSchemas').mockResolvedValue(['public'])
+      vi.spyOn(api, 'listSchemaInfos').mockResolvedValue(makeSchemaInfos(['public']))
+
+      const tab = wsStore.openSchemaDiff({
+        sourceConnectionId: 'pg-a',
+        sourceDatabase: 'db_a',
+        sourceSchema: 'public',
+      })
+      const wrapper = mount(SchemaDiffView, { props: { tab, active: true } })
+      await flushPromises()
+
+      // Changing target to pg-b triggers loadingTargetMeta -> Swap must be disabled until metadata settles
+      await wrapper.get('[data-testid="schemadiff-target-conn"]').setValue('pg-b')
+      await nextTick()
+      expect((wrapper.get('[data-testid="schemadiff-swap-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+
+      resolveDbs([{ name: 'db_b', isSystem: false }])
+      await flushPromises()
+      expect((wrapper.get('[data-testid="schemadiff-swap-btn"]').element as HTMLButtonElement).disabled).toBe(false)
+      expect(tab.targetConnectionId).toBe('pg-b')
+      expect(tab.targetDatabase).toBe('db_b')
+
+      // Opening CommandPalette while already on schema_diff keeps active tab and preserves target selection
+      uiStore.openCommandPalette()
+      const palWrapper = mount(CommandPalette)
+      await nextTick()
+      const diffCmd = palWrapper.findAll('button').find((b) => b.text().includes('结构对比 (Schema Diff)'))
+      await diffCmd!.trigger('click')
+      expect(wsStore.activeTabId).toBe(tab.id)
+      expect(tab.targetConnectionId).toBe('pg-b')
+      expect(tab.targetDatabase).toBe('db_b')
     })
   })
 

@@ -175,78 +175,57 @@ func compareSinglePair(in CompareInput, res *dto.SchemaDiffResult) {
 	}
 }
 
+type matchedTableEntry struct {
+	displayName string
+	src         *dto.TableDesignSpec
+	dst         *dto.TableDesignSpec
+	unsupported []string
+	itemIdx     int
+}
+
+type deferredFKJob struct {
+	entryIdx    int
+	tableName   string
+	adaptedBase dto.TableDesignSpec
+	deferredFKs []dto.DesignerForeignKey
+}
+
 func compareSchemaTables(in CompareInput, res *dto.SchemaDiffResult) {
-	srcByKey := make(map[string]*dto.TableDesignSpec, len(in.SourceTables))
-	dstByKey := make(map[string]*dto.TableDesignSpec, len(in.TargetTables))
-	unsupByKey := make(map[string][]string)
-	displayByKey := make(map[string]string)
-
-	for _, s := range in.SourceTables {
-		if s == nil {
-			continue
-		}
-		k := identMatchKey(in.SourceEngine, in.TargetEngine, s.Table)
-		srcByKey[k] = s
-		if displayByKey[k] == "" {
-			displayByKey[k] = s.Table
-		}
-	}
-	for _, d := range in.TargetTables {
-		if d == nil {
-			continue
-		}
-		k := identMatchKey(in.SourceEngine, in.TargetEngine, d.Table)
-		dstByKey[k] = d
-		if displayByKey[k] == "" {
-			displayByKey[k] = d.Table
-		}
-	}
-	for _, u := range in.Unsupported {
-		k := identMatchKey(in.SourceEngine, in.TargetEngine, u.TableName)
-		unsupByKey[k] = appendUniqueStrings(unsupByKey[k], formatUnsupportedWithSide(u.Side, u.Reasons)...)
-		if displayByKey[k] == "" {
-			displayByKey[k] = u.TableName
-		}
+	entries, ambiguousGroups := matchSchemaTables(in)
+	for _, group := range ambiguousGroups {
+		res.Warnings = appendUniqueStrings(
+			res.Warnings,
+			fmt.Sprintf("检测到仅大小写不同的表名 (%s)，已按精确表名保留各自条目，请确认数据库大小写敏感配置", strings.Join(group, ", ")),
+		)
 	}
 
-	keys := make([]string, 0, len(displayByKey))
-	for k := range displayByKey {
-		keys = append(keys, k)
-	}
-	sort.Slice(keys, func(i, j int) bool {
-		li := strings.ToLower(displayByKey[keys[i]])
-		lj := strings.ToLower(displayByKey[keys[j]])
-		if li != lj {
-			return li < lj
-		}
-		return displayByKey[keys[i]] < displayByKey[keys[j]]
-	})
+	var onlyInSourceEntries []*matchedTableEntry
+	var modifiedEntries []*matchedTableEntry
+	var onlyInTargetEntries []*matchedTableEntry
+	var unsupportedEntries []*matchedTableEntry
 
-	itemIdxByKey := make(map[string]int, len(keys))
-	var onlyInSourceSpecs []*dto.TableDesignSpec
-	var modifiedKeys []string
-	var onlyInTargetKeys []string
-	var unsupportedKeys []string
-
-	for _, k := range keys {
-		src := srcByKey[k]
-		dst := dstByKey[k]
-		item := buildTableDiffItem(in, displayByKey[k], src, dst, unsupByKey[k])
-		itemIdxByKey[k] = len(res.Tables)
+	for i := range entries {
+		e := &entries[i]
+		item := buildTableDiffItem(in, e.displayName, e.src, e.dst, e.unsupported)
+		e.itemIdx = len(res.Tables)
 		res.Tables = append(res.Tables, item)
 		tallySummary(&res.Summary, item.Status)
 
 		switch item.Status {
 		case dto.SchemaDiffStatusOnlyInSource:
-			if src != nil {
-				onlyInSourceSpecs = append(onlyInSourceSpecs, src)
+			if e.src != nil {
+				onlyInSourceEntries = append(onlyInSourceEntries, e)
 			}
 		case dto.SchemaDiffStatusModified:
-			modifiedKeys = append(modifiedKeys, k)
+			if e.src != nil && e.dst != nil {
+				modifiedEntries = append(modifiedEntries, e)
+			}
 		case dto.SchemaDiffStatusOnlyInTarget:
-			onlyInTargetKeys = append(onlyInTargetKeys, k)
+			if e.dst != nil {
+				onlyInTargetEntries = append(onlyInTargetEntries, e)
+			}
 		case dto.SchemaDiffStatusUnsupported:
-			unsupportedKeys = append(unsupportedKeys, k)
+			unsupportedEntries = append(unsupportedEntries, e)
 		}
 	}
 
@@ -254,26 +233,70 @@ func compareSchemaTables(in CompareInput, res *dto.SchemaDiffResult) {
 		return
 	}
 
+	srcScope := effectiveOwnerScope(in.SourceEngine, in.SourceDatabase, in.SourceSchema)
 	var sections []string
 
-	// 1. CREATE TABLE for only_in_source tables in FK dependency order.
-	if len(onlyInSourceSpecs) > 0 {
-		srcScope := effectiveOwnerScope(in.SourceEngine, in.SourceDatabase, in.SourceSchema)
-		orderedCreates, cyclic := topoSortCreateTables(in.TargetEngine, srcScope, onlyInSourceSpecs)
+	// Identify modified target parent specs so cross-section FKs (only_in_source child ->
+	// modified parent whose PK/UNIQUE constraint is added in Section 2) are ordered safely.
+	modifiedDstSpecs := make([]*dto.TableDesignSpec, 0, len(modifiedEntries))
+	for _, me := range modifiedEntries {
+		modifiedDstSpecs = append(modifiedDstSpecs, me.dst)
+	}
+
+	var (
+		immediateCreates []*matchedTableEntry
+		deferredCreates  []*matchedTableEntry // SQLite only: child tables deferred after Section 2
+		deferredFKJobs   []deferredFKJob      // non-SQLite: FKs deferred to ALTER TABLE ADD CONSTRAINT after Section 2
+	)
+	if len(onlyInSourceEntries) > 0 {
+		if in.TargetEngine == dto.EngineSQLite {
+			immediateCreates, deferredCreates = partitionSQLiteDeferredCreates(in, srcScope, onlyInSourceEntries, modifiedDstSpecs)
+		} else {
+			immediateCreates = onlyInSourceEntries
+		}
+	}
+
+	// 1. CREATE TABLE for immediate only_in_source tables in FK dependency order.
+	if len(immediateCreates) > 0 {
+		orderedCreates, cyclic := topoSortCreateEntries(in.SourceEngine, in.TargetEngine, srcScope, immediateCreates)
 		if len(cyclic) > 0 {
 			warn := fmt.Sprintf("检测到新增表之间存在循环外键依赖 (%s)，建表顺序已按名称排序；执行前可能需要分步添加外键", strings.Join(cyclic, ", "))
 			res.Warnings = appendUniqueStrings(res.Warnings, warn)
 		}
 		var createBlocks []string
-		for _, spec := range orderedCreates {
-			k := identMatchKey(in.SourceEngine, in.TargetEngine, spec.Table)
-			idx := itemIdxByKey[k]
-			sqlText, warns, unsup := buildCreateSyncSQL(in, spec)
-			res.Tables[idx].SyncSQL = sqlText
-			res.Tables[idx].SyncWarnings = appendUniqueStrings(res.Tables[idx].SyncWarnings, warns...)
+		for _, e := range orderedCreates {
+			specForCreate := e.src
+			var deferredFKs []dto.DesignerForeignKey
+			if in.TargetEngine != dto.EngineSQLite && len(modifiedDstSpecs) > 0 && len(e.src.ForeignKeys) > 0 {
+				var keepFKs []dto.DesignerForeignKey
+				for _, fk := range e.src.ForeignKeys {
+					if fkDependsOnModifiedParentConstraint(in, srcScope, fk, modifiedDstSpecs) {
+						deferredFKs = append(deferredFKs, fk)
+					} else {
+						keepFKs = append(keepFKs, fk)
+					}
+				}
+				if len(deferredFKs) > 0 {
+					trimmed := cloneTableDesignSpec(e.src)
+					trimmed.ForeignKeys = keepFKs
+					specForCreate = &trimmed
+				}
+			}
+
+			sqlText, warns, unsup := buildCreateSyncSQL(in, specForCreate)
+			res.Tables[e.itemIdx].SyncSQL = sqlText
+			res.Tables[e.itemIdx].SyncWarnings = appendUniqueStrings(res.Tables[e.itemIdx].SyncWarnings, warns...)
 			if len(unsup) > 0 {
-				res.Tables[idx].UnsupportedReasons = appendUniqueStrings(res.Tables[idx].UnsupportedReasons, unsup...)
-				res.Warnings = appendUniqueStrings(res.Warnings, fmt.Sprintf("表 %s 无法自动生成 CREATE 同步语句: %s", spec.Table, strings.Join(unsup, "; ")))
+				res.Tables[e.itemIdx].UnsupportedReasons = appendUniqueStrings(res.Tables[e.itemIdx].UnsupportedReasons, unsup...)
+				res.Warnings = appendUniqueStrings(res.Warnings, fmt.Sprintf("表 %s 无法自动生成 CREATE 同步语句: %s", e.src.Table, strings.Join(unsup, "; ")))
+			} else if len(deferredFKs) > 0 {
+				adaptedBase := adaptSourceForTargetCreate(in, specForCreate)
+				deferredFKJobs = append(deferredFKJobs, deferredFKJob{
+					entryIdx:    e.itemIdx,
+					tableName:   e.src.Table,
+					adaptedBase: adaptedBase,
+					deferredFKs: deferredFKs,
+				})
 			}
 			if sqlText != "" {
 				createBlocks = append(createBlocks, sqlText)
@@ -285,19 +308,16 @@ func compareSchemaTables(in CompareInput, res *dto.SchemaDiffResult) {
 	}
 
 	// 2. ALTER TABLE / SQLite safe rebuild for modified tables.
-	if len(modifiedKeys) > 0 {
+	if len(modifiedEntries) > 0 {
 		var alterBlocks []string
-		for _, k := range modifiedKeys {
-			idx := itemIdxByKey[k]
-			src := srcByKey[k]
-			dst := dstByKey[k]
-			sqlText, rebuild, warns, unsup := buildAlterSyncSQL(in, src, dst)
-			res.Tables[idx].SyncSQL = sqlText
-			res.Tables[idx].RequiresRebuild = rebuild
-			res.Tables[idx].SyncWarnings = appendUniqueStrings(res.Tables[idx].SyncWarnings, warns...)
+		for _, e := range modifiedEntries {
+			sqlText, rebuild, warns, unsup := buildAlterSyncSQL(in, e.src, e.dst)
+			res.Tables[e.itemIdx].SyncSQL = sqlText
+			res.Tables[e.itemIdx].RequiresRebuild = rebuild
+			res.Tables[e.itemIdx].SyncWarnings = appendUniqueStrings(res.Tables[e.itemIdx].SyncWarnings, warns...)
 			if len(unsup) > 0 {
-				res.Tables[idx].UnsupportedReasons = appendUniqueStrings(res.Tables[idx].UnsupportedReasons, unsup...)
-				res.Warnings = appendUniqueStrings(res.Warnings, fmt.Sprintf("表 %s 无法自动生成 ALTER 同步语句: %s", res.Tables[idx].TableName, strings.Join(unsup, "; ")))
+				res.Tables[e.itemIdx].UnsupportedReasons = appendUniqueStrings(res.Tables[e.itemIdx].UnsupportedReasons, unsup...)
+				res.Warnings = appendUniqueStrings(res.Warnings, fmt.Sprintf("表 %s 无法自动生成 ALTER 同步语句: %s", res.Tables[e.itemIdx].TableName, strings.Join(unsup, "; ")))
 			}
 			if sqlText != "" {
 				alterBlocks = append(alterBlocks, sqlText)
@@ -308,18 +328,64 @@ func compareSchemaTables(in CompareInput, res *dto.SchemaDiffResult) {
 		}
 	}
 
-	// 3. Commented DROP safety notes for only_in_target tables (NEVER auto-dropped silently).
-	if len(onlyInTargetKeys) > 0 {
-		var dropNotes []string
-		for _, k := range onlyInTargetKeys {
-			idx := itemIdxByKey[k]
-			dst := dstByKey[k]
-			if dst == nil {
-				continue
+	// 2b (SQLite). Deferred CREATE TABLE for only_in_source child tables whose parent constraints are added in Section 2.
+	if len(deferredCreates) > 0 {
+		orderedDeferred, cyclic := topoSortCreateEntries(in.SourceEngine, in.TargetEngine, srcScope, deferredCreates)
+		if len(cyclic) > 0 {
+			warn := fmt.Sprintf("检测到延迟新增表之间存在循环外键依赖 (%s)，建表顺序已按名称排序；执行前可能需要分步添加外键", strings.Join(cyclic, ", "))
+			res.Warnings = appendUniqueStrings(res.Warnings, warn)
+		}
+		var deferredBlocks []string
+		for _, e := range orderedDeferred {
+			sqlText, warns, unsup := buildCreateSyncSQL(in, e.src)
+			res.Tables[e.itemIdx].SyncSQL = sqlText
+			res.Tables[e.itemIdx].SyncWarnings = appendUniqueStrings(res.Tables[e.itemIdx].SyncWarnings, warns...)
+			res.Tables[e.itemIdx].SyncWarnings = appendUniqueStrings(res.Tables[e.itemIdx].SyncWarnings, "该表外键依赖已修改父表的新增约束，已延后至父表重建完成后创建")
+			if len(unsup) > 0 {
+				res.Tables[e.itemIdx].UnsupportedReasons = appendUniqueStrings(res.Tables[e.itemIdx].UnsupportedReasons, unsup...)
+				res.Warnings = appendUniqueStrings(res.Warnings, fmt.Sprintf("表 %s 无法自动生成 CREATE 同步语句: %s", e.src.Table, strings.Join(unsup, "; ")))
 			}
-			note := buildDropCommentSQL(in.TargetEngine, in.TargetDatabase, in.TargetSchema, dst.Table)
-			res.Tables[idx].SyncSQL = note
-			res.Tables[idx].SyncWarnings = appendUniqueStrings(res.Tables[idx].SyncWarnings, "仅目标库存在的表默认以注释形式提示，不会自动生成可执行 DROP 语句")
+			if sqlText != "" {
+				deferredBlocks = append(deferredBlocks, sqlText)
+			}
+		}
+		if len(deferredBlocks) > 0 {
+			sections = append(sections, "-- ============================================================\n-- 2b. 延迟创建依赖已修改父表约束的新增表 (按外键依赖顺序)\n-- ============================================================\n\n"+strings.Join(deferredBlocks, "\n\n"))
+		}
+	}
+
+	// 2b (non-SQLite). Deferred ALTER TABLE ADD CONSTRAINT FOREIGN KEY after Section 2 parent alterations.
+	if len(deferredFKJobs) > 0 {
+		var fkBlocks []string
+		for _, job := range deferredFKJobs {
+			fkSQL, warns, unsup := buildDeferredFKsSyncSQL(in, job.adaptedBase, job.deferredFKs)
+			res.Tables[job.entryIdx].SyncWarnings = appendUniqueStrings(res.Tables[job.entryIdx].SyncWarnings, warns...)
+			res.Tables[job.entryIdx].SyncWarnings = appendUniqueStrings(res.Tables[job.entryIdx].SyncWarnings, "部分外键依赖已修改父表的新增主键或唯一约束，已延后至父表变更后添加")
+			if len(unsup) > 0 {
+				res.Tables[job.entryIdx].UnsupportedReasons = appendUniqueStrings(res.Tables[job.entryIdx].UnsupportedReasons, unsup...)
+				res.Warnings = appendUniqueStrings(res.Warnings, fmt.Sprintf("表 %s 无法自动生成延迟外键语句: %s", job.tableName, strings.Join(unsup, "; ")))
+			}
+			if fkSQL != "" {
+				if res.Tables[job.entryIdx].SyncSQL != "" {
+					res.Tables[job.entryIdx].SyncSQL += "\n\n" + fkSQL
+				} else {
+					res.Tables[job.entryIdx].SyncSQL = fkSQL
+				}
+				fkBlocks = append(fkBlocks, fkSQL)
+			}
+		}
+		if len(fkBlocks) > 0 {
+			sections = append(sections, "-- ============================================================\n-- 2b. 延迟添加依赖已修改父表约束的外键\n-- ============================================================\n\n"+strings.Join(fkBlocks, "\n\n"))
+		}
+	}
+
+	// 3. Commented DROP safety notes for only_in_target tables (NEVER auto-dropped silently).
+	if len(onlyInTargetEntries) > 0 {
+		var dropNotes []string
+		for _, e := range onlyInTargetEntries {
+			note := buildDropCommentSQL(in.TargetEngine, in.TargetDatabase, in.TargetSchema, e.dst.Table)
+			res.Tables[e.itemIdx].SyncSQL = note
+			res.Tables[e.itemIdx].SyncWarnings = appendUniqueStrings(res.Tables[e.itemIdx].SyncWarnings, "仅目标库存在的表默认以注释形式提示，不会自动生成可执行 DROP 语句")
 			dropNotes = append(dropNotes, note)
 		}
 		if len(dropNotes) > 0 {
@@ -328,11 +394,10 @@ func compareSchemaTables(in CompareInput, res *dto.SchemaDiffResult) {
 	}
 
 	// 4. Optional informational note for unsupported tables skipped from sync SQL.
-	if len(unsupportedKeys) > 0 {
+	if len(unsupportedEntries) > 0 {
 		var skipLines []string
-		for _, k := range unsupportedKeys {
-			idx := itemIdxByKey[k]
-			item := res.Tables[idx]
+		for _, e := range unsupportedEntries {
+			item := res.Tables[e.itemIdx]
 			skipLines = append(skipLines, fmt.Sprintf("-- [已跳过不支持的表] %s: %s", sanitizeCommentInline(item.TableName), sanitizeCommentInline(strings.Join(item.UnsupportedReasons, "; "))))
 		}
 		if len(skipLines) > 0 {
@@ -341,6 +406,264 @@ func compareSchemaTables(in CompareInput, res *dto.SchemaDiffResult) {
 	}
 
 	res.SyncSQL = strings.Join(sections, "\n\n")
+}
+
+// matchSchemaTables pairs source and target tables without ever overwriting distinct catalog identifiers.
+// Pass 1 matches exact names; Pass 2 performs case-folded fallback ONLY when case folding is allowed
+// AND strictly 1 unmatched source and 1 unmatched target share the folded key without colliding with an
+// exact match. Otherwise every distinct table is preserved and ambiguous case-variant groups are reported.
+func matchSchemaTables(in CompareInput) ([]matchedTableEntry, [][]string) {
+	allowFold := identFoldAllowed(in.SourceEngine, in.TargetEngine)
+
+	var srcList []*dto.TableDesignSpec
+	srcSeen := make(map[string]bool, len(in.SourceTables))
+	for _, s := range in.SourceTables {
+		if s == nil || srcSeen[s.Table] {
+			continue
+		}
+		srcSeen[s.Table] = true
+		srcList = append(srcList, s)
+	}
+
+	var dstList []*dto.TableDesignSpec
+	dstSeen := make(map[string]bool, len(in.TargetTables))
+	for _, d := range in.TargetTables {
+		if d == nil || dstSeen[d.Table] {
+			continue
+		}
+		dstSeen[d.Table] = true
+		dstList = append(dstList, d)
+	}
+
+	unsupByExact := make(map[string][]string)
+	var unsupOrder []string
+	for _, u := range in.Unsupported {
+		if _, exists := unsupByExact[u.TableName]; !exists {
+			unsupOrder = append(unsupOrder, u.TableName)
+		}
+		unsupByExact[u.TableName] = appendUniqueStrings(unsupByExact[u.TableName], formatUnsupportedWithSide(u.Side, u.Reasons)...)
+	}
+	consumedUnsup := make(map[string]bool)
+
+	dstIdxByExact := make(map[string]int, len(dstList))
+	for j, d := range dstList {
+		dstIdxByExact[d.Table] = j
+	}
+
+	srcMatched := make([]bool, len(srcList))
+	dstMatched := make([]bool, len(dstList))
+	exactFoldNames := make(map[string][]string)
+
+	var entries []matchedTableEntry
+
+	// Pass 1: exact table name matches.
+	for i, s := range srcList {
+		if j, ok := dstIdxByExact[s.Table]; ok && !dstMatched[j] {
+			srcMatched[i] = true
+			dstMatched[j] = true
+			var unsup []string
+			if u, has := unsupByExact[s.Table]; has {
+				unsup = appendUniqueStrings(unsup, u...)
+				consumedUnsup[s.Table] = true
+			}
+			entries = append(entries, matchedTableEntry{
+				displayName: s.Table,
+				src:         s,
+				dst:         dstList[j],
+				unsupported: unsup,
+			})
+			fk := strings.ToLower(s.Table)
+			exactFoldNames[fk] = appendUniqueStrings(exactFoldNames[fk], s.Table)
+		}
+	}
+
+	var ambiguousGroups [][]string
+
+	// Pass 2: unambiguous 1-to-1 case-fold fallback (when engine / cross-engine permits folding).
+	if allowFold {
+		unmatchedSrcByFold := make(map[string][]int)
+		unmatchedDstByFold := make(map[string][]int)
+		foldKeysSet := make(map[string]bool)
+
+		for i, s := range srcList {
+			if srcMatched[i] {
+				continue
+			}
+			fk := strings.ToLower(s.Table)
+			unmatchedSrcByFold[fk] = append(unmatchedSrcByFold[fk], i)
+			foldKeysSet[fk] = true
+		}
+		for j, d := range dstList {
+			if dstMatched[j] {
+				continue
+			}
+			fk := strings.ToLower(d.Table)
+			unmatchedDstByFold[fk] = append(unmatchedDstByFold[fk], j)
+			foldKeysSet[fk] = true
+		}
+
+		foldKeys := make([]string, 0, len(foldKeysSet))
+		for fk := range foldKeysSet {
+			foldKeys = append(foldKeys, fk)
+		}
+		sort.Strings(foldKeys)
+
+		for _, fk := range foldKeys {
+			sIdxs := unmatchedSrcByFold[fk]
+			dIdxs := unmatchedDstByFold[fk]
+			hasExact := len(exactFoldNames[fk]) > 0
+
+			if len(sIdxs) == 1 && len(dIdxs) == 1 && !hasExact {
+				si, dj := sIdxs[0], dIdxs[0]
+				srcMatched[si] = true
+				dstMatched[dj] = true
+				var unsup []string
+				if u, has := unsupByExact[srcList[si].Table]; has {
+					unsup = appendUniqueStrings(unsup, u...)
+					consumedUnsup[srcList[si].Table] = true
+				}
+				if u, has := unsupByExact[dstList[dj].Table]; has {
+					unsup = appendUniqueStrings(unsup, u...)
+					consumedUnsup[dstList[dj].Table] = true
+				}
+				entries = append(entries, matchedTableEntry{
+					displayName: srcList[si].Table,
+					src:         srcList[si],
+					dst:         dstList[dj],
+					unsupported: unsup,
+				})
+				continue
+			}
+
+			// Check if multiple distinct case variants coexist across unmatched/exact entries.
+			var distinct []string
+			distinct = appendUniqueStrings(distinct, exactFoldNames[fk]...)
+			for _, si := range sIdxs {
+				distinct = appendUniqueStrings(distinct, srcList[si].Table)
+			}
+			for _, dj := range dIdxs {
+				distinct = appendUniqueStrings(distinct, dstList[dj].Table)
+			}
+			if len(distinct) > 1 {
+				sort.Strings(distinct)
+				ambiguousGroups = append(ambiguousGroups, distinct)
+			}
+		}
+	}
+
+	// Pass 3: remaining unmatched source tables, target tables, and standalone unsupported tables.
+	for i, s := range srcList {
+		if srcMatched[i] {
+			continue
+		}
+		var unsup []string
+		if u, has := unsupByExact[s.Table]; has {
+			unsup = appendUniqueStrings(unsup, u...)
+			consumedUnsup[s.Table] = true
+		}
+		entries = append(entries, matchedTableEntry{
+			displayName: s.Table,
+			src:         s,
+			unsupported: unsup,
+		})
+	}
+	for j, d := range dstList {
+		if dstMatched[j] {
+			continue
+		}
+		var unsup []string
+		if u, has := unsupByExact[d.Table]; has {
+			unsup = appendUniqueStrings(unsup, u...)
+			consumedUnsup[d.Table] = true
+		}
+		entries = append(entries, matchedTableEntry{
+			displayName: d.Table,
+			dst:         d,
+			unsupported: unsup,
+		})
+	}
+	for _, name := range unsupOrder {
+		if consumedUnsup[name] {
+			continue
+		}
+		entries = append(entries, matchedTableEntry{
+			displayName: name,
+			unsupported: unsupByExact[name],
+		})
+	}
+
+	sort.Slice(entries, func(i, j int) bool {
+		li := strings.ToLower(entries[i].displayName)
+		lj := strings.ToLower(entries[j].displayName)
+		if li != lj {
+			return li < lj
+		}
+		return entries[i].displayName < entries[j].displayName
+	})
+
+	return entries, ambiguousGroups
+}
+
+// matchDistinctPairs performs exact-first matching between source and target slices without ever
+// overwriting distinct identifiers on the same side. When allowFold is true, remaining unmatched
+// items fall back to case-insensitive matching ONLY when strictly 1 unmatched source and 1 unmatched
+// target share the folded key and no exact match already claimed that folded key.
+func matchDistinctPairs(srcNames, dstNames []string, allowFold bool) (srcToDst []int, dstMatched []bool) {
+	srcToDst = make([]int, len(srcNames))
+	for i := range srcToDst {
+		srcToDst[i] = -1
+	}
+	dstMatched = make([]bool, len(dstNames))
+
+	dstByExact := make(map[string][]int, len(dstNames))
+	for j, dn := range dstNames {
+		dstByExact[dn] = append(dstByExact[dn], j)
+	}
+	exactFolded := make(map[string]bool)
+
+	// Pass 1: exact matches.
+	for i, sn := range srcNames {
+		if cands, ok := dstByExact[sn]; ok {
+			for _, j := range cands {
+				if !dstMatched[j] {
+					srcToDst[i] = j
+					dstMatched[j] = true
+					exactFolded[strings.ToLower(sn)] = true
+					break
+				}
+			}
+		}
+	}
+
+	if !allowFold {
+		return srcToDst, dstMatched
+	}
+
+	// Pass 2: unambiguous 1-to-1 case-fold fallback.
+	unmatchedSrc := make(map[string][]int)
+	unmatchedDst := make(map[string][]int)
+	for i, sn := range srcNames {
+		if srcToDst[i] >= 0 {
+			continue
+		}
+		fk := strings.ToLower(sn)
+		unmatchedSrc[fk] = append(unmatchedSrc[fk], i)
+	}
+	for j, dn := range dstNames {
+		if dstMatched[j] {
+			continue
+		}
+		fk := strings.ToLower(dn)
+		unmatchedDst[fk] = append(unmatchedDst[fk], j)
+	}
+	for fk, sIdxs := range unmatchedSrc {
+		dIdxs := unmatchedDst[fk]
+		if len(sIdxs) == 1 && len(dIdxs) == 1 && !exactFolded[fk] {
+			srcToDst[sIdxs[0]] = dIdxs[0]
+			dstMatched[dIdxs[0]] = true
+		}
+	}
+	return srcToDst, dstMatched
 }
 
 func buildTableDiffItem(
@@ -430,7 +753,7 @@ func populateTableStructuralDiffs(in CompareInput, src, dst *dto.TableDesignSpec
 	dstScope := effectiveOwnerScope(in.TargetEngine, in.TargetDatabase, in.TargetSchema)
 	item.ColumnDiffs = diffColumns(in.SourceEngine, in.TargetEngine, sameEngine, src.Columns, dst.Columns)
 	item.IndexDiffs = diffIndexes(in.SourceEngine, in.TargetEngine, sameEngine, src.Indexes, dst.Indexes)
-	item.FKDiffs = diffForeignKeys(in.SourceEngine, in.TargetEngine, srcScope, dstScope, src.ForeignKeys, dst.ForeignKeys)
+	item.FKDiffs = diffForeignKeys(in.SourceEngine, in.TargetEngine, srcScope, dstScope, src.Table, dst.Table, src.ForeignKeys, dst.ForeignKeys)
 	item.CheckDiffs = diffChecks(in.SourceEngine, in.TargetEngine, src.Checks, dst.Checks)
 	item.OptionDiffs = diffOptions(in.SourceEngine, in.TargetEngine, sameEngine, src, dst)
 }
@@ -480,18 +803,21 @@ func diffColumns(
 	sameEngine bool,
 	srcCols, dstCols []dto.DesignerColumn,
 ) []dto.ColumnDiff {
-	dstByKey := make(map[string]dto.DesignerColumn, len(dstCols))
-	for _, dc := range dstCols {
-		dstByKey[identMatchKey(srcEngine, dstEngine, dc.Name)] = dc
+	srcNames := make([]string, len(srcCols))
+	for i, c := range srcCols {
+		srcNames[i] = c.Name
+	}
+	dstNames := make([]string, len(dstCols))
+	for j, c := range dstCols {
+		dstNames[j] = c.Name
 	}
 
-	matchedDst := make(map[string]bool, len(dstCols))
+	srcToDst, dstMatched := matchDistinctPairs(srcNames, dstNames, identFoldAllowed(srcEngine, dstEngine))
 	var diffs []dto.ColumnDiff
 
-	for _, sc := range srcCols {
-		k := identMatchKey(srcEngine, dstEngine, sc.Name)
-		dc, ok := dstByKey[k]
-		if !ok {
+	for i, sc := range srcCols {
+		dj := srcToDst[i]
+		if dj < 0 {
 			cp := cloneDesignerColumn(sc)
 			diffs = append(diffs, dto.ColumnDiff{
 				Name:   sc.Name,
@@ -500,7 +826,7 @@ func diffColumns(
 			})
 			continue
 		}
-		matchedDst[k] = true
+		dc := dstCols[dj]
 		changes := compareColumnFields(srcEngine, dstEngine, sameEngine, sc, dc)
 		if len(changes) > 0 {
 			scp := cloneDesignerColumn(sc)
@@ -515,9 +841,8 @@ func diffColumns(
 		}
 	}
 
-	for _, dc := range dstCols {
-		k := identMatchKey(srcEngine, dstEngine, dc.Name)
-		if matchedDst[k] {
+	for j, dc := range dstCols {
+		if dstMatched[j] {
 			continue
 		}
 		cp := cloneDesignerColumn(dc)
@@ -721,17 +1046,20 @@ func diffIndexes(
 
 	var diffs []dto.IndexDiff
 
-	// 1. Named indexes matched by identifier key.
-	dstByKey := make(map[string]dto.DesignerIndex, len(dstNamed))
-	for _, di := range dstNamed {
-		dstByKey[identMatchKey(srcEngine, dstEngine, di.Name)] = di
+	// 1. Named indexes matched via exact-first + unambiguous 1-to-1 case-fold fallback.
+	srcNames := make([]string, len(srcNamed))
+	for i, idx := range srcNamed {
+		srcNames[i] = idx.Name
 	}
-	matchedDst := make(map[string]bool, len(dstNamed))
+	dstNames := make([]string, len(dstNamed))
+	for j, idx := range dstNamed {
+		dstNames[j] = idx.Name
+	}
+	srcToDst, dstMatched := matchDistinctPairs(srcNames, dstNames, identFoldAllowed(srcEngine, dstEngine))
 
-	for _, si := range srcNamed {
-		k := identMatchKey(srcEngine, dstEngine, si.Name)
-		di, ok := dstByKey[k]
-		if !ok {
+	for i, si := range srcNamed {
+		dj := srcToDst[i]
+		if dj < 0 {
 			cp := cloneDesignerIndex(si)
 			diffs = append(diffs, dto.IndexDiff{
 				Name:   si.Name,
@@ -740,7 +1068,7 @@ func diffIndexes(
 			})
 			continue
 		}
-		matchedDst[k] = true
+		di := dstNamed[dj]
 		changes := compareIndexFields(srcEngine, dstEngine, sameEngine, si, di)
 		if len(changes) > 0 {
 			scp := cloneDesignerIndex(si)
@@ -754,9 +1082,8 @@ func diffIndexes(
 			})
 		}
 	}
-	for _, di := range dstNamed {
-		k := identMatchKey(srcEngine, dstEngine, di.Name)
-		if matchedDst[k] {
+	for j, di := range dstNamed {
+		if dstMatched[j] {
 			continue
 		}
 		cp := cloneDesignerIndex(di)
@@ -767,7 +1094,7 @@ func diffIndexes(
 		})
 	}
 
-	// 2. SQLite inline UNIQUE autoindexes matched structurally by (Unique, Columns).
+	// 2. SQLite inline UNIQUE autoindexes matched structurally by length-prefixed (Unique, Columns).
 	matchedAutoDst := make([]bool, len(dstAuto))
 	for _, si := range srcAuto {
 		sig := autoIndexSig(srcEngine, dstEngine, si)
@@ -911,56 +1238,142 @@ func isSQLiteAutoIndex(idx dto.DesignerIndex) bool {
 		strings.TrimSpace(idx.RawCreateSQL) == ""
 }
 
+// autoIndexSig encodes (Unique, len(Columns), length-prefixed column keys) so composite column
+// boundaries are unambiguous (e.g. UNIQUE("a,b") never collides with UNIQUE(a, b)).
 func autoIndexSig(srcEngine, dstEngine dto.EngineType, idx dto.DesignerIndex) string {
-	cols := make([]string, len(idx.Columns))
-	for i, c := range idx.Columns {
-		cols[i] = identMatchKey(srcEngine, dstEngine, c)
+	var sb strings.Builder
+	if idx.Unique {
+		sb.WriteString("1:")
+	} else {
+		sb.WriteString("0:")
 	}
-	return fmt.Sprintf("%t:%s", idx.Unique, strings.Join(cols, ","))
+	sb.WriteString(strconv.Itoa(len(idx.Columns)))
+	for _, c := range idx.Columns {
+		k := identMatchKey(srcEngine, dstEngine, c)
+		sb.WriteByte('|')
+		sb.WriteString(strconv.Itoa(len(k)))
+		sb.WriteByte(':')
+		sb.WriteString(k)
+	}
+	return sb.String()
 }
 
 // --- Foreign Key Diff ---
 
+// refSchemaKey distinguishes local-schema/local-database references from external schema names
+// without relying on a string sentinel that could collide with a literal schema name.
+type refSchemaKey struct {
+	local bool
+	key   string
+}
+
+func effectiveRefSchemaKey(srcEngine, dstEngine dto.EngineType, ownScope, refSchema string) refSchemaKey {
+	rs := strings.TrimSpace(refSchema)
+	os := strings.TrimSpace(ownScope)
+	if rs == "" || (os != "" && identMatchKey(srcEngine, dstEngine, rs) == identMatchKey(srcEngine, dstEngine, os)) {
+		return refSchemaKey{local: true}
+	}
+	return refSchemaKey{local: false, key: identMatchKey(srcEngine, dstEngine, rs)}
+}
+
+func isLocalSelfRefFK(
+	srcEngine, dstEngine dto.EngineType,
+	ownScope, ownTable string,
+	fk dto.DesignerForeignKey,
+) bool {
+	if ownTable == "" || fk.RefTable == "" {
+		return false
+	}
+	if !effectiveRefSchemaKey(srcEngine, dstEngine, ownScope, fk.RefSchema).local {
+		return false
+	}
+	return identMatchKey(srcEngine, dstEngine, fk.RefTable) == identMatchKey(srcEngine, dstEngine, ownTable)
+}
+
+func matchForeignKeyPairs(
+	srcEngine, dstEngine dto.EngineType,
+	srcScope, dstScope, srcTable, dstTable string,
+	srcFKs, dstFKs []dto.DesignerForeignKey,
+) (srcToDst []int, dstMatched []bool) {
+	srcToDst = make([]int, len(srcFKs))
+	for i := range srcToDst {
+		srcToDst[i] = -1
+	}
+	dstMatched = make([]bool, len(dstFKs))
+
+	// Pass 1a: named FKs matched via exact-first + unambiguous case-fold fallback.
+	var namedSrcIdx, namedDstIdx []int
+	var namedSrcNames, namedDstNames []string
+	for i, sfk := range srcFKs {
+		if strings.TrimSpace(sfk.Name) != "" {
+			namedSrcIdx = append(namedSrcIdx, i)
+			namedSrcNames = append(namedSrcNames, sfk.Name)
+		}
+	}
+	for j, dfk := range dstFKs {
+		if strings.TrimSpace(dfk.Name) != "" {
+			namedDstIdx = append(namedDstIdx, j)
+			namedDstNames = append(namedDstNames, dfk.Name)
+		}
+	}
+	namedMatches, _ := matchDistinctPairs(namedSrcNames, namedDstNames, identFoldAllowed(srcEngine, dstEngine))
+	for ni, djRel := range namedMatches {
+		if djRel >= 0 {
+			si := namedSrcIdx[ni]
+			dj := namedDstIdx[djRel]
+			srcToDst[si] = dj
+			dstMatched[dj] = true
+		}
+	}
+
+	// Pass 1b: exact structural match across ALL unnamed source FKs before any anchor fallback.
+	for i, sfk := range srcFKs {
+		if srcToDst[i] >= 0 || strings.TrimSpace(sfk.Name) != "" {
+			continue
+		}
+		for j, dfk := range dstFKs {
+			if dstMatched[j] || strings.TrimSpace(dfk.Name) != "" {
+				continue
+			}
+			if len(compareFKFields(srcEngine, dstEngine, srcScope, dstScope, srcTable, dstTable, sfk, dfk)) == 0 {
+				srcToDst[i] = j
+				dstMatched[j] = true
+				break
+			}
+		}
+	}
+
+	// Pass 2: anchor fallback (columns, refSchema, refTable, refColumns) for remaining unnamed FKs.
+	for i, sfk := range srcFKs {
+		if srcToDst[i] >= 0 || strings.TrimSpace(sfk.Name) != "" {
+			continue
+		}
+		for j, dfk := range dstFKs {
+			if dstMatched[j] || strings.TrimSpace(dfk.Name) != "" {
+				continue
+			}
+			if fkAnchorEqual(srcEngine, dstEngine, srcScope, dstScope, srcTable, dstTable, sfk, dfk) {
+				srcToDst[i] = j
+				dstMatched[j] = true
+				break
+			}
+		}
+	}
+
+	return srcToDst, dstMatched
+}
+
 func diffForeignKeys(
 	srcEngine, dstEngine dto.EngineType,
-	srcSchema, dstSchema string,
+	srcScope, dstScope, srcTable, dstTable string,
 	srcFKs, dstFKs []dto.DesignerForeignKey,
 ) []dto.FKDiff {
-	matchedDst := make([]bool, len(dstFKs))
+	srcToDst, dstMatched := matchForeignKeyPairs(srcEngine, dstEngine, srcScope, dstScope, srcTable, dstTable, srcFKs, dstFKs)
 	var diffs []dto.FKDiff
 
-	for _, sfk := range srcFKs {
-		found := -1
-		if strings.TrimSpace(sfk.Name) != "" {
-			sk := identMatchKey(srcEngine, dstEngine, sfk.Name)
-			for j, dfk := range dstFKs {
-				if !matchedDst[j] && strings.TrimSpace(dfk.Name) != "" && identMatchKey(srcEngine, dstEngine, dfk.Name) == sk {
-					found = j
-					break
-				}
-			}
-		}
-		if found == -1 && strings.TrimSpace(sfk.Name) == "" {
-			// Match unnamed FKs first by exact structural equality, then by (columns, refTable, refColumns).
-			for j, dfk := range dstFKs {
-				if !matchedDst[j] && strings.TrimSpace(dfk.Name) == "" &&
-					len(compareFKFields(srcEngine, dstEngine, srcSchema, dstSchema, sfk, dfk)) == 0 {
-					found = j
-					break
-				}
-			}
-			if found == -1 {
-				for j, dfk := range dstFKs {
-					if !matchedDst[j] && strings.TrimSpace(dfk.Name) == "" &&
-						fkAnchorEqual(srcEngine, dstEngine, srcSchema, dstSchema, sfk, dfk) {
-						found = j
-						break
-					}
-				}
-			}
-		}
-
-		if found == -1 {
+	for i, sfk := range srcFKs {
+		dj := srcToDst[i]
+		if dj < 0 {
 			cp := cloneDesignerFK(sfk)
 			diffs = append(diffs, dto.FKDiff{
 				Name:   fkDisplayName(sfk),
@@ -969,10 +1382,8 @@ func diffForeignKeys(
 			})
 			continue
 		}
-
-		matchedDst[found] = true
-		dfk := dstFKs[found]
-		changes := compareFKFields(srcEngine, dstEngine, srcSchema, dstSchema, sfk, dfk)
+		dfk := dstFKs[dj]
+		changes := compareFKFields(srcEngine, dstEngine, srcScope, dstScope, srcTable, dstTable, sfk, dfk)
 		if len(changes) > 0 {
 			scp := cloneDesignerFK(sfk)
 			dcp := cloneDesignerFK(dfk)
@@ -987,7 +1398,7 @@ func diffForeignKeys(
 	}
 
 	for j, dfk := range dstFKs {
-		if matchedDst[j] {
+		if dstMatched[j] {
 			continue
 		}
 		cp := cloneDesignerFK(dfk)
@@ -1009,18 +1420,28 @@ func fkDisplayName(fk dto.DesignerForeignKey) string {
 
 func fkAnchorEqual(
 	srcEngine, dstEngine dto.EngineType,
-	srcSchema, dstSchema string,
+	srcScope, dstScope, srcTable, dstTable string,
 	a, b dto.DesignerForeignKey,
 ) bool {
-	return identSliceEqual(srcEngine, dstEngine, a.Columns, b.Columns) &&
-		effectiveRefSchemaKey(srcEngine, dstEngine, srcSchema, a.RefSchema) == effectiveRefSchemaKey(srcEngine, dstEngine, dstSchema, b.RefSchema) &&
-		identMatchKey(srcEngine, dstEngine, a.RefTable) == identMatchKey(srcEngine, dstEngine, b.RefTable) &&
-		identSliceEqual(srcEngine, dstEngine, a.RefColumns, b.RefColumns)
+	if !identSliceEqual(srcEngine, dstEngine, a.Columns, b.Columns) ||
+		!identSliceEqual(srcEngine, dstEngine, a.RefColumns, b.RefColumns) {
+		return false
+	}
+	aSelf := isLocalSelfRefFK(srcEngine, dstEngine, srcScope, srcTable, a)
+	bSelf := isLocalSelfRefFK(srcEngine, dstEngine, dstScope, dstTable, b)
+	if aSelf && bSelf {
+		return true
+	}
+	if aSelf != bSelf {
+		return false
+	}
+	return effectiveRefSchemaKey(srcEngine, dstEngine, srcScope, a.RefSchema) == effectiveRefSchemaKey(srcEngine, dstEngine, dstScope, b.RefSchema) &&
+		identMatchKey(srcEngine, dstEngine, a.RefTable) == identMatchKey(srcEngine, dstEngine, b.RefTable)
 }
 
 func compareFKFields(
 	srcEngine, dstEngine dto.EngineType,
-	srcSchema, dstSchema string,
+	srcScope, dstScope, srcTable, dstTable string,
 	a, b dto.DesignerForeignKey,
 ) []dto.FieldChange {
 	var changes []dto.FieldChange
@@ -1035,14 +1456,20 @@ func compareFKFields(
 	if !identSliceEqual(srcEngine, dstEngine, a.Columns, b.Columns) {
 		add("columns", strings.Join(a.Columns, ", "), strings.Join(b.Columns, ", "))
 	}
-	sRefSchKey := effectiveRefSchemaKey(srcEngine, dstEngine, srcSchema, a.RefSchema)
-	tRefSchKey := effectiveRefSchemaKey(srcEngine, dstEngine, dstSchema, b.RefSchema)
-	if sRefSchKey != tRefSchKey {
-		add("refSchema", strings.TrimSpace(a.RefSchema), strings.TrimSpace(b.RefSchema))
+
+	aSelf := isLocalSelfRefFK(srcEngine, dstEngine, srcScope, srcTable, a)
+	bSelf := isLocalSelfRefFK(srcEngine, dstEngine, dstScope, dstTable, b)
+	if !(aSelf && bSelf) {
+		sRefSchKey := effectiveRefSchemaKey(srcEngine, dstEngine, srcScope, a.RefSchema)
+		tRefSchKey := effectiveRefSchemaKey(srcEngine, dstEngine, dstScope, b.RefSchema)
+		if sRefSchKey != tRefSchKey {
+			add("refSchema", strings.TrimSpace(a.RefSchema), strings.TrimSpace(b.RefSchema))
+		}
+		if identMatchKey(srcEngine, dstEngine, a.RefTable) != identMatchKey(srcEngine, dstEngine, b.RefTable) {
+			add("refTable", a.RefTable, b.RefTable)
+		}
 	}
-	if identMatchKey(srcEngine, dstEngine, a.RefTable) != identMatchKey(srcEngine, dstEngine, b.RefTable) {
-		add("refTable", a.RefTable, b.RefTable)
-	}
+
 	if !identSliceEqual(srcEngine, dstEngine, a.RefColumns, b.RefColumns) {
 		add("refColumns", strings.Join(a.RefColumns, ", "), strings.Join(b.RefColumns, ", "))
 	}
@@ -1073,15 +1500,6 @@ func compareFKFields(
 	}
 
 	return changes
-}
-
-func effectiveRefSchemaKey(srcEngine, dstEngine dto.EngineType, ownSchema, refSchema string) string {
-	rs := strings.TrimSpace(refSchema)
-	os := strings.TrimSpace(ownSchema)
-	if rs == "" || (os != "" && identMatchKey(srcEngine, dstEngine, rs) == identMatchKey(srcEngine, dstEngine, os)) {
-		return "<same_schema>"
-	}
-	return identMatchKey(srcEngine, dstEngine, rs)
 }
 
 func normalizeFKAction(action string) string {
@@ -1244,104 +1662,277 @@ func diffOptions(
 	return diffs
 }
 
-// --- FK Dependency Ordering for CREATE TABLE ---
+// --- Cross-Section FK Dependency Detection & Topological Sort ---
 
-func topoSortCreateTables(
-	dialect dto.EngineType,
-	srcSchema string,
-	specs []*dto.TableDesignSpec,
-) ([]*dto.TableDesignSpec, []string) {
-	if len(specs) <= 1 {
-		return append([]*dto.TableDesignSpec(nil), specs...), nil
+// tableSupportsFKTarget checks whether spec already defines a PRIMARY KEY or non-partial,
+// non-expression, full-column UNIQUE index/constraint matching refCols as a column set.
+func tableSupportsFKTarget(dialect dto.EngineType, spec *dto.TableDesignSpec, refCols []string) bool {
+	if spec == nil || len(refCols) == 0 {
+		return false
+	}
+	wantSet := make(map[string]bool, len(refCols))
+	for _, rc := range refCols {
+		k := identMatchKey(dialect, dialect, rc)
+		if wantSet[k] {
+			return false
+		}
+		wantSet[k] = true
 	}
 
-	byKey := make(map[string]*dto.TableDesignSpec, len(specs))
-	inDegree := make(map[string]int, len(specs))
-	dependents := make(map[string][]string, len(specs))
-	var allKeys []string
+	// Check PRIMARY KEY column set.
+	pkSet := make(map[string]bool)
+	for _, col := range spec.Columns {
+		if col.PrimaryKey {
+			pkSet[identMatchKey(dialect, dialect, col.Name)] = true
+		}
+	}
+	if len(pkSet) == len(wantSet) {
+		allMatch := true
+		for k := range wantSet {
+			if !pkSet[k] {
+				allMatch = false
+				break
+			}
+		}
+		if allMatch {
+			return true
+		}
+	}
 
-	for _, sp := range specs {
-		k := identMatchKey(dialect, dialect, sp.Table)
-		if _, dup := byKey[k]; dup {
+	// Check non-partial, non-expression, full-column UNIQUE indexes/constraints.
+	for _, idx := range spec.Indexes {
+		if !idx.Unique || idx.IsExpression || strings.TrimSpace(idx.WhereClause) != "" {
 			continue
 		}
-		byKey[k] = sp
-		inDegree[k] = 0
-		allKeys = append(allKeys, k)
+		if hasAnyPrefixLength(idx.PrefixLengths) || len(idx.Columns) != len(wantSet) {
+			continue
+		}
+		idxSet := make(map[string]bool, len(idx.Columns))
+		dup := false
+		for _, c := range idx.Columns {
+			k := identMatchKey(dialect, dialect, c)
+			if idxSet[k] {
+				dup = true
+				break
+			}
+			idxSet[k] = true
+		}
+		if dup || len(idxSet) != len(wantSet) {
+			continue
+		}
+		allMatch := true
+		for k := range wantSet {
+			if !idxSet[k] {
+				allMatch = false
+				break
+			}
+		}
+		if allMatch {
+			return true
+		}
+	}
+	return false
+}
+
+func hasAnyPrefixLength(prefs []int) bool {
+	for _, p := range prefs {
+		if p > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func findSpecByRefTable(srcEngine, dstEngine dto.EngineType, specs []*dto.TableDesignSpec, refTable string) *dto.TableDesignSpec {
+	for _, sp := range specs {
+		if sp != nil && sp.Table == refTable {
+			return sp
+		}
+	}
+	if !identFoldAllowed(srcEngine, dstEngine) {
+		return nil
+	}
+	var match *dto.TableDesignSpec
+	for _, sp := range specs {
+		if sp != nil && strings.EqualFold(sp.Table, refTable) {
+			if match != nil {
+				return nil // ambiguous folded ref
+			}
+			match = sp
+		}
+	}
+	return match
+}
+
+func fkDependsOnModifiedParentConstraint(
+	in CompareInput,
+	srcScope string,
+	fk dto.DesignerForeignKey,
+	modifiedDstSpecs []*dto.TableDesignSpec,
+) bool {
+	if fk.RefTable == "" || len(modifiedDstSpecs) == 0 {
+		return false
+	}
+	if !effectiveRefSchemaKey(in.SourceEngine, in.TargetEngine, srcScope, fk.RefSchema).local {
+		return false
+	}
+	dstParent := findSpecByRefTable(in.SourceEngine, in.TargetEngine, modifiedDstSpecs, fk.RefTable)
+	if dstParent == nil {
+		return false
+	}
+	return !tableSupportsFKTarget(in.TargetEngine, dstParent, fk.RefColumns)
+}
+
+func partitionSQLiteDeferredCreates(
+	in CompareInput,
+	srcScope string,
+	entries []*matchedTableEntry,
+	modifiedDstSpecs []*dto.TableDesignSpec,
+) (immediate, deferred []*matchedTableEntry) {
+	if len(modifiedDstSpecs) == 0 || len(entries) == 0 {
+		return entries, nil
+	}
+	isDeferred := make([]bool, len(entries))
+	for i, e := range entries {
+		for _, fk := range e.src.ForeignKeys {
+			if fkDependsOnModifiedParentConstraint(in, srcScope, fk, modifiedDstSpecs) {
+				isDeferred[i] = true
+				break
+			}
+		}
 	}
 
-	for _, k := range allKeys {
-		sp := byKey[k]
-		seenDep := make(map[string]bool)
-		for _, fk := range sp.ForeignKeys {
+	// Transitive closure: if an only_in_source table references a deferred only_in_source table,
+	// defer it as well so it is created after its deferred parent in Section 2b.
+	specs := make([]*dto.TableDesignSpec, len(entries))
+	idxByPtr := make(map[*dto.TableDesignSpec]int, len(entries))
+	for i, e := range entries {
+		specs[i] = e.src
+		idxByPtr[e.src] = i
+	}
+	changed := true
+	for changed {
+		changed = false
+		for i, e := range entries {
+			if isDeferred[i] {
+				continue
+			}
+			for _, fk := range e.src.ForeignKeys {
+				if fk.RefTable == "" || !effectiveRefSchemaKey(in.SourceEngine, in.TargetEngine, srcScope, fk.RefSchema).local {
+					continue
+				}
+				refSpec := findSpecByRefTable(in.SourceEngine, in.TargetEngine, specs, fk.RefTable)
+				if refSpec == nil {
+					continue
+				}
+				if parentIdx, ok := idxByPtr[refSpec]; ok && parentIdx != i && isDeferred[parentIdx] {
+					isDeferred[i] = true
+					changed = true
+					break
+				}
+			}
+		}
+	}
+
+	for i, e := range entries {
+		if isDeferred[i] {
+			deferred = append(deferred, e)
+		} else {
+			immediate = append(immediate, e)
+		}
+	}
+	return immediate, deferred
+}
+
+func topoSortCreateEntries(
+	srcEngine, dstEngine dto.EngineType,
+	srcScope string,
+	entries []*matchedTableEntry,
+) ([]*matchedTableEntry, []string) {
+	if len(entries) <= 1 {
+		return append([]*matchedTableEntry(nil), entries...), nil
+	}
+
+	specs := make([]*dto.TableDesignSpec, len(entries))
+	idxBySpec := make(map[*dto.TableDesignSpec]int, len(entries))
+	for i, e := range entries {
+		specs[i] = e.src
+		idxBySpec[e.src] = i
+	}
+
+	inDegree := make([]int, len(entries))
+	dependents := make([][]int, len(entries))
+
+	for i, e := range entries {
+		seenParent := make(map[int]bool)
+		for _, fk := range e.src.ForeignKeys {
 			if fk.RefTable == "" {
 				continue
 			}
-			// Only order intra-schema FK edges between tables both in the create batch.
-			if effectiveRefSchemaKey(dialect, dialect, srcSchema, fk.RefSchema) != "<same_schema>" {
+			if !effectiveRefSchemaKey(srcEngine, dstEngine, srcScope, fk.RefSchema).local {
 				continue
 			}
-			parentKey := identMatchKey(dialect, dialect, fk.RefTable)
-			if parentKey == k || seenDep[parentKey] {
+			parentSpec := findSpecByRefTable(srcEngine, dstEngine, specs, fk.RefTable)
+			if parentSpec == nil {
 				continue
 			}
-			if _, exists := byKey[parentKey]; !exists {
+			pIdx, ok := idxBySpec[parentSpec]
+			if !ok || pIdx == i || seenParent[pIdx] {
 				continue
 			}
-			seenDep[parentKey] = true
-			dependents[parentKey] = append(dependents[parentKey], k)
-			inDegree[k]++
+			seenParent[pIdx] = true
+			dependents[pIdx] = append(dependents[pIdx], i)
+			inDegree[i]++
 		}
 	}
 
-	var ready []string
-	for _, k := range allKeys {
-		if inDegree[k] == 0 {
-			ready = append(ready, k)
+	var ready []int
+	for i := range entries {
+		if inDegree[i] == 0 {
+			ready = append(ready, i)
 		}
 	}
-	sortKeysByTableName(ready, byKey)
+	sortEntryIndices(ready, entries)
 
-	ordered := make([]*dto.TableDesignSpec, 0, len(allKeys))
-	visited := make(map[string]bool, len(allKeys))
+	ordered := make([]*matchedTableEntry, 0, len(entries))
+	visited := make([]bool, len(entries))
 
 	for len(ready) > 0 {
 		curr := ready[0]
 		ready = ready[1:]
 		visited[curr] = true
-		ordered = append(ordered, byKey[curr])
+		ordered = append(ordered, entries[curr])
 
-		next := dependents[curr]
-		for _, child := range next {
+		for _, child := range dependents[curr] {
 			inDegree[child]--
 			if inDegree[child] == 0 {
 				ready = append(ready, child)
 			}
 		}
-		sortKeysByTableName(ready, byKey)
+		sortEntryIndices(ready, entries)
 	}
 
 	var cyclic []string
-	if len(ordered) < len(allKeys) {
-		var rem []string
-		for _, k := range allKeys {
-			if !visited[k] {
-				rem = append(rem, k)
+	if len(ordered) < len(entries) {
+		var rem []int
+		for i := range entries {
+			if !visited[i] {
+				rem = append(rem, i)
 			}
 		}
-		sortKeysByTableName(rem, byKey)
-		for _, k := range rem {
-			ordered = append(ordered, byKey[k])
-			cyclic = append(cyclic, byKey[k].Table)
+		sortEntryIndices(rem, entries)
+		for _, i := range rem {
+			ordered = append(ordered, entries[i])
+			cyclic = append(cyclic, entries[i].src.Table)
 		}
 	}
 	return ordered, cyclic
 }
 
-func sortKeysByTableName(keys []string, byKey map[string]*dto.TableDesignSpec) {
-	sort.Slice(keys, func(i, j int) bool {
-		ni := byKey[keys[i]].Table
-		nj := byKey[keys[j]].Table
+func sortEntryIndices(indices []int, entries []*matchedTableEntry) {
+	sort.Slice(indices, func(i, j int) bool {
+		ni := entries[indices[i]].src.Table
+		nj := entries[indices[j]].src.Table
 		li := strings.ToLower(ni)
 		lj := strings.ToLower(nj)
 		if li != lj {
@@ -1383,6 +1974,67 @@ func buildCreateSyncSQL(in CompareInput, src *dto.TableDesignSpec) (string, []st
 	if body == "" {
 		return "", built.Plan.Warnings, nil
 	}
+	return header + "\n" + body, built.Plan.Warnings, nil
+}
+
+func buildDeferredFKsSyncSQL(in CompareInput, adaptedBase dto.TableDesignSpec, deferredFKs []dto.DesignerForeignKey) (string, []string, []string) {
+	orig := cloneTableDesignSpec(&adaptedBase)
+	for i := range orig.Columns {
+		orig.Columns[i].OriginalName = orig.Columns[i].Name
+	}
+	for i := range orig.Indexes {
+		orig.Indexes[i].OriginalName = orig.Indexes[i].Name
+	}
+	for i := range orig.ForeignKeys {
+		orig.ForeignKeys[i].OriginalName = orig.ForeignKeys[i].Name
+	}
+	for i := range orig.Checks {
+		orig.Checks[i].OriginalName = orig.Checks[i].Name
+	}
+
+	draft := cloneTableDesignSpec(&orig)
+	for _, rawFK := range deferredFKs {
+		fk := cloneDesignerFK(rawFK)
+		fk.OriginalName = ""
+		fk.RefSchema = rewriteFKRefSchema(
+			in.SourceEngine, in.TargetEngine,
+			in.SourceDatabase, in.SourceSchema,
+			in.TargetDatabase, in.TargetSchema,
+			fk.RefSchema,
+		)
+		draft.ForeignKeys = append(draft.ForeignKeys, fk)
+	}
+
+	snap := in.TargetSnapshot
+	snap.Engine = in.TargetEngine
+	snap.Database = in.TargetDatabase
+	snap.Schema = in.TargetSchema
+	snap.ReadOnly = false
+
+	built, err := designer.BuildPlan(designer.PlanInput{
+		Dialect:        in.TargetEngine,
+		Database:       in.TargetDatabase,
+		Schema:         in.TargetSchema,
+		Mode:           dto.TableDesignModeAlter,
+		OriginalTable:  orig.Table,
+		Original:       &orig,
+		Draft:          draft,
+		TargetSnapshot: snap,
+		ReadOnly:       false,
+	})
+	if err != nil {
+		return "", nil, []string{err.Error()}
+	}
+	if len(built.Plan.UnsupportedReasons) > 0 {
+		return fmt.Sprintf("-- [跳过延迟外键 %s] %s", sanitizeCommentInline(orig.Table), sanitizeCommentInline(strings.Join(built.Plan.UnsupportedReasons, "; "))),
+			built.Plan.Warnings,
+			built.Plan.UnsupportedReasons
+	}
+	body := renderBuiltPlanSQL(in.TargetEngine, built)
+	if body == "" {
+		return "", built.Plan.Warnings, nil
+	}
+	header := fmt.Sprintf("-- 延迟添加表 %s 的外键约束", sanitizeCommentInline(orig.Table))
 	return header + "\n" + body, built.Plan.Warnings, nil
 }
 
@@ -1496,22 +2148,28 @@ func adaptSourceForTargetAlter(in CompareInput, src, dst *dto.TableDesignSpec) (
 	draft.WithoutRowID = src.WithoutRowID
 	draft.Strict = src.Strict
 
-	// Match columns by identifier key.
-	dstColsByKey := make(map[string]dto.DesignerColumn, len(dst.Columns))
-	dstColOrder := make(map[string]int, len(dst.Columns))
-	for i, dc := range dst.Columns {
-		k := identMatchKey(in.SourceEngine, in.TargetEngine, dc.Name)
-		dstColsByKey[k] = dc
-		dstColOrder[k] = i
+	// Match columns via exact-first + unambiguous 1-to-1 case-fold fallback.
+	srcColNames := make([]string, len(src.Columns))
+	for i, sc := range src.Columns {
+		srcColNames[i] = sc.Name
+	}
+	dstColNames := make([]string, len(dst.Columns))
+	for j, dc := range dst.Columns {
+		dstColNames[j] = dc.Name
+	}
+	colMatches, _ := matchDistinctPairs(srcColNames, dstColNames, identFoldAllowed(in.SourceEngine, in.TargetEngine))
+	dstColOrderByExact := make(map[string]int, len(dst.Columns))
+	for j, dc := range dst.Columns {
+		dstColOrderByExact[dc.Name] = j
 	}
 
 	mappedCols := make([]dto.DesignerColumn, 0, len(src.Columns))
-	for _, sc := range src.Columns {
+	for i, sc := range src.Columns {
 		col := cloneDesignerColumn(sc)
-		k := identMatchKey(in.SourceEngine, in.TargetEngine, sc.Name)
-		if dc, ok := dstColsByKey[k]; ok {
+		if dj := colMatches[i]; dj >= 0 {
+			dc := dst.Columns[dj]
 			col.OriginalName = dc.Name
-			// On case-insensitive engines, avoid spurious case-only column rename when key matches.
+			// On case-insensitive engines, avoid spurious case-only column rename when matched.
 			if in.TargetEngine == dto.EngineMySQL || in.TargetEngine == dto.EngineMariaDB || in.TargetEngine == dto.EngineSQLite {
 				col.Name = dc.Name
 			}
@@ -1532,7 +2190,7 @@ func adaptSourceForTargetAlter(in CompareInput, src, dst *dto.TableDesignSpec) (
 				seenAdded = true
 				continue
 			}
-			pos := dstColOrder[identMatchKey(in.SourceEngine, in.TargetEngine, c.OriginalName)]
+			pos := dstColOrderByExact[c.OriginalName]
 			if seenAdded || pos < lastDstPos {
 				reordered = true
 				break
@@ -1549,9 +2207,7 @@ func adaptSourceForTargetAlter(in CompareInput, src, dst *dto.TableDesignSpec) (
 				}
 			}
 			sort.SliceStable(surviving, func(i, j int) bool {
-				pi := dstColOrder[identMatchKey(in.SourceEngine, in.TargetEngine, surviving[i].OriginalName)]
-				pj := dstColOrder[identMatchKey(in.SourceEngine, in.TargetEngine, surviving[j].OriginalName)]
-				return pi < pj
+				return dstColOrderByExact[surviving[i].OriginalName] < dstColOrderByExact[surviving[j].OriginalName]
 			})
 			mappedCols = append(surviving, added...)
 			warnings = append(warnings, fmt.Sprintf("%s 不支持调整已有列顺序，同步 DDL 已按目标表列顺序保留既有列并将新增列追加至末尾", engineDisplayName(in.TargetEngine)))
@@ -1560,8 +2216,18 @@ func adaptSourceForTargetAlter(in CompareInput, src, dst *dto.TableDesignSpec) (
 	draft.Columns = mappedCols
 
 	// Match non-primary indexes against target.
-	dstIdxByKey := make(map[string]dto.DesignerIndex, len(dst.Indexes))
-	var dstAutoIdxs []dto.DesignerIndex
+	var srcNamedIdxs, srcAutoIdxs []dto.DesignerIndex
+	for _, si := range src.Indexes {
+		if si.IsPrimary {
+			continue
+		}
+		if isSQLiteAutoIndex(si) {
+			srcAutoIdxs = append(srcAutoIdxs, si)
+		} else {
+			srcNamedIdxs = append(srcNamedIdxs, si)
+		}
+	}
+	var dstNamedIdxs, dstAutoIdxs []dto.DesignerIndex
 	for _, di := range dst.Indexes {
 		if di.IsPrimary {
 			continue
@@ -1569,83 +2235,83 @@ func adaptSourceForTargetAlter(in CompareInput, src, dst *dto.TableDesignSpec) (
 		if isSQLiteAutoIndex(di) {
 			dstAutoIdxs = append(dstAutoIdxs, di)
 		} else {
-			dstIdxByKey[identMatchKey(in.SourceEngine, in.TargetEngine, di.Name)] = di
+			dstNamedIdxs = append(dstNamedIdxs, di)
 		}
 	}
-	usedAuto := make([]bool, len(dstAutoIdxs))
-	mappedIdxs := make([]dto.DesignerIndex, 0, len(src.Indexes))
-	for _, si := range src.Indexes {
-		if si.IsPrimary {
-			continue
-		}
+
+	srcIdxNames := make([]string, len(srcNamedIdxs))
+	for i, si := range srcNamedIdxs {
+		srcIdxNames[i] = si.Name
+	}
+	dstIdxNames := make([]string, len(dstNamedIdxs))
+	for j, di := range dstNamedIdxs {
+		dstIdxNames[j] = di.Name
+	}
+	idxMatches, _ := matchDistinctPairs(srcIdxNames, dstIdxNames, identFoldAllowed(in.SourceEngine, in.TargetEngine))
+
+	mappedIdxs := make([]dto.DesignerIndex, 0, len(srcNamedIdxs)+len(srcAutoIdxs))
+	for i, si := range srcNamedIdxs {
 		idx := cloneDesignerIndex(si)
 		idx.OriginalName = ""
 		idx.ConstraintName = ""
-		if isSQLiteAutoIndex(si) {
-			sig := autoIndexSig(in.SourceEngine, in.TargetEngine, si)
-			for j, di := range dstAutoIdxs {
-				if !usedAuto[j] && autoIndexSig(in.SourceEngine, in.TargetEngine, di) == sig {
-					usedAuto[j] = true
-					idx.OriginalName = di.Name
-					idx.Name = di.Name
-					break
+		if dj := idxMatches[i]; dj >= 0 {
+			di := dstNamedIdxs[dj]
+			idx.OriginalName = di.Name
+			if in.TargetEngine == dto.EngineMySQL || in.TargetEngine == dto.EngineMariaDB || in.TargetEngine == dto.EngineSQLite {
+				idx.Name = di.Name
+			}
+			if di.ConstraintName != "" {
+				idx.ConstraintName = di.ConstraintName
+				// Preserve PG backing unique constraint name when index structure is unchanged.
+				if in.TargetEngine == dto.EnginePostgres && len(compareIndexFields(in.SourceEngine, in.TargetEngine, true, si, di)) == 0 {
+					idx.Name = di.ConstraintName
 				}
 			}
-		} else {
-			k := identMatchKey(in.SourceEngine, in.TargetEngine, si.Name)
-			if di, ok := dstIdxByKey[k]; ok {
+		}
+		mappedIdxs = append(mappedIdxs, idx)
+	}
+	usedAuto := make([]bool, len(dstAutoIdxs))
+	for _, si := range srcAutoIdxs {
+		idx := cloneDesignerIndex(si)
+		idx.OriginalName = ""
+		idx.ConstraintName = ""
+		sig := autoIndexSig(in.SourceEngine, in.TargetEngine, si)
+		for j, di := range dstAutoIdxs {
+			if !usedAuto[j] && autoIndexSig(in.SourceEngine, in.TargetEngine, di) == sig {
+				usedAuto[j] = true
 				idx.OriginalName = di.Name
-				if in.TargetEngine == dto.EngineMySQL || in.TargetEngine == dto.EngineMariaDB || in.TargetEngine == dto.EngineSQLite {
-					idx.Name = di.Name
-				}
-				if di.ConstraintName != "" {
-					idx.ConstraintName = di.ConstraintName
-					// Preserve PG backing unique constraint name when index structure is unchanged.
-					if in.TargetEngine == dto.EnginePostgres && len(compareIndexFields(in.SourceEngine, in.TargetEngine, true, si, di)) == 0 {
-						idx.Name = di.ConstraintName
-					}
-				}
+				idx.Name = di.Name
+				break
 			}
 		}
 		mappedIdxs = append(mappedIdxs, idx)
 	}
 	draft.Indexes = mappedIdxs
 
-	// Match FKs against target and rewrite same-schema / same-database RefSchema.
+	// Match FKs against target (exact-first across all unnamed FKs before anchor fallback),
+	// rewrite same-schema / same-database RefSchema, and rewrite local self-referencing RefTable -> dst.Table.
 	srcScope := effectiveOwnerScope(in.SourceEngine, in.SourceDatabase, in.SourceSchema)
 	dstScope := effectiveOwnerScope(in.TargetEngine, in.TargetDatabase, in.TargetSchema)
-	matchedDstFK := make([]bool, len(dst.ForeignKeys))
+	fkMatches, _ := matchForeignKeyPairs(
+		in.SourceEngine, in.TargetEngine,
+		srcScope, dstScope, src.Table, dst.Table,
+		src.ForeignKeys, dst.ForeignKeys,
+	)
 	mappedFKs := make([]dto.DesignerForeignKey, 0, len(src.ForeignKeys))
-	for _, sfk := range src.ForeignKeys {
+	for i, sfk := range src.ForeignKeys {
 		fk := cloneDesignerFK(sfk)
 		fk.OriginalName = ""
+		if isLocalSelfRefFK(in.SourceEngine, in.TargetEngine, srcScope, src.Table, sfk) {
+			fk.RefTable = dst.Table
+		}
 		fk.RefSchema = rewriteFKRefSchema(
 			in.SourceEngine, in.TargetEngine,
 			in.SourceDatabase, in.SourceSchema,
 			in.TargetDatabase, in.TargetSchema,
 			fk.RefSchema,
 		)
-		found := -1
-		if strings.TrimSpace(sfk.Name) != "" {
-			sk := identMatchKey(in.SourceEngine, in.TargetEngine, sfk.Name)
-			for j, dfk := range dst.ForeignKeys {
-				if !matchedDstFK[j] && strings.TrimSpace(dfk.Name) != "" && identMatchKey(in.SourceEngine, in.TargetEngine, dfk.Name) == sk {
-					found = j
-					break
-				}
-			}
-		} else {
-			for j, dfk := range dst.ForeignKeys {
-				if !matchedDstFK[j] && strings.TrimSpace(dfk.Name) == "" &&
-					fkAnchorEqual(in.SourceEngine, in.TargetEngine, srcScope, dstScope, sfk, dfk) {
-					found = j
-					break
-				}
-			}
-		}
-		if found >= 0 {
-			matchedDstFK[found] = true
-			fk.OriginalName = dst.ForeignKeys[found].Name
+		if dj := fkMatches[i]; dj >= 0 {
+			fk.OriginalName = dst.ForeignKeys[dj].Name
 		}
 		mappedFKs = append(mappedFKs, fk)
 	}
@@ -1736,6 +2402,17 @@ func renderBuiltPlanSQL(dialect dto.EngineType, built *designer.BuiltPlan) strin
 		lines = append(lines, "BEGIN IMMEDIATE;")
 	}
 	for _, st := range built.ExecSteps {
+		if dialect == dto.EngineSQLite && st.Kind == designer.StepKindSQLiteFKCheck {
+			// Plain PRAGMA foreign_key_check only returns rows without raising an error, so a standalone
+			// script would proceed to COMMIT and persist orphan rows. This pure-SQLite guard fails with
+			// CHECK constraint + OR ROLLBACK on the very first violation, aborting and rolling back the tx!
+			lines = append(lines,
+				`CREATE TEMP TABLE "__hesper_fk_check_guard" ("fk_violation" INTEGER NOT NULL CHECK ("fk_violation" = 0));`,
+				`INSERT OR ROLLBACK INTO "temp"."__hesper_fk_check_guard" ("fk_violation") SELECT 1 FROM pragma_foreign_key_check LIMIT 1;`,
+				`DROP TABLE "temp"."__hesper_fk_check_guard";`,
+			)
+			continue
+		}
 		s := strings.TrimSpace(st.SQL)
 		if s == "" {
 			continue
@@ -1811,17 +2488,23 @@ func quoteIdent(dialect dto.EngineType, ident string) string {
 
 // --- Normalization & Cloning Helpers ---
 
-func identMatchKey(srcEngine, dstEngine dto.EngineType, ident string) string {
-	trimmed := strings.TrimSpace(ident)
+func identFoldAllowed(srcEngine, dstEngine dto.EngineType) bool {
 	if !AreEnginesCompatible(srcEngine, dstEngine) {
-		return strings.ToLower(trimmed)
+		return true
 	}
 	switch dstEngine {
 	case dto.EngineMySQL, dto.EngineMariaDB, dto.EngineSQLite:
-		return strings.ToLower(trimmed)
+		return true
 	default:
-		return trimmed
+		return false
 	}
+}
+
+func identMatchKey(srcEngine, dstEngine dto.EngineType, ident string) string {
+	if identFoldAllowed(srcEngine, dstEngine) {
+		return strings.ToLower(ident)
+	}
+	return ident
 }
 
 func identSliceEqual(srcEngine, dstEngine dto.EngineType, a, b []string) bool {

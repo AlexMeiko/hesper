@@ -380,4 +380,32 @@ func TestSchemaDiffService_SingleTablePairAndCrossEngineAndCancel(t *testing.T) 
 			t.Fatalf("expected target ErrAuthFailed preserved, got: %v", err)
 		}
 	})
+
+	t.Run("DistinctWhitespaceBearingTableNamesPreserved", func(t *testing.T) {
+		wsPath := filepath.Join(st.tmpDir, "ws_names.db")
+		seedSQLiteFile(t, wsPath, `
+			CREATE TABLE "padded" (id INTEGER PRIMARY KEY);
+			CREATE TABLE "padded " (id INTEGER PRIMARY KEY, extra TEXT);
+		`)
+		wsConn, err := st.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+			Name:   "sq-ws-names",
+			Driver: dto.EngineSQLite,
+			Params: dto.ConnectionParams{FilePath: wsPath},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := st.schemaDiffSvc.CompareSchemas(ctx, dto.SchemaDiffRequest{
+			SourceConnectionID: wsConn.ID,
+			SourceDatabase:     "main",
+			TargetConnectionID: wsConn.ID,
+			TargetDatabase:     "main",
+		})
+		if err != nil {
+			t.Fatalf("CompareSchemas on distinct whitespace-bearing table names failed: %v", err)
+		}
+		if res.Summary.TotalTables != 2 || res.Summary.Identical != 2 {
+			t.Fatalf(`expected both "padded" and "padded " preserved distinctly as identical, got summary=%+v tables=%+v`, res.Summary, res.Tables)
+		}
+	})
 }

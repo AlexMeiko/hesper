@@ -166,6 +166,10 @@ func ParseExplainQueryPlan(querySQL string, rows []EQPRow) (*dto.ExplainResult, 
 
 var (
 	reSQLiteScanOrSearch = regexp.MustCompile(`(?i)^(SCAN|SEARCH)\s+(?:TABLE\s+)?(.+)$`)
+	reSQLiteConstantRows = regexp.MustCompile(`(?i)^(?:\d+\s+)?CONSTANT\s+ROWS?$`)
+	reSQLiteValuesClause = regexp.MustCompile(`(?i)^\d+-ROW\s+VALUES\s+CLAUSE$`)
+	reSQLiteLeftJoin     = regexp.MustCompile(`(?i)^(.*?)\s+LEFT-JOIN$`)
+	reSQLiteVirtualTable = regexp.MustCompile(`(?i)^(.*?)\s+VIRTUAL\s+TABLE\s+INDEX\s*(.*)$`)
 	reSQLiteUsingIdx     = regexp.MustCompile(`(?i)^(.*?)\s+USING\s+(.+)$`)
 	reSQLiteAlias        = regexp.MustCompile(`(?i)^(.+?)\s+AS\s+([^\s(]+)$`)
 	reSQLiteTrailingCond = regexp.MustCompile(`^(.*?)\s*\((.+)\)\s*$`)
@@ -243,9 +247,46 @@ func parseSQLiteDetail(row EQPRow) dto.ExplainNode {
 		verb := strings.ToUpper(m[1])
 		rest := strings.TrimSpace(m[2])
 
-		if verb == "SCAN" && strings.EqualFold(rest, "CONSTANT ROW") {
+		if verb == "SCAN" && reSQLiteConstantRows.MatchString(rest) {
 			node.NodeType = "Constant Row"
+			if strings.HasSuffix(strings.ToUpper(rest), "ROWS") {
+				node.NodeType = "Constant Rows"
+			}
 			node.AccessType = "CONSTANT"
+			node.Extra = append(node.Extra, detail)
+			return node
+		}
+		if verb == "SCAN" && reSQLiteValuesClause.MatchString(rest) {
+			node.NodeType = "Values Scan"
+			node.AccessType = "CONSTANT"
+			node.Extra = append(node.Extra, detail)
+			return node
+		}
+
+		// Strip trailing LEFT-JOIN marker before parsing conditions/virtual-table/aliases
+		// while preserving LEFT-JOIN in Extra and leaving RawPlan unchanged.
+		isLeftJoin := false
+		if lm := reSQLiteLeftJoin.FindStringSubmatch(rest); len(lm) == 2 {
+			rest = strings.TrimSpace(lm[1])
+			isLeftJoin = true
+		}
+
+		// Recognize SQLite virtual-table access (e.g. "SCAN docs VIRTUAL TABLE INDEX 0:M1") without full-table-scan warning.
+		if vm := reSQLiteVirtualTable.FindStringSubmatch(rest); len(vm) == 3 {
+			relation, alias := splitSQLiteTargetAlias(vm[1])
+			strategy := strings.TrimSpace(vm[2])
+			node.NodeType = "Virtual Table Scan"
+			node.Relation = relation
+			node.Alias = alias
+			node.AccessType = "VIRTUAL TABLE"
+			if strategy != "" {
+				node.IndexName = "VIRTUAL TABLE INDEX " + strategy
+			} else {
+				node.IndexName = "VIRTUAL TABLE INDEX"
+			}
+			if isLeftJoin {
+				node.Extra = append(node.Extra, "LEFT-JOIN")
+			}
 			node.Extra = append(node.Extra, detail)
 			return node
 		}
@@ -317,6 +358,9 @@ func parseSQLiteDetail(row EQPRow) dto.ExplainNode {
 			node.AccessType = "SEARCH"
 		}
 
+		if isLeftJoin {
+			node.Extra = append(node.Extra, "LEFT-JOIN")
+		}
 		node.Extra = append(node.Extra, detail)
 		return node
 	}

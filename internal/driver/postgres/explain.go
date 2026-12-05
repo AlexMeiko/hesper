@@ -19,8 +19,10 @@ import (
 var _ driver.QueryExplainer = (*Conn)(nil)
 
 // ExplainQuery executes a strictly plan-only "EXPLAIN (FORMAT JSON)" query on PostgreSQL 16
-// inside a short READ ONLY transaction (with transaction-local search_path when schema is set),
-// always rolling back so pooled Track A connections never leak session state or mutate data.
+// inside a short READ ONLY transaction, always rolling back so pooled Track A connections never
+// leak session state or mutate data. When schema is empty, the connection/role's full inherited
+// search_path is preserved; when schema is explicitly provided, transaction-local SET LOCAL search_path
+// is applied and verified via current_schema().
 func (c *Conn) ExplainQuery(ctx context.Context, schema string, querySQL string) (result *dto.ExplainResult, retErr error) {
 	stmtSQL, appErr := validatePGExplainQuery(querySQL)
 	if appErr != nil {

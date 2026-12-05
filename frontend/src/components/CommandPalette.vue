@@ -52,11 +52,7 @@ const entries = computed<PaletteEntry[]>(() => {
             sourceSchema: tab.schema,
           })
         } else if (tab && tab.kind === 'schema_diff') {
-          wsStore.openSchemaDiff({
-            sourceConnectionId: tab.sourceConnectionId,
-            sourceDatabase: tab.sourceDatabase,
-            sourceSchema: tab.sourceSchema,
-          })
+          wsStore.setActiveTab(tab.id)
         } else {
           wsStore.openSchemaDiff()
         }

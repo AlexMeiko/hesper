@@ -75,9 +75,11 @@ const result = ref<SchemaDiffResult | null>(null)
 
 interface ComparedScope {
   sourceConnectionId: string
+  sourceConnEpoch: number
   sourceDatabase: string
   sourceSchema: string
   targetConnectionId: string
+  targetConnEpoch: number
   targetDatabase: string
   targetSchema: string
 }
@@ -147,6 +149,7 @@ const canCompare = computed(() => {
 
 const currentEffectiveScope = computed<ComparedScope>(() => ({
   sourceConnectionId: sourceConnId.value,
+  sourceConnEpoch: sourceConnId.value ? connStore.getConnectionEpoch(sourceConnId.value) : 0,
   sourceDatabase: sourceHasDatabases.value
     ? sourceDb.value
     : sourceConnId.value
@@ -154,6 +157,7 @@ const currentEffectiveScope = computed<ComparedScope>(() => ({
       : '',
   sourceSchema: sourceHasSchemas.value ? sourceSchema.value : '',
   targetConnectionId: targetConnId.value,
+  targetConnEpoch: targetConnId.value ? connStore.getConnectionEpoch(targetConnId.value) : 0,
   targetDatabase: targetHasDatabases.value
     ? targetDb.value
     : targetConnId.value
@@ -163,14 +167,17 @@ const currentEffectiveScope = computed<ComparedScope>(() => ({
 }))
 
 const isResultStale = computed(() => {
-  if (!result.value || !comparedScope.value) return false
+  if (!result.value) return false
+  if (!comparedScope.value) return true
   const a = comparedScope.value
   const b = currentEffectiveScope.value
   return (
     a.sourceConnectionId !== b.sourceConnectionId ||
+    a.sourceConnEpoch !== connStore.getConnectionEpoch(a.sourceConnectionId) ||
     a.sourceDatabase !== b.sourceDatabase ||
     a.sourceSchema !== b.sourceSchema ||
     a.targetConnectionId !== b.targetConnectionId ||
+    a.targetConnEpoch !== connStore.getConnectionEpoch(a.targetConnectionId) ||
     a.targetDatabase !== b.targetDatabase ||
     a.targetSchema !== b.targetSchema
   )
@@ -217,18 +224,24 @@ const isCrossEngine = computed(() => Boolean(result.value && !result.value.sameE
 const hasSyncSql = computed(() => Boolean(result.value?.syncSql && result.value.syncSql.trim().length > 0))
 const canOpenSyncInQuery = computed(() =>
   Boolean(
-    result.value?.sameEngine &&
+    !comparing.value &&
+      result.value?.sameEngine &&
       hasSyncSql.value &&
       !isTargetOracle.value &&
       comparedScope.value &&
       comparedTargetConnExists.value &&
-      !isResultStale.value,
+      !isResultStale.value &&
+      connStore.getConnectionEpoch(comparedScope.value.sourceConnectionId) === comparedScope.value.sourceConnEpoch &&
+      connStore.getConnectionEpoch(comparedScope.value.targetConnectionId) === comparedScope.value.targetConnEpoch,
   ),
 )
 const openSyncInQueryTitle = computed(() => {
   if (!result.value) return ''
+  if (comparing.value) {
+    return '正在重新对比结构，请等待新对比结果返回'
+  }
   if (isResultStale.value) {
-    return '源端或目标端选择已变更，当前同步 DDL 已过期，请重新点击「开始对比」后再打开查询标签'
+    return '源端或目标端选择/连接配置已变更，当前同步 DDL 已过期，请重新点击「开始对比」后再打开查询标签'
   }
   if (!comparedTargetConnExists.value) {
     return '原目标连接已不存在，无法在查询标签打开同步 DDL'
@@ -284,6 +297,7 @@ async function ensureSideMeta(side: 'source' | 'target', connId: string, preferr
   }
 
   if (!connId) {
+    setLoading(false)
     setDb('')
     setSchema('')
     syncTabMetadata()
@@ -318,6 +332,7 @@ async function ensureSideMeta(side: 'source' | 'target', connId: string, preferr
         if (!isStillCurrent()) return
         dbs = schemaStore.databasesMap[connId] ?? []
       } catch {
+        if (!isStillCurrent()) return
         // Keep current db fallback if listDatabases fails
       }
     }
@@ -412,6 +427,7 @@ function onTargetSchemaChange(nextSchema: string) {
 }
 
 function swapSides() {
+  if (comparing.value || loadingSourceMeta.value || loadingTargetMeta.value) return
   const prevSrc = { c: sourceConnId.value, d: sourceDb.value, s: sourceSchema.value }
   sourceConnId.value = targetConnId.value
   sourceDb.value = targetDb.value
@@ -426,10 +442,19 @@ async function runCompare() {
   if (!canCompare.value) return
   const seq = ++compareSeq
   const reqScope: ComparedScope = { ...currentEffectiveScope.value }
+  // Immediately invalidate previous sync DDL binding so stale SQL cannot be opened during refresh or after failure.
+  comparedScope.value = null
   comparing.value = true
   compareError.value = null
   try {
-    const res = await api.compareSchemas(reqScope)
+    const res = await api.compareSchemas({
+      sourceConnectionId: reqScope.sourceConnectionId,
+      sourceDatabase: reqScope.sourceDatabase,
+      sourceSchema: reqScope.sourceSchema,
+      targetConnectionId: reqScope.targetConnectionId,
+      targetDatabase: reqScope.targetDatabase,
+      targetSchema: reqScope.targetSchema,
+    })
     if (seq !== compareSeq) return
     result.value = res
     comparedScope.value = reqScope
@@ -561,8 +586,16 @@ async function copyTableSyncSql(sql: string) {
 }
 
 async function openSyncSqlInQueryTab() {
-  if (!canOpenSyncInQuery.value || !result.value || !comparedScope.value || isResultStale.value) return
+  if (!canOpenSyncInQuery.value || !result.value || !comparedScope.value || isResultStale.value || comparing.value) {
+    return
+  }
   const lockedScope = comparedScope.value
+  if (
+    connStore.getConnectionEpoch(lockedScope.sourceConnectionId) !== lockedScope.sourceConnEpoch ||
+    connStore.getConnectionEpoch(lockedScope.targetConnectionId) !== lockedScope.targetConnEpoch
+  ) {
+    return
+  }
   const targetDbName = result.value.targetDatabase || lockedScope.targetDatabase
   const targetSchemaName = result.value.targetSchema || lockedScope.targetSchema
   const label = [targetDbName, targetSchemaName].filter(Boolean).join('.')
@@ -616,7 +649,7 @@ onMounted(() => {
             type="button"
             data-testid="schemadiff-swap-btn"
             class="btn btn-sm"
-            :disabled="comparing || (!sourceConnId && !targetConnId)"
+            :disabled="comparing || loadingSourceMeta || loadingTargetMeta || (!sourceConnId && !targetConnId)"
             title="互换源端与目标端"
             @click="swapSides"
           >
@@ -651,6 +684,7 @@ onMounted(() => {
 
           <select
             data-testid="schemadiff-source-conn"
+            aria-label="源端连接"
             :value="sourceConnId"
             class="input-field select-xs flex-1 min-w-[130px]"
             :disabled="comparing"
@@ -667,6 +701,7 @@ onMounted(() => {
               <Database class="w-3.5 h-3.5 text-ink-muted shrink-0" />
               <select
                 data-testid="schemadiff-source-db"
+                aria-label="源端数据库"
                 :value="sourceDb"
                 class="input-field select-xs max-w-[150px]"
                 :disabled="comparing || loadingSourceMeta"
@@ -689,6 +724,7 @@ onMounted(() => {
               <Layers class="w-3.5 h-3.5 text-ink-muted shrink-0" />
               <select
                 data-testid="schemadiff-source-schema"
+                aria-label="源端 Schema"
                 :value="sourceSchema"
                 class="input-field select-xs max-w-[140px]"
                 :disabled="comparing || loadingSourceMeta"
@@ -717,6 +753,7 @@ onMounted(() => {
 
           <select
             data-testid="schemadiff-target-conn"
+            aria-label="目标端连接"
             :value="targetConnId"
             class="input-field select-xs flex-1 min-w-[130px]"
             :disabled="comparing"
@@ -733,6 +770,7 @@ onMounted(() => {
               <Database class="w-3.5 h-3.5 text-ink-muted shrink-0" />
               <select
                 data-testid="schemadiff-target-db"
+                aria-label="目标端数据库"
                 :value="targetDb"
                 class="input-field select-xs max-w-[150px]"
                 :disabled="comparing || loadingTargetMeta"
@@ -755,6 +793,7 @@ onMounted(() => {
               <Layers class="w-3.5 h-3.5 text-ink-muted shrink-0" />
               <select
                 data-testid="schemadiff-target-schema"
+                aria-label="目标端 Schema"
                 :value="targetSchema"
                 class="input-field select-xs max-w-[140px]"
                 :disabled="comparing || loadingTargetMeta"
@@ -823,7 +862,7 @@ onMounted(() => {
         >
           <AlertTriangle class="w-4 h-4 shrink-0" />
           <span>
-            源端或目标端选择已变更，当前对比结果与同步 DDL 基于旧目标生成，已禁用「在查询标签打开」，请重新点击「开始对比」后再操作。
+            源端或目标端选择/连接配置已变更，当前对比结果与同步 DDL 基于旧目标生成，已禁用「在查询标签打开」，请重新点击「开始对比」后再操作。
           </span>
         </div>
         <div
@@ -991,6 +1030,8 @@ onMounted(() => {
               <button
                 v-if="tableSearch"
                 type="button"
+                aria-label="清除表名筛选"
+                title="清除表名筛选"
                 class="absolute right-1 top-1/2 -translate-y-1/2 border-0 bg-transparent text-ink-muted cursor-pointer"
                 @click="tableSearch = ''"
               >
@@ -1113,14 +1154,24 @@ onMounted(() => {
                 v-else-if="selectedTable.status === SCHEMA_DIFF_STATUS.OnlyInSource"
                 class="rounded-lg border border-success/40 bg-success-soft/50 p-3 text-xs text-ink"
               >
-                该表仅存在于源端，目标端缺失。同方言同步 DDL 中已按外键拓扑序生成对应 <code class="font-mono-tabular">CREATE TABLE</code> 语句。
+                <template v-if="result.sameEngine && selectedTable.syncSql">
+                  该表仅存在于源端，目标端缺失。同方言同步 DDL 中已按外键拓扑序生成对应 <code class="font-mono-tabular">CREATE TABLE</code> 语句。
+                </template>
+                <template v-else>
+                  该表仅存在于源端，目标端缺失。当前对比未自动生成同步 <code class="font-mono-tabular">CREATE TABLE</code> 语句。
+                </template>
               </div>
 
               <div
                 v-else-if="selectedTable.status === SCHEMA_DIFF_STATUS.OnlyInTarget"
                 class="rounded-lg border border-warning/40 bg-warning-soft/50 p-3 text-xs text-ink"
               >
-                该表仅存在于目标端，源端不存在。为防止误删数据，同步 DDL 仅输出注释态 <code class="font-mono-tabular">-- DROP TABLE ...;</code> 提示，绝不自动删表。
+                <template v-if="result.sameEngine && selectedTable.syncSql">
+                  该表仅存在于目标端，源端不存在。为防止误删数据，同步 DDL 仅输出注释态 <code class="font-mono-tabular">-- DROP TABLE ...;</code> 提示，绝不自动删表。
+                </template>
+                <template v-else>
+                  该表仅存在于目标端，源端不存在。当前对比未生成同步删除语句，绝不自动删表。
+                </template>
               </div>
 
               <!-- Unsupported Reasons -->

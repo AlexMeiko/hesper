@@ -18,33 +18,62 @@ import (
 
 var _ driver.QueryExplainer = (*Conn)(nil)
 
+const mysqlExplainRollbackTimeout = 5 * time.Second
+
 // ExplainQuery executes a strictly plan-only "EXPLAIN FORMAT=JSON" query on MySQL 8.4 or MariaDB 11.4
-// and normalizes the JSON execution plan into a hierarchical dto.ExplainNode tree.
-func (c *Conn) ExplainQuery(ctx context.Context, _ string, querySQL string) (*dto.ExplainResult, error) {
+// inside a database-enforced READ ONLY transaction that is always rolled back, ensuring optimization
+// (e.g. stored functions in derived tables or constant folding) cannot perform table writes and never
+// leaves a dirty transaction on a pooled Track A connection.
+func (c *Conn) ExplainQuery(ctx context.Context, _ string, querySQL string) (result *dto.ExplainResult, retErr error) {
 	stmtSQL, appErr := validateMySQLExplainQuery(querySQL)
 	if appErr != nil {
 		return nil, appErr
 	}
 
 	startedAt := time.Now()
+	if _, err := c.conn.ExecContext(ctx, "START TRANSACTION READ ONLY"); err != nil {
+		return nil, classifyMySQLError(err, false)
+	}
+	defer func() {
+		rbCtx, cancel := context.WithTimeout(context.Background(), mysqlExplainRollbackTimeout)
+		defer cancel()
+		if _, rbErr := c.conn.ExecContext(rbCtx, "ROLLBACK"); rbErr != nil {
+			_ = c.Close()
+			if retErr == nil {
+				retErr = &dto.AppError{
+					Code:    dto.ErrSessionLost,
+					Message: "MySQL EXPLAIN 只读事务回滚失败",
+					Detail:  rbErr.Error(),
+					Session: dto.SessionLost,
+				}
+			}
+		}
+	}()
+
 	rows, err := c.conn.QueryContext(ctx, "EXPLAIN FORMAT=JSON\n"+stmtSQL)
 	if err != nil {
 		return nil, classifyMySQLError(err, false)
 	}
-	defer rows.Close()
-
 	var rawPlan sql.NullString
-	if !rows.Next() {
-		if rerr := rows.Err(); rerr != nil {
-			return nil, classifyMySQLError(rerr, false)
-		}
+	hasRow := rows.Next()
+	var scanErr error
+	if hasRow {
+		scanErr = rows.Scan(&rawPlan)
+	}
+	rowsErr := rows.Err()
+	closeErr := rows.Close()
+
+	if scanErr != nil {
+		return nil, classifyMySQLError(scanErr, false)
+	}
+	if rowsErr != nil {
+		return nil, classifyMySQLError(rowsErr, false)
+	}
+	if closeErr != nil {
+		return nil, classifyMySQLError(closeErr, false)
+	}
+	if !hasRow {
 		return nil, dto.NewAppError(dto.ErrInternal, "MySQL EXPLAIN FORMAT=JSON 未返回执行计划内容", "")
-	}
-	if err := rows.Scan(&rawPlan); err != nil {
-		return nil, classifyMySQLError(err, false)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, classifyMySQLError(err, false)
 	}
 
 	res, err := ParseExplainJSON(c.detectedType, stmtSQL, rawPlan.String)
@@ -59,7 +88,8 @@ func validateMySQLExplainQuery(rawSQL string) (string, *dto.AppError) {
 	return driver.ValidateExplainSingleSQL(rawSQL, sqlsplit.DialectMySQL)
 }
 
-// ParseExplainJSON parses a MySQL 8.4 or MariaDB 11.4 EXPLAIN FORMAT=JSON payload into a normalized ExplainResult.
+// ParseExplainJSON parses a MySQL 8.4 (both explain_json_format_version=1 and version=2) or
+// MariaDB 11.4 EXPLAIN FORMAT=JSON payload into a normalized ExplainResult.
 func ParseExplainJSON(engine dto.EngineType, querySQL, rawJSON string) (*dto.ExplainResult, error) {
 	if engine == "" {
 		engine = dto.EngineMySQL
@@ -89,6 +119,8 @@ func ParseExplainJSON(engine dto.EngineType, querySQL, rawJSON string) (*dto.Exp
 	var root dto.ExplainNode
 	if qb, ok := asObject(doc["query_block"]); ok {
 		root = p.parseQueryBlock(qb)
+	} else if _, hasOp := doc["operation"].(string); hasOp {
+		root = p.parseV2Node(doc)
 	} else {
 		root = dto.ExplainNode{
 			ID:       p.nextID(),
@@ -118,6 +150,161 @@ type mysqlPlanParser struct {
 func (p *mysqlPlanParser) nextID() string {
 	p.seq++
 	return fmt.Sprintf("n%d", p.seq)
+}
+
+// parseV2Node parses one node of MySQL 8.4 explain_json_format_version = 2 iterator-based JSON.
+func (p *mysqlPlanParser) parseV2Node(m map[string]any) dto.ExplainNode {
+	op := parseJSONString(m["operation"])
+	accessType := parseJSONString(m["access_type"])
+	lowerAccess := strings.ToLower(accessType)
+	lowerOp := strings.ToLower(op)
+
+	node := dto.ExplainNode{
+		ID:         p.nextID(),
+		NodeType:   mysqlV2NodeType(op, accessType),
+		Relation:   parseJSONString(m["table_name"]),
+		Alias:      parseJSONString(m["alias"]),
+		IndexName:  parseJSONString(m["index_name"]),
+		AccessType: accessType,
+	}
+
+	if v, ok := parseJSONFloat64(m["estimated_first_row_cost"]); ok {
+		node.StartupCost = floatPtr(v)
+	}
+	if v, ok := parseJSONFloat64(m["estimated_total_cost"]); ok {
+		node.TotalCost = floatPtr(v)
+	}
+	if v, ok := parseJSONInt64(m["estimated_rows"]); ok {
+		node.PlanRows = int64Ptr(v)
+	}
+
+	// Filter & join conditions
+	cond := parseJSONString(m["condition"])
+	lookupCond := parseJSONString(m["lookup_condition"])
+	hashConds := parseJSONStringSlice(m["hash_condition"])
+	if len(hashConds) == 0 {
+		if hc := parseJSONString(m["hash_condition"]); hc != "" {
+			hashConds = []string{hc}
+		}
+	}
+	joinCond := parseJSONString(m["join_condition"])
+
+	var joinParts []string
+	joinParts = append(joinParts, hashConds...)
+	if joinCond != "" {
+		joinParts = append(joinParts, joinCond)
+	}
+	if len(joinParts) > 0 {
+		node.JoinCondition = strings.Join(joinParts, " AND ")
+	}
+	if cond != "" {
+		if node.JoinCondition == "" && (strings.Contains(lowerAccess, "join") || strings.Contains(lowerOp, "join")) {
+			node.JoinCondition = cond
+		} else {
+			node.Filter = cond
+		}
+	} else if lookupCond != "" {
+		node.Filter = lookupCond
+	} else if ranges := parseJSONStringSlice(m["ranges"]); len(ranges) > 0 {
+		node.Filter = strings.Join(ranges, ", ")
+	}
+
+	// Extra metadata
+	if op != "" && !strings.EqualFold(op, node.NodeType) {
+		node.Extra = append(node.Extra, op)
+	}
+	if schemaName := parseJSONString(m["schema_name"]); schemaName != "" {
+		node.Extra = append(node.Extra, "schema: "+schemaName)
+	}
+	if jt := parseJSONString(m["join_type"]); jt != "" {
+		node.Extra = append(node.Extra, "join_type: "+jt)
+	}
+	if parseJSONBool(m["covering"]) {
+		node.Extra = append(node.Extra, "Using index (covering)")
+	}
+	if sf := parseJSONStringSlice(m["sort_fields"]); len(sf) > 0 {
+		node.Extra = append(node.Extra, "sort: "+strings.Join(sf, ", "))
+	}
+	if gf := parseJSONStringSlice(m["group_by_fields"]); len(gf) > 0 {
+		node.Extra = append(node.Extra, "group: "+strings.Join(gf, ", "))
+	}
+	if fns := parseJSONStringSlice(m["functions"]); len(fns) > 0 {
+		node.Extra = append(node.Extra, "functions: "+strings.Join(fns, ", "))
+	}
+
+	// Warnings
+	if lowerAccess == "table" || lowerAccess == "all" || strings.HasPrefix(lowerOp, "table scan") {
+		node.Warnings = appendUnique(node.Warnings, "全表扫描 (ALL)")
+	}
+	if parseJSONBool(m["using_filesort"]) || lowerAccess == "sort" || strings.HasPrefix(lowerOp, "sort:") || strings.HasPrefix(lowerOp, "sort ") {
+		node.Extra = appendUnique(node.Extra, "Using filesort")
+		node.Warnings = appendUnique(node.Warnings, "Using filesort")
+	}
+	if parseJSONBool(m["using_temporary_table"]) || parseJSONBool(m["temp_table"]) ||
+		strings.Contains(lowerAccess, "temp_table") || strings.Contains(lowerOp, "temporary table") {
+		node.Extra = appendUnique(node.Extra, "Using temporary")
+		node.Warnings = appendUnique(node.Warnings, "Using temporary")
+	}
+
+	if inputs, ok := asSlice(m["inputs"]); ok {
+		for _, item := range inputs {
+			if childObj, ok := asObject(item); ok {
+				node.Children = append(node.Children, p.parseV2Node(childObj))
+			}
+		}
+	}
+	return node
+}
+
+func mysqlV2NodeType(op, accessType string) string {
+	lowerAccess := strings.ToLower(strings.TrimSpace(accessType))
+	lowerOp := strings.ToLower(strings.TrimSpace(op))
+
+	switch {
+	case lowerAccess == "table" || strings.HasPrefix(lowerOp, "table scan"):
+		return "Table Scan"
+	case lowerAccess == "sort" || strings.HasPrefix(lowerOp, "sort:") || strings.HasPrefix(lowerOp, "sort "):
+		return "Sort"
+	case lowerAccess == "filter" || strings.HasPrefix(lowerOp, "filter:"):
+		return "Filter"
+	case strings.HasPrefix(lowerOp, "covering index scan"):
+		return "Covering Index Scan"
+	case strings.HasPrefix(lowerOp, "covering index lookup"):
+		return "Covering Index Lookup"
+	case strings.HasPrefix(lowerOp, "covering index range scan"):
+		return "Covering Index Range Scan"
+	case strings.HasPrefix(lowerOp, "single-row index lookup") || lowerAccess == "eq_ref":
+		return "Unique Index Lookup"
+	case strings.HasPrefix(lowerOp, "index lookup") || lowerAccess == "ref":
+		return "Index Lookup"
+	case strings.HasPrefix(lowerOp, "index range scan") || lowerAccess == "range":
+		return "Index Range Scan"
+	case strings.HasPrefix(lowerOp, "index scan") || lowerAccess == "index":
+		return "Full Index Scan"
+	case lowerAccess == "const" || lowerAccess == "system":
+		return "Const Lookup"
+	case strings.Contains(lowerOp, "hash join") || lowerAccess == "hash_join":
+		return "Hash Join"
+	case strings.Contains(lowerOp, "nested loop"):
+		return "Nested Loop"
+	case strings.HasPrefix(lowerOp, "temporary table"):
+		return "Temporary Table"
+	case strings.HasPrefix(lowerOp, "materialize"):
+		return "Materialize"
+	case strings.HasPrefix(lowerOp, "aggregate"):
+		return "Aggregate"
+	case strings.HasPrefix(lowerOp, "limit"):
+		return "Limit"
+	case op != "":
+		if idx := strings.IndexByte(op, ':'); idx > 0 {
+			return strings.TrimSpace(op[:idx])
+		}
+		return op
+	case accessType != "":
+		return accessType
+	default:
+		return "Plan Node"
+	}
 }
 
 func (p *mysqlPlanParser) parseQueryBlock(m map[string]any) dto.ExplainNode {
@@ -190,13 +377,22 @@ func (p *mysqlPlanParser) parseChildrenFromMap(m map[string]any) []dto.ExplainNo
 	if tbl, ok := asObject(m["table"]); ok {
 		children = append(children, p.parseTable(tbl))
 	}
+	if ec, ok := asObject(m["expression_cache"]); ok {
+		children = append(children, p.parseExpressionCache(ec))
+	}
 	if ur, ok := asObject(m["union_result"]); ok {
-		children = append(children, p.parseUnionResult(ur))
+		children = append(children, p.parseSetOperationResult("Union Result", ur))
+	}
+	if ir, ok := asObject(m["intersect_result"]); ok {
+		children = append(children, p.parseSetOperationResult("Intersect Result", ir))
+	}
+	if er, ok := asObject(m["except_result"]); ok {
+		children = append(children, p.parseSetOperationResult("Except Result", er))
 	}
 	if specs, ok := asSlice(m["query_specifications"]); ok {
 		for _, item := range specs {
 			if specObj, ok := asObject(item); ok {
-				children = append(children, p.parseSubqueryWrapper("Union Branch", specObj))
+				children = append(children, p.parseSubqueryWrapper("Set Branch", specObj))
 			}
 		}
 	}
@@ -216,6 +412,24 @@ func (p *mysqlPlanParser) parseChildrenFromMap(m map[string]any) []dto.ExplainNo
 		}
 	}
 	return children
+}
+
+func (p *mysqlPlanParser) parseExpressionCache(m map[string]any) dto.ExplainNode {
+	node := dto.ExplainNode{
+		ID:       p.nextID(),
+		NodeType: "Expression Cache",
+	}
+	if st := parseJSONString(m["state"]); st != "" {
+		node.Extra = append(node.Extra, "state: "+st)
+	}
+	if c, ok := parseJSONFloat64(m["cost"]); ok {
+		node.TotalCost = floatPtr(c)
+	}
+	if qb, ok := asObject(m["query_block"]); ok {
+		node.Children = append(node.Children, p.parseQueryBlock(qb))
+	}
+	node.Children = append(node.Children, p.parseChildrenFromMap(m)...)
+	return node
 }
 
 func (p *mysqlPlanParser) parseOperation(nodeType string, m map[string]any) dto.ExplainNode {
@@ -467,10 +681,10 @@ func (p *mysqlPlanParser) parseMaterialized(m map[string]any) dto.ExplainNode {
 	return node
 }
 
-func (p *mysqlPlanParser) parseUnionResult(m map[string]any) dto.ExplainNode {
+func (p *mysqlPlanParser) parseSetOperationResult(nodeType string, m map[string]any) dto.ExplainNode {
 	node := dto.ExplainNode{
 		ID:         p.nextID(),
-		NodeType:   "Union Result",
+		NodeType:   nodeType,
 		Relation:   parseJSONString(m["table_name"]),
 		AccessType: parseJSONString(m["access_type"]),
 	}
@@ -481,7 +695,7 @@ func (p *mysqlPlanParser) parseUnionResult(m map[string]any) dto.ExplainNode {
 	if specs, ok := asSlice(m["query_specifications"]); ok {
 		for _, item := range specs {
 			if specObj, ok := asObject(item); ok {
-				node.Children = append(node.Children, p.parseSubqueryWrapper("Union Branch", specObj))
+				node.Children = append(node.Children, p.parseSubqueryWrapper("Set Branch", specObj))
 			}
 		}
 	}
@@ -495,7 +709,24 @@ func (p *mysqlPlanParser) parseSubqueryWrapper(defaultType string, m map[string]
 	}
 	if qb, ok := asObject(m["query_block"]); ok {
 		child := p.parseQueryBlock(qb)
-		if defaultType == "Union Branch" {
+		if defaultType == "Set Branch" {
+			return child
+		}
+		node := dto.ExplainNode{
+			ID:       p.nextID(),
+			NodeType: nodeType,
+			Relation: parseJSONString(m["table_name"]),
+			Children: []dto.ExplainNode{child},
+		}
+		if parseJSONBool(m["using_temporary_table"]) {
+			node.Extra = append(node.Extra, "Using temporary")
+			node.Warnings = appendUnique(node.Warnings, "Using temporary")
+		}
+		return node
+	}
+	if ec, ok := asObject(m["expression_cache"]); ok {
+		child := p.parseExpressionCache(ec)
+		if defaultType == "Set Branch" {
 			return child
 		}
 		node := dto.ExplainNode{

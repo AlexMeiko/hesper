@@ -52,61 +52,83 @@ function buildNodeKey(node: ExplainNode, path: string): string {
 
 const allParentKeys = computed<string[]>(() => {
   const parents: string[] = []
-  const visit = (node: ExplainNode, path: string, depth: number) => {
-    if (depth > 64) return
-    const key = buildNodeKey(node, path)
-    const children = node.children ?? []
+  if (!props.result?.root) return parents
+  const stack: Array<{ node: ExplainNode; path: string; ancestors: Set<ExplainNode> }> = [
+    { node: props.result.root, path: 'root', ancestors: new Set() },
+  ]
+  while (stack.length > 0) {
+    const item = stack.pop()!
+    if (item.ancestors.has(item.node)) continue
+    const key = buildNodeKey(item.node, item.path)
+    const children = item.node.children ?? []
     if (children.length > 0) {
       parents.push(key)
-      children.forEach((child, idx) => visit(child, `${path}.${idx}`, depth + 1))
+      const nextAncestors = new Set(item.ancestors)
+      nextAncestors.add(item.node)
+      for (let idx = children.length - 1; idx >= 0; idx--) {
+        stack.push({ node: children[idx], path: `${item.path}.${idx}`, ancestors: nextAncestors })
+      }
     }
-  }
-  if (props.result?.root) {
-    visit(props.result.root, 'root', 0)
   }
   return parents
 })
 
 const totalNodeCount = computed<number>(() => {
+  if (!props.result?.root) return 0
   let count = 0
-  const visit = (node: ExplainNode, depth: number) => {
-    if (depth > 64) return
+  const stack: Array<{ node: ExplainNode; ancestors: Set<ExplainNode> }> = [
+    { node: props.result.root, ancestors: new Set() },
+  ]
+  while (stack.length > 0) {
+    const item = stack.pop()!
+    if (item.ancestors.has(item.node)) continue
     count++
-    for (const child of node.children ?? []) {
-      visit(child, depth + 1)
+    const children = item.node.children ?? []
+    if (children.length > 0) {
+      const nextAncestors = new Set(item.ancestors)
+      nextAncestors.add(item.node)
+      for (let idx = children.length - 1; idx >= 0; idx--) {
+        stack.push({ node: children[idx], ancestors: nextAncestors })
+      }
     }
-  }
-  if (props.result?.root) {
-    visit(props.result.root, 0)
   }
   return count
 })
 
 const visibleRows = computed<FlatPlanRow[]>(() => {
   const rows: FlatPlanRow[] = []
+  if (!props.result?.root) return rows
   const collapsed = collapsedKeys.value
-
-  const visit = (node: ExplainNode, path: string, depth: number) => {
-    if (depth > 64) return
-    const key = buildNodeKey(node, path)
-    const children = node.children ?? []
+  const stack: Array<{ node: ExplainNode; path: string; depth: number; ancestors: Set<ExplainNode> }> = [
+    { node: props.result.root, path: 'root', depth: 0, ancestors: new Set() },
+  ]
+  while (stack.length > 0) {
+    const item = stack.pop()!
+    if (item.ancestors.has(item.node)) continue
+    const key = buildNodeKey(item.node, item.path)
+    const children = item.node.children ?? []
     const hasChildren = children.length > 0
     const expanded = !collapsed.has(key)
     rows.push({
       key,
-      node,
-      depth,
+      node: item.node,
+      depth: item.depth,
       hasChildren,
       childCount: children.length,
       expanded,
     })
     if (hasChildren && expanded) {
-      children.forEach((child, idx) => visit(child, `${path}.${idx}`, depth + 1))
+      const nextAncestors = new Set(item.ancestors)
+      nextAncestors.add(item.node)
+      for (let idx = children.length - 1; idx >= 0; idx--) {
+        stack.push({
+          node: children[idx],
+          path: `${item.path}.${idx}`,
+          depth: item.depth + 1,
+          ancestors: nextAncestors,
+        })
+      }
     }
-  }
-
-  if (props.result?.root) {
-    visit(props.result.root, 'root', 0)
   }
   return rows
 })
@@ -115,19 +137,8 @@ const allCollapsed = computed(
   () => allParentKeys.value.length > 0 && allParentKeys.value.every((k) => collapsedKeys.value.has(k)),
 )
 
-const formattedRawPlan = computed<string>(() => {
-  const raw = props.result.rawPlan ?? ''
-  const trimmed = raw.trim()
-  if (!trimmed) return ''
-  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
-    try {
-      return JSON.stringify(JSON.parse(trimmed), null, 2)
-    } catch {
-      return raw
-    }
-  }
-  return raw
-})
+// Preserve rawPlan verbatim so >2^53 integers or backend-formatted JSON are never altered by JSON.parse/stringify.
+const rawPlanText = computed<string>(() => props.result.rawPlan ?? '')
 
 function toggleNode(key: string) {
   const next = new Set(collapsedKeys.value)
@@ -168,7 +179,7 @@ function formatRows(rows?: number | null): string {
 }
 
 async function copyRawPlan() {
-  const text = formattedRawPlan.value || props.result.rawPlan || ''
+  const text = rawPlanText.value
   if (!text) return
   if (await copyToClipboard(text)) {
     copiedRaw.value = true
@@ -439,7 +450,7 @@ async function copyRawPlan() {
       <pre
         data-testid="explain-raw-plan"
         class="m-0 p-3 rounded-lg border border-border bg-surface font-mono-tabular text-xs text-ink whitespace-pre-wrap break-all"
-      >{{ formattedRawPlan || '(无原始执行计划输出)' }}</pre>
+      >{{ rawPlanText || '(无原始执行计划输出)' }}</pre>
     </div>
   </div>
 </template>

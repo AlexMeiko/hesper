@@ -249,6 +249,262 @@ func TestParseExplainJSON_NullPayloadRejected(t *testing.T) {
 	}
 }
 
+func TestParseExplainJSON_MariaDBExpressionCacheAndMySQLSetOps(t *testing.T) {
+	// 1. MariaDB 11.4 expression_cache wrapping subquery query_block
+	mariaRaw := `{
+		"query_block": {
+			"select_id": 1,
+			"table": {
+				"table_name": "events",
+				"access_type": "ref",
+				"key": "idx_events_category",
+				"rows": 10,
+				"attached_subqueries": [
+					{
+						"dependent": true,
+						"cacheable": false,
+						"expression_cache": {
+							"state": "uninitialized",
+							"query_block": {
+								"select_id": 2,
+								"table": {
+									"table_name": "customers",
+									"access_type": "ALL",
+									"rows": 5
+								}
+							}
+						}
+					}
+				]
+			}
+		}
+	}`
+	mRes, err := mysql.ParseExplainJSON(dto.EngineMariaDB, "SELECT * FROM events WHERE EXISTS (...)", mariaRaw)
+	if err != nil {
+		t.Fatalf("ParseExplainJSON MariaDB expression_cache failed: %v", err)
+	}
+	evNode := mRes.Root.Children[0]
+	if len(evNode.Children) != 1 || evNode.Children[0].NodeType != "Dependent Subquery" {
+		t.Fatalf("expected Dependent Subquery child, got %+v", evNode.Children)
+	}
+	depSub := evNode.Children[0]
+	if len(depSub.Children) != 1 || depSub.Children[0].NodeType != "Expression Cache" {
+		t.Fatalf("expected unwrapped Expression Cache node, got %+v", depSub.Children)
+	}
+	ec := depSub.Children[0]
+	if len(ec.Children) != 1 || ec.Children[0].NodeType != "Query Block #2" || len(ec.Children[0].Children) != 1 || ec.Children[0].Children[0].Relation != "customers" {
+		t.Fatalf("expected Query Block #2 -> customers inside Expression Cache, got %+v", ec.Children)
+	}
+	if !containsSubstring(mRes.Warnings, "customers: 全表扫描 (ALL)") {
+		t.Fatalf("expected full table scan warning propagated from expression_cache subquery, got %v", mRes.Warnings)
+	}
+
+	// 2. MySQL 8.4 intersect_result and except_result preserving labels & branch order
+	setOpsRaw := `{
+		"query_block": {
+			"except_result": {
+				"table_name": "<except1,3>",
+				"using_temporary_table": true,
+				"query_specifications": [
+					{
+						"query_block": {
+							"intersect_result": {
+								"table_name": "<intersect1,2>",
+								"using_temporary_table": true,
+								"query_specifications": [
+									{
+										"query_block": {
+											"select_id": 1,
+											"table": { "table_name": "branch_first", "access_type": "ref", "key": "idx_1", "rows_examined_per_scan": 3 }
+										}
+									},
+									{
+										"query_block": {
+											"select_id": 2,
+											"table": { "table_name": "branch_second", "access_type": "ref", "key": "idx_2", "rows_examined_per_scan": 4 }
+										}
+									}
+								]
+							}
+						}
+					},
+					{
+						"query_block": {
+							"select_id": 3,
+							"table": { "table_name": "branch_third", "access_type": "ALL", "rows_examined_per_scan": 9 }
+						}
+					}
+				]
+			}
+		}
+	}`
+	sRes, err := mysql.ParseExplainJSON(dto.EngineMySQL, "(SELECT ... INTERSECT SELECT ...) EXCEPT SELECT ...", setOpsRaw)
+	if err != nil {
+		t.Fatalf("ParseExplainJSON set ops failed: %v", err)
+	}
+	if len(sRes.Root.Children) != 1 || sRes.Root.Children[0].NodeType != "Except Result" {
+		t.Fatalf("expected Except Result child, got %+v", sRes.Root.Children)
+	}
+	exc := sRes.Root.Children[0]
+	if len(exc.Children) != 2 {
+		t.Fatalf("expected 2 Except branches in order, got %+v", exc.Children)
+	}
+	if len(exc.Children[0].Children) != 1 || exc.Children[0].Children[0].NodeType != "Intersect Result" {
+		t.Fatalf("expected nested Intersect Result on first branch, got %+v", exc.Children[0])
+	}
+	inter := exc.Children[0].Children[0]
+	if len(inter.Children) != 2 ||
+		inter.Children[0].Children[0].Relation != "branch_first" ||
+		inter.Children[1].Children[0].Relation != "branch_second" {
+		t.Fatalf("expected intersect branch order [branch_first, branch_second], got %+v", inter.Children)
+	}
+	if exc.Children[1].Children[0].Relation != "branch_third" {
+		t.Fatalf("expected second except branch to be branch_third, got %+v", exc.Children[1])
+	}
+}
+
+func TestParseExplainJSON_MySQL84_FormatVersion2(t *testing.T) {
+	rawV2 := `{
+		"query": "/* select#1 */ select events.id, customers.name from events join customers on events.id = customers.id where events.message like '%Event%' order by events.created_at desc",
+		"operation": "Sort: events.created_at DESC",
+		"access_type": "sort",
+		"sort_fields": ["events.created_at desc"],
+		"using_filesort": true,
+		"estimated_rows": 125.0,
+		"estimated_total_cost": 152.75,
+		"estimated_first_row_cost": 152.75,
+		"inputs": [
+			{
+				"operation": "Nested loop inner join",
+				"access_type": "join",
+				"join_type": "inner join",
+				"estimated_rows": 125.0,
+				"estimated_total_cost": 140.25,
+				"inputs": [
+					{
+						"operation": "Filter: (events.message like '%Event%')",
+						"access_type": "filter",
+						"condition": "(events.message like '%Event%')",
+						"estimated_rows": 125.0,
+						"estimated_total_cost": 127.0,
+						"inputs": [
+							{
+								"operation": "Table scan on events",
+								"access_type": "table",
+								"table_name": "events",
+								"alias": "e",
+								"schema_name": "sqlm_demo",
+								"estimated_rows": 1250.0,
+								"estimated_total_cost": 127.0
+							}
+						]
+					},
+					{
+						"operation": "Single-row index lookup on customers using PRIMARY (id = events.id)",
+						"access_type": "index",
+						"table_name": "customers",
+						"alias": "c",
+						"index_name": "PRIMARY",
+						"lookup_condition": "id = events.id",
+						"covering": true,
+						"estimated_rows": 1.0,
+						"estimated_total_cost": 0.35
+					}
+				]
+			}
+		]
+	}`
+
+	res, err := mysql.ParseExplainJSON(dto.EngineMySQL, "SELECT ... ORDER BY created_at DESC", rawV2)
+	if err != nil {
+		t.Fatalf("ParseExplainJSON v2 failed: %v", err)
+	}
+	if res.Root.NodeType != "Sort" || res.Root.TotalCost == nil || *res.Root.TotalCost != 152.75 || res.Root.StartupCost == nil || *res.Root.StartupCost != 152.75 {
+		t.Fatalf("unexpected v2 Sort root: %+v", res.Root)
+	}
+	if res.Root.PlanRows == nil || *res.Root.PlanRows != 125 {
+		t.Fatalf("expected root PlanRows=125, got %v", res.Root.PlanRows)
+	}
+	if !containsSubstring(res.Root.Warnings, "Using filesort") {
+		t.Fatalf("expected Using filesort warning on v2 Sort root, got %v", res.Root.Warnings)
+	}
+	nl := res.Root.Children[0]
+	if nl.NodeType != "Nested Loop" || len(nl.Children) != 2 {
+		t.Fatalf("expected Nested Loop with 2 inputs, got %+v", nl)
+	}
+	flt := nl.Children[0]
+	if flt.NodeType != "Filter" || flt.Filter != "(events.message like '%Event%')" || len(flt.Children) != 1 {
+		t.Fatalf("unexpected v2 Filter node: %+v", flt)
+	}
+	scan := flt.Children[0]
+	if scan.NodeType != "Table Scan" || scan.Relation != "events" || scan.Alias != "e" || scan.PlanRows == nil || *scan.PlanRows != 1250 {
+		t.Fatalf("unexpected v2 Table Scan node: %+v", scan)
+	}
+	if !containsSubstring(scan.Warnings, "全表扫描") {
+		t.Fatalf("expected full table scan warning on v2 Table Scan node, got %v", scan.Warnings)
+	}
+	idx := nl.Children[1]
+	if idx.NodeType != "Unique Index Lookup" || idx.Relation != "customers" || idx.IndexName != "PRIMARY" || idx.Filter != "id = events.id" {
+		t.Fatalf("unexpected v2 index lookup node: %+v", idx)
+	}
+	if len(idx.Warnings) != 0 {
+		t.Fatalf("expected 0 warnings on v2 PK lookup, got %v", idx.Warnings)
+	}
+	if !containsSubstring(res.Warnings, "events: 全表扫描") || !containsSubstring(res.Warnings, "Using filesort") {
+		t.Fatalf("expected aggregated v2 warnings, got %v", res.Warnings)
+	}
+}
+
+func TestMySQL84_RealExplainQueryFormatV2(t *testing.T) {
+	host, port := requireRealMySQL(t)
+	ctx := context.Background()
+
+	conn, err := mysql.NewOpener(dto.EngineMySQL).Open(ctx, driver.ResolvedConfig{
+		ConnectionID: "mysql84-v2",
+		Engine:       dto.EngineMySQL,
+		Host:         host,
+		Port:         port,
+		Username:     "sqlm_ro",
+		Password:     "sqlm_ro_pw",
+		Database:     "sqlm_demo",
+		ReadOnly:     true,
+		TLS:          dto.TLSConfig{Mode: "disable"},
+	})
+	if err != nil {
+		t.Fatalf("open real MySQL 8.4 conn: %v", err)
+	}
+	defer conn.Close()
+
+	execConn := conn.(driver.QueryExecutor)
+	if _, err := execConn.Exec(ctx, driver.BoundStatement{SQL: "SET SESSION explain_json_format_version = 2"}); err != nil {
+		t.Fatalf("SET SESSION explain_json_format_version = 2 failed: %v", err)
+	}
+
+	explainer := conn.(driver.QueryExplainer)
+	res, err := explainer.ExplainQuery(ctx, "", "SELECT * FROM events WHERE message LIKE '%Event%' ORDER BY created_at DESC")
+	if err != nil {
+		t.Fatalf("real MySQL 8.4 v2 ExplainQuery failed: %v", err)
+	}
+	if !strings.Contains(res.RawPlan, `"operation"`) || !strings.Contains(res.RawPlan, `"inputs"`) {
+		t.Fatalf("expected MySQL 8.4 v2 JSON payload with operation/inputs, got:\n%s", res.RawPlan)
+	}
+	if res.Root.ID == "" || res.Root.TotalCost == nil {
+		t.Fatalf("expected non-empty v2 root with TotalCost, got %+v", res.Root)
+	}
+	if !containsSubstring(res.Warnings, "全表扫描") || !containsSubstring(res.Warnings, "Using filesort") {
+		t.Fatalf("expected full table scan + Using filesort warnings in real MySQL 8.4 v2 plan, got warnings=%v raw=\n%s", res.Warnings, res.RawPlan)
+	}
+
+	// Second ExplainQuery on the SAME connection verifies START TRANSACTION READ ONLY + ROLLBACK leaves conn clean.
+	pkRes, err := explainer.ExplainQuery(ctx, "", "SELECT id, name FROM customers WHERE id = 1")
+	if err != nil {
+		t.Fatalf("second real MySQL 8.4 v2 ExplainQuery failed: %v", err)
+	}
+	if len(pkRes.Warnings) != 0 {
+		t.Fatalf("expected 0 warnings for PK lookup under v2, got %v raw=\n%s", pkRes.Warnings, pkRes.RawPlan)
+	}
+}
+
 func TestMySQL84_RealExplainQuery(t *testing.T) {
 	requireRealMySQL(t)
 	h := newRealMySQLHarness(t, nil)

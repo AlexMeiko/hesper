@@ -114,6 +114,66 @@ func TestParseExplainQueryPlan_CyclicParentGuard(t *testing.T) {
 	}
 }
 
+func TestParseExplainQueryPlan_ConstantRowsVirtualTableAndLeftJoin(t *testing.T) {
+	rows := []sqlite.EQPRow{
+		{ID: 1, Parent: 0, Detail: "SCAN 3 CONSTANT ROWS"},
+		{ID: 2, Parent: 0, Detail: "SCAN docs AS d VIRTUAL TABLE INDEX 0:M1"},
+		{ID: 3, Parent: 0, Detail: "SEARCH orders AS o USING INDEX idx_orders_uid (user_id=?) LEFT-JOIN"},
+		{ID: 4, Parent: 0, Detail: "SCAN notes AS n LEFT-JOIN"},
+	}
+
+	res, err := sqlite.ParseExplainQueryPlan("SELECT ...", rows)
+	if err != nil {
+		t.Fatalf("ParseExplainQueryPlan failed: %v", err)
+	}
+	if res.Root.NodeType != "Query Plan" || len(res.Root.Children) != 4 {
+		t.Fatalf("expected 4 root children, got %+v", res.Root)
+	}
+
+	// 1. SCAN 3 CONSTANT ROWS -> Constant Rows, 0 warnings
+	cNode := res.Root.Children[0]
+	if cNode.NodeType != "Constant Rows" || cNode.AccessType != "CONSTANT" || len(cNode.Warnings) != 0 {
+		t.Fatalf("unexpected CONSTANT ROWS node: %+v", cNode)
+	}
+
+	// 2. SCAN docs AS d VIRTUAL TABLE INDEX 0:M1 -> Virtual Table Scan, 0 warnings
+	vNode := res.Root.Children[1]
+	if vNode.NodeType != "Virtual Table Scan" || vNode.Relation != "docs" || vNode.Alias != "d" || vNode.IndexName != "VIRTUAL TABLE INDEX 0:M1" || len(vNode.Warnings) != 0 {
+		t.Fatalf("unexpected VIRTUAL TABLE node: %+v", vNode)
+	}
+
+	// 3. SEARCH orders AS o USING INDEX idx_orders_uid (user_id=?) LEFT-JOIN
+	ljSearch := res.Root.Children[2]
+	if ljSearch.NodeType != "Index Search" || ljSearch.Relation != "orders" || ljSearch.Alias != "o" ||
+		ljSearch.IndexName != "idx_orders_uid" || ljSearch.Filter != "user_id=?" || len(ljSearch.Warnings) != 0 {
+		t.Fatalf("unexpected LEFT-JOIN SEARCH node: %+v", ljSearch)
+	}
+	hasLeftJoinExtra := false
+	for _, ex := range ljSearch.Extra {
+		if ex == "LEFT-JOIN" {
+			hasLeftJoinExtra = true
+		}
+	}
+	if !hasLeftJoinExtra {
+		t.Fatalf("expected LEFT-JOIN preserved in Extra, got %v", ljSearch.Extra)
+	}
+
+	// 4. SCAN notes AS n LEFT-JOIN -> alias cleanly "n", keeps LEFT-JOIN in Extra and warns SCAN
+	ljScan := res.Root.Children[3]
+	if ljScan.NodeType != "Table Scan" || ljScan.Relation != "notes" || ljScan.Alias != "n" || len(ljScan.Warnings) == 0 {
+		t.Fatalf("unexpected LEFT-JOIN SCAN node: %+v", ljScan)
+	}
+
+	// RawPlan must preserve exact original detail text including LEFT-JOIN
+	if !strings.Contains(res.RawPlan, "SEARCH orders AS o USING INDEX idx_orders_uid (user_id=?) LEFT-JOIN") {
+		t.Fatalf("expected RawPlan to preserve LEFT-JOIN verbatim, got:\n%s", res.RawPlan)
+	}
+	// Only "notes" should produce a full-table-scan warning (not CONSTANT ROWS or VIRTUAL TABLE)
+	if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "notes") {
+		t.Fatalf("expected only notes SCAN warning, got %v", res.Warnings)
+	}
+}
+
 func TestSQLite354_RealExplainQueryAndTrackAIsolation(t *testing.T) {
 	ctx := context.Background()
 	dbPath := seedSQLiteTestFile(t)
@@ -187,6 +247,61 @@ func TestSQLite354_RealExplainQueryAndTrackAIsolation(t *testing.T) {
 	}
 	if len(constRes.Warnings) != 0 {
 		t.Fatalf("expected 0 warnings for SELECT 1, got %v raw=\n%s", constRes.Warnings, constRes.RawPlan)
+	}
+
+	// 2c. Multi-row VALUES -> real SQLite "SCAN 3 CONSTANT ROWS" (0 warnings)
+	valsRes, err := querySvc.ExplainSQL(ctx, dto.ExplainSQLRequest{
+		ConnectionID: "sq-ro",
+		SQL:          "VALUES (1, 'a'), (2, 'b'), (3, 'c')",
+		RunMode:      "all",
+	})
+	if err != nil {
+		t.Fatalf("real SQLite ExplainSQL (VALUES) failed: %v", err)
+	}
+	if len(valsRes.Warnings) != 0 {
+		t.Fatalf("expected 0 warnings for multi-row VALUES, got %v raw=\n%s", valsRes.Warnings, valsRes.RawPlan)
+	}
+
+	// 2d. Real SQLite LEFT JOIN -> trailing LEFT-JOIN parsed cleanly with PK condition extracted
+	ljRes, err := querySvc.ExplainSQL(ctx, dto.ExplainSQLRequest{
+		ConnectionID: "sq-ro",
+		SQL:          "SELECT e.id, i.snowflake_id FROM events e LEFT JOIN explicit_pk_items i ON i.id = e.id WHERE e.id = 1",
+		RunMode:      "all",
+	})
+	if err != nil {
+		t.Fatalf("real SQLite ExplainSQL (LEFT JOIN) failed: %v", err)
+	}
+	if len(ljRes.Warnings) != 0 {
+		t.Fatalf("expected 0 warnings for PK LEFT JOIN, got %v raw=\n%s", ljRes.Warnings, ljRes.RawPlan)
+	}
+	if !strings.Contains(ljRes.RawPlan, "LEFT-JOIN") {
+		t.Fatalf("expected RawPlan to contain SQLite LEFT-JOIN marker, got:\n%s", ljRes.RawPlan)
+	}
+	foundLJChild := false
+	for _, ch := range ljRes.Root.Children {
+		if ch.Relation == "i" && ch.IndexName == "INTEGER PRIMARY KEY" && ch.Filter == "rowid=?" {
+			for _, ex := range ch.Extra {
+				if ex == "LEFT-JOIN" {
+					foundLJChild = true
+				}
+			}
+		}
+	}
+	if !foundLJChild {
+		t.Fatalf("expected parsed LEFT JOIN child i with INTEGER PRIMARY KEY, Filter=rowid=?, and LEFT-JOIN in Extra, got root=%+v raw=\n%s", ljRes.Root, ljRes.RawPlan)
+	}
+
+	// 2e. Real SQLite virtual-table pragma function -> Virtual Table Scan (0 warnings)
+	vtRes, err := querySvc.ExplainSQL(ctx, dto.ExplainSQLRequest{
+		ConnectionID: "sq-ro",
+		SQL:          "SELECT name, type FROM pragma_table_info('events')",
+		RunMode:      "all",
+	})
+	if err != nil {
+		t.Fatalf("real SQLite ExplainSQL (pragma_table_info) failed: %v", err)
+	}
+	if len(vtRes.Warnings) != 0 || vtRes.Root.NodeType != "Virtual Table Scan" {
+		t.Fatalf("expected Virtual Table Scan with 0 warnings for pragma_table_info, got root=%+v warnings=%v raw=\n%s", vtRes.Root, vtRes.Warnings, vtRes.RawPlan)
 	}
 
 	// 3. Track A isolation: EXPLAIN must NEVER disturb an active Track B open transaction!

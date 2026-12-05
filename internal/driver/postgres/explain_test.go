@@ -183,3 +183,112 @@ func TestPostgres16_RealExplainQueryAndSchemaSearchPath(t *testing.T) {
 		t.Fatalf("expected non-nil TotalCost on PG16 explain root, got %+v", pubRes.Root)
 	}
 }
+
+func TestPostgres16_RealExplainPreservesInheritedSearchPath(t *testing.T) {
+	requireRealPG(t)
+	ctx := context.Background()
+	host, port := pgHostPort()
+
+	rawConn, err := postgres.NewOpener().Open(ctx, driver.ResolvedConfig{
+		ConnectionID: "pg16-searchpath-explain",
+		Engine:       dto.EnginePostgres,
+		Host:         host,
+		Port:         port,
+		Username:     "postgres",
+		Password:     "sqlm_pg_pw",
+		Database:     "sqlm_demo",
+		TLS:          dto.TLSConfig{Mode: "disable"},
+	})
+	if err != nil {
+		t.Fatalf("open real PG16 conn: %v", err)
+	}
+	defer rawConn.Close()
+
+	execConn := rawConn.(driver.QueryExecutor)
+	explainer := rawConn.(driver.QueryExplainer)
+
+	// Provision reporting.events (indexed) and public.events (unindexed) alongside existing analytics schema.
+	setupSQLs := []string{
+		"CREATE SCHEMA IF NOT EXISTS reporting",
+		"DROP TABLE IF EXISTS reporting.events",
+		"DROP TABLE IF EXISTS public.events",
+		"CREATE TABLE reporting.events (id BIGINT PRIMARY KEY, code TEXT NOT NULL)",
+		"CREATE INDEX idx_reporting_events_code ON reporting.events (code)",
+		"INSERT INTO reporting.events (id, code) SELECT g, 'code_' || g FROM generate_series(1, 500) AS g",
+		"ANALYZE reporting.events",
+		"CREATE TABLE public.events (id BIGINT, code TEXT NOT NULL)",
+		"INSERT INTO public.events (id, code) SELECT g, 'code_' || g FROM generate_series(1, 500) AS g",
+		"ANALYZE public.events",
+	}
+	for _, s := range setupSQLs {
+		if _, err := execConn.Exec(ctx, driver.BoundStatement{SQL: s}); err != nil {
+			t.Fatalf("setup SQL %q failed: %v", s, err)
+		}
+	}
+	t.Cleanup(func() {
+		cleanCtx := context.Background()
+		_, _ = execConn.Exec(cleanCtx, driver.BoundStatement{SQL: "RESET search_path"})
+		_, _ = execConn.Exec(cleanCtx, driver.BoundStatement{SQL: "DROP TABLE IF EXISTS reporting.events"})
+		_, _ = execConn.Exec(cleanCtx, driver.BoundStatement{SQL: "DROP TABLE IF EXISTS public.events"})
+		_, _ = execConn.Exec(cleanCtx, driver.BoundStatement{SQL: "DROP SCHEMA IF EXISTS reporting CASCADE"})
+	})
+
+	readSearchPath := func() string {
+		t.Helper()
+		stream, err := execConn.Query(ctx, driver.BoundStatement{SQL: "SHOW search_path"})
+		if err != nil {
+			t.Fatalf("SHOW search_path failed: %v", err)
+		}
+		defer stream.Close()
+		row, ok, err := stream.Next(nil)
+		if err != nil || !ok || len(row) == 0 {
+			t.Fatalf("read SHOW search_path row failed: ok=%v err=%v", ok, err)
+		}
+		return row[0].Text
+	}
+
+	if _, err := execConn.Exec(ctx, driver.BoundStatement{SQL: "SET search_path TO analytics, reporting, public"}); err != nil {
+		t.Fatalf("SET search_path failed: %v", err)
+	}
+	beforePath := readSearchPath()
+	if beforePath != "analytics, reporting, public" {
+		t.Fatalf("expected initial search_path 'analytics, reporting, public', got %q", beforePath)
+	}
+
+	// 1. schema == "" preserves the full inherited multi-schema search_path and resolves reporting.events (indexed).
+	inheritedRes, err := explainer.ExplainQuery(ctx, "", "SELECT id, code FROM events WHERE code = 'code_42'")
+	if err != nil {
+		t.Fatalf("ExplainQuery with inherited search_path failed: %v", err)
+	}
+	if !strings.Contains(inheritedRes.RawPlan, "idx_reporting_events_code") {
+		t.Fatalf("expected schema=\"\" to preserve inherited search_path and plan reporting.events via idx_reporting_events_code, got raw:\n%s", inheritedRes.RawPlan)
+	}
+	if afterPath := readSearchPath(); afterPath != beforePath {
+		t.Fatalf("search_path changed after inherited ExplainQuery: before=%q after=%q", beforePath, afterPath)
+	}
+
+	// 2. Explicit schema == "analytics" uses SET LOCAL search_path TO "analytics", public (resolving public.events unindexed)
+	// and MUST NOT leak onto the physical connection's search_path after rollback.
+	explicitRes, err := explainer.ExplainQuery(ctx, "analytics", "SELECT id, code FROM events WHERE code = 'code_42'")
+	if err != nil {
+		t.Fatalf("ExplainQuery with explicit schema=analytics failed: %v", err)
+	}
+	if strings.Contains(explicitRes.RawPlan, "idx_reporting_events_code") {
+		t.Fatalf("expected explicit schema=analytics to resolve public.events (not reporting.events), got raw:\n%s", explicitRes.RawPlan)
+	}
+	if len(explicitRes.Warnings) == 0 || !strings.Contains(explicitRes.Warnings[0], "Seq Scan") {
+		t.Fatalf("expected Seq Scan warning on unindexed public.events, got warnings=%v raw:\n%s", explicitRes.Warnings, explicitRes.RawPlan)
+	}
+	if afterExplicitPath := readSearchPath(); afterExplicitPath != beforePath {
+		t.Fatalf("explicit schema leaked onto physical connection search_path: before=%q after=%q", beforePath, afterExplicitPath)
+	}
+
+	// 3. Subsequent schema == "" on the SAME physical connection still plans reporting.events via idx_reporting_events_code.
+	againRes, err := explainer.ExplainQuery(ctx, "", "SELECT id, code FROM events WHERE code = 'code_42'")
+	if err != nil {
+		t.Fatalf("follow-up inherited ExplainQuery failed: %v", err)
+	}
+	if !strings.Contains(againRes.RawPlan, "idx_reporting_events_code") {
+		t.Fatalf("expected follow-up schema=\"\" to still plan reporting.events, got raw:\n%s", againRes.RawPlan)
+	}
+}

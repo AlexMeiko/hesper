@@ -88,6 +88,8 @@ export interface QueryTab {
   schema: string
   /** Explicit user-requested schema preserved across failed initial open / reconnect until physically verified. */
   desiredSchema?: string
+  /** True when the user explicitly scoped this query tab to a single schema (openSchemaQuery or switchQuerySchema); false preserves inherited multi-schema search_path. */
+  schemaExplicit?: boolean
   /** True when backend confirmed the active schema (including confirmed empty ""); false when unknown (e.g. FailedTx or chained tx). */
   schemaKnown: boolean
   /** Backend monotonic DB/Schema context version; guards against executing stale SQL after a concurrent switch. */
@@ -976,6 +978,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       database: targetDb,
       schema: targetSchema,
       desiredSchema: hasSchemasInitial && targetSchema ? targetSchema : '',
+      schemaExplicit: Boolean(opts?.explicitSchema && targetSchema),
       schemaKnown: !hasSchemasInitial || Boolean(targetSchema),
       contextVersion: 0,
       pendingOp: 'opening',
@@ -1300,6 +1303,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     // Refresh autocomplete catalog & schema list when SQL execution switched DB/Schema (e.g. USE other_db).
     // Never request completion catalog for PG when schema is confirmed empty or unknown.
     if (tab.database !== prevDb || tab.schema !== prevSchema || tab.schemaKnown !== prevSchemaKnown) {
+      if (tab.database !== prevDb) {
+        tab.schemaExplicit = false
+      }
+      clearQueryExplainState(tab)
       if (!active) return
       if (tab.database !== prevDb && hasSchemas && tab.database) {
         void schemaStore.loadSchemas(tab.connectionId, tab.database)
@@ -1552,6 +1559,17 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     applyExecutionResponse(tab, resp, executedBufferSql, initialConnEpoch)
   }
 
+  function clearQueryExplainState(tab: QueryTab) {
+    queryExplainSeq[tab.id] = (queryExplainSeq[tab.id] ?? 0) + 1
+    tab.explainLoading = false
+    tab.explainResult = null
+    tab.explainError = null
+    if (tab.activeResultIdx === -2) {
+      const firstResultIdx = tab.statements.findIndex((s) => s.isResultSet)
+      tab.activeResultIdx = firstResultIdx >= 0 ? firstResultIdx : 0
+    }
+  }
+
   /**
    * Runs a plan-only EXPLAIN on Track A metadata connection for the active statement or selection.
    * Never mutates data and never disturbs an open Track B transaction on this QueryTab.
@@ -1583,19 +1601,31 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const rawSql = opts.sqlOverride ?? tab.sql
     if (!rawSql.trim()) return null
 
+    const reqConnEpoch = connStore.getConnectionEpoch(tab.connectionId)
+    const reqDb = tab.database
+    const reqSchema = tab.schema
+    const reqSchemaExplicit = Boolean(tab.schemaExplicit)
+    const effectiveExplainSchema = reqSchemaExplicit && tab.schemaKnown ? reqSchema : ''
+
     const seq = (queryExplainSeq[tab.id] ?? 0) + 1
     queryExplainSeq[tab.id] = seq
     tab.explainLoading = true
     tab.explainError = null
     tab.activeResultIdx = -2
 
-    const isCurrent = () => findQueryTab(tabId) === tab && queryExplainSeq[tab.id] === seq
+    const isCurrent = () =>
+      findQueryTab(tabId) === tab &&
+      queryExplainSeq[tab.id] === seq &&
+      connStore.getConnectionEpoch(tab.connectionId) === reqConnEpoch &&
+      tab.database === reqDb &&
+      tab.schema === reqSchema &&
+      Boolean(tab.schemaExplicit) === reqSchemaExplicit
 
     try {
       const res = await api.explainSQL({
         connectionId: tab.connectionId,
-        database: tab.database,
-        schema: tab.schemaKnown ? tab.schema : '',
+        database: reqDb,
+        schema: effectiveExplainSchema,
         sql: rawSql,
         cursorOffset: opts.cursorOffset,
         runMode: opts.runMode,
@@ -1954,6 +1984,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         return
       }
       tab.desiredSchema = ''
+      tab.schemaExplicit = false
       applyQueryDatabaseFromInfo(
         tab,
         active?.capabilities.hasDatabases !== false,
@@ -1962,6 +1993,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         targetDb,
       )
       applyQuerySchemaFromInfo(tab, hasSchemas, info.currentSchema, info.currentSchemaKnown)
+      clearQueryExplainState(tab)
       if (info.contextVersion) {
         tab.contextVersion = info.contextVersion
       }
@@ -2041,7 +2073,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         return
       }
       tab.desiredSchema = ''
+      tab.schemaExplicit = true
       applyQuerySchemaFromInfo(tab, hasSchemas, info.currentSchema, info.currentSchemaKnown, targetSchema)
+      clearQueryExplainState(tab)
       if (shouldLoadCompletionCatalog(tab, active?.capabilities.hasDatabases !== false, hasSchemas)) {
         void schemaStore.loadCompletionCatalog(tab.connectionId, tab.database, tab.schema)
       }

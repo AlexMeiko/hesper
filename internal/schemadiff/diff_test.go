@@ -775,3 +775,377 @@ func TestCompare_MySQLRefSchemaDatabaseScopeEquivalenceAndTopoSort(t *testing.T)
 		t.Fatalf("external cross-DB MySQL RefSchema must be preserved verbatim:\n%s", res.SyncSQL)
 	}
 }
+
+func TestCompare_CrossSectionFKOrdering_PG_MySQL_SQLite(t *testing.T) {
+	t.Run("PostgreSQL_DefersChildFKAfterParentUniqueIndex", func(t *testing.T) {
+		srcParent := &dto.TableDesignSpec{
+			Database: "app", Schema: "public", Table: "parents", Dialect: dto.EnginePostgres,
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "BIGINT", PrimaryKey: true},
+				{Name: "code", DataType: "VARCHAR(32)", Nullable: false},
+			},
+			Indexes: []dto.DesignerIndex{
+				{Name: "uq_parents_code", Unique: true, Columns: []string{"code"}},
+			},
+		}
+		dstParent := &dto.TableDesignSpec{
+			Database: "app", Schema: "public", Table: "parents", Dialect: dto.EnginePostgres,
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "BIGINT", PrimaryKey: true},
+				{Name: "code", DataType: "VARCHAR(32)", Nullable: false},
+			},
+		}
+		srcChild := &dto.TableDesignSpec{
+			Database: "app", Schema: "public", Table: "children", Dialect: dto.EnginePostgres,
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "BIGINT", PrimaryKey: true},
+				{Name: "parent_code", DataType: "VARCHAR(32)", Nullable: false},
+			},
+			ForeignKeys: []dto.DesignerForeignKey{
+				{Name: "fk_child_pcode", Columns: []string{"parent_code"}, RefSchema: "public", RefTable: "parents", RefColumns: []string{"code"}},
+			},
+		}
+
+		res := schemadiff.Compare(schemadiff.CompareInput{
+			SourceEngine: dto.EnginePostgres, TargetEngine: dto.EnginePostgres,
+			SourceDatabase: "app", SourceSchema: "public", TargetDatabase: "app", TargetSchema: "public",
+			SourceTables: []*dto.TableDesignSpec{srcChild, srcParent},
+			TargetTables: []*dto.TableDesignSpec{dstParent},
+		})
+		createIdxPos := strings.Index(res.SyncSQL, `CREATE UNIQUE INDEX "uq_parents_code"`)
+		addFKPos := strings.Index(res.SyncSQL, `ALTER TABLE "public"."children" ADD CONSTRAINT "fk_child_pcode" FOREIGN KEY`)
+		createChildPos := strings.Index(res.SyncSQL, `CREATE TABLE "public"."children"`)
+		if createChildPos < 0 || createIdxPos < 0 || addFKPos < 0 {
+			t.Fatalf("expected CREATE children, parent UNIQUE index, and deferred ADD CONSTRAINT FK:\n%s", res.SyncSQL)
+		}
+		if !(createChildPos < createIdxPos && createIdxPos < addFKPos) {
+			t.Fatalf("expected CREATE children (%d) < CREATE UNIQUE INDEX (%d) < deferred ADD FK (%d):\n%s",
+				createChildPos, createIdxPos, addFKPos, res.SyncSQL)
+		}
+		// CREATE TABLE children must NOT embed the deferred FK inline!
+		if strings.Contains(res.SyncSQL[createChildPos:createIdxPos], "fk_child_pcode") {
+			t.Fatalf("section-1 CREATE TABLE children must strip dependent FK:\n%s", res.SyncSQL)
+		}
+	})
+
+	t.Run("MySQL_DefersChildFKAfterParentPKChange", func(t *testing.T) {
+		srcParent := &dto.TableDesignSpec{
+			Database: "db1", Table: "accounts", Dialect: dto.EngineMySQL, Engine: "InnoDB",
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "BIGINT", PrimaryKey: true},
+				{Name: "acct_no", DataType: "VARCHAR(32)", Nullable: false},
+			},
+			Indexes: []dto.DesignerIndex{
+				{Name: "uq_acct_no", Unique: true, Columns: []string{"acct_no"}},
+			},
+		}
+		dstParent := &dto.TableDesignSpec{
+			Database: "db2", Table: "accounts", Dialect: dto.EngineMySQL, Engine: "InnoDB",
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "BIGINT", PrimaryKey: true},
+			},
+		}
+		srcChild := &dto.TableDesignSpec{
+			Database: "db1", Table: "ledger", Dialect: dto.EngineMySQL, Engine: "InnoDB",
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "BIGINT", PrimaryKey: true},
+				{Name: "acct_no", DataType: "VARCHAR(32)", Nullable: false},
+			},
+			ForeignKeys: []dto.DesignerForeignKey{
+				{Name: "fk_ledger_acct", Columns: []string{"acct_no"}, RefSchema: "db1", RefTable: "accounts", RefColumns: []string{"acct_no"}},
+			},
+		}
+
+		res := schemadiff.Compare(schemadiff.CompareInput{
+			SourceEngine: dto.EngineMySQL, TargetEngine: dto.EngineMySQL,
+			SourceDatabase: "db1", TargetDatabase: "db2",
+			SourceTables: []*dto.TableDesignSpec{srcChild, srcParent},
+			TargetTables: []*dto.TableDesignSpec{dstParent},
+		})
+		alterParentPos := strings.Index(res.SyncSQL, "ALTER TABLE `db2`.`accounts`")
+		deferFKPos := strings.Index(res.SyncSQL, "ALTER TABLE `db2`.`ledger`")
+		if alterParentPos < 0 || deferFKPos < 0 || alterParentPos >= deferFKPos {
+			t.Fatalf("expected MySQL parent ALTER (%d) before deferred ledger FK ALTER (%d):\n%s", alterParentPos, deferFKPos, res.SyncSQL)
+		}
+		if !strings.Contains(res.SyncSQL[deferFKPos:], "ADD CONSTRAINT `fk_ledger_acct` FOREIGN KEY") {
+			t.Fatalf("expected deferred ADD CONSTRAINT fk_ledger_acct in Section 2b:\n%s", res.SyncSQL)
+		}
+	})
+
+	t.Run("SQLite_DefersChildAndGrandchildCreateAfterParentRebuild", func(t *testing.T) {
+		srcParent := &dto.TableDesignSpec{
+			Database: "main", Table: "parents", Dialect: dto.EngineSQLite,
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "INTEGER", PrimaryKey: true},
+				{Name: "code", DataType: "TEXT", Nullable: false},
+			},
+			Indexes: []dto.DesignerIndex{
+				{Name: "uq_parents_code", Unique: true, Columns: []string{"code"}},
+			},
+		}
+		dstParent := &dto.TableDesignSpec{
+			Database: "main", Table: "parents", Dialect: dto.EngineSQLite,
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "INTEGER", PrimaryKey: true},
+				{Name: "code", DataType: "TEXT", Nullable: true},
+			},
+		}
+		srcChild := &dto.TableDesignSpec{
+			Database: "main", Table: "children", Dialect: dto.EngineSQLite,
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "INTEGER", PrimaryKey: true},
+				{Name: "parent_code", DataType: "TEXT", Nullable: false},
+			},
+			ForeignKeys: []dto.DesignerForeignKey{
+				{Columns: []string{"parent_code"}, RefTable: "parents", RefColumns: []string{"code"}},
+			},
+		}
+		srcGrandchild := &dto.TableDesignSpec{
+			Database: "main", Table: "grandchildren", Dialect: dto.EngineSQLite,
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "INTEGER", PrimaryKey: true},
+				{Name: "child_id", DataType: "INTEGER", Nullable: false},
+			},
+			ForeignKeys: []dto.DesignerForeignKey{
+				{Columns: []string{"child_id"}, RefTable: "children", RefColumns: []string{"id"}},
+			},
+		}
+
+		res := schemadiff.Compare(schemadiff.CompareInput{
+			SourceEngine: dto.EngineSQLite, TargetEngine: dto.EngineSQLite,
+			SourceDatabase: "main", TargetDatabase: "main",
+			SourceTables: []*dto.TableDesignSpec{srcGrandchild, srcChild, srcParent},
+			TargetTables: []*dto.TableDesignSpec{dstParent},
+		})
+		parentRebuildPos := strings.Index(res.SyncSQL, `-- 安全重建 SQLite 表 parents`)
+		childCreatePos := strings.Index(res.SyncSQL, `CREATE TABLE "main"."children"`)
+		grandchildCreatePos := strings.Index(res.SyncSQL, `CREATE TABLE "main"."grandchildren"`)
+		if parentRebuildPos < 0 || childCreatePos < 0 || grandchildCreatePos < 0 {
+			t.Fatalf("missing expected SQLite rebuild/create blocks:\n%s", res.SyncSQL)
+		}
+		if !(parentRebuildPos < childCreatePos && childCreatePos < grandchildCreatePos) {
+			t.Fatalf("expected SQLite parent rebuild (%d) < children create (%d) < grandchildren create (%d):\n%s",
+				parentRebuildPos, childCreatePos, grandchildCreatePos, res.SyncSQL)
+		}
+	})
+}
+
+func TestCompare_SQLiteAutoIndexBoundaryNoCollision(t *testing.T) {
+	src := &dto.TableDesignSpec{
+		Database: "main", Table: "t_auto", Dialect: dto.EngineSQLite,
+		Columns: []dto.DesignerColumn{
+			{Name: "id", DataType: "INTEGER", PrimaryKey: true},
+			{Name: "a,b", DataType: "TEXT"},
+			{Name: "a", DataType: "TEXT"},
+			{Name: "b", DataType: "TEXT"},
+		},
+		Indexes: []dto.DesignerIndex{
+			{Name: "sqlite_autoindex_t_auto_1", Unique: true, Columns: []string{"a,b"}},
+		},
+	}
+	dst := &dto.TableDesignSpec{
+		Database: "main", Table: "t_auto", Dialect: dto.EngineSQLite,
+		Columns: []dto.DesignerColumn{
+			{Name: "id", DataType: "INTEGER", PrimaryKey: true},
+			{Name: "a,b", DataType: "TEXT"},
+			{Name: "a", DataType: "TEXT"},
+			{Name: "b", DataType: "TEXT"},
+		},
+		Indexes: []dto.DesignerIndex{
+			{Name: "sqlite_autoindex_t_auto_1", Unique: true, Columns: []string{"a", "b"}},
+		},
+	}
+
+	res := schemadiff.Compare(schemadiff.CompareInput{
+		SourceEngine: dto.EngineSQLite, TargetEngine: dto.EngineSQLite,
+		SourceDatabase: "main", TargetDatabase: "main",
+		SourceTables: []*dto.TableDesignSpec{src},
+		TargetTables: []*dto.TableDesignSpec{dst},
+	})
+	item := findTable(t, res, "t_auto")
+	if item.Status != dto.SchemaDiffStatusModified || len(item.IndexDiffs) != 2 {
+		t.Fatalf(`UNIQUE("a,b") must NOT collide with UNIQUE(a, b); got status=%s indexDiffs=%+v`, item.Status, item.IndexDiffs)
+	}
+}
+
+func TestCompare_SinglePairSelfReferencingFK(t *testing.T) {
+	src := &dto.TableDesignSpec{
+		Database: "app", Schema: "public", Table: "org_v2", Dialect: dto.EnginePostgres,
+		Columns: []dto.DesignerColumn{
+			{Name: "id", DataType: "BIGINT", PrimaryKey: true},
+			{Name: "parent_id", DataType: "BIGINT", Nullable: true},
+			{Name: "dept_id", DataType: "BIGINT", Nullable: true},
+			{Name: "lead_id", DataType: "BIGINT", Nullable: true},
+		},
+		ForeignKeys: []dto.DesignerForeignKey{
+			{Name: "fk_self_parent", Columns: []string{"parent_id"}, RefSchema: "public", RefTable: "org_v2", RefColumns: []string{"id"}},
+			{Name: "fk_self_lead", Columns: []string{"lead_id"}, RefSchema: "public", RefTable: "org_v2", RefColumns: []string{"id"}},
+			{Name: "fk_dept", Columns: []string{"dept_id"}, RefSchema: "public", RefTable: "departments", RefColumns: []string{"id"}},
+		},
+	}
+	dst := &dto.TableDesignSpec{
+		Database: "app", Schema: "public", Table: "org_v1", Dialect: dto.EnginePostgres,
+		Columns: []dto.DesignerColumn{
+			{Name: "id", DataType: "BIGINT", PrimaryKey: true},
+			{Name: "parent_id", DataType: "BIGINT", Nullable: true},
+			{Name: "dept_id", DataType: "BIGINT", Nullable: true},
+			{Name: "lead_id", DataType: "BIGINT", Nullable: true},
+		},
+		ForeignKeys: []dto.DesignerForeignKey{
+			{Name: "fk_self_parent", Columns: []string{"parent_id"}, RefSchema: "public", RefTable: "org_v1", RefColumns: []string{"id"}},
+			{Name: "fk_dept", Columns: []string{"dept_id"}, RefSchema: "public", RefTable: "departments", RefColumns: []string{"id"}},
+		},
+	}
+
+	res := schemadiff.Compare(schemadiff.CompareInput{
+		SourceEngine: dto.EnginePostgres, TargetEngine: dto.EnginePostgres,
+		SourceDatabase: "app", SourceSchema: "public", TargetDatabase: "app", TargetSchema: "public",
+		SourceTables: []*dto.TableDesignSpec{src}, TargetTables: []*dto.TableDesignSpec{dst},
+		SinglePairMode: true,
+	})
+	item := res.Tables[0]
+	if item.Status != dto.SchemaDiffStatusModified {
+		t.Fatalf("expected modified, got %s", item.Status)
+	}
+	// fk_self_parent must compare as UNCHANGED (only fk_self_lead is added)!
+	if len(item.FKDiffs) != 1 || item.FKDiffs[0].Name != "fk_self_lead" || item.FKDiffs[0].Kind != dto.SchemaDiffChangeAdded {
+		t.Fatalf("expected only fk_self_lead added (fk_self_parent unchanged), got: %+v", item.FKDiffs)
+	}
+	// SyncSQL must rewrite newly added self-ref fk_self_lead to target org_v1 and never touch fk_dept or org_v2!
+	if !strings.Contains(res.SyncSQL, `REFERENCES "public"."org_v1" ("id")`) {
+		t.Fatalf("expected rewritten self-ref REFERENCES org_v1 in SyncSQL:\n%s", res.SyncSQL)
+	}
+	if strings.Contains(res.SyncSQL, "org_v2") || strings.Contains(res.SyncSQL, "fk_self_parent") || strings.Contains(res.SyncSQL, "fk_dept") {
+		t.Fatalf("unexpected org_v2 / unchanged FK mutation in SyncSQL:\n%s", res.SyncSQL)
+	}
+}
+
+func TestCompare_PreserveDistinctCaseVariantTablesAndColumns(t *testing.T) {
+	t.Run("MySQL_CaseSensitiveTablesNotOverwritten", func(t *testing.T) {
+		upperSrc := &dto.TableDesignSpec{
+			Database: "db1", Table: "Orders", Dialect: dto.EngineMySQL, Engine: "InnoDB",
+			Columns: []dto.DesignerColumn{{Name: "id", DataType: "BIGINT", PrimaryKey: true}},
+		}
+		lowerSrc := &dto.TableDesignSpec{
+			Database: "db1", Table: "orders", Dialect: dto.EngineMySQL, Engine: "InnoDB",
+			Columns: []dto.DesignerColumn{{Name: "id", DataType: "INT", PrimaryKey: true}},
+		}
+		upperDst := &dto.TableDesignSpec{
+			Database: "db2", Table: "ORDERS", Dialect: dto.EngineMySQL, Engine: "InnoDB",
+			Columns: []dto.DesignerColumn{{Name: "id", DataType: "BIGINT", PrimaryKey: true}},
+		}
+
+		res := schemadiff.Compare(schemadiff.CompareInput{
+			SourceEngine: dto.EngineMySQL, TargetEngine: dto.EngineMySQL,
+			SourceDatabase: "db1", TargetDatabase: "db2",
+			SourceTables: []*dto.TableDesignSpec{upperSrc, lowerSrc},
+			TargetTables: []*dto.TableDesignSpec{upperDst},
+		})
+		if res.Summary.TotalTables != 3 || res.Summary.OnlyInSource != 2 || res.Summary.OnlyInTarget != 1 {
+			t.Fatalf("distinct case-variant tables must all be preserved without overwriting; got summary=%+v tables=%+v", res.Summary, res.Tables)
+		}
+		hasAmbiguityWarn := false
+		for _, w := range res.Warnings {
+			if strings.Contains(w, "仅大小写不同") {
+				hasAmbiguityWarn = true
+				break
+			}
+		}
+		if !hasAmbiguityWarn {
+			t.Fatalf("expected ambiguity warning for case-variant tables, got warnings=%v", res.Warnings)
+		}
+	})
+
+	t.Run("CrossEngine_DistinctCaseColumnsPreserved", func(t *testing.T) {
+		pgTbl := &dto.TableDesignSpec{
+			Database: "pgdb", Schema: "public", Table: "items", Dialect: dto.EnginePostgres,
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "BIGINT", PrimaryKey: true},
+				{Name: "Id", DataType: "TEXT", Nullable: true},
+			},
+		}
+		myTbl := &dto.TableDesignSpec{
+			Database: "mydb", Table: "items", Dialect: dto.EngineMySQL,
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "BIGINT", PrimaryKey: true},
+			},
+		}
+		res := schemadiff.Compare(schemadiff.CompareInput{
+			SourceEngine: dto.EnginePostgres, TargetEngine: dto.EngineMySQL,
+			SourceDatabase: "pgdb", SourceSchema: "public", TargetDatabase: "mydb",
+			SourceTables: []*dto.TableDesignSpec{pgTbl}, TargetTables: []*dto.TableDesignSpec{myTbl},
+		})
+		item := findTable(t, res, "items")
+		if item.Status != dto.SchemaDiffStatusModified || len(item.ColumnDiffs) != 1 ||
+			item.ColumnDiffs[0].Name != "Id" || item.ColumnDiffs[0].Kind != dto.SchemaDiffChangeAdded {
+			t.Fatalf(`expected exact match on "id" and "Id" reported as added, got: %+v`, item.ColumnDiffs)
+		}
+	})
+}
+
+func TestCompare_LiteralSentinelSchemaNameAndUnnamedFKExactFirstPass(t *testing.T) {
+	// 1. A schema literally named "<same_schema>" must NOT falsely match a local-schema FK!
+	src := &dto.TableDesignSpec{
+		Database: "app", Schema: "public", Table: "t_fk", Dialect: dto.EnginePostgres,
+		Columns: []dto.DesignerColumn{
+			{Name: "id", DataType: "BIGINT", PrimaryKey: true},
+			{Name: "ref_id", DataType: "BIGINT"},
+		},
+		ForeignKeys: []dto.DesignerForeignKey{
+			{Name: "fk_lit", Columns: []string{"ref_id"}, RefSchema: "<same_schema>", RefTable: "p", RefColumns: []string{"id"}},
+		},
+	}
+	dst := &dto.TableDesignSpec{
+		Database: "app", Schema: "public", Table: "t_fk", Dialect: dto.EnginePostgres,
+		Columns: []dto.DesignerColumn{
+			{Name: "id", DataType: "BIGINT", PrimaryKey: true},
+			{Name: "ref_id", DataType: "BIGINT"},
+		},
+		ForeignKeys: []dto.DesignerForeignKey{
+			{Name: "fk_lit", Columns: []string{"ref_id"}, RefSchema: "public", RefTable: "p", RefColumns: []string{"id"}},
+		},
+	}
+	res := schemadiff.Compare(schemadiff.CompareInput{
+		SourceEngine: dto.EnginePostgres, TargetEngine: dto.EnginePostgres,
+		SourceDatabase: "app", SourceSchema: "public", TargetDatabase: "app", TargetSchema: "public",
+		SourceTables: []*dto.TableDesignSpec{src}, TargetTables: []*dto.TableDesignSpec{dst},
+	})
+	item := findTable(t, res, "t_fk")
+	if item.Status != dto.SchemaDiffStatusModified || len(item.FKDiffs) != 1 {
+		t.Fatalf(`literal "<same_schema>" schema must differ from local schema "public", got: %+v`, item)
+	}
+
+	// 2. Unnamed FKs sharing the same anchor: exact-match pass runs across ALL unnamed source FKs
+	//    before anchor fallback so modifying FK #1 does not steal FK #2's exact match!
+	srcUnnamed := &dto.TableDesignSpec{
+		Database: "main", Table: "t_unnamed", Dialect: dto.EngineSQLite,
+		Columns: []dto.DesignerColumn{
+			{Name: "id", DataType: "INTEGER", PrimaryKey: true},
+			{Name: "p_id", DataType: "INTEGER"},
+		},
+		ForeignKeys: []dto.DesignerForeignKey{
+			{Columns: []string{"p_id"}, RefTable: "p", RefColumns: []string{"id"}, OnDelete: "SET NULL"},
+			{Columns: []string{"p_id"}, RefTable: "p", RefColumns: []string{"id"}, OnDelete: "RESTRICT"},
+		},
+	}
+	dstUnnamed := &dto.TableDesignSpec{
+		Database: "main", Table: "t_unnamed", Dialect: dto.EngineSQLite,
+		Columns: []dto.DesignerColumn{
+			{Name: "id", DataType: "INTEGER", PrimaryKey: true},
+			{Name: "p_id", DataType: "INTEGER"},
+		},
+		ForeignKeys: []dto.DesignerForeignKey{
+			{Columns: []string{"p_id"}, RefTable: "p", RefColumns: []string{"id"}, OnDelete: "RESTRICT"},
+			{Columns: []string{"p_id"}, RefTable: "p", RefColumns: []string{"id"}, OnDelete: "CASCADE"},
+		},
+	}
+	resUnnamed := schemadiff.Compare(schemadiff.CompareInput{
+		SourceEngine: dto.EngineSQLite, TargetEngine: dto.EngineSQLite,
+		SourceDatabase: "main", TargetDatabase: "main",
+		SourceTables: []*dto.TableDesignSpec{srcUnnamed}, TargetTables: []*dto.TableDesignSpec{dstUnnamed},
+	})
+	itemU := findTable(t, resUnnamed, "t_unnamed")
+	if len(itemU.FKDiffs) != 1 || itemU.FKDiffs[0].Kind != dto.SchemaDiffChangeModified {
+		t.Fatalf("expected exactly 1 modified unnamed FK (RESTRICT matched exactly, CASCADE->SET NULL modified), got: %+v", itemU.FKDiffs)
+	}
+}

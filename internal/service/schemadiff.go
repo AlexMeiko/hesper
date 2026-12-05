@@ -75,8 +75,14 @@ func (s *SchemaDiffService) CompareSchemas(ctx context.Context, req dto.SchemaDi
 		return nil, dto.NewAppError(dto.ErrInvalidArgument, "源连接 ID 与目标连接 ID 不能为空", "")
 	}
 
-	srcTable := strings.TrimSpace(req.SourceTable)
-	dstTable := strings.TrimSpace(req.TargetTable)
+	srcTable := req.SourceTable
+	if strings.TrimSpace(srcTable) == "" {
+		srcTable = ""
+	}
+	dstTable := req.TargetTable
+	if strings.TrimSpace(dstTable) == "" {
+		dstTable = ""
+	}
 	singlePair := srcTable != "" || dstTable != ""
 	if singlePair {
 		if srcTable == "" {
@@ -519,20 +525,33 @@ func resolveLiveEngine(ctx context.Context, conn driver.Conn, fallback dto.Engin
 
 func filterTableNames(engine dto.EngineType, summaries []dto.TableSummary, filter []string) []string {
 	caseInsensitive := engine == dto.EngineMySQL || engine == dto.EngineMariaDB || engine == dto.EngineSQLite
-	normKey := func(name string) string {
-		t := strings.TrimSpace(name)
-		if caseInsensitive {
-			return strings.ToLower(t)
+
+	// Preserve exact catalog names; never trim non-whitespace-only names or case-fold during dedup.
+	exactDiscovered := make(map[string]bool, len(summaries))
+	for _, sm := range summaries {
+		if strings.TrimSpace(sm.Name) == "" {
+			continue
 		}
-		return t
+		exactDiscovered[sm.Name] = true
 	}
 
-	var allow map[string]bool
+	var allowExact map[string]bool
+	var allowFolded map[string]bool
 	if len(filter) > 0 {
-		allow = make(map[string]bool, len(filter))
+		allowExact = make(map[string]bool, len(filter))
+		if caseInsensitive {
+			allowFolded = make(map[string]bool, len(filter))
+		}
 		for _, f := range filter {
-			if k := normKey(f); k != "" {
-				allow[k] = true
+			if strings.TrimSpace(f) == "" {
+				continue
+			}
+			if exactDiscovered[f] {
+				allowExact[f] = true
+			} else if caseInsensitive {
+				allowFolded[strings.ToLower(f)] = true
+			} else {
+				allowExact[f] = true
 			}
 		}
 	}
@@ -540,18 +559,20 @@ func filterTableNames(engine dto.EngineType, summaries []dto.TableSummary, filte
 	out := make([]string, 0, len(summaries))
 	seen := make(map[string]bool, len(summaries))
 	for _, sm := range summaries {
-		name := strings.TrimSpace(sm.Name)
-		if name == "" {
+		name := sm.Name
+		if strings.TrimSpace(name) == "" {
 			continue
 		}
-		k := normKey(name)
-		if seen[k] {
+		if seen[name] {
 			continue
 		}
-		if allow != nil && !allow[k] {
-			continue
+		if len(filter) > 0 {
+			matched := allowExact[name] || (allowFolded != nil && allowFolded[strings.ToLower(name)])
+			if !matched {
+				continue
+			}
 		}
-		seen[k] = true
+		seen[name] = true
 		out = append(out, name)
 	}
 	return out
