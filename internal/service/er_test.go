@@ -28,6 +28,8 @@ type erMockBehavior struct {
 	engine                    dto.EngineType
 	currentDB                 string
 	tableNamesCaseInsensitive bool
+	tableCasePolicyErr        error
+	onTableCasePolicy         func(ctx context.Context) (bool, error)
 	tables                    []dto.TableSummary
 	listErr                   error
 	onListTables              func(ctx context.Context, db, schema string) ([]dto.TableSummary, error)
@@ -74,10 +76,26 @@ type erMockConn struct {
 }
 
 var (
-	_ driver.Conn                 = (*erMockConn)(nil)
-	_ driver.MetaInspector        = (*erMockConn)(nil)
-	_ driver.TableDesignInspector = (*erMockConn)(nil)
+	_ driver.Conn                     = (*erMockConn)(nil)
+	_ driver.MetaInspector            = (*erMockConn)(nil)
+	_ driver.TableDesignInspector     = (*erMockConn)(nil)
+	_ driver.TableCasePolicyInspector = (*erMockConn)(nil)
 )
+
+func (c *erMockConn) TableNamesCaseInsensitive(ctx context.Context) (bool, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+	}
+	if c.beh.onTableCasePolicy != nil {
+		return c.beh.onTableCasePolicy(ctx)
+	}
+	if c.beh.tableCasePolicyErr != nil {
+		return false, c.beh.tableCasePolicyErr
+	}
+	return c.beh.tableNamesCaseInsensitive, nil
+}
 
 func (c *erMockConn) Ping(ctx context.Context) error { return ctx.Err() }
 func (c *erMockConn) Close() error                   { return nil }
@@ -98,10 +116,9 @@ func (c *erMockConn) ServerFact(ctx context.Context) (driver.ServerFact, error) 
 		return driver.ServerFact{}, err
 	}
 	return driver.ServerFact{
-		DetectedType:              c.engine,
-		ServerVersion:             "mock-1.0",
-		CurrentDB:                 c.beh.currentDB,
-		TableNamesCaseInsensitive: c.beh.tableNamesCaseInsensitive,
+		DetectedType:  c.engine,
+		ServerVersion: "mock-1.0",
+		CurrentDB:     c.beh.currentDB,
 	}, nil
 }
 
@@ -802,10 +819,11 @@ func TestERService_CrossSchemaCaseSensitivityPerDialect(t *testing.T) {
 		}
 	})
 
-	// MySQL with default zero-value ServerFact (unavailable lctn): defaults safely to case-sensitive (false).
+	// MySQL when TableNamesCaseInsensitive returns non-fatal error: defaults safely to case-sensitive (false).
 	t.Run("MySQL_LowerCaseTableNamesUnavailable_DefaultsCaseSensitive", func(t *testing.T) {
 		myOp := newERMockOpener(dto.EngineMySQL, erMockBehavior{
-			currentDB: "shop",
+			currentDB:          "shop",
+			tableCasePolicyErr: dto.NewAppError(dto.ErrUnsupported, "lower_case_table_names unavailable", ""),
 			tables: []dto.TableSummary{
 				{Database: "shop", Name: "users"},
 				{Database: "shop", Name: "orders"},
@@ -845,6 +863,42 @@ func TestERService_CrossSchemaCaseSensitivityPerDialect(t *testing.T) {
 		}
 		if e := findEREdge(t, myRes, "orders", "fk_probe_fallback"); !e.CrossSchema || !e.ExternalTarget || e.TargetSchema != "SHOP" {
 			t.Fatalf("MySQL unavailable lctn probe must default to case-sensitive (CrossSchema=true), got %+v", e)
+		}
+	})
+
+	// MySQL TableNamesCaseInsensitive(ctx) MUST propagate context cancellation instead of falling back to false!
+	t.Run("MySQL_TableCasePolicyCancelPropagates", func(t *testing.T) {
+		listCalled := false
+		cctx, cancel := context.WithCancel(ctx)
+		myOp := newERMockOpener(dto.EngineMySQL, erMockBehavior{
+			currentDB: "shop",
+			onTableCasePolicy: func(pctx context.Context) (bool, error) {
+				cancel()
+				return false, pctx.Err()
+			},
+			onListTables: func(context.Context, string, string) ([]dto.TableSummary, error) {
+				listCalled = true
+				return nil, nil
+			},
+		})
+		stMy := newERTestStack(t, myOp)
+		myConn, err := stMy.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+			Name:   "my-lctn-cancel",
+			Driver: dto.EngineMySQL,
+			Params: dto.ConnectionParams{Host: "127.0.0.1", Port: 3306, Username: "root", DefaultDatabase: "shop"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = stMy.erSvc.GetSchemaERGraph(cctx, dto.ERGraphRequest{
+			ConnectionID: myConn.ID,
+			Database:     "shop",
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled propagated from TableNamesCaseInsensitive, got: %v", err)
+		}
+		if listCalled {
+			t.Fatalf("ListTables must NOT run after TableNamesCaseInsensitive was canceled")
 		}
 	})
 }
@@ -1527,5 +1581,216 @@ func TestERService_GlobalSemaphoreCapsOverlappingRequests(t *testing.T) {
 	}
 	if peak := maxConcurrent.Load(); peak > 2 {
 		t.Fatalf("expected peak concurrent ER inspections <= 2 across all overlapping requests, got %d", peak)
+	}
+}
+
+func TestERService_NewLifecycleDoesNotWaitOnStalledOldLifecyclePermits(t *testing.T) {
+	ctx := context.Background()
+
+	var (
+		oldActive   atomic.Int32
+		twoOldOnce  sync.Once
+		twoOldReady = make(chan struct{})
+		unblockOld  = make(chan struct{})
+		stallOld    atomic.Bool
+	)
+	stallOld.Store(true)
+
+	tables := []dto.TableSummary{
+		{Database: "app", Schema: "public", Name: "t1"},
+		{Database: "app", Schema: "public", Name: "t2"},
+	}
+
+	pgOp := newERMockOpener(dto.EnginePostgres, erMockBehavior{
+		currentDB: "app",
+		tables:    tables,
+		onInspect: func(_ context.Context, db, schema, table string) (*dto.TableDesignSpec, error) {
+			if stallOld.Load() {
+				if oldActive.Add(1) >= 2 {
+					twoOldOnce.Do(func() { close(twoOldReady) })
+				}
+				// Deliberately ignore ctx here to simulate a driver call hung in an old lifecycle.
+				<-unblockOld
+			}
+			return &dto.TableDesignSpec{
+				Database: db, Schema: schema, Table: table, Dialect: dto.EnginePostgres,
+				Columns: []dto.DesignerColumn{{Name: "id", DataType: "bigint", PrimaryKey: true}},
+			}, nil
+		},
+	})
+
+	st := newERTestStack(t, pgOp)
+	conn, err := st.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+		Name:   "pg-life-sem",
+		Driver: dto.EnginePostgres,
+		Params: dto.ConnectionParams{Host: "127.0.0.1", Port: 5432, Username: "pg", DefaultDatabase: "app"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Start an ER call in lifecycle 0 that stalls both permits of erSemKey{connID, "app", 0}.
+	oldErrCh := make(chan error, 1)
+	go func() {
+		_, rerr := st.erSvc.GetSchemaERGraph(ctx, dto.ERGraphRequest{
+			ConnectionID: conn.ID,
+			Database:     "app",
+			Schema:       "public",
+		})
+		oldErrCh <- rerr
+	}()
+
+	select {
+	case <-twoOldReady:
+	case <-time.After(3 * time.Second):
+		close(unblockOld)
+		t.Fatalf("timed out waiting for 2 old-lifecycle ER workers to stall")
+	}
+
+	// Advance connection lifecycle via SaveConnection while both old permits are STILL held!
+	stallOld.Store(false)
+	if _, err := st.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+		ID:     conn.ID,
+		Name:   "pg-life-sem-v2",
+		Driver: dto.EnginePostgres,
+		Params: dto.ConnectionParams{Host: "127.0.0.2", Port: 5432, Username: "pg", DefaultDatabase: "app"},
+	}); err != nil {
+		close(unblockOld)
+		t.Fatalf("SaveConnection v2 failed: %v", err)
+	}
+
+	// A new-lifecycle ER request MUST complete immediately without waiting on stalled old-lifecycle permits!
+	newCtx, cancelNew := context.WithTimeout(ctx, 2*time.Second)
+	defer cancelNew()
+	newRes, err := st.erSvc.GetSchemaERGraph(newCtx, dto.ERGraphRequest{
+		ConnectionID: conn.ID,
+		Database:     "app",
+		Schema:       "public",
+	})
+	if err != nil {
+		close(unblockOld)
+		t.Fatalf("new-lifecycle ER request must not wait on stalled old-lifecycle permits: %v", err)
+	}
+	if len(newRes.Tables) != 2 {
+		close(unblockOld)
+		t.Fatalf("expected 2 tables in new-lifecycle ER graph, got %+v", newRes.Tables)
+	}
+
+	// Unblock old-lifecycle workers and confirm the stale ER call fails cleanly with ErrPlanInvalidated.
+	close(unblockOld)
+	oldErr := <-oldErrCh
+	var ae *dto.AppError
+	if !errors.As(oldErr, &ae) || ae.Code != dto.ErrPlanInvalidated {
+		t.Fatalf("expected stalled old-lifecycle ER call to fail with ErrPlanInvalidated, got: %v", oldErr)
+	}
+}
+
+func TestERService_BypassControlConnReservedWhenAllMetaSlotsBusy(t *testing.T) {
+	ctx := context.Background()
+
+	var (
+		erActive   atomic.Int32
+		twoEROnce  sync.Once
+		twoERReady = make(chan struct{})
+		metaReady  = make(chan struct{})
+		releaseAll = make(chan struct{})
+	)
+
+	pgOp := newERMockOpener(dto.EnginePostgres, erMockBehavior{
+		currentDB: "app",
+		tables: []dto.TableSummary{
+			{Database: "app", Schema: "public", Name: "t1"},
+			{Database: "app", Schema: "public", Name: "t2"},
+		},
+		onInspect: func(ictx context.Context, db, schema, table string) (*dto.TableDesignSpec, error) {
+			if erActive.Add(1) >= 2 {
+				twoEROnce.Do(func() { close(twoERReady) })
+			}
+			select {
+			case <-releaseAll:
+			case <-ictx.Done():
+				return nil, ictx.Err()
+			}
+			return &dto.TableDesignSpec{
+				Database: db, Schema: schema, Table: table, Dialect: dto.EnginePostgres,
+				Columns: []dto.DesignerColumn{{Name: "id", DataType: "bigint", PrimaryKey: true}},
+			}, nil
+		},
+	})
+
+	st := newERTestStack(t, pgOp)
+	conn, err := st.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+		Name:   "pg-ctrl-sem",
+		Driver: dto.EnginePostgres,
+		Params: dto.ConnectionParams{Host: "127.0.0.1", Port: 5432, Username: "pg", DefaultDatabase: "app"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Saturate 2 p.sem slots with ER workers...
+	erDone := make(chan error, 1)
+	go func() {
+		_, rerr := st.erSvc.GetSchemaERGraph(ctx, dto.ERGraphRequest{
+			ConnectionID: conn.ID,
+			Database:     "app",
+			Schema:       "public",
+		})
+		erDone <- rerr
+	}()
+
+	select {
+	case <-twoERReady:
+	case <-time.After(3 * time.Second):
+		close(releaseAll)
+		t.Fatalf("timed out waiting for 2 ER slots")
+	}
+
+	// ...and saturate the 3rd p.sem slot with an ordinary Track A WithMetaConn!
+	metaDone := make(chan error, 1)
+	go func() {
+		metaDone <- st.sessMgr.WithMetaConn(ctx, conn.ID, "app", func(driver.Conn) error {
+			close(metaReady)
+			<-releaseAll
+			return nil
+		})
+	}()
+
+	select {
+	case <-metaReady:
+	case <-time.After(3 * time.Second):
+		close(releaseAll)
+		t.Fatalf("timed out waiting for 3rd ordinary metaPool slot")
+	}
+
+	// Confirm all 3 p.sem slots are genuinely saturated (a 4th WithMetaConn hits deadline).
+	satCtx, cancelSat := context.WithTimeout(ctx, 40*time.Millisecond)
+	defer cancelSat()
+	if satErr := st.sessMgr.WithMetaConn(satCtx, conn.ID, "app", func(driver.Conn) error { return nil }); !errors.Is(satErr, context.DeadlineExceeded) {
+		close(releaseAll)
+		t.Fatalf("expected 4th WithMetaConn to block while all 3 p.sem slots are held, got: %v", satErr)
+	}
+
+	// Despite all 3 p.sem slots being held (2 ER + 1 WithMetaConn), AcquireBypassControlConn
+	// MUST succeed immediately via metaPool's dedicated ctrlSem permit!
+	ctrlCtx, cancelCtrl := context.WithTimeout(ctx, 1*time.Second)
+	defer cancelCtrl()
+	ctrlConn, releaseCtrl, ctrlErr := st.sessMgr.AcquireBypassControlConn(ctrlCtx, conn.ID, "app")
+	if ctrlErr != nil {
+		close(releaseAll)
+		t.Fatalf("AcquireBypassControlConn must succeed via dedicated ctrlSem even when all 3 p.sem slots are held: %v", ctrlErr)
+	}
+	if ctrlConn == nil {
+		close(releaseAll)
+		t.Fatalf("expected non-nil bypass control connection")
+	}
+	releaseCtrl(false)
+
+	close(releaseAll)
+	if rerr := <-erDone; rerr != nil {
+		t.Fatalf("ER call failed after release: %v", rerr)
+	}
+	if merr := <-metaDone; merr != nil {
+		t.Fatalf("ordinary WithMetaConn failed after release: %v", merr)
 	}
 }

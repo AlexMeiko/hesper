@@ -226,16 +226,22 @@ func (m *Manager) TryWithIdleMetaConn(ctx context.Context, connID, db string, ex
 }
 
 // AcquireBypassControlConn borrows an independent connection for sending server-side cancel commands (e.g. MySQL KILL QUERY).
+// Uses metaPool's dedicated ctrlSem permit so saturated metadata traffic (p.sem) can never starve bypass cancellation.
 func (m *Manager) AcquireBypassControlConn(ctx context.Context, connID, db string) (driver.Conn, func(broken bool), error) {
 	pool, err := m.getOrCreateMetaPool(ctx, connID, db)
 	if err != nil {
 		return nil, nil, err
 	}
-	conn, gen, cfgVer, err := pool.acquire(ctx)
+	conn, gen, cfgVer, err := pool.acquireControl(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
-	return conn, func(broken bool) { pool.release(conn, gen, cfgVer, broken) }, nil
+	var once sync.Once
+	return conn, func(broken bool) {
+		once.Do(func() {
+			pool.releaseControl(conn, gen, cfgVer, broken)
+		})
+	}, nil
 }
 
 // GetOrCreateTabSession returns the dedicated Track B session for tabID, opening a physical connection if needed.
@@ -555,6 +561,7 @@ func (m *Manager) getOrCreateMetaPool(_ context.Context, connID, db string) (*me
 		db:        db,
 		lifecycle: lifecycle,
 		sem:       make(chan struct{}, defaultMetaPoolConcurrency),
+		ctrlSem:   make(chan struct{}, 1),
 		maxIdle:   maxIdle,
 		idleTTL:   m.metaIdleTTL,
 		idle:      make([]pooledMetaConn, 0, maxIdle),
@@ -595,6 +602,7 @@ func (m *Manager) getOrCreateMetaPoolPinned(connID, db string, expectedLifecycle
 		db:        db,
 		lifecycle: lifecycle,
 		sem:       make(chan struct{}, defaultMetaPoolConcurrency),
+		ctrlSem:   make(chan struct{}, 1),
 		maxIdle:   maxIdle,
 		idleTTL:   m.metaIdleTTL,
 		idle:      make([]pooledMetaConn, 0, maxIdle),
@@ -628,6 +636,7 @@ type metaPool struct {
 	db        string
 	lifecycle uint64
 	sem       chan struct{}
+	ctrlSem   chan struct{}
 	maxIdle   int
 	idleTTL   time.Duration
 
@@ -726,14 +735,18 @@ func (p *metaPool) tryAcquireIdle(ctx context.Context) (driver.Conn, uint64, uin
 }
 
 func (p *metaPool) acquire(ctx context.Context) (driver.Conn, uint64, uint64, error) {
-	return p.acquireInternal(ctx, false, 0)
+	return p.acquireInternal(ctx, p.sem, false, 0)
 }
 
 func (p *metaPool) acquirePinned(ctx context.Context, expectedConfigVer uint64) (driver.Conn, uint64, uint64, error) {
-	return p.acquireInternal(ctx, true, expectedConfigVer)
+	return p.acquireInternal(ctx, p.sem, true, expectedConfigVer)
 }
 
-func (p *metaPool) acquireInternal(ctx context.Context, pinned bool, expectedConfigVer uint64) (driver.Conn, uint64, uint64, error) {
+func (p *metaPool) acquireControl(ctx context.Context) (driver.Conn, uint64, uint64, error) {
+	return p.acquireInternal(ctx, p.ctrlSem, false, 0)
+}
+
+func (p *metaPool) acquireInternal(ctx context.Context, sem chan struct{}, pinned bool, expectedConfigVer uint64) (driver.Conn, uint64, uint64, error) {
 	staleErr := func(msg string) error {
 		if pinned {
 			return dto.NewAppError(dto.ErrPlanInvalidated, msg, "")
@@ -745,19 +758,19 @@ func (p *metaPool) acquireInternal(ctx context.Context, pinned bool, expectedCon
 		return nil, 0, 0, staleErr("连接配置已更新，元数据连接池已失效")
 	}
 	select {
-	case p.sem <- struct{}{}:
+	case sem <- struct{}{}:
 	case <-ctx.Done():
 		return nil, 0, 0, ctx.Err()
 	}
 	if !p.lifecycleCurrent() {
-		<-p.sem
+		<-sem
 		return nil, 0, 0, staleErr("连接配置已更新，元数据连接池已失效")
 	}
 
 	p.mu.Lock()
 	if p.closed || !p.lifecycleCurrent() {
 		p.mu.Unlock()
-		<-p.sem
+		<-sem
 		return nil, 0, 0, staleErr("连接配置已更新，元数据连接池已失效")
 	}
 	for len(p.idle) > 0 {
@@ -766,7 +779,7 @@ func (p *metaPool) acquireInternal(ctx context.Context, pinned bool, expectedCon
 			if pc.configVer > expectedConfigVer {
 				// Leave newer-config idle connection intact for callers on the newer config.
 				p.mu.Unlock()
-				<-p.sem
+				<-sem
 				return nil, 0, 0, dto.NewAppError(dto.ErrPlanInvalidated, "连接配置已变更，元数据连接池版本不匹配", "")
 			}
 			// Evict older/untagged idle connection before resolving fresh config.
@@ -776,7 +789,7 @@ func (p *metaPool) acquireInternal(ctx context.Context, pinned bool, expectedCon
 			p.mu.Lock()
 			if p.closed || !p.lifecycleCurrent() {
 				p.mu.Unlock()
-				<-p.sem
+				<-sem
 				return nil, 0, 0, staleErr("连接配置已更新，元数据连接池已失效")
 			}
 			continue
@@ -789,7 +802,7 @@ func (p *metaPool) acquireInternal(ctx context.Context, pinned bool, expectedCon
 			p.mu.Lock()
 			if p.closed || !p.lifecycleCurrent() {
 				p.mu.Unlock()
-				<-p.sem
+				<-sem
 				return nil, 0, 0, staleErr("连接配置已更新，元数据连接池已失效")
 			}
 			continue
@@ -805,7 +818,7 @@ func (p *metaPool) acquireInternal(ctx context.Context, pinned bool, expectedCon
 				delete(p.inUse, pc.conn)
 				p.mu.Unlock()
 				_ = pc.conn.Close()
-				<-p.sem
+				<-sem
 				return nil, 0, 0, staleErr("连接或隧道已失效")
 			}
 			p.mu.Unlock()
@@ -818,7 +831,7 @@ func (p *metaPool) acquireInternal(ctx context.Context, pinned bool, expectedCon
 		p.mu.Lock()
 		if p.closed || !p.lifecycleCurrent() {
 			p.mu.Unlock()
-			<-p.sem
+			<-sem
 			return nil, 0, 0, staleErr("连接配置已更新，元数据连接池已失效")
 		}
 	}
@@ -826,20 +839,20 @@ func (p *metaPool) acquireInternal(ctx context.Context, pinned bool, expectedCon
 
 	cfg, err := p.mgr.resolve(ctx, p.connID, p.db)
 	if err != nil {
-		<-p.sem
+		<-sem
 		return nil, 0, 0, err
 	}
 	if expectedConfigVer > 0 && cfg.ConfigVersion != expectedConfigVer {
-		<-p.sem
+		<-sem
 		return nil, 0, 0, dto.NewAppError(dto.ErrPlanInvalidated, "连接配置已变更，元数据请求已失效", "")
 	}
 	if !p.lifecycleCurrent() {
-		<-p.sem
+		<-sem
 		return nil, 0, 0, staleErr("连接配置已更新，元数据连接池已失效")
 	}
 	c, err := p.mgr.OpenTransient(ctx, cfg)
 	if err != nil {
-		<-p.sem
+		<-sem
 		return nil, 0, 0, err
 	}
 
@@ -853,7 +866,7 @@ func (p *metaPool) acquireInternal(ctx context.Context, pinned bool, expectedCon
 	if p.closed || !p.lifecycleCurrent() || p.mgr.isTunnelGenLost(p.connID, cfg.TunnelGen) {
 		p.mu.Unlock()
 		_ = c.Close()
-		<-p.sem
+		<-sem
 		return nil, 0, 0, staleErr("连接建立期间连接配置或隧道已失效")
 	}
 	p.engine = cfg.Engine
@@ -870,7 +883,15 @@ func (p *metaPool) lifecycleCurrent() bool {
 }
 
 func (p *metaPool) release(c driver.Conn, gen, configVer uint64, broken bool) {
-	defer func() { <-p.sem }()
+	p.releaseToSem(p.sem, c, gen, configVer, broken)
+}
+
+func (p *metaPool) releaseControl(c driver.Conn, gen, configVer uint64, broken bool) {
+	p.releaseToSem(p.ctrlSem, c, gen, configVer, broken)
+}
+
+func (p *metaPool) releaseToSem(sem chan struct{}, c driver.Conn, gen, configVer uint64, broken bool) {
+	defer func() { <-sem }()
 	if c == nil {
 		return
 	}

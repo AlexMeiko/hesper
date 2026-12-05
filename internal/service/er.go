@@ -21,6 +21,12 @@ import (
 // so at least 1 Track A metadata/control slot always remains free for bypass cancel or interactive calls.
 const erInspectWorkers = 2
 
+type erSemKey struct {
+	connID    string
+	db        string
+	lifecycle uint64
+}
+
 // ERService orchestrates read-only 5-engine ER graph inspection over Track A metadata
 // connections (MetaInspector + TableDesignInspector). It works on both read-only and
 // writable connections and never mutates the target database.
@@ -30,27 +36,33 @@ type ERService struct {
 	prepareSSHSecret func(ctx context.Context, connID string, carrier *runtimeSSHSecret)
 
 	erSemMu sync.Mutex
-	erSems  map[string]chan struct{}
+	erSems  map[erSemKey]chan struct{}
 }
 
 func NewERService(sessMgr *session.Manager) *ERService {
 	return &ERService{
 		sessMgr: sessMgr,
-		erSems:  make(map[string]chan struct{}),
+		erSems:  make(map[erSemKey]chan struct{}),
 	}
 }
 
-// acquireERSemaphore bounds combined concurrent ER Track A metadata pool slots per (connID, db)
-// across ALL overlapping GetSchemaERGraph calls to erInspectWorkers (2), ensuring at least 1 slot
-// of defaultMetaPoolConcurrency (3) always stays free for AcquireBypassControlConn / interactive calls.
-func (s *ERService) acquireERSemaphore(ctx context.Context, connID, db string) (func(), error) {
-	key := connID + "\x00" + db
+// acquireERSemaphore bounds combined concurrent ER Track A metadata pool slots per
+// (connID, db, lifecycle) across ALL overlapping GetSchemaERGraph calls to erInspectWorkers (2),
+// leaving ordinary metadata slots and metaPool's dedicated ctrlSem permit unblocked, while ensuring
+// requests in a newer lifecycle never wait on permits stalled in a previous lifecycle.
+func (s *ERService) acquireERSemaphore(ctx context.Context, connID, db string, lifecycle uint64) (func(), error) {
+	key := erSemKey{connID: connID, db: db, lifecycle: lifecycle}
 	s.erSemMu.Lock()
 	if s.erSems == nil {
-		s.erSems = make(map[string]chan struct{})
+		s.erSems = make(map[erSemKey]chan struct{})
 	}
 	sem, ok := s.erSems[key]
 	if !ok {
+		for existing := range s.erSems {
+			if existing.connID == connID && existing.db == db && existing.lifecycle < lifecycle {
+				delete(s.erSems, existing)
+			}
+		}
 		sem = make(chan struct{}, erInspectWorkers)
 		s.erSems[key] = sem
 	}
@@ -197,7 +209,7 @@ func (s *ERService) GetSchemaERGraph(ctx context.Context, req dto.ERGraphRequest
 		mysqlFoldTables bool
 		summaries       []dto.TableSummary
 	)
-	step1Release, semErr := s.acquireERSemaphore(reqCtx, ep.connID, ep.database)
+	step1Release, semErr := s.acquireERSemaphore(reqCtx, ep.connID, ep.database, expectedLifecycle)
 	if semErr != nil {
 		return nil, wrapErr(semErr, dto.ErrInternal, "获取 ER 图表列表失败")
 	}
@@ -243,7 +255,16 @@ func (s *ERService) GetSchemaERGraph(ctx context.Context, req dto.ERGraphRequest
 				return dto.NewAppError(dto.ErrInvalidArgument, "MySQL / MariaDB ER 图必须指定数据库名称", "")
 			}
 			ep.schema = ""
-			mysqlFoldTables = fact.TableNamesCaseInsensitive
+			if policyInsp, ok := conn.(driver.TableCasePolicyInspector); ok {
+				foldTables, pErr := policyInsp.TableNamesCaseInsensitive(reqCtx)
+				if pErr != nil {
+					if isFatalERInspectErr(reqCtx, pErr) {
+						return pErr
+					}
+					foldTables = false
+				}
+				mysqlFoldTables = foldTables
+			}
 		}
 
 		if _, ok := conn.(driver.TableDesignInspector); !ok {
@@ -483,7 +504,7 @@ func (s *ERService) inspectOneERTable(
 	expectedLifecycle, expectedConfigVer uint64,
 	sm dto.TableSummary,
 ) (erTableInspectSlot, error) {
-	releaseSem, semErr := s.acquireERSemaphore(ctx, ep.connID, ep.database)
+	releaseSem, semErr := s.acquireERSemaphore(ctx, ep.connID, ep.database, expectedLifecycle)
 	if semErr != nil {
 		return erTableInspectSlot{}, semErr
 	}

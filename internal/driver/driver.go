@@ -47,16 +47,15 @@ type BoundStatement struct {
 
 // ServerFact reports raw server identity facts obtained from the database after handshake.
 type ServerFact struct {
-	DetectedType              dto.EngineType
-	ServerVersion             string
-	CurrentDB                 string
-	CurrentSchema             string
-	CurrentSearchPath         string
-	ServerConnID              string
-	ServerService             string
-	ServerPDB                 string
-	TransportMode             string
-	TableNamesCaseInsensitive bool
+	DetectedType      dto.EngineType
+	ServerVersion     string
+	CurrentDB         string
+	CurrentSchema     string
+	CurrentSearchPath string
+	ServerConnID      string
+	ServerService     string
+	ServerPDB         string
+	TransportMode     string
 }
 
 // ExecFact reports raw execution outcomes from non-row-returning statements.
@@ -203,6 +202,13 @@ type MetaInspector interface {
 	InspectTableEditability(ctx context.Context, db, schema, table string, clientReadOnly bool) (dto.TableEditability, error)
 	ListViews(ctx context.Context, db, schema string) ([]dto.ObjectSummary, error)
 	FetchCompletionCatalog(ctx context.Context, db, schema string) (*dto.CompletionCatalog, error)
+}
+
+// TableCasePolicyInspector is an optional metadata interface implemented by drivers (MySQL / MariaDB)
+// whose database and table identifier case sensitivity depends on server configuration
+// (@@lower_case_table_names). Implementations MUST honor the caller's ctx directly.
+type TableCasePolicyInspector interface {
+	TableNamesCaseInsensitive(ctx context.Context) (bool, error)
 }
 
 // TableBrowser is consumed by QueryService for live table pagination (separate from Execute-Once SQL snapshots).
