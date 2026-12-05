@@ -1724,3 +1724,387 @@ func TestCompare_TransitiveSkippedCreateAndModifiedParentPropagation(t *testing.
 		}
 	})
 }
+
+func TestCompare_PostgresSkippedLaterModifiedParentDoesNotDropChildFK(t *testing.T) {
+	t.Run("ParentFailsExpressionIndex", func(t *testing.T) {
+		// children sorts alphabetically BEFORE parents in Stage 2!
+		// children moves fk_parent from parents(id) -> parents(code).
+		// parents adds UNIQUE(code) AND an unsupported expression index, so parents is skipped later in Stage 2.
+		// new_child (only_in_source) has a deferred FK to parents(code), and new_grandchild refs new_child(id).
+		// indep_table (only_in_source) has no FK and must still be created cleanly!
+		dstParents := &dto.TableDesignSpec{
+			Database: "app", Schema: "public", Table: "parents", Dialect: dto.EnginePostgres,
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "BIGINT", PrimaryKey: true},
+				{Name: "code", DataType: "TEXT", Nullable: false},
+			},
+		}
+		srcParents := &dto.TableDesignSpec{
+			Database: "app", Schema: "public", Table: "parents", Dialect: dto.EnginePostgres,
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "BIGINT", PrimaryKey: true},
+				{Name: "code", DataType: "TEXT", Nullable: false},
+			},
+			Indexes: []dto.DesignerIndex{
+				{Name: "uq_parents_code", Unique: true, Columns: []string{"code"}},
+				{Name: "idx_parents_expr", IsExpression: true, RawCreateSQL: `CREATE INDEX idx_parents_expr ON parents (lower(code))`},
+			},
+		}
+		dstChildren := &dto.TableDesignSpec{
+			Database: "app", Schema: "public", Table: "children", Dialect: dto.EnginePostgres,
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "BIGINT", PrimaryKey: true},
+				{Name: "parent_id", DataType: "BIGINT"},
+				{Name: "parent_code", DataType: "TEXT"},
+			},
+			ForeignKeys: []dto.DesignerForeignKey{
+				{Name: "fk_parent", Columns: []string{"parent_id"}, RefSchema: "public", RefTable: "parents", RefColumns: []string{"id"}},
+			},
+		}
+		srcChildren := &dto.TableDesignSpec{
+			Database: "app", Schema: "public", Table: "children", Dialect: dto.EnginePostgres,
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "BIGINT", PrimaryKey: true},
+				{Name: "parent_id", DataType: "BIGINT"},
+				{Name: "parent_code", DataType: "TEXT"},
+			},
+			ForeignKeys: []dto.DesignerForeignKey{
+				{Name: "fk_parent", Columns: []string{"parent_code"}, RefSchema: "public", RefTable: "parents", RefColumns: []string{"code"}},
+			},
+		}
+		srcNewChild := &dto.TableDesignSpec{
+			Database: "app", Schema: "public", Table: "new_child", Dialect: dto.EnginePostgres,
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "BIGINT", PrimaryKey: true},
+				{Name: "parent_code", DataType: "TEXT", Nullable: false},
+			},
+			ForeignKeys: []dto.DesignerForeignKey{
+				{Name: "fk_new_child_parent", Columns: []string{"parent_code"}, RefSchema: "public", RefTable: "parents", RefColumns: []string{"code"}},
+			},
+		}
+		srcNewGrandchild := &dto.TableDesignSpec{
+			Database: "app", Schema: "public", Table: "new_grandchild", Dialect: dto.EnginePostgres,
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "BIGINT", PrimaryKey: true},
+				{Name: "child_id", DataType: "BIGINT", Nullable: false},
+			},
+			ForeignKeys: []dto.DesignerForeignKey{
+				{Name: "fk_new_gc_child", Columns: []string{"child_id"}, RefSchema: "public", RefTable: "new_child", RefColumns: []string{"id"}},
+			},
+		}
+		srcIndep := &dto.TableDesignSpec{
+			Database: "app", Schema: "public", Table: "indep_table", Dialect: dto.EnginePostgres,
+			Columns: []dto.DesignerColumn{{Name: "id", DataType: "BIGINT", PrimaryKey: true}},
+		}
+
+		res := schemadiff.Compare(schemadiff.CompareInput{
+			SourceEngine: dto.EnginePostgres, TargetEngine: dto.EnginePostgres,
+			SourceDatabase: "app", SourceSchema: "public", TargetDatabase: "app", TargetSchema: "public",
+			SourceTables: []*dto.TableDesignSpec{srcChildren, srcParents, srcNewChild, srcNewGrandchild, srcIndep},
+			TargetTables: []*dto.TableDesignSpec{dstChildren, dstParents},
+		})
+
+		for _, name := range []string{"parents", "children", "new_child", "new_grandchild"} {
+			item := findTable(t, res, name)
+			if len(item.UnsupportedReasons) == 0 {
+				t.Fatalf("expected UnsupportedReasons on %s, got: %+v", name, item)
+			}
+			if stmts := sqlsplit.Split(item.SyncSQL, sqlsplit.DialectPostgres); len(stmts) != 0 {
+				t.Fatalf("skipped table %s must emit 0 executable statements, got:\n%s", name, item.SyncSQL)
+			}
+		}
+		childItem := findTable(t, res, "children")
+		if childItem.RequiresRebuild {
+			t.Fatalf("skipped children must not report RequiresRebuild=true")
+		}
+		if !strings.HasPrefix(childItem.SyncSQL, "-- [跳过修改表 children]") {
+			t.Fatalf("expected skip-modify comment for children, got:\n%s", childItem.SyncSQL)
+		}
+		if strings.Contains(res.SyncSQL, "DROP CONSTRAINT") {
+			t.Fatalf("SyncSQL must NEVER drop children's existing fk_parent when parents is skipped:\n%s", res.SyncSQL)
+		}
+		if strings.Contains(res.SyncSQL, `CREATE TABLE "public"."new_child"`) || strings.Contains(res.SyncSQL, `CREATE TABLE "public"."new_grandchild"`) {
+			t.Fatalf("SyncSQL must NOT create new_child or new_grandchild when parents is skipped:\n%s", res.SyncSQL)
+		}
+		if !strings.Contains(findTable(t, res, "indep_table").SyncSQL, `CREATE TABLE "public"."indep_table"`) {
+			t.Fatalf("independent indep_table must still generate CREATE TABLE:\n%s", res.SyncSQL)
+		}
+	})
+
+	t.Run("ParentBlockedBySkippedStage1Create", func(t *testing.T) {
+		// bad_root fails Stage 1 -> parents (which refs bad_root) skipped in fixed-point ->
+		// children (alphabetically before parents, moving fk_parent to parents(code)) also skipped with zero DROP CONSTRAINT!
+		srcBadRoot := &dto.TableDesignSpec{
+			Database: "app", Schema: "public", Table: "bad_root", Dialect: dto.EnginePostgres,
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "BIGINT", PrimaryKey: true},
+				{Name: "tag", DataType: "TEXT"},
+			},
+			Indexes: []dto.DesignerIndex{
+				{Name: "idx_bad_root_expr", IsExpression: true, RawCreateSQL: `CREATE INDEX idx_bad_root_expr ON bad_root (lower(tag))`},
+			},
+		}
+		dstParents := &dto.TableDesignSpec{
+			Database: "app", Schema: "public", Table: "parents", Dialect: dto.EnginePostgres,
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "BIGINT", PrimaryKey: true},
+				{Name: "code", DataType: "TEXT", Nullable: false},
+				{Name: "root_id", DataType: "BIGINT"},
+			},
+		}
+		srcParents := &dto.TableDesignSpec{
+			Database: "app", Schema: "public", Table: "parents", Dialect: dto.EnginePostgres,
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "BIGINT", PrimaryKey: true},
+				{Name: "code", DataType: "TEXT", Nullable: false},
+				{Name: "root_id", DataType: "BIGINT"},
+			},
+			Indexes: []dto.DesignerIndex{{Name: "uq_parents_code", Unique: true, Columns: []string{"code"}}},
+			ForeignKeys: []dto.DesignerForeignKey{
+				{Name: "fk_parent_root", Columns: []string{"root_id"}, RefSchema: "public", RefTable: "bad_root", RefColumns: []string{"id"}},
+			},
+		}
+		dstChildren := &dto.TableDesignSpec{
+			Database: "app", Schema: "public", Table: "children", Dialect: dto.EnginePostgres,
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "BIGINT", PrimaryKey: true},
+				{Name: "parent_id", DataType: "BIGINT"},
+				{Name: "parent_code", DataType: "TEXT"},
+			},
+			ForeignKeys: []dto.DesignerForeignKey{
+				{Name: "fk_parent", Columns: []string{"parent_id"}, RefSchema: "public", RefTable: "parents", RefColumns: []string{"id"}},
+			},
+		}
+		srcChildren := &dto.TableDesignSpec{
+			Database: "app", Schema: "public", Table: "children", Dialect: dto.EnginePostgres,
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "BIGINT", PrimaryKey: true},
+				{Name: "parent_id", DataType: "BIGINT"},
+				{Name: "parent_code", DataType: "TEXT"},
+			},
+			ForeignKeys: []dto.DesignerForeignKey{
+				{Name: "fk_parent", Columns: []string{"parent_code"}, RefSchema: "public", RefTable: "parents", RefColumns: []string{"code"}},
+			},
+		}
+
+		res := schemadiff.Compare(schemadiff.CompareInput{
+			SourceEngine: dto.EnginePostgres, TargetEngine: dto.EnginePostgres,
+			SourceDatabase: "app", SourceSchema: "public", TargetDatabase: "app", TargetSchema: "public",
+			SourceTables: []*dto.TableDesignSpec{srcBadRoot, srcChildren, srcParents},
+			TargetTables: []*dto.TableDesignSpec{dstChildren, dstParents},
+		})
+		for _, name := range []string{"bad_root", "parents", "children"} {
+			item := findTable(t, res, name)
+			if len(item.UnsupportedReasons) == 0 {
+				t.Fatalf("expected UnsupportedReasons on %s, got: %+v", name, item)
+			}
+			if stmts := sqlsplit.Split(item.SyncSQL, sqlsplit.DialectPostgres); len(stmts) != 0 {
+				t.Fatalf("skipped table %s must emit 0 executable statements, got:\n%s", name, item.SyncSQL)
+			}
+		}
+		if strings.Contains(res.SyncSQL, "DROP CONSTRAINT") {
+			t.Fatalf("SyncSQL must NEVER emit DROP CONSTRAINT on children when parents is blocked by bad_root:\n%s", res.SyncSQL)
+		}
+	})
+
+	t.Run("SkippedChildStillHoldingDroppedParentKeySkipsParent", func(t *testing.T) {
+		dstParents := &dto.TableDesignSpec{
+			Database: "app", Schema: "public", Table: "parents", Dialect: dto.EnginePostgres,
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "BIGINT", PrimaryKey: true},
+				{Name: "old_code", DataType: "TEXT", Nullable: false},
+			},
+			Indexes: []dto.DesignerIndex{{Name: "uq_parents_old_code", Unique: true, Columns: []string{"old_code"}}},
+		}
+		srcParents := &dto.TableDesignSpec{
+			Database: "app", Schema: "public", Table: "parents", Dialect: dto.EnginePostgres,
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "BIGINT", PrimaryKey: true},
+				{Name: "old_code", DataType: "TEXT", Nullable: false},
+			},
+		}
+		dstChildren := &dto.TableDesignSpec{
+			Database: "app", Schema: "public", Table: "children", Dialect: dto.EnginePostgres,
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "BIGINT", PrimaryKey: true},
+				{Name: "parent_code", DataType: "TEXT"},
+			},
+			ForeignKeys: []dto.DesignerForeignKey{
+				{Name: "fk_child_old", Columns: []string{"parent_code"}, RefSchema: "public", RefTable: "parents", RefColumns: []string{"old_code"}},
+			},
+		}
+		srcChildren := &dto.TableDesignSpec{
+			Database: "app", Schema: "public", Table: "children", Dialect: dto.EnginePostgres,
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "BIGINT", PrimaryKey: true},
+				{Name: "parent_code", DataType: "TEXT"},
+			},
+			Indexes: []dto.DesignerIndex{
+				{Name: "idx_child_expr", IsExpression: true, RawCreateSQL: `CREATE INDEX idx_child_expr ON children (lower(parent_code))`},
+			},
+		}
+
+		res := schemadiff.Compare(schemadiff.CompareInput{
+			SourceEngine: dto.EnginePostgres, TargetEngine: dto.EnginePostgres,
+			SourceDatabase: "app", SourceSchema: "public", TargetDatabase: "app", TargetSchema: "public",
+			SourceTables: []*dto.TableDesignSpec{srcChildren, srcParents},
+			TargetTables: []*dto.TableDesignSpec{dstChildren, dstParents},
+		})
+		for _, name := range []string{"children", "parents"} {
+			item := findTable(t, res, name)
+			if len(item.UnsupportedReasons) == 0 {
+				t.Fatalf("expected UnsupportedReasons on %s, got: %+v", name, item)
+			}
+			if stmts := sqlsplit.Split(item.SyncSQL, sqlsplit.DialectPostgres); len(stmts) != 0 {
+				t.Fatalf("skipped table %s must emit 0 executable statements, got:\n%s", name, item.SyncSQL)
+			}
+		}
+	})
+}
+
+func TestCompare_MySQLCaseVariantFullCatalogFKResolution(t *testing.T) {
+	t.Run("SkippedCreatedOrdersDoesNotBlockValidLowercaseOrders", func(t *testing.T) {
+		// Case-sensitive MySQL catalog has BOTH:
+		// - Orders (only_in_source, fails create planning via expression index -> skipped)
+		// - orders (identical, exists in both source and target)
+		// child_lower refs orders(id) -> MUST STILL CREATE CLEANLY!
+		// child_upper refs Orders(id) -> MUST BE BLOCKED/SKIPPED!
+		srcOrdersUpper := &dto.TableDesignSpec{
+			Database: "app", Table: "Orders", Dialect: dto.EngineMySQL, Engine: "InnoDB",
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "BIGINT", PrimaryKey: true},
+				{Name: "code", DataType: "VARCHAR(64)"},
+			},
+			Indexes: []dto.DesignerIndex{
+				{Name: "idx_orders_expr", IsExpression: true, RawCreateSQL: `CREATE INDEX idx_orders_expr ON Orders ((lower(code)))`},
+			},
+		}
+		ordersLower := &dto.TableDesignSpec{
+			Database: "app", Table: "orders", Dialect: dto.EngineMySQL, Engine: "InnoDB",
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "BIGINT", PrimaryKey: true},
+			},
+		}
+		srcChildLower := &dto.TableDesignSpec{
+			Database: "app", Table: "child_lower", Dialect: dto.EngineMySQL, Engine: "InnoDB",
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "BIGINT", PrimaryKey: true},
+				{Name: "order_id", DataType: "BIGINT", Nullable: false},
+			},
+			ForeignKeys: []dto.DesignerForeignKey{
+				{Name: "fk_cl_orders", Columns: []string{"order_id"}, RefTable: "orders", RefColumns: []string{"id"}},
+			},
+		}
+		srcChildUpper := &dto.TableDesignSpec{
+			Database: "app", Table: "child_upper", Dialect: dto.EngineMySQL, Engine: "InnoDB",
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "BIGINT", PrimaryKey: true},
+				{Name: "order_id", DataType: "BIGINT", Nullable: false},
+			},
+			ForeignKeys: []dto.DesignerForeignKey{
+				{Name: "fk_cu_Orders", Columns: []string{"order_id"}, RefTable: "Orders", RefColumns: []string{"id"}},
+			},
+		}
+
+		res := schemadiff.Compare(schemadiff.CompareInput{
+			SourceEngine: dto.EngineMySQL, TargetEngine: dto.EngineMySQL,
+			SourceDatabase: "app", TargetDatabase: "app",
+			SourceTables: []*dto.TableDesignSpec{srcOrdersUpper, ordersLower, srcChildLower, srcChildUpper},
+			TargetTables: []*dto.TableDesignSpec{ordersLower},
+		})
+
+		lowerItem := findTable(t, res, "child_lower")
+		if len(lowerItem.UnsupportedReasons) != 0 {
+			t.Fatalf("child_lower referencing valid orders(id) must NOT be blocked by skipped Orders, got: %+v", lowerItem)
+		}
+		if !strings.Contains(lowerItem.SyncSQL, "CREATE TABLE `app`.`child_lower`") {
+			t.Fatalf("expected CREATE TABLE for child_lower, got:\n%s", lowerItem.SyncSQL)
+		}
+
+		upperItem := findTable(t, res, "child_upper")
+		if len(upperItem.UnsupportedReasons) == 0 || !strings.HasPrefix(upperItem.SyncSQL, "-- [跳过创建表 child_upper]") {
+			t.Fatalf("child_upper referencing skipped Orders(id) must be blocked cleanly, got: %+v", upperItem)
+		}
+		if stmts := sqlsplit.Split(upperItem.SyncSQL, sqlsplit.DialectMySQL); len(stmts) != 0 {
+			t.Fatalf("child_upper must emit 0 executable statements, got:\n%s", upperItem.SyncSQL)
+		}
+	})
+
+	t.Run("SkippedModifiedOrdersDoesNotBlockValidLowercaseOrders", func(t *testing.T) {
+		// Orders (modified, adds UNIQUE(code) + unsupported expression index -> skipped in Stage 2)
+		// orders (identical, already has UNIQUE(code) in both source and target)
+		// child_lower refs orders(code) -> MUST STILL CREATE CLEANLY in Stage 1 (not deferred or blocked)!
+		// child_upper refs Orders(code) -> MUST BE BLOCKED/SKIPPED!
+		dstOrdersUpper := &dto.TableDesignSpec{
+			Database: "app", Table: "Orders", Dialect: dto.EngineMySQL, Engine: "InnoDB",
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "BIGINT", PrimaryKey: true},
+				{Name: "code", DataType: "VARCHAR(64)", Nullable: false},
+			},
+		}
+		srcOrdersUpper := &dto.TableDesignSpec{
+			Database: "app", Table: "Orders", Dialect: dto.EngineMySQL, Engine: "InnoDB",
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "BIGINT", PrimaryKey: true},
+				{Name: "code", DataType: "VARCHAR(64)", Nullable: false},
+			},
+			Indexes: []dto.DesignerIndex{
+				{Name: "uq_Orders_code", Unique: true, Columns: []string{"code"}},
+				{Name: "idx_Orders_expr", IsExpression: true, RawCreateSQL: `CREATE INDEX idx_Orders_expr ON Orders ((lower(code)))`},
+			},
+		}
+		ordersLower := &dto.TableDesignSpec{
+			Database: "app", Table: "orders", Dialect: dto.EngineMySQL, Engine: "InnoDB",
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "BIGINT", PrimaryKey: true},
+				{Name: "code", DataType: "VARCHAR(64)", Nullable: false},
+			},
+			Indexes: []dto.DesignerIndex{
+				{Name: "uq_orders_code", Unique: true, Columns: []string{"code"}},
+			},
+		}
+		srcChildLower := &dto.TableDesignSpec{
+			Database: "app", Table: "child_lower", Dialect: dto.EngineMySQL, Engine: "InnoDB",
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "BIGINT", PrimaryKey: true},
+				{Name: "order_code", DataType: "VARCHAR(64)", Nullable: false},
+			},
+			ForeignKeys: []dto.DesignerForeignKey{
+				{Name: "fk_cl_orders_code", Columns: []string{"order_code"}, RefTable: "orders", RefColumns: []string{"code"}},
+			},
+		}
+		srcChildUpper := &dto.TableDesignSpec{
+			Database: "app", Table: "child_upper", Dialect: dto.EngineMySQL, Engine: "InnoDB",
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "BIGINT", PrimaryKey: true},
+				{Name: "order_code", DataType: "VARCHAR(64)", Nullable: false},
+			},
+			ForeignKeys: []dto.DesignerForeignKey{
+				{Name: "fk_cu_Orders_code", Columns: []string{"order_code"}, RefTable: "Orders", RefColumns: []string{"code"}},
+			},
+		}
+
+		res := schemadiff.Compare(schemadiff.CompareInput{
+			SourceEngine: dto.EngineMySQL, TargetEngine: dto.EngineMySQL,
+			SourceDatabase: "app", TargetDatabase: "app",
+			SourceTables: []*dto.TableDesignSpec{srcOrdersUpper, ordersLower, srcChildLower, srcChildUpper},
+			TargetTables: []*dto.TableDesignSpec{dstOrdersUpper, ordersLower},
+		})
+
+		lowerItem := findTable(t, res, "child_lower")
+		if len(lowerItem.UnsupportedReasons) != 0 {
+			t.Fatalf("child_lower referencing valid orders(code) must NOT be blocked by skipped Orders, got: %+v", lowerItem)
+		}
+		if !strings.Contains(lowerItem.SyncSQL, "CREATE TABLE `app`.`child_lower`") {
+			t.Fatalf("expected CREATE TABLE for child_lower, got:\n%s", lowerItem.SyncSQL)
+		}
+
+		upperItem := findTable(t, res, "child_upper")
+		if len(upperItem.UnsupportedReasons) == 0 || !strings.HasPrefix(upperItem.SyncSQL, "-- [跳过创建表 child_upper]") {
+			t.Fatalf("child_upper referencing skipped modified Orders(code) must be blocked cleanly, got: %+v", upperItem)
+		}
+		if stmts := sqlsplit.Split(upperItem.SyncSQL, sqlsplit.DialectMySQL); len(stmts) != 0 {
+			t.Fatalf("child_upper must emit 0 executable statements, got:\n%s", upperItem.SyncSQL)
+		}
+	})
+}
