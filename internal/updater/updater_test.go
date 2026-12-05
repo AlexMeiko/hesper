@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -148,19 +149,44 @@ func TestSemVerComparePrecedence(t *testing.T) {
 	}
 }
 
+type recordingRoundTripper struct {
+	mu      sync.Mutex
+	visited []string
+	fn      func(*http.Request) (*http.Response, error)
+}
+
+func (rt *recordingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	rt.mu.Lock()
+	rt.visited = append(rt.visited, req.URL.String())
+	rt.mu.Unlock()
+	if rt.fn == nil {
+		return nil, fmt.Errorf("unexpected outbound request to %s", req.URL.String())
+	}
+	return rt.fn(req)
+}
+
+func (rt *recordingRoundTripper) Visited() []string {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	return append([]string(nil), rt.visited...)
+}
+
 func TestCheckerUpdateAvailableAndPlatformMatching(t *testing.T) {
 	winHash := strings.Repeat("a", 64)
 	linuxHash := strings.Repeat("b", 64)
 	macArmHash := strings.Repeat("c", 64)
 	macAmdHash := strings.Repeat("d", 64)
 
+	var headerMu sync.Mutex
 	var gotAccept, gotUA string
 	var srv *httptest.Server
 	srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/repos/AlexMeiko/hesper/releases/latest":
+			headerMu.Lock()
 			gotAccept = r.Header.Get("Accept")
 			gotUA = r.Header.Get("User-Agent")
+			headerMu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(githubRelease{
 				TagName:     "v0.6.0",
@@ -237,11 +263,15 @@ func TestCheckerUpdateAvailableAndPlatformMatching(t *testing.T) {
 		})
 	}
 
-	if gotAccept != "application/vnd.github+json" {
-		t.Fatalf("Accept header = %q, want application/vnd.github+json", gotAccept)
+	headerMu.Lock()
+	acceptVal := gotAccept
+	uaVal := gotUA
+	headerMu.Unlock()
+	if acceptVal != "application/vnd.github+json" {
+		t.Fatalf("Accept header = %q, want application/vnd.github+json", acceptVal)
 	}
-	if gotUA != "Hesper/0.5.0-dev" {
-		t.Fatalf("User-Agent header = %q, want Hesper/0.5.0-dev", gotUA)
+	if uaVal != "Hesper/0.5.0-dev" {
+		t.Fatalf("User-Agent header = %q, want Hesper/0.5.0-dev", uaVal)
 	}
 }
 
@@ -369,12 +399,14 @@ func TestCheckerEdgeCases(t *testing.T) {
 	})
 
 	t.Run("oversized_api_body", func(t *testing.T) {
+		// Serve syntactically valid release JSON exceeding MaxAPIResponseBytes (2 MiB)
+		// to verify the size-limit error specifically rather than JSON syntax failure.
+		validHugeJSON := `{"tag_name":"v0.6.0","html_url":"https://github.com/AlexMeiko/hesper/releases/tag/v0.6.0","body":"` +
+			strings.Repeat("a", MaxAPIResponseBytes+64*1024) + `"}`
 		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
-			chunk := bytes.Repeat([]byte("a"), 64*1024)
-			for i := 0; i < 40; i++ { // 2.5 MiB > 2 MiB
-				_, _ = w.Write(chunk)
-			}
+			_, _ = io.WriteString(w, validHugeJSON)
 		}))
 		defer srv.Close()
 
@@ -386,8 +418,8 @@ func TestCheckerEdgeCases(t *testing.T) {
 		})
 		_, err := c.Check(context.Background())
 		var appErr *dto.AppError
-		if !errors.As(err, &appErr) || appErr.Code != dto.ErrInternal {
-			t.Fatalf("expected ErrInternal for oversized API body, got %v", err)
+		if !errors.As(err, &appErr) || appErr.Code != dto.ErrInternal || !strings.Contains(appErr.Message, "2 MiB") {
+			t.Fatalf("expected ErrInternal with 2 MiB size-limit message, got %v", err)
 		}
 	})
 
@@ -520,6 +552,142 @@ func TestCheckerEdgeCases(t *testing.T) {
 		}
 		if res.AssetURL != "" || res.ExpectedSHA256 != "" || res.SupportedAutoDownload {
 			t.Fatalf("foreign github.com repo asset must be rejected, got %+v", res)
+		}
+	})
+
+	t.Run("allowed_package_with_foreign_or_cdn_checksum_url_never_fetched", func(t *testing.T) {
+		pkgURL := "https://github.com/AlexMeiko/hesper/releases/download/v0.6.0/Hesper-0.6.0-windows-x86_64.zip"
+		foreignChecksumURL := "https://github.com/OtherOwner/evil/releases/download/v0.6.0/SHA256SUMS-windows.txt"
+		cdnChecksumURL := "https://objects.githubusercontent.com/github-production-release-asset-123/SHA256SUMS"
+
+		rt := &recordingRoundTripper{
+			fn: func(req *http.Request) (*http.Response, error) {
+				if req.URL.String() != "https://api.github.com/repos/AlexMeiko/hesper/releases/latest" {
+					return nil, fmt.Errorf("unexpected request to %s", req.URL.String())
+				}
+				body, _ := json.Marshal(githubRelease{
+					TagName: "v0.6.0",
+					HTMLURL: "https://github.com/AlexMeiko/hesper/releases/tag/v0.6.0",
+					Assets: []githubAsset{
+						{Name: "Hesper-0.6.0-windows-x86_64.zip", BrowserDownloadURL: pkgURL, Size: 12345},
+						{Name: "SHA256SUMS-windows.txt", BrowserDownloadURL: foreignChecksumURL, Size: 128},
+						{Name: "SHA256SUMS", BrowserDownloadURL: cdnChecksumURL, Size: 128},
+					},
+				})
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(bytes.NewReader(body)),
+				}, nil
+			},
+		}
+
+		c := NewChecker(CheckerConfig{
+			CurrentVersion: "0.5.0-dev",
+			GOOS:           "windows",
+			GOARCH:         "amd64",
+			HTTPClient:     &http.Client{Transport: rt},
+		})
+		res, err := c.Check(context.Background())
+		if err != nil {
+			t.Fatalf("Check: %v", err)
+		}
+		if res.AssetName != "Hesper-0.6.0-windows-x86_64.zip" || res.AssetURL != pkgURL {
+			t.Fatalf("expected valid package metadata preserved, got name=%q url=%q", res.AssetName, res.AssetURL)
+		}
+		if res.ExpectedSHA256 != "" || res.SupportedAutoDownload {
+			t.Fatalf("expected empty ExpectedSHA256 and SupportedAutoDownload=false, got %+v", res)
+		}
+		visited := rt.Visited()
+		if len(visited) != 1 || visited[0] != "https://api.github.com/repos/AlexMeiko/hesper/releases/latest" {
+			t.Fatalf("expected 0 requests to foreign/CDN checksum URLs, visited=%v", visited)
+		}
+	})
+
+	t.Run("asset_size_boundary_for_supported_auto_download", func(t *testing.T) {
+		winHash := strings.Repeat("a", 64)
+		cases := []struct {
+			name        string
+			size        int64
+			wantAutoDL  bool
+			wantHasHash bool
+		}{
+			{"exact_max_download_bytes", MaxDownloadBytes, true, true},
+			{"exceeds_max_download_bytes", MaxDownloadBytes + 1, false, false},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var srv *httptest.Server
+				srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/repos/AlexMeiko/hesper/releases/latest":
+						_ = json.NewEncoder(w).Encode(githubRelease{
+							TagName: "v0.6.0",
+							HTMLURL: "https://github.com/AlexMeiko/hesper/releases/tag/v0.6.0",
+							Assets: []githubAsset{
+								{Name: "Hesper-0.6.0-windows-x86_64.zip", BrowserDownloadURL: srv.URL + "/dl/win.zip", Size: tc.size},
+								{Name: "SHA256SUMS", BrowserDownloadURL: srv.URL + "/dl/SHA256SUMS", Size: 128},
+							},
+						})
+					case "/dl/SHA256SUMS":
+						_, _ = fmt.Fprintf(w, "%s  Hesper-0.6.0-windows-x86_64.zip\n", winHash)
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				defer srv.Close()
+
+				c := NewChecker(CheckerConfig{
+					CurrentVersion:       "0.5.0-dev",
+					GOOS:                 "windows",
+					GOARCH:               "amd64",
+					APIBaseURL:           srv.URL,
+					AllowedAPIHosts:      []string{"127.0.0.1"},
+					AllowedDownloadHosts: []string{"127.0.0.1"},
+					HTTPClient:           srv.Client(),
+				})
+				res, err := c.Check(context.Background())
+				if err != nil {
+					t.Fatalf("Check: %v", err)
+				}
+				if res.SupportedAutoDownload != tc.wantAutoDL {
+					t.Fatalf("AssetSize=%d: SupportedAutoDownload=%v, want %v", tc.size, res.SupportedAutoDownload, tc.wantAutoDL)
+				}
+				if (res.ExpectedSHA256 != "") != tc.wantHasHash {
+					t.Fatalf("AssetSize=%d: ExpectedSHA256=%q, wantHasHash=%v", tc.size, res.ExpectedSHA256, tc.wantHasHash)
+				}
+				if res.ReleaseURL != "https://github.com/AlexMeiko/hesper/releases/tag/v0.6.0" {
+					t.Fatalf("ReleaseURL must always be preserved, got %q", res.ReleaseURL)
+				}
+			})
+		}
+	})
+
+	t.Run("arch_token_matching_ignores_version_and_build_metadata", func(t *testing.T) {
+		assets := []githubAsset{
+			{Name: "Hesper-0.6.0+arm64-windows-x86_64.zip", BrowserDownloadURL: "https://github.com/AlexMeiko/hesper/releases/download/v0.6.0/Hesper-0.6.0+arm64-windows-x86_64.zip", Size: 100},
+			{Name: "Hesper-0.6.0-arm64-windows-x86_64.zip", BrowserDownloadURL: "https://github.com/AlexMeiko/hesper/releases/download/v0.6.0/Hesper-0.6.0-arm64-windows-x86_64.zip", Size: 100},
+			{Name: "Hesper-0.6.0+arm64-x86_64.AppImage", BrowserDownloadURL: "https://github.com/AlexMeiko/hesper/releases/download/v0.6.0/Hesper-0.6.0+arm64-x86_64.AppImage", Size: 100},
+			{Name: "Hesper-0.6.0+amd64-darwin-arm64.dmg", BrowserDownloadURL: "https://github.com/AlexMeiko/hesper/releases/download/v0.6.0/Hesper-0.6.0+amd64-darwin-arm64.dmg", Size: 100},
+		}
+
+		if a, ok := matchPlatformAsset(assets, "windows", "arm64"); ok {
+			t.Fatalf("windows/arm64 must NOT match x86_64 asset with +arm64/-arm64 version metadata, got %+v", a)
+		}
+		if a, ok := matchPlatformAsset(assets, "windows", "amd64"); !ok || !strings.HasSuffix(a.Name, "-windows-x86_64.zip") {
+			t.Fatalf("windows/amd64 expected x86_64 zip, got %+v ok=%v", a, ok)
+		}
+		if a, ok := matchPlatformAsset(assets, "linux", "arm64"); ok {
+			t.Fatalf("linux/arm64 must NOT match x86_64 AppImage with +arm64 build metadata, got %+v", a)
+		}
+		if a, ok := matchPlatformAsset(assets, "linux", "amd64"); !ok || a.Name != "Hesper-0.6.0+arm64-x86_64.AppImage" {
+			t.Fatalf("linux/amd64 expected AppImage, got %+v ok=%v", a, ok)
+		}
+		if a, ok := matchPlatformAsset(assets, "darwin", "amd64"); ok {
+			t.Fatalf("darwin/amd64 must NOT match darwin-arm64 dmg with +amd64 build metadata, got %+v", a)
+		}
+		if a, ok := matchPlatformAsset(assets, "darwin", "arm64"); !ok || a.Name != "Hesper-0.6.0+amd64-darwin-arm64.dmg" {
+			t.Fatalf("darwin/arm64 expected darwin-arm64 dmg, got %+v ok=%v", a, ok)
 		}
 	})
 
@@ -740,8 +908,12 @@ func TestDownloaderSecurityRejectionsAndSizeLimit(t *testing.T) {
 		t.Fatalf("expected zero HTTP requests for invalid SHA-256, got %d", hitCount.Load())
 	}
 
-	// 2. Default production allowlist rejects HTTP, evil hosts, credential URLs, and foreign github.com repo paths.
-	prodDL := NewDownloader(DownloaderConfig{})
+	// 2. Default production allowlist rejects HTTP, evil hosts, credential URLs, foreign github.com paths,
+	// and direct starting CDN URLs (with ErrInvalidArgument and 0 outbound requests).
+	prodRT := &recordingRoundTripper{}
+	prodDL := NewDownloader(DownloaderConfig{
+		HTTPClient: &http.Client{Transport: prodRT},
+	})
 	badURLs := []string{
 		"http://github.com/AlexMeiko/hesper/releases/download/v0.6.0/Hesper.zip",
 		"https://evil.example.com/Hesper.zip",
@@ -754,76 +926,328 @@ func TestDownloaderSecurityRejectionsAndSizeLimit(t *testing.T) {
 		"https://github.com/AlexMeiko/hesper/releases/tag/v0.6.0",
 		"https://github.com/AlexMeiko/hesper/releases/download/../../OtherOwner/evil/releases/download/v1/Hesper.zip",
 		"https://github.com/AlexMeiko/hesper/releases/download/%2e%2e/%2e%2e/OtherOwner/evil/Hesper.zip",
+		"https://objects.githubusercontent.com/github-production-release-asset-2e65be/12345/Hesper.zip",
+		"https://release-assets.githubusercontent.com/github-production-release-asset-2e65be/12345/Hesper.zip",
 		"file:///C:/Windows/System32/calc.exe",
 		"javascript:alert(1)",
 	}
 	for _, badURL := range badURLs {
-		if _, err := prodDL.DownloadAndVerify(context.Background(), dto.UpdateDownloadRequest{
+		_, err := prodDL.DownloadAndVerify(context.Background(), dto.UpdateDownloadRequest{
 			AssetURL:       badURL,
 			ExpectedSHA256: validHash,
 			DestPath:       destPath,
-		}, nil); err == nil {
-			t.Fatalf("expected production downloader to reject URL %q", badURL)
+		}, nil)
+		var appErr *dto.AppError
+		if !errors.As(err, &appErr) || appErr.Code != dto.ErrInvalidArgument {
+			t.Fatalf("expected ErrInvalidArgument for URL %q, got %v", badURL, err)
 		}
 	}
+	if visited := prodRT.Visited(); len(visited) != 0 {
+		t.Fatalf("rejected direct URLs must send 0 HTTP requests, visited=%v", visited)
+	}
 
-	// 3. Redirect escape to HTTP, disallowed host, or foreign github.com repo path rejected by CheckRedirect.
-	plainHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte("insecure"))
-	}))
-	defer plainHTTP.Close()
+	// 3. Redirect policy via recording RoundTripper (zero live network):
+	// - github.com repo download -> objects.githubusercontent.com SUCCEEDS.
+	// - Redirects to HTTP, evil host, or foreign github.com repo fail with ErrInvalidArgument and 0 requests to forbidden target.
+	cdnPayload := []byte("signed-cdn-release-bytes")
+	cdnHash := sha256Hex(cdnPayload)
+	startBase := "https://github.com/AlexMeiko/hesper/releases/download/v0.6.0/"
+	cdnTarget := "https://objects.githubusercontent.com/github-production-release-asset-2e65be/12345/Hesper.zip"
 
-	evilHTTPS := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte("evil-host"))
-	}))
-	defer evilHTTPS.Close()
-
-	redirectSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/to-http":
-			http.Redirect(w, r, plainHTTP.URL+"/a.zip", http.StatusFound)
-		case "/to-disallowed-host":
-			evilURL := strings.Replace(evilHTTPS.URL, "127.0.0.1", "localhost", 1)
-			http.Redirect(w, r, evilURL+"/a.zip", http.StatusFound)
-		case "/to-foreign-github-repo":
-			http.Redirect(w, r, "https://github.com/OtherOwner/evil/releases/download/v1.0.0/evil.zip", http.StatusFound)
-		}
-	}))
-	defer redirectSrv.Close()
-
-	dlRedirect := NewDownloader(DownloaderConfig{
-		AllowedDownloadHosts: []string{"127.0.0.1", "github.com"},
-		HTTPClient:           redirectSrv.Client(),
+	redirectMap := map[string]string{
+		startBase + "ok.zip":                 cdnTarget,
+		startBase + "to-http.zip":            "http://objects.githubusercontent.com/insecure.zip",
+		startBase + "to-evil-host.zip":       "https://evil.example.com/malware.zip",
+		startBase + "to-foreign-github.zip":  "https://github.com/OtherOwner/evil/releases/download/v1.0.0/evil.zip",
+	}
+	redirRT := &recordingRoundTripper{
+		fn: func(req *http.Request) (*http.Response, error) {
+			u := req.URL.String()
+			if loc, ok := redirectMap[u]; ok {
+				return &http.Response{
+					StatusCode: http.StatusFound,
+					Header:     http.Header{"Location": []string{loc}},
+					Body:       io.NopCloser(strings.NewReader("")),
+				}, nil
+			}
+			if u == cdnTarget {
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					ContentLength: int64(len(cdnPayload)),
+					Header:        http.Header{},
+					Body:          io.NopCloser(bytes.NewReader(cdnPayload)),
+				}, nil
+			}
+			return nil, fmt.Errorf("forbidden target was contacted: %s", u)
+		},
+	}
+	dlRedir := NewDownloader(DownloaderConfig{
+		HTTPClient: &http.Client{Transport: redirRT},
 	})
-	for _, path := range []string{"/to-http", "/to-disallowed-host", "/to-foreign-github-repo"} {
-		if _, err := dlRedirect.DownloadAndVerify(context.Background(), dto.UpdateDownloadRequest{
-			AssetURL:       redirectSrv.URL + path,
+
+	// Allowed redirect to signed GitHub CDN succeeds.
+	okRes, err := dlRedir.DownloadAndVerify(context.Background(), dto.UpdateDownloadRequest{
+		AssetURL:       startBase + "ok.zip",
+		ExpectedSHA256: cdnHash,
+		DestPath:       destPath,
+	}, nil)
+	if err != nil {
+		t.Fatalf("allowed github.com -> objects.githubusercontent.com redirect failed: %v", err)
+	}
+	if okRes.VerifiedSHA256 != cdnHash {
+		t.Fatalf("unexpected verified hash: %+v", okRes)
+	}
+
+	// Forbidden redirects fail with ErrInvalidArgument and never contact the forbidden target.
+	for _, name := range []string{"to-http.zip", "to-evil-host.zip", "to-foreign-github.zip"} {
+		_, err := dlRedir.DownloadAndVerify(context.Background(), dto.UpdateDownloadRequest{
+			AssetURL:       startBase + name,
 			ExpectedSHA256: validHash,
 			DestPath:       destPath,
-		}, nil); err == nil {
-			t.Fatalf("expected redirect %s to be rejected", path)
+		}, nil)
+		var appErr *dto.AppError
+		if !errors.As(err, &appErr) || appErr.Code != dto.ErrInvalidArgument {
+			t.Fatalf("redirect %s: expected ErrInvalidArgument, got %v", name, err)
+		}
+	}
+	for _, u := range redirRT.Visited() {
+		if u == "http://objects.githubusercontent.com/insecure.zip" ||
+			u == "https://evil.example.com/malware.zip" ||
+			u == "https://github.com/OtherOwner/evil/releases/download/v1.0.0/evil.zip" {
+			t.Fatalf("forbidden redirect target %q must never be requested", u)
 		}
 	}
 
-	// 4. Oversized download stream rejected and temp file deleted.
-	oversizeSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write(bytes.Repeat([]byte("X"), 4096))
+	// 4. Oversized chunked download stream (no Content-Length) with matching SHA-256 fails on size limit,
+	// cleans temp file, and preserves existing dest; exact MaxDownloadBytes boundary succeeds.
+	existingBeforeOversize := []byte("preserve-before-oversize")
+	if err := os.WriteFile(destPath, existingBeforeOversize, 0o600); err != nil {
+		t.Fatalf("seed dest: %v", err)
+	}
+	oversizedPayload := bytes.Repeat([]byte("X"), 2048)
+	oversizedHash := sha256Hex(oversizedPayload)
+	exactPayload := bytes.Repeat([]byte("Y"), 1024)
+	exactHash := sha256Hex(exactPayload)
+
+	limitSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher, _ := w.(http.Flusher)
+		switch r.URL.Path {
+		case "/chunked-big.zip":
+			// Flush chunks without Content-Length to force chunked transfer encoding.
+			for offset := 0; offset < len(oversizedPayload); offset += 512 {
+				_, _ = w.Write(oversizedPayload[offset : offset+512])
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}
+		case "/exact-limit.zip":
+			for offset := 0; offset < len(exactPayload); offset += 512 {
+				_, _ = w.Write(exactPayload[offset : offset+512])
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}
+		}
 	}))
-	defer oversizeSrv.Close()
+	defer limitSrv.Close()
 
 	dlSmallLimit := NewDownloader(DownloaderConfig{
 		AllowedDownloadHosts: []string{"127.0.0.1"},
-		HTTPClient:           oversizeSrv.Client(),
+		HTTPClient:           limitSrv.Client(),
 		MaxDownloadBytes:     1024,
 	})
-	if _, err := dlSmallLimit.DownloadAndVerify(context.Background(), dto.UpdateDownloadRequest{
-		AssetURL:       oversizeSrv.URL + "/big.zip",
-		ExpectedSHA256: validHash,
+	_, err = dlSmallLimit.DownloadAndVerify(context.Background(), dto.UpdateDownloadRequest{
+		AssetURL:       limitSrv.URL + "/chunked-big.zip",
+		ExpectedSHA256: oversizedHash,
 		DestPath:       destPath,
-	}, nil); err == nil {
-		t.Fatalf("expected oversized stream to fail")
+	}, nil)
+	var sizeErr *dto.AppError
+	if !errors.As(err, &sizeErr) || sizeErr.Code != dto.ErrInternal || !strings.Contains(sizeErr.Message, "512 MiB") {
+		t.Fatalf("expected ErrInternal size-limit failure for oversized chunked stream, got %v", err)
+	}
+	gotAfterOversize, err := os.ReadFile(destPath)
+	if err != nil || !bytes.Equal(gotAfterOversize, existingBeforeOversize) {
+		t.Fatalf("existing dest must be preserved on oversized download: err=%v got=%q", err, gotAfterOversize)
 	}
 	assertNoTempUpdateFiles(t, dir)
+
+	// Boundary test: payload == MaxDownloadBytes succeeds.
+	exactRes, err := dlSmallLimit.DownloadAndVerify(context.Background(), dto.UpdateDownloadRequest{
+		AssetURL:       limitSrv.URL + "/exact-limit.zip",
+		ExpectedSHA256: exactHash,
+		DestPath:       destPath,
+	}, nil)
+	if err != nil {
+		t.Fatalf("exact MaxDownloadBytes payload should succeed, got %v", err)
+	}
+	if exactRes.BytesWritten != int64(len(exactPayload)) || exactRes.VerifiedSHA256 != exactHash {
+		t.Fatalf("unexpected exact-limit result: %+v", exactRes)
+	}
+	assertNoTempUpdateFiles(t, dir)
+}
+
+func TestDownloaderIdleTimeoutAndPostEOFCancel(t *testing.T) {
+	t.Run("stalled_stream_hits_idle_timeout_and_cleans_temp", func(t *testing.T) {
+		releaseServer := make(chan struct{})
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			flusher, _ := w.(http.Flusher)
+			w.Header().Set("Content-Length", "65536")
+			_, _ = w.Write([]byte("partial-chunk"))
+			if flusher != nil {
+				flusher.Flush()
+			}
+			select {
+			case <-r.Context().Done():
+			case <-releaseServer:
+			}
+		}))
+		defer func() {
+			close(releaseServer)
+			srv.Close()
+		}()
+
+		dir := t.TempDir()
+		destPath := filepath.Join(dir, "stalled.zip")
+		original := []byte("original-intact")
+		if err := os.WriteFile(destPath, original, 0o600); err != nil {
+			t.Fatalf("seed dest: %v", err)
+		}
+
+		var mu sync.Mutex
+		var lastStatus dto.UpdateDownloadStatus
+		dl := NewDownloader(DownloaderConfig{
+			AllowedDownloadHosts: []string{"127.0.0.1"},
+			HTTPClient:           srv.Client(),
+			IdleTimeout:          60 * time.Millisecond,
+		})
+		_, err := dl.DownloadAndVerify(context.Background(), dto.UpdateDownloadRequest{
+			AssetURL:       srv.URL + "/stall.zip",
+			ExpectedSHA256: strings.Repeat("a", 64),
+			DestPath:       destPath,
+		}, func(evt dto.UpdateDownloadProgress) {
+			mu.Lock()
+			lastStatus = evt.Status
+			mu.Unlock()
+		})
+
+		var appErr *dto.AppError
+		if !errors.As(err, &appErr) || appErr.Code != dto.ErrConnectionFailed || !appErr.RetrySafe {
+			t.Fatalf("expected retryable ErrConnectionFailed on idle timeout, got %v", err)
+		}
+		mu.Lock()
+		gotStatus := lastStatus
+		mu.Unlock()
+		if gotStatus != dto.UpdateDownloadFailed {
+			t.Fatalf("expected terminal UpdateDownloadFailed status, got %q", gotStatus)
+		}
+		gotDest, _ := os.ReadFile(destPath)
+		if !bytes.Equal(gotDest, original) {
+			t.Fatalf("existing file must remain untouched on idle timeout")
+		}
+		assertNoTempUpdateFiles(t, dir)
+	})
+
+	t.Run("steady_stream_longer_than_idle_timeout_succeeds", func(t *testing.T) {
+		chunks := [][]byte{
+			[]byte("chunk-1-"),
+			[]byte("chunk-2-"),
+			[]byte("chunk-3-"),
+			[]byte("chunk-4-"),
+			[]byte("chunk-5"),
+		}
+		var full []byte
+		for _, c := range chunks {
+			full = append(full, c...)
+		}
+		wantHash := sha256Hex(full)
+
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			flusher, _ := w.(http.Flusher)
+			for _, c := range chunks {
+				_, _ = w.Write(c)
+				if flusher != nil {
+					flusher.Flush()
+				}
+				time.Sleep(30 * time.Millisecond) // 5 * 30ms = 150ms > 90ms idle timeout
+			}
+		}))
+		defer srv.Close()
+
+		dir := t.TempDir()
+		destPath := filepath.Join(dir, "steady.zip")
+		dl := NewDownloader(DownloaderConfig{
+			AllowedDownloadHosts: []string{"127.0.0.1"},
+			HTTPClient:           srv.Client(),
+			IdleTimeout:          90 * time.Millisecond,
+		})
+		res, err := dl.DownloadAndVerify(context.Background(), dto.UpdateDownloadRequest{
+			AssetURL:       srv.URL + "/steady.zip",
+			ExpectedSHA256: wantHash,
+			DestPath:       destPath,
+		}, nil)
+		if err != nil {
+			t.Fatalf("steady download longer than idle timeout should succeed, got %v", err)
+		}
+		if res.VerifiedSHA256 != wantHash || res.BytesWritten != int64(len(full)) {
+			t.Fatalf("unexpected steady download result: %+v", res)
+		}
+		assertNoTempUpdateFiles(t, dir)
+	})
+
+	t.Run("cancel_after_eof_before_atomic_replace_preserves_existing", func(t *testing.T) {
+		payload := []byte("complete-verified-payload")
+		wantHash := sha256Hex(payload)
+
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write(payload)
+		}))
+		defer srv.Close()
+
+		dir := t.TempDir()
+		destPath := filepath.Join(dir, "post-eof.zip")
+		original := []byte("must-remain-unchanged")
+		if err := os.WriteFile(destPath, original, 0o600); err != nil {
+			t.Fatalf("seed dest: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var mu sync.Mutex
+		var statuses []dto.UpdateDownloadStatus
+		dl := NewDownloader(DownloaderConfig{
+			AllowedDownloadHosts: []string{"127.0.0.1"},
+			HTTPClient:           srv.Client(),
+		})
+		_, err := dl.DownloadAndVerify(ctx, dto.UpdateDownloadRequest{
+			AssetURL:       srv.URL + "/ok.zip",
+			ExpectedSHA256: wantHash,
+			DestPath:       destPath,
+		}, func(evt dto.UpdateDownloadProgress) {
+			mu.Lock()
+			statuses = append(statuses, evt.Status)
+			mu.Unlock()
+			if evt.Status == dto.UpdateDownloadVerifying {
+				cancel()
+			}
+		})
+
+		var appErr *dto.AppError
+		if !errors.As(err, &appErr) || appErr.Code != dto.ErrStatementCanceled {
+			t.Fatalf("expected ErrStatementCanceled on pre-replace cancel, got %v", err)
+		}
+		mu.Lock()
+		last := statuses[len(statuses)-1]
+		mu.Unlock()
+		if last != dto.UpdateDownloadCanceled {
+			t.Fatalf("expected terminal UpdateDownloadCanceled event, got %q", last)
+		}
+		gotDest, err := os.ReadFile(destPath)
+		if err != nil || !bytes.Equal(gotDest, original) {
+			t.Fatalf("existing dest must remain untouched on post-EOF cancel: err=%v got=%q", err, gotDest)
+		}
+		assertNoTempUpdateFiles(t, dir)
+	})
 }
 
 func TestValidateReleaseURLAndSanitizeFilename(t *testing.T) {
@@ -873,8 +1297,25 @@ func TestValidateReleaseURLAndSanitizeFilename(t *testing.T) {
 		}
 	}
 
-	// ValidateDownloadURL pins github.com strictly under /<owner>/<repo>/releases/download/
-	// while still permitting signed GitHub asset CDN hosts.
+	// ValidateInitialDownloadURL rejects CDN hosts directly while allowing github.com repo downloads;
+	// ValidateDownloadURL permits both github.com repo downloads and signed GitHub asset CDN redirect targets.
+	if _, err := ValidateInitialDownloadURL(
+		"https://github.com/AlexMeiko/hesper/releases/download/v0.6.0/Hesper-0.6.0-windows-x86_64.zip",
+		DefaultDownloadHosts,
+		"AlexMeiko",
+		"hesper",
+	); err != nil {
+		t.Fatalf("ValidateInitialDownloadURL valid repo download failed: %v", err)
+	}
+	for _, cdnURL := range []string{
+		"https://objects.githubusercontent.com/github-production-release-asset-2e65be/12345/Hesper.zip",
+		"https://release-assets.githubusercontent.com/github-production-release-asset-2e65be/12345/Hesper.zip",
+	} {
+		if got, err := ValidateInitialDownloadURL(cdnURL, DefaultDownloadHosts, "AlexMeiko", "hesper"); err == nil {
+			t.Fatalf("ValidateInitialDownloadURL(%q) must reject direct CDN starting URL, got %q", cdnURL, got)
+		}
+	}
+
 	validDownloadURLs := []string{
 		"https://github.com/AlexMeiko/hesper/releases/download/v0.6.0/Hesper-0.6.0-windows-x86_64.zip",
 		"https://objects.githubusercontent.com/github-production-release-asset-2e65be/12345/Hesper.zip",

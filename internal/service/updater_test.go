@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -445,5 +446,228 @@ func TestUpdaterServicePartialCallerCancelAndCancelAll(t *testing.T) {
 	var cancelErr *dto.AppError
 	if !errors.As(err, &cancelErr) || cancelErr.Code != dto.ErrStatementCanceled {
 		t.Fatalf("expected ErrStatementCanceled from CancelAll, got %v", err)
+	}
+}
+
+func TestUpdaterBindingApprovedSavePathEnforcement(t *testing.T) {
+	payload := []byte("binding-approved-download-payload")
+	sum := sha256.Sum256(payload)
+	wantHash := hex.EncodeToString(sum[:])
+
+	var hits atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+
+	svc := service.NewUpdaterService(service.UpdaterServiceOptions{
+		Downloader: updater.NewDownloader(updater.DownloaderConfig{
+			AllowedDownloadHosts: []string{"127.0.0.1"},
+			HTTPClient:           srv.Client(),
+		}),
+	})
+	b := binding.NewUpdaterBinding(svc)
+
+	dir := t.TempDir()
+	unapprovedPath := filepath.Join(dir, "unapproved.zip")
+	approvedPath := filepath.Join(dir, "Hesper-0.6.0-windows-x86_64.zip")
+
+	// When no picker is attached, DownloadUpdate delegates directly to UpdaterService.
+	if _, err := b.DownloadUpdate(context.Background(), dto.UpdateDownloadRequest{
+		TaskID:         "no-picker-dl",
+		AssetURL:       srv.URL + "/ok.zip",
+		ExpectedSHA256: wantHash,
+		DestPath:       unapprovedPath,
+	}); err != nil {
+		t.Fatalf("DownloadUpdate without picker attached should succeed, got %v", err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("expected 1 HTTP hit without picker, got %d", hits.Load())
+	}
+
+	// Once native SaveFile picker is attached, only exact paths returned by PickUpdateSavePath are allowed.
+	binding.AttachUpdateSavePathPicker(b, func(defaultName string) (string, error) {
+		return approvedPath, nil
+	})
+
+	// Unapproved path rejected with ErrInvalidArgument and 0 HTTP calls.
+	_, err := b.DownloadUpdate(context.Background(), dto.UpdateDownloadRequest{
+		TaskID:         "blocked-unapproved",
+		AssetURL:       srv.URL + "/ok.zip",
+		ExpectedSHA256: wantHash,
+		DestPath:       unapprovedPath,
+	})
+	var appErr *dto.AppError
+	if !errors.As(err, &appErr) || appErr.Code != dto.ErrInvalidArgument {
+		t.Fatalf("expected ErrInvalidArgument for unapproved DestPath, got %v", err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("unapproved DestPath must not trigger HTTP download, hits=%d", hits.Load())
+	}
+
+	// Pick path -> DownloadUpdate with exact returned path succeeds.
+	picked, err := b.PickUpdateSavePath("Hesper-0.6.0-windows-x86_64.zip")
+	if err != nil || picked != approvedPath {
+		t.Fatalf("PickUpdateSavePath got (%q, %v), want (%q, nil)", picked, err, approvedPath)
+	}
+	res, err := b.DownloadUpdate(context.Background(), dto.UpdateDownloadRequest{
+		TaskID:         "approved-dl",
+		AssetURL:       srv.URL + "/ok.zip",
+		ExpectedSHA256: wantHash,
+		DestPath:       picked,
+	})
+	if err != nil {
+		t.Fatalf("approved DownloadUpdate failed: %v", err)
+	}
+	if res.SavedPath != approvedPath || res.VerifiedSHA256 != wantHash {
+		t.Fatalf("unexpected approved download result: %+v", res)
+	}
+
+	// Approval is consumed on use: replaying same path without re-picking must be rejected.
+	_, err = b.DownloadUpdate(context.Background(), dto.UpdateDownloadRequest{
+		TaskID:         "replayed-dl",
+		AssetURL:       srv.URL + "/ok.zip",
+		ExpectedSHA256: wantHash,
+		DestPath:       picked,
+	})
+	var replayErr *dto.AppError
+	if !errors.As(err, &replayErr) || replayErr.Code != dto.ErrInvalidArgument {
+		t.Fatalf("expected ErrInvalidArgument when replaying consumed save path, got %v", err)
+	}
+}
+
+type blockingCloseBody struct {
+	ctx           context.Context
+	started       chan struct{}
+	startOnce     sync.Once
+	inClose       chan struct{}
+	releaseClose  chan struct{}
+	closeOnce     sync.Once
+}
+
+func (b *blockingCloseBody) Read(p []byte) (int, error) {
+	b.startOnce.Do(func() { close(b.started) })
+	<-b.ctx.Done()
+	return 0, b.ctx.Err()
+}
+
+func (b *blockingCloseBody) Close() error {
+	b.closeOnce.Do(func() {
+		close(b.inClose)
+		<-b.releaseClose
+	})
+	return nil
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestUpdaterServiceTaskIDReservedUntilWorkerExits(t *testing.T) {
+	started := make(chan struct{})
+	inClose := make(chan struct{})
+	releaseClose := make(chan struct{})
+	var callNum atomic.Int32
+
+	payload := []byte("second-run-after-exit")
+	sum := sha256.Sum256(payload)
+	wantHash := hex.EncodeToString(sum[:])
+
+	rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if callNum.Add(1) == 1 {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{},
+				Body: &blockingCloseBody{
+					ctx:          req.Context(),
+					started:      started,
+					inClose:      inClose,
+					releaseClose: releaseClose,
+				},
+			}, nil
+		}
+		return &http.Response{
+			StatusCode:    http.StatusOK,
+			ContentLength: int64(len(payload)),
+			Header:        http.Header{},
+			Body:          io.NopCloser(bytes.NewReader(payload)),
+		}, nil
+	})
+
+	svc := service.NewUpdaterService(service.UpdaterServiceOptions{
+		Downloader: updater.NewDownloader(updater.DownloaderConfig{
+			AllowedDownloadHosts: []string{"127.0.0.1"},
+			HTTPClient:           &http.Client{Transport: rt},
+		}),
+	})
+
+	dir := t.TempDir()
+	destPath := filepath.Join(dir, "reserved.zip")
+	workerDone := make(chan error, 1)
+	go func() {
+		_, err := svc.DownloadUpdate(context.Background(), dto.UpdateDownloadRequest{
+			TaskID:         "reserved-task-1",
+			AssetURL:       "https://127.0.0.1/file.zip",
+			ExpectedSHA256: wantHash,
+			DestPath:       destPath,
+		})
+		workerDone <- err
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for download worker start")
+	}
+
+	if !svc.CancelUpdateDownload("reserved-task-1") {
+		t.Fatalf("expected first CancelUpdateDownload to return true")
+	}
+	if svc.CancelUpdateDownload("reserved-task-1") {
+		t.Fatalf("expected repeated CancelUpdateDownload to return false")
+	}
+
+	// Wait until worker is inside deferred Close() cleanup (not yet exited DownloadUpdate).
+	select {
+	case <-inClose:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for canceled worker to enter cleanup")
+	}
+
+	// Reusing the same taskID while worker is still exiting must be rejected.
+	_, dupErr := svc.DownloadUpdate(context.Background(), dto.UpdateDownloadRequest{
+		TaskID:         "reserved-task-1",
+		AssetURL:       "https://127.0.0.1/file.zip",
+		ExpectedSHA256: wantHash,
+		DestPath:       destPath,
+	})
+	var appErr *dto.AppError
+	if !errors.As(dupErr, &appErr) || appErr.Code != dto.ErrInvalidArgument {
+		t.Fatalf("expected ErrInvalidArgument while taskID still reserved by exiting worker, got %v", dupErr)
+	}
+
+	// Allow worker to finish cleanup and exit.
+	close(releaseClose)
+	err := <-workerDone
+	var cancelErr *dto.AppError
+	if !errors.As(err, &cancelErr) || cancelErr.Code != dto.ErrStatementCanceled {
+		t.Fatalf("expected worker to return ErrStatementCanceled, got %v", err)
+	}
+
+	// Now that worker has exited, the taskID is released and may be reused cleanly.
+	res, err := svc.DownloadUpdate(context.Background(), dto.UpdateDownloadRequest{
+		TaskID:         "reserved-task-1",
+		AssetURL:       "https://127.0.0.1/file.zip",
+		ExpectedSHA256: wantHash,
+		DestPath:       destPath,
+	})
+	if err != nil {
+		t.Fatalf("expected taskID reuse after worker exit to succeed, got %v", err)
+	}
+	if res.VerifiedSHA256 != wantHash {
+		t.Fatalf("unexpected reuse download result: %+v", res)
 	}
 }

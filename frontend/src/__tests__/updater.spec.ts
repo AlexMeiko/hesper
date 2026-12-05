@@ -382,7 +382,7 @@ describe('In-app updater store, TopBar badge, SettingsModal UI, and App lifecycl
     expect(updaterStore.downloading).toBe(false)
     const completeBox = wrapper.find('[data-testid="update-download-complete"]')
     expect(completeBox.exists()).toBe(true)
-    expect(completeBox.text()).toContain('SHA-256 校验通过')
+    expect(completeBox.text()).toContain('SHA-256 校验通过 · v0.6.0')
     expect(wrapper.find('[data-testid="update-saved-path"]').text()).toBe(destPath)
 
     await wrapper.find('[data-testid="copy-saved-path-btn"]').trigger('click')
@@ -482,5 +482,144 @@ describe('In-app updater store, TopBar badge, SettingsModal UI, and App lifecycl
     })
     await updaterStore.openReleasePage()
     expect(uiStore.toasts.some((t) => t.kind === 'error' && t.detail?.includes('仅允许打开官方 GitHub'))).toBe(true)
+  })
+
+  it('preserves exact save path with leading and trailing spaces without trimming', async () => {
+    const updaterStore = useUpdaterStore()
+    updaterStore.appInfo = makeAppInfo()
+    updaterStore.checkResult = makeUpdateAvailable()
+
+    const spacedPath = ' /tmp/release dir /Hesper-0.6.0-x86_64.AppImage '
+    vi.spyOn(api, 'pickUpdateSavePath').mockResolvedValueOnce(spacedPath)
+    const downloadSpy = vi.spyOn(api, 'downloadUpdate').mockResolvedValueOnce({
+      taskId: 'task-spaced',
+      savedPath: spacedPath,
+      bytesWritten: 1024,
+      verifiedSha256: SAMPLE_SHA256,
+    })
+
+    const res = await updaterStore.downloadLatestUpdate()
+    expect(res?.savedPath).toBe(spacedPath)
+    expect(downloadSpy).toHaveBeenCalledTimes(1)
+    expect(downloadSpy.mock.calls[0][0].destPath).toBe(spacedPath)
+  })
+
+  it('restores cancel controls when cancelUpdateDownload returns false or rejects and surfaces terminal non-cancel errors', async () => {
+    const uiStore = useUiStore()
+    const updaterStore = useUpdaterStore()
+    updaterStore.appInfo = makeAppInfo()
+    updaterStore.checkResult = makeUpdateAvailable()
+    uiStore.openSettingsModal()
+
+    vi.spyOn(api, 'pickUpdateSavePath').mockResolvedValueOnce('/tmp/Hesper.AppImage')
+    let rejectDownload!: (err: unknown) => void
+    vi.spyOn(api, 'downloadUpdate').mockImplementationOnce(
+      () =>
+        new Promise<UpdateDownloadResult>((_resolve, reject) => {
+          rejectDownload = reject
+        }),
+    )
+    const cancelSpy = vi
+      .spyOn(api, 'cancelUpdateDownload')
+      .mockResolvedValueOnce(false)
+      .mockRejectedValueOnce(new Error('ipc transient failure'))
+      .mockResolvedValueOnce(true)
+
+    const wrapper = mount(SettingsModal)
+    await wrapper.find('[data-testid="download-update-btn"]').trigger('click')
+    await nextTick()
+
+    const cancelBtn = wrapper.find('[data-testid="cancel-download-btn"]')
+    expect((cancelBtn.element as HTMLButtonElement).disabled).toBe(false)
+
+    // 1. Backend returns false -> cancel button must be re-enabled
+    await cancelBtn.trigger('click')
+    await flushPromises()
+    expect(cancelSpy).toHaveBeenCalledTimes(1)
+    expect(updaterStore.cancelRequested).toBe(false)
+    expect((wrapper.find('[data-testid="cancel-download-btn"]').element as HTMLButtonElement).disabled).toBe(false)
+
+    // 2. Backend rejects -> cancel button must also be re-enabled
+    await wrapper.find('[data-testid="cancel-download-btn"]').trigger('click')
+    await flushPromises()
+    expect(cancelSpy).toHaveBeenCalledTimes(2)
+    expect(updaterStore.cancelRequested).toBe(false)
+    expect((wrapper.find('[data-testid="cancel-download-btn"]').element as HTMLButtonElement).disabled).toBe(false)
+
+    // 3. Even if cancel succeeds right before a real non-cancel terminal error, surface the real error
+    await wrapper.find('[data-testid="cancel-download-btn"]').trigger('click')
+    await flushPromises()
+    expect(updaterStore.cancelRequested).toBe(true)
+
+    rejectDownload({
+      code: ErrorCode.ErrInternal,
+      message: '磁盘空间不足，写入失败',
+      retrySafe: true,
+    })
+    await flushPromises()
+
+    expect(updaterStore.downloading).toBe(false)
+    expect(updaterStore.downloadStatus).toBe(UpdateDownloadStatus.UpdateDownloadFailed)
+    expect(updaterStore.downloadError?.message).toContain('磁盘空间不足')
+    expect(wrapper.find('[data-testid="update-download-error"]').text()).toContain('磁盘空间不足')
+  })
+
+  it('labels completed download version unambiguously across check state changes and disables download while checking', async () => {
+    const uiStore = useUiStore()
+    const updaterStore = useUpdaterStore()
+    updaterStore.appInfo = makeAppInfo()
+    updaterStore.checkResult = makeUpdateAvailable({ latestVersion: '0.6.0', tagName: 'v0.6.0' })
+    uiStore.openSettingsModal()
+
+    vi.spyOn(api, 'pickUpdateSavePath').mockResolvedValueOnce('/tmp/Hesper-0.6.0.AppImage')
+    let resolveDownload!: (res: UpdateDownloadResult) => void
+    vi.spyOn(api, 'downloadUpdate').mockImplementationOnce(
+      () =>
+        new Promise<UpdateDownloadResult>((resolve) => {
+          resolveDownload = resolve
+        }),
+    )
+
+    const wrapper = mount(SettingsModal)
+    await wrapper.find('[data-testid="download-update-btn"]').trigger('click')
+    await nextTick()
+
+    // Suppose a newer release replaces checkResult while the v0.6.0 download is still in flight
+    updaterStore.checkResult = makeUpdateAvailable({ latestVersion: '0.7.0', tagName: 'v0.7.0' })
+    await nextTick()
+
+    resolveDownload({
+      taskId: updaterStore.downloadTaskId,
+      savedPath: '/tmp/Hesper-0.6.0.AppImage',
+      bytesWritten: 24 * 1024 * 1024,
+      verifiedSha256: SAMPLE_SHA256,
+    })
+    await flushPromises()
+
+    // Completion card unambiguously identifies v0.6.0 even alongside v0.7.0 check state
+    expect(updaterStore.downloadedReleaseLabel).toBe('v0.6.0')
+    expect(wrapper.find('[data-testid="update-download-complete"]').text()).toContain('SHA-256 校验通过 · v0.6.0')
+    expect(wrapper.find('[data-testid="update-available-card"]').text()).toContain('发现新版本 v0.7.0')
+
+    // While a manual re-check is in flight, download button must be disabled
+    let resolveCheck!: (res: UpdateCheckResult) => void
+    vi.spyOn(api, 'checkForUpdates').mockImplementationOnce(
+      () =>
+        new Promise<UpdateCheckResult>((resolve) => {
+          resolveCheck = resolve
+        }),
+    )
+    const checkPromise = updaterStore.checkForUpdates()
+    await nextTick()
+    expect(updaterStore.checking).toBe(true)
+    expect((wrapper.find('[data-testid="download-update-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    // When subsequent idle check returns v0.7.0 (different from downloaded 0.6.0), stale completion is cleared
+    resolveCheck(makeUpdateAvailable({ latestVersion: '0.7.0', tagName: 'v0.7.0' }))
+    await checkPromise
+    await flushPromises()
+    expect(updaterStore.downloadResult).toBeNull()
+    expect(updaterStore.downloadedReleaseLabel).toBe('')
+    expect(wrapper.find('[data-testid="update-download-complete"]').exists()).toBe(false)
   })
 })

@@ -27,7 +27,7 @@ GitHub Actions 工作流 `Build Desktop Clients` (`.github/workflows/go.yml`) �
 
 1. **版本比对与静默检查**：启动时默认依据本地偏好 `autoCheckUpdates` 静默查询 `https://api.github.com/repos/AlexMeiko/hesper/releases/latest`，按 SemVer 2.0.0 规则比对预发布与正式版本；仓库尚无 Release (`404`) 或离线断网时不弹窗打扰。
 2. **严格主机白名单与重定向校验**：API 元数据拉取 (`<= 2 MiB`)、校验清单拉取 (`<= 256 KiB`)、安装包流式下载 (`<= 512 MiB`) 及所有 HTTP 重定向 (`CheckRedirect`) 均强制校验 HTTPS 与官方 GitHub 域名白名单；浏览器打开外部发布页 (`OpenReleaseURL`) 仅允许 `https://github.com/AlexMeiko/hesper/...`。
-3. **强制 SHA-256 校验与原子落盘**：仅当当前平台资产在发布页 `SHA256SUMS` / `SHA256SUMS-windows.txt` 中匹配到合法 64 位 SHA-256 摘要时才开放直连下载；下载流先写入目标目录唯一临时文件并实时计算摘要，核对一致且 `Sync` 后原子替换目标路径，若校验失败、取消或发生 I/O 错误则立即删除临时文件且不覆写已有文件。Hesper **绝不自动执行**下载的安装包，由用户按平台手动解压或替换运行。
+3. **强制 SHA-256 校验与原子落盘**：仅当当前平台资产在发布页 `SHA256SUMS` / `SHA256SUMS-windows.txt` 中匹配到合法 64 位 SHA-256 摘要时才开放直连下载；下载流先写入目标目录唯一临时文件并实时计算摘要，核对一致且 `Sync` 后原子替换目标路径，若校验失败、取消或发生 I/O 错误则立即删除临时文件且不覆写已有文件。Hesper **绝不自动执行**下载的安装包，由用户按平台手动解压或替换运行；Linux 下载的 `.AppImage` 默认不附加可执行权限，启动前需手动执行 `chmod u+x Hesper-<ver>-x86_64.AppImage`。
 
 ---
 

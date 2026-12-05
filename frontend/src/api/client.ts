@@ -688,6 +688,8 @@ export const api = {
     if (api.hasDesktopWindowControls()) return true
     const w = window as unknown as { _wails?: unknown; wails?: unknown }
     if (w._wails || w.wails) return true
+    // Intentionally allow non-test browser sessions so Hesper's `-tags server` HTTP mode
+    // (where desktop WebView globals are absent) works while headless Vitest runs stay silent.
     return (import.meta as { env?: { MODE?: string } }).env?.MODE !== 'test'
   },
   hasDesktopWindowControls(): boolean {

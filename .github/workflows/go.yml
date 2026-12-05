@@ -199,9 +199,21 @@ jobs:
           sha256sum *.AppImage *.zip > SHA256SUMS
           cat SHA256SUMS
 
+      - name: Detect prerelease tag
+        id: release_meta
+        shell: bash
+        run: |
+          tag_no_build="${GITHUB_REF_NAME%%+*}"
+          if [[ "${tag_no_build}" == *-* ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:
+          prerelease: ${{ steps.release_meta.outputs.prerelease == 'true' }}
           generate_release_notes: true
           files: |
             release-assets/*.AppImage

@@ -37,6 +37,11 @@ type checkFlight struct {
 	err     error
 }
 
+type downloadEntry struct {
+	cancel   context.CancelFunc
+	canceled bool
+}
+
 // UpdaterService coordinates version info, deduplicated GitHub Release update checks,
 // tracked SHA-256 verified downloads, and allowlisted browser release page opening.
 type UpdaterService struct {
@@ -51,7 +56,7 @@ type UpdaterService struct {
 	onProgress func(dto.UpdateDownloadProgress)
 	openURL    func(string) error
 	inflight   *checkFlight
-	downloads  map[string]context.CancelFunc
+	downloads  map[string]*downloadEntry
 }
 
 // NewUpdaterService constructs an UpdaterService with production defaults unless overridden.
@@ -127,7 +132,7 @@ func NewUpdaterService(opts UpdaterServiceOptions) *UpdaterService {
 		checker:      checker,
 		downloader:   downloader,
 		checkTimeout: checkTimeout,
-		downloads:    make(map[string]context.CancelFunc),
+		downloads:    make(map[string]*downloadEntry),
 	}
 }
 
@@ -226,6 +231,7 @@ func (s *UpdaterService) DownloadUpdate(ctx context.Context, req dto.UpdateDownl
 	req.TaskID = taskID
 
 	taskCtx, cancel := context.WithCancel(ctx)
+	entry := &downloadEntry{cancel: cancel}
 
 	s.mu.Lock()
 	if _, exists := s.downloads[taskID]; exists {
@@ -233,12 +239,14 @@ func (s *UpdaterService) DownloadUpdate(ctx context.Context, req dto.UpdateDownl
 		cancel()
 		return nil, dto.NewAppError(dto.ErrInvalidArgument, "该更新下载任务已在进行中", taskID)
 	}
-	s.downloads[taskID] = cancel
+	s.downloads[taskID] = entry
 	s.mu.Unlock()
 
 	defer func() {
 		s.mu.Lock()
-		delete(s.downloads, taskID)
+		if s.downloads[taskID] == entry {
+			delete(s.downloads, taskID)
+		}
 		s.mu.Unlock()
 		cancel()
 	}()
@@ -247,6 +255,7 @@ func (s *UpdaterService) DownloadUpdate(ctx context.Context, req dto.UpdateDownl
 }
 
 // CancelUpdateDownload cancels an active download task by taskID, returning true if a running task was canceled.
+// The taskID remains reserved in s.downloads until the download worker exits.
 func (s *UpdaterService) CancelUpdateDownload(taskID string) bool {
 	id := strings.TrimSpace(taskID)
 	if id == "" {
@@ -254,16 +263,16 @@ func (s *UpdaterService) CancelUpdateDownload(taskID string) bool {
 	}
 
 	s.mu.Lock()
-	cancel, ok := s.downloads[id]
-	if ok {
-		delete(s.downloads, id)
-	}
-	s.mu.Unlock()
-
-	if !ok {
+	entry, ok := s.downloads[id]
+	if !ok || entry.canceled {
+		s.mu.Unlock()
 		return false
 	}
-	cancel()
+	entry.canceled = true
+	cancelFn := entry.cancel
+	s.mu.Unlock()
+
+	cancelFn()
 	return true
 }
 
@@ -275,9 +284,11 @@ func (s *UpdaterService) CancelAll() {
 		cancels = append(cancels, s.inflight.cancel)
 		s.inflight = nil
 	}
-	for id, fn := range s.downloads {
-		cancels = append(cancels, fn)
-		delete(s.downloads, id)
+	for _, entry := range s.downloads {
+		if !entry.canceled {
+			entry.canceled = true
+			cancels = append(cancels, entry.cancel)
+		}
 	}
 	s.mu.Unlock()
 

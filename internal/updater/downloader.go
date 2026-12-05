@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -22,7 +23,10 @@ import (
 	"hesper/internal/version"
 )
 
-const defaultProgressInterval = 100 * time.Millisecond
+const (
+	defaultProgressInterval    = 100 * time.Millisecond
+	DefaultDownloadIdleTimeout = 60 * time.Second
+)
 
 // DownloaderConfig configures the SHA-256 verified release asset downloader.
 type DownloaderConfig struct {
@@ -33,6 +37,7 @@ type DownloaderConfig struct {
 	HTTPClient           *http.Client
 	MaxDownloadBytes     int64
 	ProgressInterval     time.Duration
+	IdleTimeout          time.Duration
 }
 
 // Downloader streams GitHub release assets to a unique temporary file, verifies SHA-256
@@ -45,6 +50,7 @@ type Downloader struct {
 	client               *http.Client
 	maxDownloadBytes     int64
 	progressInterval     time.Duration
+	idleTimeout          time.Duration
 }
 
 // NewDownloader creates a hardened release asset downloader.
@@ -69,6 +75,10 @@ func NewDownloader(cfg DownloaderConfig) *Downloader {
 	if interval <= 0 {
 		interval = defaultProgressInterval
 	}
+	idleTimeout := cfg.IdleTimeout
+	if idleTimeout <= 0 {
+		idleTimeout = DefaultDownloadIdleTimeout
+	}
 	dlHosts := normalizeAllowedHosts(cfg.AllowedDownloadHosts, DefaultDownloadHosts)
 
 	return &Downloader{
@@ -82,19 +92,20 @@ func NewDownloader(cfg DownloaderConfig) *Downloader {
 		}),
 		maxDownloadBytes: maxBytes,
 		progressInterval: interval,
+		idleTimeout:      idleTimeout,
 	}
 }
 
-// DownloadAndVerify downloads req.AssetURL over HTTPS from an allowed GitHub host,
-// computes SHA-256 while streaming (bounded by MaxDownloadBytes), verifies against
-// req.ExpectedSHA256, and atomically replaces req.DestPath on match.
-// Downloaded binaries are never executed.
+// DownloadAndVerify downloads req.AssetURL over HTTPS from an allowed starting GitHub repo URL
+// (permitting redirects only to validated GitHub CDN hosts), computes SHA-256 while streaming
+// (bounded by MaxDownloadBytes and per-read IdleTimeout), verifies against req.ExpectedSHA256,
+// and atomically replaces req.DestPath on match. Downloaded binaries are never executed.
 func (d *Downloader) DownloadAndVerify(
 	ctx context.Context,
 	req dto.UpdateDownloadRequest,
 	onProgress func(dto.UpdateDownloadProgress),
 ) (*dto.UpdateDownloadResult, error) {
-	validURL, err := ValidateDownloadURL(req.AssetURL, d.allowedDownloadHosts, d.repoOwner, d.repoName)
+	validURL, err := ValidateInitialDownloadURL(req.AssetURL, d.allowedDownloadHosts, d.repoOwner, d.repoName)
 	if err != nil {
 		return nil, err
 	}
@@ -104,11 +115,10 @@ func (d *Downloader) DownloadAndVerify(
 		return nil, dto.NewAppError(dto.ErrInvalidArgument, "缺少有效的 64 位 SHA-256 校验摘要，拒绝下载未校验安装包", "")
 	}
 
-	destPath := strings.TrimSpace(req.DestPath)
-	if destPath == "" || strings.ContainsRune(destPath, '\x00') {
+	if req.DestPath == "" || strings.TrimSpace(req.DestPath) == "" || strings.ContainsRune(req.DestPath, '\x00') {
 		return nil, dto.NewAppError(dto.ErrInvalidArgument, "保存路径无效", "")
 	}
-	destPath = filepath.Clean(destPath)
+	destPath := filepath.Clean(req.DestPath)
 
 	if st, statErr := os.Stat(destPath); statErr == nil && st.IsDir() {
 		return nil, dto.NewAppError(dto.ErrInvalidArgument, "保存路径不能是目录", destPath)
@@ -141,7 +151,10 @@ func (d *Downloader) DownloadAndVerify(
 		})
 	}
 
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, validURL.String(), nil)
+	dlCtx, cancelDL := context.WithCancel(ctx)
+	defer cancelDL()
+
+	httpReq, err := http.NewRequestWithContext(dlCtx, http.MethodGet, validURL.String(), nil)
 	if err != nil {
 		return nil, dto.NewAppError(dto.ErrInvalidArgument, "构造下载请求失败", err.Error())
 	}
@@ -149,7 +162,7 @@ func (d *Downloader) DownloadAndVerify(
 
 	resp, err := d.client.Do(httpReq)
 	if err != nil {
-		mapped := mapNetworkError(ctx, ctx, err, "下载更新安装包失败，请检查网络连接")
+		mapped := mapNetworkError(ctx, dlCtx, err, "下载更新安装包失败，请检查网络连接")
 		if errors.Is(ctx.Err(), context.Canceled) {
 			emit(dto.UpdateDownloadCanceled, 0, req.ExpectedSize)
 		} else {
@@ -210,6 +223,13 @@ func (d *Downloader) DownloadAndVerify(
 	var downloaded int64
 	lastEmit := time.Now()
 
+	var idleTimedOut atomic.Bool
+	idleTimer := time.AfterFunc(d.idleTimeout, func() {
+		idleTimedOut.Store(true)
+		cancelDL()
+	})
+	defer idleTimer.Stop()
+
 	for {
 		if err := ctx.Err(); err != nil {
 			emit(dto.UpdateDownloadCanceled, downloaded, totalBytes)
@@ -217,9 +237,16 @@ func (d *Downloader) DownloadAndVerify(
 			canceled.RetrySafe = true
 			return nil, canceled
 		}
+		if idleTimedOut.Load() {
+			emit(dto.UpdateDownloadFailed, downloaded, totalBytes)
+			timeoutErr := dto.NewAppError(dto.ErrConnectionFailed, "下载更新安装包长时间无响应，请重试", "body read idle timeout")
+			timeoutErr.RetrySafe = true
+			return nil, timeoutErr
+		}
 
 		n, readErr := limitedReader.Read(buf)
 		if n > 0 {
+			idleTimer.Reset(d.idleTimeout)
 			downloaded += int64(n)
 			if downloaded > d.maxDownloadBytes {
 				emit(dto.UpdateDownloadFailed, downloaded, totalBytes)
@@ -243,6 +270,12 @@ func (d *Downloader) DownloadAndVerify(
 			if errors.Is(readErr, io.EOF) {
 				break
 			}
+			if idleTimedOut.Load() && ctx.Err() == nil {
+				emit(dto.UpdateDownloadFailed, downloaded, totalBytes)
+				timeoutErr := dto.NewAppError(dto.ErrConnectionFailed, "下载更新安装包长时间无响应，请重试", "body read idle timeout")
+				timeoutErr.RetrySafe = true
+				return nil, timeoutErr
+			}
 			if errors.Is(ctx.Err(), context.Canceled) || errors.Is(readErr, context.Canceled) {
 				emit(dto.UpdateDownloadCanceled, downloaded, totalBytes)
 				canceled := dto.NewAppError(dto.ErrStatementCanceled, "更新下载已取消", readErr.Error())
@@ -250,14 +283,22 @@ func (d *Downloader) DownloadAndVerify(
 				return nil, canceled
 			}
 			emit(dto.UpdateDownloadFailed, downloaded, totalBytes)
-			return nil, mapNetworkError(ctx, ctx, readErr, "下载更新安装包中断，请重试")
+			return nil, mapNetworkError(ctx, dlCtx, readErr, "下载更新安装包中断，请重试")
 		}
 	}
+	idleTimer.Stop()
 
 	effectiveTotal := totalBytes
 	if effectiveTotal <= 0 {
 		effectiveTotal = downloaded
 	}
+	if err := ctx.Err(); err != nil {
+		emit(dto.UpdateDownloadCanceled, downloaded, effectiveTotal)
+		canceled := dto.NewAppError(dto.ErrStatementCanceled, "更新下载已取消", err.Error())
+		canceled.RetrySafe = true
+		return nil, canceled
+	}
+
 	emit(dto.UpdateDownloadVerifying, downloaded, effectiveTotal)
 
 	actualSHA := hex.EncodeToString(hasher.Sum(nil))
@@ -286,6 +327,13 @@ func (d *Downloader) DownloadAndVerify(
 		return nil, dto.NewAppError(dto.ErrInternal, "关闭临时安装包文件失败", err.Error())
 	}
 	tmpClosed = true
+
+	if err := ctx.Err(); err != nil {
+		emit(dto.UpdateDownloadCanceled, downloaded, effectiveTotal)
+		canceled := dto.NewAppError(dto.ErrStatementCanceled, "更新下载已取消", err.Error())
+		canceled.RetrySafe = true
+		return nil, canceled
+	}
 
 	if err := replaceFileAtomic(tmpPath, destPath); err != nil {
 		emit(dto.UpdateDownloadFailed, downloaded, effectiveTotal)

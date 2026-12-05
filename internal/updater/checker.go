@@ -32,10 +32,17 @@ var (
 	DefaultAPIHosts = []string{
 		"api.github.com",
 	}
+	DefaultInitialDownloadHosts = []string{
+		"github.com",
+	}
 	DefaultDownloadHosts = []string{
 		"github.com",
 		"objects.githubusercontent.com",
 		"release-assets.githubusercontent.com",
+	}
+	redirectOnlyDownloadHosts = map[string]struct{}{
+		"objects.githubusercontent.com":        {},
+		"release-assets.githubusercontent.com": {},
 	}
 )
 
@@ -267,12 +274,12 @@ func (c *Checker) Check(ctx context.Context) (*dto.UpdateCheckResult, error) {
 	}
 
 	if asset, ok := matchPlatformAsset(rel.Assets, c.goos, c.goarch); ok {
-		if validAssetURL, vErr := ValidateDownloadURL(asset.BrowserDownloadURL, c.allowedDownloadHosts, c.repoOwner, c.repoName); vErr == nil {
+		if validAssetURL, vErr := ValidateInitialDownloadURL(asset.BrowserDownloadURL, c.allowedDownloadHosts, c.repoOwner, c.repoName); vErr == nil {
 			result.AssetName = asset.Name
 			result.AssetURL = validAssetURL.String()
 			result.AssetSize = asset.Size
 
-			if hasUpdate {
+			if hasUpdate && asset.Size <= MaxDownloadBytes {
 				if expectedHash, found := c.resolveAssetSHA256(checkCtx, rel.Assets, asset.Name); found {
 					result.ExpectedSHA256 = expectedHash
 				}
@@ -280,15 +287,15 @@ func (c *Checker) Check(ctx context.Context) (*dto.UpdateCheckResult, error) {
 		}
 	}
 
-	// Never permit unverified auto-download without a valid expected SHA-256 digest.
-	result.SupportedAutoDownload = hasUpdate && result.AssetURL != "" && result.ExpectedSHA256 != ""
+	// Never permit unverified or oversized auto-download without a valid expected SHA-256 digest.
+	result.SupportedAutoDownload = hasUpdate && result.AssetURL != "" && result.ExpectedSHA256 != "" && result.AssetSize <= MaxDownloadBytes
 	return result, nil
 }
 
 func (c *Checker) resolveAssetSHA256(ctx context.Context, assets []githubAsset, targetAssetName string) (string, bool) {
 	candidates := matchChecksumAssets(assets, c.goos)
 	for _, checksumAsset := range candidates {
-		validURL, err := ValidateDownloadURL(checksumAsset.BrowserDownloadURL, c.allowedDownloadHosts, c.repoOwner, c.repoName)
+		validURL, err := ValidateInitialDownloadURL(checksumAsset.BrowserDownloadURL, c.allowedDownloadHosts, c.repoOwner, c.repoName)
 		if err != nil {
 			continue
 		}
@@ -411,74 +418,145 @@ func matchPlatformAsset(assets []githubAsset, goos, goarch string) (githubAsset,
 }
 
 func scoreAssetForPlatform(lowerName, goos, goarch string) int {
+	assetOS, assetArch, ext, ok := parseAssetPlatformTokens(lowerName)
+	if !ok {
+		return 0
+	}
+
 	switch goos {
 	case "windows":
-		if !strings.HasSuffix(lowerName, ".zip") || !strings.Contains(lowerName, "windows") {
+		if ext != ".zip" || assetOS != "windows" {
 			return 0
 		}
 		switch goarch {
 		case "amd64":
-			if strings.Contains(lowerName, "x86_64") {
+			if assetArch == "x86_64" {
 				return 100
 			}
-			if strings.Contains(lowerName, "amd64") {
+			if assetArch == "amd64" {
 				return 90
 			}
 		case "arm64":
-			if strings.Contains(lowerName, "arm64") || strings.Contains(lowerName, "aarch64") {
+			if assetArch == "arm64" || assetArch == "aarch64" {
 				return 100
 			}
 		}
 
 	case "linux":
-		if !strings.HasSuffix(lowerName, ".appimage") {
+		if ext != ".appimage" || (assetOS != "" && assetOS != "linux") {
 			return 0
 		}
 		switch goarch {
 		case "amd64":
-			if strings.Contains(lowerName, "x86_64") {
+			if assetArch == "x86_64" {
 				return 100
 			}
-			if strings.Contains(lowerName, "amd64") {
+			if assetArch == "amd64" {
 				return 90
 			}
 		case "arm64":
-			if strings.Contains(lowerName, "aarch64") || strings.Contains(lowerName, "arm64") {
+			if assetArch == "aarch64" || assetArch == "arm64" {
 				return 100
 			}
 		}
 
 	case "darwin":
-		if !strings.Contains(lowerName, "darwin") && !strings.Contains(lowerName, "macos") {
+		if assetOS != "darwin" && assetOS != "macos" {
 			return 0
 		}
 		extBonus := 0
-		switch {
-		case strings.HasSuffix(lowerName, ".dmg"):
+		switch ext {
+		case ".dmg":
 			extBonus = 20
-		case strings.HasSuffix(lowerName, ".zip"):
+		case ".zip":
 			extBonus = 10
 		default:
 			return 0
 		}
 		switch goarch {
 		case "arm64":
-			if strings.Contains(lowerName, "arm64") || strings.Contains(lowerName, "aarch64") {
+			if assetArch == "arm64" || assetArch == "aarch64" {
 				return 100 + extBonus
 			}
-			if strings.Contains(lowerName, "universal") {
+			if assetArch == "universal" {
 				return 60 + extBonus
 			}
 		case "amd64":
-			if strings.Contains(lowerName, "amd64") || strings.Contains(lowerName, "x86_64") {
+			if assetArch == "amd64" || assetArch == "x86_64" {
 				return 100 + extBonus
 			}
-			if strings.Contains(lowerName, "universal") {
+			if assetArch == "universal" {
 				return 60 + extBonus
 			}
 		}
 	}
 	return 0
+}
+
+// parseAssetPlatformTokens extracts OS, arch, and package extension strictly from the trailing
+// platform suffix after the version segment (e.g. hesper-<ver>-<os>-<arch>.zip or hesper-<ver>-<arch>.appimage),
+// so version/build metadata such as "0.6.0+arm64" never influences arch matching.
+func parseAssetPlatformTokens(lowerName string) (assetOS, assetArch, ext string, ok bool) {
+	if !strings.HasPrefix(lowerName, "hesper-") {
+		return "", "", "", false
+	}
+	var stem string
+	switch {
+	case strings.HasSuffix(lowerName, ".zip"):
+		ext = ".zip"
+		stem = strings.TrimSuffix(lowerName[len("hesper-"):], ".zip")
+	case strings.HasSuffix(lowerName, ".appimage"):
+		ext = ".appimage"
+		stem = strings.TrimSuffix(lowerName[len("hesper-"):], ".appimage")
+	case strings.HasSuffix(lowerName, ".dmg"):
+		ext = ".dmg"
+		stem = strings.TrimSuffix(lowerName[len("hesper-"):], ".dmg")
+	default:
+		return "", "", "", false
+	}
+
+	parts := strings.Split(stem, "-")
+	if len(parts) < 2 {
+		return "", "", "", false
+	}
+
+	last := parts[len(parts)-1]
+	if !isKnownAssetArch(last) {
+		return "", "", "", false
+	}
+	assetArch = last
+
+	// Check optional OS token immediately preceding the arch token.
+	if len(parts) >= 3 && isKnownAssetOS(parts[len(parts)-2]) {
+		assetOS = parts[len(parts)-2]
+		if strings.Join(parts[:len(parts)-2], "-") == "" {
+			return "", "", "", false
+		}
+		return assetOS, assetArch, ext, true
+	}
+
+	if strings.Join(parts[:len(parts)-1], "-") == "" {
+		return "", "", "", false
+	}
+	return "", assetArch, ext, true
+}
+
+func isKnownAssetOS(tok string) bool {
+	switch tok {
+	case "windows", "linux", "darwin", "macos":
+		return true
+	default:
+		return false
+	}
+}
+
+func isKnownAssetArch(tok string) bool {
+	switch tok {
+	case "x86_64", "amd64", "arm64", "aarch64", "universal":
+		return true
+	default:
+		return false
+	}
 }
 
 func matchChecksumAssets(assets []githubAsset, goos string) []githubAsset {
@@ -540,6 +618,27 @@ func ValidateHTTPSURL(rawURL string, allowedHosts []string) (*url.URL, error) {
 	}
 	u.Scheme = "https"
 	return u, nil
+}
+
+// ValidateInitialDownloadURL validates a starting asset or checksum URL before any redirects.
+// Signed CDN hosts (objects.githubusercontent.com, release-assets.githubusercontent.com) are
+// permitted only as CheckRedirect targets, so starting URLs on default hosts must originate
+// from https://github.com/<owner>/<repo>/releases/download/...
+func ValidateInitialDownloadURL(rawURL string, allowedHosts []string, repoOwner, repoName string) (*url.URL, error) {
+	initialHosts := filterInitialDownloadHosts(allowedHosts)
+	return ValidateDownloadURL(rawURL, initialHosts, repoOwner, repoName)
+}
+
+func filterInitialDownloadHosts(allowedHosts []string) []string {
+	hosts := normalizeAllowedHosts(allowedHosts, DefaultDownloadHosts)
+	out := make([]string, 0, len(hosts))
+	for _, h := range hosts {
+		if _, redirectOnly := redirectOnlyDownloadHosts[h]; redirectOnly {
+			continue
+		}
+		out = append(out, h)
+	}
+	return out
 }
 
 // ValidateDownloadURL enforces ValidateHTTPSURL and additionally pins github.com

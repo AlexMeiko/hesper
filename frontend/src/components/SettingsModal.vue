@@ -585,7 +585,7 @@ const draftPositionOptions: {
               type="button"
               data-testid="download-update-btn"
               class="btn btn-primary btn-sm"
-              :disabled="!updaterStore.checkResult.supportedAutoDownload || updaterStore.downloading"
+              :disabled="!updaterStore.checkResult.supportedAutoDownload || updaterStore.downloading || updaterStore.checking"
               @click="updaterStore.downloadLatestUpdate()"
             >
               <Download class="w-3.5 h-3.5" />
@@ -682,7 +682,9 @@ const draftPositionOptions: {
           <div class="flex items-center justify-between gap-2">
             <div class="flex items-center gap-1.5 text-xs font-semibold text-success">
               <ShieldCheck class="w-4 h-4 shrink-0" />
-              <span>SHA-256 校验通过</span>
+              <span>
+                SHA-256 校验通过<template v-if="updaterStore.downloadedReleaseLabel"> · {{ updaterStore.downloadedReleaseLabel }}</template>
+              </span>
             </div>
             <button
               type="button"
@@ -732,6 +734,7 @@ const draftPositionOptions: {
             type="button"
             data-testid="retry-download-btn"
             class="btn btn-xs shrink-0"
+            :disabled="updaterStore.checking || updaterStore.downloading"
             @click="updaterStore.downloadLatestUpdate()"
           >
             重试

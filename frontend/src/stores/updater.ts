@@ -56,6 +56,8 @@ export const useUpdaterStore = defineStore('updater', () => {
     percent: 0,
   })
   const downloadResult = ref<UpdateDownloadResult | null>(null)
+  const downloadedReleaseLabel = ref<string>('')
+  const downloadedVersion = ref<string>('')
   const downloadError = ref<AppError | null>(null)
   const cancelRequested = ref<boolean>(false)
 
@@ -119,14 +121,21 @@ export const useUpdaterStore = defineStore('updater', () => {
     }
 
     checking.value = true
-    const prevLatestVersion = checkResult.value?.latestVersion ?? ''
+    const prevLatestVersion = (checkResult.value?.latestVersion ?? '').trim()
     const run = api
       .checkForUpdates()
       .then((res) => {
         checkResult.value = res
         checkError.value = null
-        if (!downloading.value && prevLatestVersion && res.latestVersion !== prevLatestVersion) {
+        const nextLatestVersion = (res.latestVersion ?? '').trim()
+        if (
+          !downloading.value &&
+          ((prevLatestVersion && nextLatestVersion !== prevLatestVersion) ||
+            (downloadedVersion.value && nextLatestVersion !== downloadedVersion.value))
+        ) {
           downloadResult.value = null
+          downloadedReleaseLabel.value = ''
+          downloadedVersion.value = ''
         }
         return res
       })
@@ -177,19 +186,24 @@ export const useUpdaterStore = defineStore('updater', () => {
   }
 
   async function downloadLatestUpdate(): Promise<UpdateDownloadResult | null> {
-    if (downloading.value || pickingSavePath) return null
+    if (downloading.value || pickingSavePath || checking.value) return null
     const res = checkResult.value
     if (!res || !res.hasUpdate || !res.supportedAutoDownload || !res.assetUrl || !res.expectedSha256) {
       return null
     }
 
+    const targetReleaseLabel = res.tagName?.trim() || formatVersionTag(res.latestVersion)
+    const targetVersion = (res.latestVersion ?? '').trim()
+
     downloadError.value = null
     downloadResult.value = null
+    downloadedReleaseLabel.value = ''
+    downloadedVersion.value = ''
 
     let destPath = ''
     pickingSavePath = true
     try {
-      destPath = (await api.pickUpdateSavePath(res.assetName || 'Hesper-update')).trim()
+      destPath = await api.pickUpdateSavePath(res.assetName || 'Hesper-update')
     } catch (err) {
       downloadError.value = parseAppError(err)
       return null
@@ -222,6 +236,8 @@ export const useUpdaterStore = defineStore('updater', () => {
         destPath,
       })
       downloadResult.value = result
+      downloadedReleaseLabel.value = targetReleaseLabel
+      downloadedVersion.value = targetVersion
       downloadStatus.value = UpdateDownloadStatus.UpdateDownloadSucceeded
       downloadProgress.value = {
         bytesDownloaded: result.bytesWritten,
@@ -233,7 +249,7 @@ export const useUpdaterStore = defineStore('updater', () => {
       return result
     } catch (err) {
       const appErr = parseAppError(err)
-      if (cancelRequested.value || appErr.code === ErrorCode.ErrStatementCanceled) {
+      if (appErr.code === ErrorCode.ErrStatementCanceled) {
         downloadStatus.value = UpdateDownloadStatus.UpdateDownloadCanceled
         downloadError.value = null
         uiStore.notify('info', '已取消更新包下载')
@@ -255,8 +271,15 @@ export const useUpdaterStore = defineStore('updater', () => {
     if (!downloading.value || !id) return false
     cancelRequested.value = true
     try {
-      return await api.cancelUpdateDownload(id)
+      const accepted = await api.cancelUpdateDownload(id)
+      if (!accepted && downloading.value && downloadTaskId.value === id) {
+        cancelRequested.value = false
+      }
+      return accepted
     } catch {
+      if (downloading.value && downloadTaskId.value === id) {
+        cancelRequested.value = false
+      }
       return false
     }
   }
@@ -298,6 +321,7 @@ export const useUpdaterStore = defineStore('updater', () => {
     downloadStatus,
     downloadProgress,
     downloadResult,
+    downloadedReleaseLabel,
     downloadError,
     cancelRequested,
     hasVisibleUpdate,
