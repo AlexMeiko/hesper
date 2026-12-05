@@ -2153,3 +2153,78 @@ export interface SchemaDiffResult {
     "warnings"?: string[] | null;
     "durationMs": number;
 }
+
+/**
+ * ERGraphRequest configures a read-only ER graph inspection for a single database or schema.
+ */
+export interface ERGraphRequest {
+    "connectionId": string;
+    "database": string;
+    "schema"?: string;
+    "tables"?: string[] | null;
+    "maxTables"?: number;
+}
+
+/**
+ * ERColumn describes one table column rendered inside an ER table node.
+ */
+export interface ERColumn {
+    "name": string;
+    "dataType": string;
+    "nullable": boolean;
+    "isPrimaryKey": boolean;
+    "isForeignKey": boolean;
+    "isUnique": boolean;
+    "defaultExpr"?: string | null;
+    "comment"?: string;
+}
+
+/**
+ * ERTableNode represents one table entity in the ER graph.
+ */
+export interface ERTableNode {
+    "name": string;
+    "schema"?: string;
+    "comment"?: string;
+    "estimatedRows": number;
+    "columns": ERColumn[];
+    "primaryKeys": string[];
+    "unsupportedReasons"?: string[] | null;
+}
+
+/**
+ * EREdge represents one foreign key relationship between source and target tables.
+ */
+export interface EREdge {
+    "id": string;
+    "name": string;
+    "sourceTable": string;
+    "sourceColumns": string[];
+    "targetSchema"?: string;
+    "targetTable": string;
+    "targetColumns": string[];
+
+    /**
+     * "1:1" | "1:N"
+     */
+    "cardinality": string;
+    "onUpdate"?: string;
+    "onDelete"?: string;
+    "crossSchema": boolean;
+    "externalTarget": boolean;
+}
+
+/**
+ * ERGraphResult is the complete read-only ER graph returned for a database or schema.
+ */
+export interface ERGraphResult {
+    "engine": EngineType;
+    "database": string;
+    "schema"?: string;
+    "tables": ERTableNode[];
+    "edges": EREdge[];
+    "warnings"?: string[] | null;
+    "truncated": boolean;
+    "totalTables": number;
+    "durationMs": number;
+}

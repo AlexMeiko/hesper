@@ -14,6 +14,7 @@ import {
   Layers,
   Loader2,
   MoreVertical,
+  Network,
   Play,
   Plus,
   RefreshCw,
@@ -370,6 +371,15 @@ function openSchemaDiff() {
   })
 }
 
+function openERDiagram() {
+  if (Boolean(caps.value?.viewDefinitionsOnly) || !isSchemaConfirmed.value) return
+  wsStore.openERDiagram(
+    props.tab.connectionId,
+    props.tab.database,
+    hasSchemas.value ? props.tab.schema : '',
+  )
+}
+
 function openSqlExport(tables?: string[]) {
   if (sqlTransferDisabled.value) return
   const storedSelectedTables =
@@ -656,6 +666,23 @@ onBeforeUnmount(() => {
         >
           <GitCompareArrows class="w-3.5 h-3.5" />
           结构对比
+        </button>
+        <button
+          type="button"
+          data-testid="overview-er-diagram-btn"
+          class="btn btn-sm"
+          :disabled="Boolean(caps?.viewDefinitionsOnly) || !isSchemaConfirmed"
+          :title="
+            caps?.viewDefinitionsOnly
+              ? '当前连接仅支持只读视图声明'
+              : !isSchemaConfirmed
+                ? '请先确认当前 Schema 后再查看 ER 图'
+                : '查看当前库/Schema 的只读可视化 ER 关系图'
+          "
+          @click="openERDiagram"
+        >
+          <Network class="w-3.5 h-3.5" />
+          ER 图
         </button>
         <button
           type="button"

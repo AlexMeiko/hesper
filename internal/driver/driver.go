@@ -204,6 +204,13 @@ type MetaInspector interface {
 	FetchCompletionCatalog(ctx context.Context, db, schema string) (*dto.CompletionCatalog, error)
 }
 
+// TableCasePolicyInspector is an optional metadata interface implemented by drivers (MySQL / MariaDB)
+// whose database and table identifier case sensitivity depends on server configuration
+// (@@lower_case_table_names). Implementations MUST honor the caller's ctx directly.
+type TableCasePolicyInspector interface {
+	TableNamesCaseInsensitive(ctx context.Context) (bool, error)
+}
+
 // TableBrowser is consumed by QueryService for live table pagination (separate from Execute-Once SQL snapshots).
 type TableBrowser interface {
 	BrowseTable(ctx context.Context, req dto.BrowseTableRequest, editability dto.TableEditability) (*dto.BrowseTableResponse, error)

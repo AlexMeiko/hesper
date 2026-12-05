@@ -28,6 +28,13 @@ export const SCHEMA_DIFF_CHANGE = {
   Modified: 'modified',
 } as const
 
+export type ERCardinality = '1:1' | '1:N'
+
+export const ER_CARDINALITY = {
+  OneToOne: '1:1',
+  OneToMany: '1:N',
+} as const
+
 export function streamUrl(ref: string, download = false): string {
   return `/stream/${encodeURIComponent(ref)}${download ? '?download=1' : ''}`
 }

@@ -20,6 +20,8 @@ import {
   type DropObjectsRequest,
   type DropVerifyRequest,
   type DropVerifyResult,
+  type ERGraphRequest,
+  type ERGraphResult,
   type ExecuteSQLRequest,
   type ExecuteSQLResponse,
   type ExplainResult,
@@ -70,6 +72,7 @@ const schemaBinding = () => import('@bindings/hesper/internal/binding/schemabind
 const queryBinding = () => import('@bindings/hesper/internal/binding/querybinding')
 const changeBinding = () => import('@bindings/hesper/internal/binding/changebinding')
 const designerBinding = () => import('@bindings/hesper/internal/binding/designerbinding')
+const erBinding = () => import('@bindings/hesper/internal/binding/erbinding')
 const schemaDiffBinding = () => import('@bindings/hesper/internal/binding/schemadiffbinding')
 const transferBinding = () => import('@bindings/hesper/internal/binding/transferbinding')
 
@@ -538,6 +541,27 @@ export const api = {
       throw { code: ErrorCode.ErrInternal, message: '未获取到结构对比结果', retrySafe: false } satisfies AppError
     }
     return res
+  },
+
+  // --- 5-Engine Visual ER Diagram (PR #20) ---
+  async getSchemaERGraph(req: ERGraphRequest): Promise<ERGraphResult> {
+    const res = await call(async () => (await erBinding()).GetSchemaERGraph(req))
+    if (!res) {
+      throw { code: ErrorCode.ErrInternal, message: '未获取到 ER 关系图数据', retrySafe: false } satisfies AppError
+    }
+    return {
+      ...res,
+      tables: (res.tables ?? []).map((t) => ({
+        ...t,
+        columns: t.columns ?? [],
+        primaryKeys: t.primaryKeys ?? [],
+      })),
+      edges: (res.edges ?? []).map((e) => ({
+        ...e,
+        sourceColumns: e.sourceColumns ?? [],
+        targetColumns: e.targetColumns ?? [],
+      })),
+    }
   },
 
   // --- Background Wails Events ---

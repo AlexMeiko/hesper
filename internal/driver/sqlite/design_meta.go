@@ -165,7 +165,7 @@ func (c *Conn) InspectTableDesign(ctx context.Context, db, _, table string) (*dt
 		}
 		trimmed := strings.TrimSpace(idxSQL)
 		if trimmed != "" {
-			idxSQLByName[strings.ToLower(idxName)] = strings.TrimRight(trimmed, ";") + ";"
+			idxSQLByName[idxName] = strings.TrimRight(trimmed, ";") + ";"
 		}
 	}
 	if err := idxSQLRows.Err(); err != nil {
@@ -183,7 +183,7 @@ func (c *Conn) InspectTableDesign(ctx context.Context, db, _, table string) (*dt
 		if meta.origin == "pk" {
 			pkAutoIndexExists = true
 		}
-		rawCreate := idxSQLByName[strings.ToLower(meta.name)]
+		rawCreate := idxSQLByName[meta.name]
 		whereClause := ""
 		if meta.partial && rawCreate != "" {
 			whereClause = extractSQLiteIndexWhere(rawCreate)

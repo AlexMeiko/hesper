@@ -13,6 +13,7 @@ import {
   Hash,
   Layers,
   Loader2,
+  Network,
   Play,
   Plus,
   Plug,
@@ -785,6 +786,13 @@ function openSchemaDiffFromScopeMenu() {
   closeContextMenu()
 }
 
+function openERDiagramFromScopeMenu() {
+  if (!scopeCtxMenu.value) return
+  const { connId, db, schema } = scopeCtxMenu.value
+  wsStore.openERDiagram(connId, db, schema)
+  closeContextMenu()
+}
+
 function closeContextMenu() {
   ctxMenu.value = null
   scopeCtxMenu.value = null
@@ -1430,6 +1438,16 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
       >
         <GitCompareArrows class="w-3.5 h-3.5 text-accent shrink-0" />
         结构对比
+      </button>
+      <button
+        v-if="!viewDefinitionsOnly(scopeCtxMenu.connId)"
+        type="button"
+        data-testid="explorer-ctx-er-diagram"
+        class="w-full text-left px-3 py-1.5 text-xs text-ink hover:bg-subtle border-0 bg-transparent cursor-pointer flex items-center gap-1.5"
+        @click="openERDiagramFromScopeMenu"
+      >
+        <Network class="w-3.5 h-3.5 text-accent shrink-0" />
+        查看 ER 图
       </button>
       <div class="my-1 border-t border-border" />
       <button

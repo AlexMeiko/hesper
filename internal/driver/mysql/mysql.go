@@ -312,6 +312,8 @@ func (c *Conn) Close() error {
 	return err2
 }
 
+var _ driver.TableCasePolicyInspector = (*Conn)(nil)
+
 func (c *Conn) ServerFact(_ context.Context) (driver.ServerFact, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -321,6 +323,27 @@ func (c *Conn) ServerFact(_ context.Context) (driver.ServerFact, error) {
 		CurrentDB:     c.currentDB,
 		ServerConnID:  strconv.FormatUint(c.serverConnID, 10),
 	}, nil
+}
+
+// TableNamesCaseInsensitive implements driver.TableCasePolicyInspector, reading
+// @@lower_case_table_names strictly under the caller's ctx (never ignoring cancellation).
+func (c *Conn) TableNamesCaseInsensitive(ctx context.Context) (bool, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+	}
+	var raw sql.NullInt64
+	if err := c.conn.QueryRowContext(ctx, "SELECT @@lower_case_table_names").Scan(&raw); err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return false, err
+		}
+		return false, classifyMySQLError(err, false)
+	}
+	return raw.Valid && (raw.Int64 == 1 || raw.Int64 == 2), nil
 }
 
 func (c *Conn) Dialect() dto.EngineType { return c.detectedType }
