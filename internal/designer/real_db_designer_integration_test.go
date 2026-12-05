@@ -162,6 +162,7 @@ func TestRealDBDesigner_SQLiteWritableViewRebuildAndRollback(t *testing.T) {
 			doubled REAL GENERATED ALWAYS AS (price * 2) STORED
 		);
 		CREATE INDEX idx_items_cat ON items (cat_id);
+		CREATE INDEX idx_items_name_ci ON items (name COLLATE NOCASE DESC);
 
 		CREATE TRIGGER trg_items_audit
 		AFTER INSERT ON items
@@ -189,7 +190,9 @@ func TestRealDBDesigner_SQLiteWritableViewRebuildAndRollback(t *testing.T) {
 
 		INSERT INTO items (cat_id, name, note, price, orphan_ref) VALUES
 			(1, 'Go Book', 'first edition', 49.5, 9999),
-			(2, 'SSD', 'nvme', 120.0, 9999);
+			(2, 'SSD', 'nvme', 120.0, 9999),
+			(1, 'Deleted High Water', 'temp', 10.0, 9999);
+		DELETE FROM items WHERE id = 3;
 	`
 	if _, err := rawDB.Exec(seedSQL); err != nil {
 		t.Fatalf("seed SQLite fixture: %v", err)
@@ -311,13 +314,25 @@ func TestRealDBDesigner_SQLiteWritableViewRebuildAndRollback(t *testing.T) {
 	}
 
 	// CRITICAL GATE 4 REGRESSION: INSERT & UPDATE directly through writable view `v_items`
-	// MUST STILL trigger `INSTEAD OF INSERT` & `INSTEAD OF UPDATE` and mutate rebuilt base table `items`!
+	// MUST STILL trigger `INSTEAD OF INSERT` & `INSTEAD OF UPDATE` and mutate rebuilt base table `items`,
+	// AND the next AUTOINCREMENT id MUST be strictly > 3 (preserving sqlite_sequence high-water mark after row 3 was deleted)!
 	if _, err := rawDB.Exec(`INSERT INTO v_items (cat_id, name, price) VALUES (1, 'Rust Book', 55.0)`); err != nil {
 		t.Fatalf("INSTEAD OF INSERT through v_items failed after rebuild: %v", err)
 	}
-	var insertedCount int
-	if err := rawDB.QueryRow(`SELECT COUNT(*) FROM items WHERE name = 'Rust Book' AND sku = 'UNSET'`).Scan(&insertedCount); err != nil || insertedCount != 1 {
-		t.Fatalf("expected Rust Book inserted into rebuilt items via v_items, cnt=%d err=%v", insertedCount, err)
+	var insertedID int64
+	if err := rawDB.QueryRow(`SELECT id FROM items WHERE name = 'Rust Book' AND sku = 'UNSET'`).Scan(&insertedID); err != nil {
+		t.Fatalf("expected Rust Book inserted into rebuilt items via v_items: %v", err)
+	}
+	if insertedID <= 3 {
+		t.Fatalf("AUTOINCREMENT high-water mark lost during rebuild: expected next id > 3, got %d", insertedID)
+	}
+	// Unchanged standalone index with COLLATE NOCASE DESC must have been preserved verbatim!
+	var idxSQL string
+	if err := rawDB.QueryRow(`SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_items_name_ci'`).Scan(&idxSQL); err != nil {
+		t.Fatalf("query preserved idx_items_name_ci: %v", err)
+	}
+	if !strings.Contains(strings.ToUpper(idxSQL), "COLLATE NOCASE DESC") {
+		t.Fatalf("expected idx_items_name_ci to preserve COLLATE NOCASE DESC verbatim, got: %s", idxSQL)
 	}
 	// Table audit trigger `trg_items_audit` must also have fired on the rebuilt table!
 	var auditCnt int
@@ -411,7 +426,37 @@ func TestRealDBDesigner_SQLiteWritableViewRebuildAndRollback(t *testing.T) {
 		}
 	}
 
-	// Verify original table data, views, AND INSTEAD OF triggers remain 100% intact & writable after both rollbacks!
+	// 4b. Failing Rebuild #3: Renaming column `price` (which dependent view `v_items` references!) ->
+	//     Post-view-recreate resolution check (`SELECT 1 FROM "main"."v_items" WHERE 0`) catches the broken view
+	//     BEFORE COMMIT and rolls back the entire rebuild atomically!
+	brokenViewDraft := *specAfter
+	brokenViewDraft.Columns = append([]dto.DesignerColumn(nil), specAfter.Columns...)
+	for i := range brokenViewDraft.Columns {
+		if brokenViewDraft.Columns[i].Name == "price" {
+			brokenViewDraft.Columns[i].Name = "unit_price"
+			brokenViewDraft.Columns[i].Nullable = true // force 12-step rebuild!
+		}
+	}
+	brokenViewPlan, err := st.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+		ConnectionID: connDTO.ID, Database: "main", Mode: dto.TableDesignModeAlter,
+		OriginalTable: "items", Draft: brokenViewDraft, OriginalFingerprint: specAfter.Fingerprint,
+	})
+	if err != nil || !brokenViewPlan.CanApply || !brokenViewPlan.RequiresTableRebuild {
+		t.Fatalf("preview brokenView failed: plan=%+v err=%v", brokenViewPlan, err)
+	}
+	brokenViewRep, err := st.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+		ConnectionID: connDTO.ID, Database: "main", Mode: dto.TableDesignModeAlter,
+		OriginalTable: "items", Draft: brokenViewDraft,
+		OriginalFingerprint: brokenViewPlan.OriginalFingerprint, TargetSnapshot: brokenViewPlan.TargetSnapshot,
+	})
+	if err != nil {
+		t.Fatalf("ApplyTableDesign(brokenView) unexpected err: %v", err)
+	}
+	if brokenViewRep.OverallStatus != "rolled_back" || brokenViewRep.FailedCount != 1 || brokenViewRep.RequireInspectDDL {
+		t.Fatalf("expected rolled_back when rebuild breaks dependent view v_items, got: %+v", brokenViewRep)
+	}
+
+	// Verify original table data, views, AND INSTEAD OF triggers remain 100% intact & writable after all rollbacks!
 	var rowCount int
 	if err := rawDB.QueryRow(`SELECT COUNT(*) FROM items`).Scan(&rowCount); err != nil || rowCount != 3 {
 		t.Fatalf("expected 3 intact rows after rollbacks, got %d err=%v", rowCount, err)

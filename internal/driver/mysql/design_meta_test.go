@@ -215,4 +215,45 @@ func TestComputeMySQLDesignFingerprint_DeterministicAndSensitive(t *testing.T) {
 	if fp3 == fp1 {
 		t.Fatalf("expected fingerprint to change when table comment changes")
 	}
+
+	// Volatile AUTO_INCREMENT=N table option changes from live INSERTs must NOT invalidate fingerprint.
+	withAutoInc1 := *base
+	withAutoInc1.CreateTableSQL = "CREATE TABLE `orders` (`id` bigint NOT NULL AUTO_INCREMENT, PRIMARY KEY (`id`)) ENGINE=InnoDB AUTO_INCREMENT=10 DEFAULT CHARSET=utf8mb4;"
+	withAutoInc2 := *base
+	withAutoInc2.CreateTableSQL = "CREATE TABLE `orders` (`id` bigint NOT NULL AUTO_INCREMENT, PRIMARY KEY (`id`)) ENGINE=InnoDB AUTO_INCREMENT=99999 DEFAULT CHARSET=utf8mb4;"
+	withoutAutoInc := *base
+	withoutAutoInc.CreateTableSQL = "CREATE TABLE `orders` (`id` bigint NOT NULL AUTO_INCREMENT, PRIMARY KEY (`id`)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;"
+	fpA1 := computeMySQLDesignFingerprint(&withAutoInc1)
+	fpA2 := computeMySQLDesignFingerprint(&withAutoInc2)
+	fpA0 := computeMySQLDesignFingerprint(&withoutAutoInc)
+	if fpA1 != fpA2 || fpA1 != fpA0 {
+		t.Fatalf("expected AUTO_INCREMENT=N invariance: %s vs %s vs %s", fpA1, fpA2, fpA0)
+	}
+
+	// Quoted COMMENT containing AUTO_INCREMENT=N MUST still affect fingerprint!
+	commentA := *base
+	commentA.CreateTableSQL = "CREATE TABLE `orders` (`id` bigint NOT NULL, PRIMARY KEY (`id`)) ENGINE=InnoDB COMMENT='AUTO_INCREMENT=1';"
+	commentB := *base
+	commentB.CreateTableSQL = "CREATE TABLE `orders` (`id` bigint NOT NULL, PRIMARY KEY (`id`)) ENGINE=InnoDB COMMENT='AUTO_INCREMENT=2';"
+	if computeMySQLDesignFingerprint(&commentA) == computeMySQLDesignFingerprint(&commentB) {
+		t.Fatalf("expected quoted COMMENT text containing AUTO_INCREMENT=N to remain hashed")
+	}
+}
+
+func TestExtractMySQLOnUpdateExpr(t *testing.T) {
+	cases := map[string]string{
+		"DEFAULT_GENERATED on update CURRENT_TIMESTAMP":    "CURRENT_TIMESTAMP",
+		"on update CURRENT_TIMESTAMP(6)":                   "CURRENT_TIMESTAMP(6)",
+		"DEFAULT_GENERATED ON UPDATE CURRENT_TIMESTAMP(3)": "CURRENT_TIMESTAMP(3)",
+		"on update current_timestamp()":                    "current_timestamp()",
+		"on update current_timestamp(6)":                   "current_timestamp(6)",
+		"auto_increment":                                   "",
+		"DEFAULT_GENERATED":                                "",
+		"":                                                 "",
+	}
+	for extra, want := range cases {
+		if got := extractMySQLOnUpdateExpr(extra); got != want {
+			t.Errorf("extractMySQLOnUpdateExpr(%q) = %q, want %q", extra, got, want)
+		}
+	}
 }

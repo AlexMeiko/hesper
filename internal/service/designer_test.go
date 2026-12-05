@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -377,11 +378,56 @@ func TestDesignerService_SnapshotInvalidation_ReadOnly_ProdConfirm_SchemaChanged
 		if rep.OverallStatus != "outcome_unknown" || !rep.RequireInspectDDL || rep.UnknownCount != 1 {
 			t.Fatalf("expected outcome_unknown report on DropAfterPartialResponse: %+v", rep)
 		}
+
+		// Blind retry on the same target MUST be blocked with ErrCommitOutcomeUnknown until LoadTableDesign verifies state!
+		_, retryErr := fakeSt.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+			ConnectionID:   fc.ID,
+			Database:       "app",
+			Mode:           dto.TableDesignModeCreate,
+			Draft:          draft,
+			TargetSnapshot: plan.TargetSnapshot,
+		})
+		var ae *dto.AppError
+		if !errors.As(retryErr, &ae) || ae.Code != dto.ErrCommitOutcomeUnknown {
+			t.Fatalf("expected ErrCommitOutcomeUnknown blocking blind retry after outcome_unknown, got %v", retryErr)
+		}
+
+		// Verifying live state via LoadTableDesign (e.g. confirming table does not exist -> ErrNotFound)
+		// clears the reconciliation lock cleanly!
+		fakeSt.fakeOpener.SetBehavior(fake.FaultBehavior{
+			DetectedType:     dto.EngineMySQL,
+			DesignInspectErr: dto.NewAppError(dto.ErrNotFound, "table not found", "t_drop"),
+		})
+		_, loadErr := fakeSt.designerSvc.LoadTableDesign(ctx, fc.ID, "app", "", "t_drop")
+		if !errors.As(loadErr, &ae) || ae.Code != dto.ErrNotFound {
+			t.Fatalf("expected ErrNotFound from LoadTableDesign verification, got %v", loadErr)
+		}
+
+		// After verified reconciliation, ApplyTableDesign is permitted again!
+		fakeSt.fakeOpener.SetBehavior(fake.FaultBehavior{
+			DetectedType: dto.EngineMySQL,
+		})
+		rep2, err2 := fakeSt.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+			ConnectionID:   fc.ID,
+			Database:       "app",
+			Mode:           dto.TableDesignModeCreate,
+			Draft:          draft,
+			TargetSnapshot: plan.TargetSnapshot,
+		})
+		if err2 != nil || rep2.OverallStatus != "succeeded" {
+			t.Fatalf("expected ApplyTableDesign to succeed after LoadTableDesign reconciliation: rep=%+v err=%v", rep2, err2)
+		}
 	})
 
 	t.Run("ConcurrentApplySameScopeReturnsConcurrencyConflict", func(t *testing.T) {
 		started := make(chan struct{})
 		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseWorker := func() {
+			releaseOnce.Do(func() { close(release) })
+		}
+		t.Cleanup(releaseWorker)
+
 		fakeSt := newDesignerTestStack(t, fake.FaultBehavior{
 			DetectedType: dto.EngineMySQL,
 			OnExecStart: func(_ int, _ driver.BoundStatement) {
@@ -423,10 +469,17 @@ func TestDesignerService_SnapshotInvalidation_ReadOnly_ProdConfirm_SchemaChanged
 			t.Fatal("timed out waiting for first ApplyTableDesign to enter execution")
 		}
 
-		_, err2 := fakeSt.designerSvc.ApplyTableDesign(ctx, req)
-		close(release)
-		if err1 := <-done1; err1 != nil {
-			t.Fatalf("first ApplyTableDesign failed: %v", err1)
+		ctx2, cancel2 := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel2()
+		_, err2 := fakeSt.designerSvc.ApplyTableDesign(ctx2, req)
+		releaseWorker()
+		select {
+		case err1 := <-done1:
+			if err1 != nil {
+				t.Fatalf("first ApplyTableDesign failed: %v", err1)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for first ApplyTableDesign worker to finish")
 		}
 		var ae *dto.AppError
 		if !errors.As(err2, &ae) || ae.Code != dto.ErrConcurrencyConflict {

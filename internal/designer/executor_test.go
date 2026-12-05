@@ -14,19 +14,25 @@ import (
 type mockDesignerConn struct {
 	dialect       dto.EngineType
 	liveSpec      *dto.TableDesignSpec
+	inspectHook   func(call int) (*dto.TableDesignSpec, error)
+	inspectCalls  int
 	inspectErr    error
 	execLog       []string
 	oracleDDLLog  []string
 	queryLog      []string
 	writeSent     bool
 	partialResp   bool
+	closed        bool
 	execHook      func(idx int, sql string) (driver.ExecFact, bool, bool, error)
 	oracleDDLHook func(idx int, sql string) (bool, bool, error)
 	queryHook     func(sql string) ([][]dto.CellValue, error)
 }
 
 func (c *mockDesignerConn) Ping(context.Context) error { return nil }
-func (c *mockDesignerConn) Close() error               { return nil }
+func (c *mockDesignerConn) Close() error {
+	c.closed = true
+	return nil
+}
 func (c *mockDesignerConn) ServerFact(context.Context) (driver.ServerFact, error) {
 	return driver.ServerFact{DetectedType: c.dialect, ServerVersion: "mock-1.0"}, nil
 }
@@ -54,6 +60,11 @@ func (c *mockDesignerConn) ClassifyError(err error, _ bool) *dto.AppError {
 }
 
 func (c *mockDesignerConn) InspectTableDesign(_ context.Context, _, _, _ string) (*dto.TableDesignSpec, error) {
+	call := c.inspectCalls
+	c.inspectCalls++
+	if c.inspectHook != nil {
+		return c.inspectHook(call)
+	}
 	if c.inspectErr != nil {
 		return nil, c.inspectErr
 	}
@@ -447,7 +458,7 @@ func TestMigrationExecutor_SafetyGatesAndOracleRouting(t *testing.T) {
 
 	t.Run("RedProductionConfirmTextEnforced", func(t *testing.T) {
 		conn := &mockDesignerConn{dialect: dto.EnginePostgres}
-		_, err := exec.Execute(ctx, conn, ExecuteInput{
+		baseIn := ExecuteInput{
 			PlanInput: PlanInput{
 				Dialect: dto.EnginePostgres,
 				Schema:  "public",
@@ -456,13 +467,21 @@ func TestMigrationExecutor_SafetyGatesAndOracleRouting(t *testing.T) {
 			},
 			IsProduction: true,
 			ConfirmText:  "wrong_name",
-		})
+		}
+		_, err := exec.Execute(ctx, conn, baseIn)
 		var ae *dto.AppError
-		if !errors.As(err, &ae) || ae.Code != dto.ErrInvalidArgument {
-			t.Fatalf("expected ErrInvalidArgument for wrong ConfirmText, got %v", err)
+		if !errors.As(err, &ae) || ae.Code != dto.ErrInvalidArgument || !strings.Contains(ae.Message, "确认文本") {
+			t.Fatalf("expected ErrInvalidArgument identifying confirmation text mismatch, got %v", err)
 		}
 		if len(conn.execLog) != 0 {
 			t.Fatalf("must send 0 DDL when ConfirmText mismatches")
+		}
+
+		// Positive control: exact ConfirmTarget succeeds!
+		baseIn.ConfirmText = "prod_orders"
+		rep, err := exec.Execute(ctx, conn, baseIn)
+		if err != nil || rep.OverallStatus != "succeeded" {
+			t.Fatalf("expected exact ConfirmText to succeed: rep=%+v err=%v", rep, err)
 		}
 	})
 
@@ -547,6 +566,192 @@ func TestMigrationExecutor_SafetyGatesAndOracleRouting(t *testing.T) {
 			conn.execLog[len(conn.execLog)-2] != "ROLLBACK" ||
 			conn.execLog[len(conn.execLog)-1] != "PRAGMA foreign_keys = ON" {
 			t.Fatalf("unexpected SQLite PRAGMA/tx lifecycle: %v", conn.execLog)
+		}
+	})
+
+	t.Run("CanceledBeforeStepDispatchWithFailedRollback_KeepsUndispatchedStepNotRun", func(t *testing.T) {
+		cancelCtx, cancel := context.WithCancel(ctx)
+		conn := &mockDesignerConn{
+			dialect: dto.EnginePostgres,
+			execHook: func(idx int, sql string) (driver.ExecFact, bool, bool, error) {
+				// idx 0=BEGIN, idx 1=step0 succeeds then cancels context before step1 is dispatched!
+				if idx == 1 {
+					cancel()
+					return driver.ExecFact{}, true, true, nil
+				}
+				if sql == "ROLLBACK" {
+					return driver.ExecFact{}, true, false, errors.New("unexpected EOF")
+				}
+				return driver.ExecFact{}, true, true, nil
+			},
+		}
+		rep, err := exec.ExecuteBuiltPlan(cancelCtx, conn, makeThreeStepPGPlan(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.OverallStatus != "outcome_unknown" || !rep.RequireInspectDDL || rep.UnknownCount != 1 {
+			t.Fatalf("expected step 0 unknown and steps 1..2 not_run: %+v", rep)
+		}
+		if rep.StepResults[0].Outcome != dto.StepOutcomeUnknown ||
+			rep.StepResults[1].Outcome != dto.StepNotRun ||
+			rep.StepResults[2].Outcome != dto.StepNotRun {
+			t.Fatalf("undispatched step 1 must stay StepNotRun when canceled before dispatch: %+v", rep.StepResults)
+		}
+	})
+
+	t.Run("PGAlterLocksTableAndReverifiesFingerprintInsideTx", func(t *testing.T) {
+		origSpec := &dto.TableDesignSpec{
+			Table:       "items",
+			Schema:      "public",
+			Fingerprint: "fp-v1",
+			Columns:     []dto.DesignerColumn{{OriginalName: "id", Name: "id", DataType: "integer", PrimaryKey: true}},
+		}
+		driftedSpec := &dto.TableDesignSpec{
+			Table:       "items",
+			Schema:      "public",
+			Fingerprint: "fp-v2-concurrent",
+			Columns:     []dto.DesignerColumn{{OriginalName: "id", Name: "id", DataType: "integer", PrimaryKey: true}},
+		}
+		conn := &mockDesignerConn{
+			dialect: dto.EnginePostgres,
+			inspectHook: func(call int) (*dto.TableDesignSpec, error) {
+				if call == 0 {
+					return origSpec, nil // pre-tx inspect matches!
+				}
+				return driftedSpec, nil // post-LOCK TABLE inside tx detects concurrent DDL!
+			},
+		}
+		_, err := exec.Execute(ctx, conn, ExecuteInput{
+			PlanInput: PlanInput{
+				Dialect:       dto.EnginePostgres,
+				Schema:        "public",
+				Mode:          dto.TableDesignModeAlter,
+				OriginalTable: "items",
+				Draft: dto.TableDesignSpec{
+					Table: "items",
+					Columns: []dto.DesignerColumn{
+						{OriginalName: "id", Name: "id", DataType: "integer", PrimaryKey: true},
+						{Name: "tag", DataType: "text", Nullable: true},
+					},
+				},
+			},
+			OriginalFingerprint: "fp-v1",
+		})
+		var ae *dto.AppError
+		if !errors.As(err, &ae) || ae.Code != dto.ErrSchemaChanged {
+			t.Fatalf("expected ErrSchemaChanged after post-LOCK fingerprint drift, got %v", err)
+		}
+		if len(conn.execLog) != 3 ||
+			conn.execLog[0] != "BEGIN" ||
+			conn.execLog[1] != `LOCK TABLE "public"."items" IN ACCESS EXCLUSIVE MODE NOWAIT` ||
+			conn.execLog[2] != "ROLLBACK" {
+			t.Fatalf("expected BEGIN -> LOCK TABLE -> ROLLBACK with 0 DDL steps sent, got: %v", conn.execLog)
+		}
+	})
+
+	t.Run("SQLiteAlterReverifiesFingerprintAfterBeginImmediateAndRestoresForeignKeys", func(t *testing.T) {
+		origSpec := &dto.TableDesignSpec{
+			Table:       "items",
+			Fingerprint: "fp-sq-v1",
+			Columns: []dto.DesignerColumn{
+				{OriginalName: "id", Name: "id", DataType: "INTEGER", PrimaryKey: true},
+				{OriginalName: "title", Name: "title", DataType: "TEXT", Nullable: true},
+			},
+		}
+		driftedSpec := &dto.TableDesignSpec{
+			Table:       "items",
+			Fingerprint: "fp-sq-v2-concurrent",
+			Columns:     origSpec.Columns,
+		}
+		conn := &mockDesignerConn{
+			dialect: dto.EngineSQLite,
+			inspectHook: func(call int) (*dto.TableDesignSpec, error) {
+				if call == 0 {
+					return origSpec, nil
+				}
+				return driftedSpec, nil
+			},
+			queryHook: func(sql string) ([][]dto.CellValue, error) {
+				if sql == "PRAGMA foreign_keys" {
+					return [][]dto.CellValue{{{Text: "1"}}}, nil
+				}
+				return nil, nil
+			},
+		}
+		_, err := exec.Execute(ctx, conn, ExecuteInput{
+			PlanInput: PlanInput{
+				Dialect:       dto.EngineSQLite,
+				Database:      "main",
+				Mode:          dto.TableDesignModeAlter,
+				OriginalTable: "items",
+				Draft: dto.TableDesignSpec{
+					Table: "items",
+					Columns: []dto.DesignerColumn{
+						{OriginalName: "id", Name: "id", DataType: "INTEGER", PrimaryKey: true},
+						{OriginalName: "title", Name: "title", DataType: "TEXT", Nullable: false},
+					},
+				},
+			},
+			OriginalFingerprint: "fp-sq-v1",
+		})
+		var ae *dto.AppError
+		if !errors.As(err, &ae) || ae.Code != dto.ErrSchemaChanged {
+			t.Fatalf("expected ErrSchemaChanged after SQLite post-BEGIN IMMEDIATE drift, got %v", err)
+		}
+		if len(conn.execLog) != 4 ||
+			conn.execLog[0] != "PRAGMA foreign_keys = OFF" ||
+			conn.execLog[1] != "BEGIN IMMEDIATE" ||
+			conn.execLog[2] != "ROLLBACK" ||
+			conn.execLog[3] != "PRAGMA foreign_keys = ON" {
+			t.Fatalf("expected PRAGMA OFF -> BEGIN IMMEDIATE -> ROLLBACK -> PRAGMA ON with 0 DDL steps sent, got: %v", conn.execLog)
+		}
+	})
+
+	t.Run("SQLiteRestoreForeignKeysFailure_PreservesSucceededAndClosesDirtyConn", func(t *testing.T) {
+		orig := &dto.TableDesignSpec{
+			Table:       "items",
+			Fingerprint: "fp-sq-restore",
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "INTEGER", PrimaryKey: true},
+				{Name: "title", DataType: "TEXT", Nullable: true},
+			},
+		}
+		draft := cloneTableDesignSpec(*orig)
+		draft.Columns[1].Nullable = false
+		built, err := BuildPlan(PlanInput{
+			Dialect: dto.EngineSQLite, Database: "main", Mode: dto.TableDesignModeAlter,
+			OriginalTable: "items", Original: orig, Draft: draft,
+		})
+		if err != nil || !built.SQLiteRebuild {
+			t.Fatalf("expected SQLite rebuild plan: err=%v rebuild=%v", err, built.SQLiteRebuild)
+		}
+
+		pragmaQueries := 0
+		conn := &mockDesignerConn{
+			dialect: dto.EngineSQLite,
+			queryHook: func(sql string) ([][]dto.CellValue, error) {
+				if sql == "PRAGMA foreign_keys" {
+					pragmaQueries++
+					if pragmaQueries == 1 {
+						return [][]dto.CellValue{{{Text: "1"}}}, nil // initially ON
+					}
+					return [][]dto.CellValue{{{Text: "0"}}}, nil // failed to restore ON!
+				}
+				return nil, nil
+			},
+		}
+		rep, err := exec.ExecuteBuiltPlan(ctx, conn, built)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.OverallStatus != "succeeded" {
+			t.Fatalf("confirmed COMMIT outcome must be preserved when post-commit PRAGMA restore fails: %+v", rep)
+		}
+		if !strings.Contains(rep.SaveWarning, "PRAGMA foreign_keys = ON") {
+			t.Fatalf("expected clear diagnostic in SaveWarning, got %q", rep.SaveWarning)
+		}
+		if !conn.closed {
+			t.Fatalf("dirty connection with foreign_keys=OFF MUST be closed and discarded")
 		}
 	})
 }

@@ -42,16 +42,38 @@ func TestDecodePGTriggerType(t *testing.T) {
 }
 
 func TestExtractPGCheckExpression(t *testing.T) {
-	cases := map[string]string{
-		"CHECK ((price >= 0))":                         "(price >= 0)",
-		"CHECK (qty > 0)":                              "qty > 0",
-		"CHECK ((a > 0) AND (b > 0))":                  "(a > 0) AND (b > 0)",
-		"CHECK (status <> ')')":                        "status <> ')'",
-		"CHECK ((\"col\" > 0))":                        "(\"col\" > 0)",
+	tests := []struct {
+		in       string
+		wantExpr string
+		wantMod  string
+	}{
+		{"CHECK ((price >= 0))", "(price >= 0)", ""},
+		{"CHECK (qty > 0)", "qty > 0", ""},
+		{"CHECK ((a > 0) AND (b > 0))", "(a > 0) AND (b > 0)", ""},
+		{"CHECK (status <> ')')", "status <> ')'", ""},
+		{"CHECK ((\"col\" > 0))", "(\"col\" > 0)", ""},
+		{"CHECK ((price >= 0)) NOT VALID", "(price >= 0)", "NOT VALID"},
+		{"CHECK ((price >= 0)) NO INHERIT", "(price >= 0)", "NO INHERIT"},
+		{"CHECK ((status <> 'NOT VALID')) NO INHERIT NOT VALID", "(status <> 'NOT VALID')", "NO INHERIT NOT VALID"},
 	}
-	for in, want := range cases {
-		if got := extractPGCheckExpression(in); got != want {
-			t.Errorf("extractPGCheckExpression(%q) = %q, want %q", in, got, want)
+	for _, tc := range tests {
+		gotExpr, gotMod := extractPGCheckDefinition(tc.in)
+		if gotExpr != tc.wantExpr || gotMod != tc.wantMod {
+			t.Errorf("extractPGCheckDefinition(%q) = (%q, %q), want (%q, %q)", tc.in, gotExpr, gotMod, tc.wantExpr, tc.wantMod)
+		}
+	}
+}
+
+func TestDecodePGTriggerStatus(t *testing.T) {
+	cases := map[string]string{
+		"O": "ENABLED",
+		"D": "DISABLED",
+		"R": "REPLICA",
+		"A": "ALWAYS",
+	}
+	for code, want := range cases {
+		if got := decodePGTriggerStatus(code); got != want {
+			t.Errorf("decodePGTriggerStatus(%q) = %q, want %q", code, got, want)
 		}
 	}
 }

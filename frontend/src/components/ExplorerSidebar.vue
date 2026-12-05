@@ -126,7 +126,8 @@ function openView(node: Extract<TreeNode, { kind: 'view' }>) {
     })
     return
   }
-  void wsStore.openTableBrowse(node.connId, node.db, node.schema, node.view.name)
+  const objectKind = node.view.kind === 'matview' ? 'mview' : 'view'
+  void wsStore.openTableBrowse(node.connId, node.db, node.schema, node.view.name, objectKind)
 }
 
 function pushObjectNodes(
@@ -626,10 +627,17 @@ async function onDisconnect(connId: string) {
       await transferStore.cancelActiveTransfers(connId)
     }
   }
-  expandedConns.value[connId] = false
-  await connStore.disconnect(connId, {
+  if (wsStore.hasSubmittingTabs(connId)) {
+    uiStore.notify('warning', '该连接有变更正在提交中', '请等待当前提交结果返回后再断开连接')
+    return
+  }
+  const disconnected = await connStore.disconnect(connId, {
+    canProceed: () => !wsStore.hasSubmittingTabs(connId),
     beforeClose: () => wsStore.closeTabsByConnection(connId),
   })
+  if (disconnected) {
+    expandedConns.value[connId] = false
+  }
 }
 
 async function onDelete(conn: ConnectionDTO) {
@@ -661,10 +669,17 @@ async function onDelete(conn: ConnectionDTO) {
   if (hasActiveTransfer) {
     await transferStore.cancelActiveTransfers(conn.id)
   }
-  expandedConns.value[conn.id] = false
-  await connStore.deleteConnection(conn.id, {
+  if (wsStore.hasSubmittingTabs(conn.id)) {
+    uiStore.notify('warning', '该连接有变更正在提交中', '请等待当前提交结果返回后再删除连接')
+    return
+  }
+  const deleted = await connStore.deleteConnection(conn.id, {
+    canProceed: () => !wsStore.hasSubmittingTabs(conn.id),
     beforeDelete: () => wsStore.closeTabsByConnection(conn.id),
   })
+  if (deleted) {
+    expandedConns.value[conn.id] = false
+  }
 }
 
 const ctxMenuRef = ref<HTMLElement | null>(null)
@@ -962,13 +977,16 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
               </div>
             </button>
 
-            <!-- Hover Quick Actions -->
-            <div class="hidden group-hover:flex items-center gap-0.5 shrink-0" @click.stop>
+            <!-- Hover / Focus Quick Actions -->
+            <div
+              class="flex items-center gap-0.5 shrink-0 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity"
+              @click.stop
+            >
               <button
                 v-if="node.active && !node.active.capabilities.hasDatabases && !viewDefinitionsOnly(node.conn.id)"
                 type="button"
                 data-testid="explorer-conn-new-table-btn"
-                class="btn btn-ghost btn-icon-xs"
+                class="btn btn-ghost btn-icon-xs focus-visible:opacity-100"
                 title="新建表"
                 @click="wsStore.openTableDesigner(node.conn.id, schemaStore.resolveEffectiveDatabase(node.conn.id), '', '')"
               >
@@ -1070,12 +1088,15 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
                 {{ node.db.name }}
               </span>
             </button>
-            <div class="hidden group-hover:flex items-center gap-0.5 shrink-0" @click.stop>
+            <div
+              class="flex items-center gap-0.5 shrink-0 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity"
+              @click.stop
+            >
               <button
                 v-if="!viewDefinitionsOnly(node.connId)"
                 type="button"
                 data-testid="explorer-db-new-table-btn"
-                class="btn btn-ghost btn-icon-xs"
+                class="btn btn-ghost btn-icon-xs focus-visible:opacity-100"
                 title="在此库新建表"
                 @click="wsStore.openTableDesigner(node.connId, node.db.name, '', '')"
               >
@@ -1140,12 +1161,15 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
                 {{ node.schema }}
               </span>
             </button>
-            <div class="hidden group-hover:flex items-center gap-0.5 shrink-0" @click.stop>
+            <div
+              class="flex items-center gap-0.5 shrink-0 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity"
+              @click.stop
+            >
               <button
                 v-if="!viewDefinitionsOnly(node.connId)"
                 type="button"
                 data-testid="explorer-schema-new-table-btn"
-                class="btn btn-ghost btn-icon-xs"
+                class="btn btn-ghost btn-icon-xs focus-visible:opacity-100"
                 title="在此 Schema 新建表"
                 @click="wsStore.openTableDesigner(node.connId, node.db, node.schema, '')"
               >
@@ -1199,7 +1223,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
             <button
               type="button"
               data-testid="explorer-table-design-btn"
-              class="hidden group-hover:inline-flex btn btn-ghost btn-icon-xs shrink-0"
+              class="inline-flex opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus:opacity-100 focus-visible:opacity-100 transition-opacity btn btn-ghost btn-icon-xs shrink-0"
               title="设计表"
               @click.stop="wsStore.openTableDesigner(node.connId, node.db, node.schema, node.table.name)"
             >
@@ -1207,7 +1231,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
             </button>
             <button
               type="button"
-              class="hidden group-hover:inline-flex btn btn-ghost btn-icon-xs shrink-0"
+              class="inline-flex opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus:opacity-100 focus-visible:opacity-100 transition-opacity btn btn-ghost btn-icon-xs shrink-0"
               title="查看结构与 DDL"
               @click.stop="
                 uiStore.openTableDdl({

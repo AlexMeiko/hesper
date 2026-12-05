@@ -36,6 +36,7 @@ export interface BrowseTab {
   database: string
   schema: string
   table: string
+  objectKind?: 'table' | 'view' | 'mview'
   page: number
   pageSize: number
   sortColumn: string
@@ -423,7 +424,13 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   // --- Live Table Browse Tab (Track A, separate from Execute-Once SQL snapshots) ---
 
-  async function openTableBrowse(connectionId: string, database: string, schema: string, table: string) {
+  async function openTableBrowse(
+    connectionId: string,
+    database: string,
+    schema: string,
+    table: string,
+    objectKind: 'table' | 'view' | 'mview' = 'table',
+  ) {
     const settings = useSettingsStore()
     const connStore = useConnectionsStore()
     const existing = tabs.value.find(
@@ -435,6 +442,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         t.table === table,
     )
     if (existing) {
+      if (objectKind !== 'table' || !existing.objectKind) {
+        existing.objectKind = objectKind
+      }
       setActiveTab(existing.id)
       const gridEdit = useGridEditStore()
       if (isBrowseTabStale(existing) && !gridEdit.hasChanges(existing.id) && !gridEdit.isCommitUnknown(existing.id)) {
@@ -451,6 +461,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       database,
       schema,
       table,
+      objectKind,
       page: 1,
       pageSize: settings.defaultPageSize,
       sortColumn: '',
@@ -2757,6 +2768,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       return null
     }
     const effectiveDb = schemaStore.resolveEffectiveDatabase(connectionId, database)
+    const connEpoch = connStore.getConnectionEpoch(connectionId)
     let effectiveSchema = schema
     if (active.capabilities.hasSchemas && !effectiveSchema) {
       const existingOverview = tabs.value.find(
@@ -2766,12 +2778,38 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       if (existingOverview?.schema) {
         effectiveSchema = existingOverview.schema
       } else {
-        const cachedSchemas = schemaStore.schemasMap[schemaStore.dbKey(connectionId, effectiveDb)] ?? []
-        effectiveSchema = schemaStore.resolveDefaultSchema(cachedSchemas) || active.currentSchema || ''
+        const dKey = schemaStore.dbKey(connectionId, effectiveDb)
+        let dbSchemas = schemaStore.schemasMap[dKey]
+        if (!dbSchemas || dbSchemas.length === 0) {
+          try {
+            const loaded = await schemaStore.loadSchemas(connectionId, effectiveDb)
+            if (!connStore.isConnectionCurrent(connectionId, connEpoch)) {
+              return null
+            }
+            dbSchemas = loaded ?? schemaStore.schemasMap[dKey] ?? []
+          } catch (err) {
+            if (!connStore.isConnectionCurrent(connectionId, connEpoch)) {
+              return null
+            }
+            const appErr = parseAppError(err)
+            uiStore.notify('warning', '请先选择有效的 Schema', appErr.message || '加载目标库 Schema 列表失败')
+            return null
+          }
+        }
+        effectiveSchema = schemaStore.resolveDefaultSchema(dbSchemas ?? [])
+        if (!effectiveSchema) {
+          uiStore.notify(
+            'warning',
+            '请先选择有效的 Schema',
+            '目标库未返回可用的默认 Schema，请展开数据库并选择具体 Schema 后再新建表',
+          )
+          return null
+        }
       }
     }
-    const targetTable = table.trim()
-    const mode: TableDesignMode = targetTable ? 'alter' : 'create'
+    const isCreate = table === '' || table.trim() === ''
+    const targetTable = isCreate ? '' : table
+    const mode: TableDesignMode = isCreate ? 'create' : 'alter'
 
     const existing = tabs.value.find(
       (t): t is DesignerTab =>
@@ -2886,11 +2924,12 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     return schemaStore.refreshSchemaAfterDDL(connectionId, effectiveDb, schema, { reloadObjects: true })
   }
 
-  async function closeTabsByConnection(connectionId: string) {
+  async function closeTabsByConnection(connectionId: string): Promise<boolean> {
     const toClose = tabs.value.filter((t) => t.connectionId === connectionId).map((t) => t.id)
     for (const id of toClose) {
       await closeTab(id)
     }
+    return !tabs.value.some((t) => t.connectionId === connectionId)
   }
 
   async function openOverviewQuery(tabId: string, objectName?: string): Promise<QueryTab | null> {

@@ -142,6 +142,11 @@ func (c *Conn) InspectTableDesign(ctx context.Context, db, _, table string) (*dt
 			trimmedGenExpr = strings.TrimSpace(genExpr)
 		}
 
+		onUpdateExpr := ""
+		if !isGen {
+			onUpdateExpr = extractMySQLOnUpdateExpr(extra)
+		}
+
 		colIdxByName[colName] = len(spec.Columns)
 		spec.Columns = append(spec.Columns, dto.DesignerColumn{
 			OriginalName:    colName,
@@ -153,6 +158,7 @@ func (c *Conn) InspectTableDesign(ctx context.Context, db, _, table string) (*dt
 			IsGenerated:     isGen,
 			GeneratedExpr:   trimmedGenExpr,
 			GeneratedStored: genStored,
+			OnUpdateExpr:    onUpdateExpr,
 			Comment:         colComment,
 			Charset:         colCharset,
 			Collation:       colColl,
@@ -230,14 +236,14 @@ func (c *Conn) loadMySQLDesignIndexes(
 	queryWithExpr := `
 		SELECT INDEX_NAME, NON_UNIQUE, SEQ_IN_INDEX,
 		       COALESCE(COLUMN_NAME, ''), COALESCE(EXPRESSION, ''),
-		       COALESCE(INDEX_TYPE, '')
+		       COALESCE(INDEX_TYPE, ''), COALESCE(SUB_PART, 0)
 		FROM information_schema.STATISTICS
 		WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
 		ORDER BY CASE WHEN INDEX_NAME = 'PRIMARY' THEN 0 ELSE 1 END, INDEX_NAME, SEQ_IN_INDEX`
 	queryNoExpr := `
 		SELECT INDEX_NAME, NON_UNIQUE, SEQ_IN_INDEX,
 		       COALESCE(COLUMN_NAME, ''), '',
-		       COALESCE(INDEX_TYPE, '')
+		       COALESCE(INDEX_TYPE, ''), COALESCE(SUB_PART, 0)
 		FROM information_schema.STATISTICS
 		WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
 		ORDER BY CASE WHEN INDEX_NAME = 'PRIMARY' THEN 0 ELSE 1 END, INDEX_NAME, SEQ_IN_INDEX`
@@ -258,14 +264,19 @@ func (c *Conn) loadMySQLDesignIndexes(
 		return classifyMySQLError(err, false)
 	}
 
-	idxMap := make(map[string]*dto.DesignerIndex)
+	type idxAccum struct {
+		idx       *dto.DesignerIndex
+		prefixes  []int
+		hasPrefix bool
+	}
+	idxMap := make(map[string]*idxAccum)
 	var idxOrder []string
 	for rows.Next() {
 		var (
 			idxName, colName, expr, idxType string
-			nonUnique, seqInIdx             int
+			nonUnique, seqInIdx, subPart    int
 		)
-		if scanErr := rows.Scan(&idxName, &nonUnique, &seqInIdx, &colName, &expr, &idxType); scanErr != nil {
+		if scanErr := rows.Scan(&idxName, &nonUnique, &seqInIdx, &colName, &expr, &idxType, &subPart); scanErr != nil {
 			_ = rows.Close()
 			return classifyMySQLError(scanErr, false)
 		}
@@ -276,26 +287,35 @@ func (c *Conn) loadMySQLDesignIndexes(
 				spec.Columns[ci].PrimaryKeyOrdinal = seqInIdx
 			}
 		}
-		di, ok := idxMap[idxName]
+		acc, ok := idxMap[idxName]
 		if !ok {
-			di = &dto.DesignerIndex{
-				OriginalName: idxName,
-				Name:         idxName,
-				Unique:       nonUnique == 0,
-				Method:       strings.ToUpper(strings.TrimSpace(idxType)),
-				Columns:      make([]string, 0),
-				IsPrimary:    isPrimary,
+			acc = &idxAccum{
+				idx: &dto.DesignerIndex{
+					OriginalName: idxName,
+					Name:         idxName,
+					Unique:       nonUnique == 0,
+					Method:       strings.ToUpper(strings.TrimSpace(idxType)),
+					Columns:      make([]string, 0),
+					IsPrimary:    isPrimary,
+				},
 			}
-			idxMap[idxName] = di
+			idxMap[idxName] = acc
 			idxOrder = append(idxOrder, idxName)
 		}
 		if colName == "" {
-			di.IsExpression = true
+			acc.idx.IsExpression = true
 			if trimmed := strings.TrimSpace(expr); trimmed != "" {
-				di.Columns = append(di.Columns, trimmed)
+				acc.idx.Columns = append(acc.idx.Columns, trimmed)
+				acc.prefixes = append(acc.prefixes, 0)
 			}
 		} else {
-			di.Columns = append(di.Columns, colName)
+			acc.idx.Columns = append(acc.idx.Columns, colName)
+			if subPart > 0 {
+				acc.hasPrefix = true
+				acc.prefixes = append(acc.prefixes, subPart)
+			} else {
+				acc.prefixes = append(acc.prefixes, 0)
+			}
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -305,7 +325,11 @@ func (c *Conn) loadMySQLDesignIndexes(
 	_ = rows.Close()
 
 	for _, name := range idxOrder {
-		spec.Indexes = append(spec.Indexes, *idxMap[name])
+		acc := idxMap[name]
+		if acc.hasPrefix {
+			acc.idx.PrefixLengths = acc.prefixes
+		}
+		spec.Indexes = append(spec.Indexes, *acc.idx)
 	}
 	return nil
 }
@@ -430,12 +454,12 @@ func (c *Conn) loadMySQLDependentViewsBestEffort(ctx context.Context, db, table 
 		return nil
 	}
 	rows, err := c.conn.QueryContext(ctx, `
-		SELECT DISTINCT vtu.VIEW_NAME, COALESCE(v.VIEW_DEFINITION, '')
+		SELECT DISTINCT vtu.VIEW_SCHEMA, vtu.VIEW_NAME, COALESCE(v.VIEW_DEFINITION, '')
 		FROM information_schema.VIEW_TABLE_USAGE vtu
 		LEFT JOIN information_schema.VIEWS v
 		  ON v.TABLE_SCHEMA = vtu.VIEW_SCHEMA AND v.TABLE_NAME = vtu.VIEW_NAME
-		WHERE vtu.TABLE_SCHEMA = ? AND vtu.TABLE_NAME = ? AND vtu.VIEW_SCHEMA = ?
-		ORDER BY vtu.VIEW_NAME`, db, table, db)
+		WHERE vtu.TABLE_SCHEMA = ? AND vtu.TABLE_NAME = ?
+		ORDER BY vtu.VIEW_SCHEMA, vtu.VIEW_NAME`, db, table)
 	if err != nil {
 		return nil
 	}
@@ -443,12 +467,16 @@ func (c *Conn) loadMySQLDependentViewsBestEffort(ctx context.Context, db, table 
 
 	var out []dto.DesignerDependentView
 	for rows.Next() {
-		var name, def string
-		if scanErr := rows.Scan(&name, &def); scanErr != nil {
+		var viewSchema, name, def string
+		if scanErr := rows.Scan(&viewSchema, &name, &def); scanErr != nil {
 			return nil
 		}
+		displayName := name
+		if viewSchema != "" && viewSchema != db {
+			displayName = viewSchema + "." + name
+		}
 		out = append(out, dto.DesignerDependentView{
-			Name:       name,
+			Name:       displayName,
 			Definition: strings.TrimSpace(def),
 		})
 	}
@@ -457,6 +485,64 @@ func (c *Conn) loadMySQLDependentViewsBestEffort(ctx context.Context, db, table 
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
+}
+
+// extractMySQLOnUpdateExpr extracts the ON UPDATE expression (e.g. CURRENT_TIMESTAMP,
+// CURRENT_TIMESTAMP(6), current_timestamp()) from information_schema.COLUMNS.EXTRA.
+func extractMySQLOnUpdateExpr(extra string) string {
+	lower := strings.ToLower(extra)
+	n := len(extra)
+	for i := 0; i < n; {
+		idx := strings.Index(lower[i:], "on update")
+		if idx < 0 {
+			return ""
+		}
+		pos := i + idx
+		endKW := pos + len("on update")
+		// Verify word boundaries around "on update".
+		if pos > 0 && isMySQLWordChar(extra[pos-1]) {
+			i = endKW
+			continue
+		}
+		if endKW < n && isMySQLWordChar(extra[endKW]) {
+			i = endKW
+			continue
+		}
+		j := endKW
+		for j < n && (extra[j] == ' ' || extra[j] == '\t') {
+			j++
+		}
+		if j >= n || !isMySQLWordChar(extra[j]) {
+			return ""
+		}
+		exprStart := j
+		for j < n && isMySQLWordChar(extra[j]) {
+			j++
+		}
+		// Include optional function argument list like CURRENT_TIMESTAMP(6) or current_timestamp().
+		if j < n && extra[j] == '(' {
+			depth := 0
+			for j < n {
+				if extra[j] == '(' {
+					depth++
+				} else if extra[j] == ')' {
+					depth--
+					j++
+					if depth == 0 {
+						break
+					}
+					continue
+				}
+				j++
+			}
+		}
+		return strings.TrimSpace(extra[exprStart:j])
+	}
+	return ""
+}
+
+func isMySQLWordChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }
 
 // normalizeMySQLDefaultExpr normalizes information_schema.COLUMNS.COLUMN_DEFAULT into a valid SQL
@@ -617,6 +703,199 @@ func isMySQLUnknownTable(err error) bool {
 	return errors.As(err, &me) && me.Number == 1109
 }
 
+// stripMySQLAutoIncrementOption strips the volatile table-level AUTO_INCREMENT=<N> counter
+// from the table-options tail of SHOW CREATE TABLE DDL while leaving all structural DDL and
+// quoted literals (such as COMMENT='AUTO_INCREMENT=42') completely untouched.
+func stripMySQLAutoIncrementOption(createSQL string) string {
+	n := len(createSQL)
+	if n == 0 {
+		return createSQL
+	}
+	// Locate the closing ')' of the CREATE TABLE (...) column/constraint definition block.
+	depth := 0
+	seenOpen := false
+	tailStart := -1
+	inSingle := false
+	inDouble := false
+	inBacktick := false
+	for i := 0; i < n; i++ {
+		ch := createSQL[i]
+		if inSingle {
+			if ch == '\\' && i+1 < n {
+				i++
+				continue
+			}
+			if ch == '\'' {
+				if i+1 < n && createSQL[i+1] == '\'' {
+					i++
+					continue
+				}
+				inSingle = false
+			}
+			continue
+		}
+		if inDouble {
+			if ch == '\\' && i+1 < n {
+				i++
+				continue
+			}
+			if ch == '"' {
+				if i+1 < n && createSQL[i+1] == '"' {
+					i++
+					continue
+				}
+				inDouble = false
+			}
+			continue
+		}
+		if inBacktick {
+			if ch == '`' {
+				if i+1 < n && createSQL[i+1] == '`' {
+					i++
+					continue
+				}
+				inBacktick = false
+			}
+			continue
+		}
+		switch ch {
+		case '\'':
+			inSingle = true
+		case '"':
+			inDouble = true
+		case '`':
+			inBacktick = true
+		case '(':
+			depth++
+			seenOpen = true
+		case ')':
+			if depth > 0 {
+				depth--
+				if seenOpen && depth == 0 {
+					tailStart = i + 1
+				}
+			}
+		}
+		if tailStart >= 0 {
+			break
+		}
+	}
+	if tailStart < 0 || tailStart >= n {
+		return createSQL
+	}
+
+	head := createSQL[:tailStart]
+	tail := createSQL[tailStart:]
+
+	var out strings.Builder
+	out.Grow(len(tail))
+	inSingle = false
+	inDouble = false
+	inBacktick = false
+	tn := len(tail)
+	for i := 0; i < tn; {
+		ch := tail[i]
+		if inSingle {
+			out.WriteByte(ch)
+			if ch == '\\' && i+1 < tn {
+				i++
+				out.WriteByte(tail[i])
+			} else if ch == '\'' {
+				if i+1 < tn && tail[i+1] == '\'' {
+					i++
+					out.WriteByte(tail[i])
+				} else {
+					inSingle = false
+				}
+			}
+			i++
+			continue
+		}
+		if inDouble {
+			out.WriteByte(ch)
+			if ch == '\\' && i+1 < tn {
+				i++
+				out.WriteByte(tail[i])
+			} else if ch == '"' {
+				if i+1 < tn && tail[i+1] == '"' {
+					i++
+					out.WriteByte(tail[i])
+				} else {
+					inDouble = false
+				}
+			}
+			i++
+			continue
+		}
+		if inBacktick {
+			out.WriteByte(ch)
+			if ch == '`' {
+				if i+1 < tn && tail[i+1] == '`' {
+					i++
+					out.WriteByte(tail[i])
+				} else {
+					inBacktick = false
+				}
+			}
+			i++
+			continue
+		}
+		if ch == '\'' {
+			inSingle = true
+			out.WriteByte(ch)
+			i++
+			continue
+		}
+		if ch == '"' {
+			inDouble = true
+			out.WriteByte(ch)
+			i++
+			continue
+		}
+		if ch == '`' {
+			inBacktick = true
+			out.WriteByte(ch)
+			i++
+			continue
+		}
+		// Match unquoted AUTO_INCREMENT = <digits>
+		const kw = "AUTO_INCREMENT"
+		if i+len(kw) <= tn && strings.EqualFold(tail[i:i+len(kw)], kw) &&
+			(i == 0 || !isMySQLWordChar(tail[i-1])) &&
+			(i+len(kw) == tn || !isMySQLWordChar(tail[i+len(kw)])) {
+			j := i + len(kw)
+			for j < tn && (tail[j] == ' ' || tail[j] == '\t') {
+				j++
+			}
+			if j < tn && tail[j] == '=' {
+				j++
+				for j < tn && (tail[j] == ' ' || tail[j] == '\t') {
+					j++
+				}
+				dStart := j
+				for j < tn && tail[j] >= '0' && tail[j] <= '9' {
+					j++
+				}
+				if j > dStart {
+					// Skip trailing spaces after AUTO_INCREMENT=N so surrounding options do not double-space.
+					for j < tn && (tail[j] == ' ' || tail[j] == '\t') {
+						j++
+					}
+					i = j
+					continue
+				}
+			}
+		}
+		out.WriteByte(ch)
+		i++
+	}
+	cleanedTail := strings.TrimRight(out.String(), " \t")
+	if strings.HasSuffix(cleanedTail, " ;") {
+		cleanedTail = strings.TrimRight(cleanedTail[:len(cleanedTail)-1], " \t") + ";"
+	}
+	return head + cleanedTail
+}
+
 func computeMySQLDesignFingerprint(spec *dto.TableDesignSpec) string {
 	payload := struct {
 		Dialect        dto.EngineType              `json:"dialect"`
@@ -641,7 +920,7 @@ func computeMySQLDesignFingerprint(spec *dto.TableDesignSpec) string {
 		Charset:        spec.Charset,
 		Collation:      spec.Collation,
 		Comment:        spec.Comment,
-		CreateTableSQL: spec.CreateTableSQL,
+		CreateTableSQL: stripMySQLAutoIncrementOption(spec.CreateTableSQL),
 		Columns:        spec.Columns,
 		Indexes:        spec.Indexes,
 		ForeignKeys:    spec.ForeignKeys,

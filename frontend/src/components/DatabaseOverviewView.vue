@@ -309,9 +309,9 @@ function onSchemaChange(ev: Event) {
   wsStore.setOverviewSchema(props.tab.id, nextSchema)
 }
 
-function openBrowse(name: string) {
+function openBrowse(name: string, objectKind: 'table' | 'view' | 'mview' = 'table') {
   if (!isSchemaConfirmed.value) return
-  void wsStore.openTableBrowse(props.tab.connectionId, props.tab.database, props.tab.schema, name)
+  void wsStore.openTableBrowse(props.tab.connectionId, props.tab.database, props.tab.schema, name, objectKind)
 }
 
 function openDdl(name: string) {
@@ -341,7 +341,9 @@ function onRowDblClick(row: OverviewRow) {
     openViewDef(row.name)
     return
   }
-  openBrowse(row.name)
+  const objectKind =
+    row.section === 'views' ? (row.kind === ObjectKind.ObjectMatView ? 'mview' : 'view') : 'table'
+  openBrowse(row.name, objectKind)
 }
 
 function openQuickQuery(name?: string) {
@@ -930,7 +932,12 @@ onBeforeUnmount(() => {
               type="button"
               class="btn btn-ghost btn-xs"
               title="实时浏览数据"
-              @click="openBrowse(row.name)"
+              @click="
+                openBrowse(
+                  row.name,
+                  row.section === 'views' ? (row.kind === ObjectKind.ObjectMatView ? 'mview' : 'view') : 'table',
+                )
+              "
             >
               浏览
             </button>

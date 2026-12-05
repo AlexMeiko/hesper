@@ -340,7 +340,8 @@ describe('Phase 4 Transparent Table Designer UI (Gate 4)', () => {
     await wrapper.find('[data-testid="designer-fk-name-0"]').setValue('fk_orders_user')
     await wrapper.find('[data-testid="designer-fk-local-col-select-0"]').setValue('user_id')
     await wrapper.find('[data-testid="designer-fk-ref-table-0"]').setValue('users')
-    await wrapper.find('[data-testid="designer-fk-ref-cols-0"]').setValue('id')
+    await wrapper.find('[data-testid="designer-fk-ref-col-input-0"]').setValue('id')
+    await wrapper.find('[data-testid="designer-fk-ref-col-add-0"]').trigger('click')
     await wrapper.find('[data-testid="designer-fk-on-delete-0"]').setValue('CASCADE')
 
     // Tab 4: Add CHECK constraint
@@ -367,10 +368,10 @@ describe('Phase 4 Transparent Table Designer UI (Gate 4)', () => {
     expect(wrapper.find('[data-testid="designer-plan-warnings"]').text()).toContain('隐式提交')
     expect(wrapper.findAll('[data-testid="designer-plan-step"]')).toHaveLength(1)
 
-    // Copy SQL button
+    // Copy SQL button appends terminating semicolon without doubling
     await wrapper.find('[data-testid="designer-copy-sql-btn"]').trigger('click')
     await flushPromises()
-    expect(copySpy).toHaveBeenCalledWith(expect.stringContaining('CREATE TABLE `orders`'))
+    expect(copySpy).toHaveBeenCalledWith(expect.stringMatching(/^CREATE TABLE `orders`.*;$/))
 
     // Apply on non-production green connection executes immediately
     await wrapper.find('[data-testid="designer-apply-btn"]').trigger('click')
@@ -1043,7 +1044,7 @@ describe('Phase 4 Transparent Table Designer UI (Gate 4)', () => {
     expect(loadSpy).toHaveBeenCalledTimes(1)
   })
 
-  it('preserves empty originalName for newly added alter items, keeps originalName on renamed items, and preserves trailing comma while typing composite FK refColumns', async () => {
+  it('preserves empty originalName for newly added alter items, keeps originalName on renamed items, and preserves exact FK refColumns containing commas', async () => {
     const connStore = useConnectionsStore()
     const wsStore = useWorkspaceStore()
 
@@ -1084,21 +1085,21 @@ describe('Phase 4 Transparent Table Designer UI (Gate 4)', () => {
     await wrapper.find('[data-testid="designer-idx-name-1"]').setValue('idx_items_sku')
     await wrapper.find('[data-testid="designer-idx-add-col-1"]').setValue('sku')
 
-    // Add a brand-new composite FK and verify typing "id," preserves the trailing comma before completing "id, tenant_id"
+    // Add a brand-new composite FK preserving exact identifier containing comma ("region,id") and column order
     await wrapper.find('[data-testid="designer-tab-foreign_keys"]').trigger('click')
     await wrapper.find('[data-testid="designer-add-fk-btn"]').trigger('click')
     await wrapper.find('[data-testid="designer-fk-name-0"]').setValue('fk_items_parent')
     await wrapper.find('[data-testid="designer-fk-local-col-select-0"]').setValue('id')
     await wrapper.find('[data-testid="designer-fk-local-col-select-0"]').setValue('sku')
     await wrapper.find('[data-testid="designer-fk-ref-table-0"]').setValue('parents')
-    const refColsInput = wrapper.find('[data-testid="designer-fk-ref-cols-0"]')
-    await refColsInput.setValue('id,')
+    const refColInput = wrapper.find('[data-testid="designer-fk-ref-col-input-0"]')
+    await refColInput.setValue('region,id')
+    await wrapper.find('[data-testid="designer-fk-ref-col-add-0"]').trigger('click')
+    await refColInput.setValue('tenant_id')
+    await refColInput.trigger('keydown', { key: 'Enter' })
     await nextTick()
-    expect((refColsInput.element as HTMLInputElement).value).toBe('id,')
-    await refColsInput.setValue('id, tenant_id')
-    await refColsInput.trigger('blur')
-    await nextTick()
-    expect((refColsInput.element as HTMLInputElement).value).toBe('id, tenant_id')
+    expect(wrapper.find('[data-testid="designer-fk-ref-col-chip-0-0"]').text()).toContain('region,id')
+    expect(wrapper.find('[data-testid="designer-fk-ref-col-chip-0-1"]').text()).toContain('tenant_id')
 
     // Add a brand-new CHECK constraint in alter mode
     await wrapper.find('[data-testid="designer-tab-checks"]').trigger('click')
@@ -1112,18 +1113,386 @@ describe('Phase 4 Transparent Table Designer UI (Gate 4)', () => {
 
     expect(previewSpy).toHaveBeenCalledTimes(1)
     const sentDraft = previewSpy.mock.calls[0][0].draft
-    // Pre-existing renamed column preserves originalName="price"
     expect(sentDraft.columns?.[1]).toMatchObject({ originalName: 'price', name: 'unit_price' })
-    // Newly added column/index/FK/check all preserve originalName=""
     expect(sentDraft.columns?.[3]).toMatchObject({ originalName: '', name: 'sku' })
     expect(sentDraft.indexes?.[0]).toMatchObject({ originalName: 'idx_items_price', name: 'idx_items_price' })
     expect(sentDraft.indexes?.[1]).toMatchObject({ originalName: '', name: 'idx_items_sku' })
     expect(sentDraft.foreignKeys?.[0]).toMatchObject({
       originalName: '',
       name: 'fk_items_parent',
-      refColumns: ['id', 'tenant_id'],
+      refColumns: ['region,id', 'tenant_id'],
     })
     expect(sentDraft.checks?.[0]).toMatchObject({ originalName: 'chk_items_price', name: 'chk_items_price' })
     expect(sentDraft.checks?.[1]).toMatchObject({ originalName: '', name: 'chk_sku_len' })
+  })
+
+  it('invalidates consumed plan immediately on CREATE success when reload fails, retains per-tab report for reopening, and copies multi-step SQL with semicolons', async () => {
+    const connStore = useConnectionsStore()
+    const wsStore = useWorkspaceStore()
+    const uiStore = useUiStore()
+    const schemaStore = useSchemaStore()
+
+    const conn = makeConn({ id: 'pg-cr', name: 'dev-pg', driver: EngineType.EnginePostgres, envColor: 'green' })
+    connStore.connections = [conn]
+    connStore.activeMap['pg-cr'] = makeConnectResult({
+      connectionId: 'pg-cr',
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'app_db',
+      currentSchema: 'public',
+    })
+
+    vi.spyOn(schemaStore, 'refreshSchemaAfterDDL').mockResolvedValue({
+      objects: 'refreshed',
+      catalog: 'refreshed',
+      current: () => ({ objects: 'refreshed', catalog: 'refreshed' }),
+    })
+    vi.spyOn(api, 'previewTableDesign').mockResolvedValue({
+      mode: 'create',
+      engine: EngineType.EnginePostgres,
+      targetSnapshot: makeSnapshot({ connectionId: 'pg-cr' }),
+      planAtomicity: DDLAtomicity.AtomicityTransactional,
+      requiresTableRebuild: false,
+      steps: [
+        { index: 0, title: '建表', sql: 'CREATE TABLE "public"."widgets" ("id" BIGINT PRIMARY KEY)' },
+        { index: 1, title: '建索引', sql: 'CREATE INDEX idx_w ON "public"."widgets"("id");' },
+      ],
+      canApply: true,
+      confirmTarget: 'dev-pg/app_db/public/widgets',
+    })
+    const copySpy = vi.spyOn(clipboard, 'copyToClipboard').mockResolvedValue(true)
+    const report: MigrationReport = {
+      planAtomicity: DDLAtomicity.AtomicityTransactional,
+      overallStatus: 'succeeded',
+      stepResults: [
+        { index: 0, targets: ['widgets'], title: '建表', sql: 'CREATE TABLE ...', outcome: StepOutcome.StepApplied },
+      ],
+      requireInspectDdl: false,
+      succeededCount: 1,
+      failedCount: 0,
+      unknownCount: 0,
+    }
+    vi.spyOn(api, 'applyTableDesign').mockResolvedValue(report)
+    const loadSpy = vi
+      .spyOn(api, 'loadTableDesign')
+      .mockRejectedValueOnce({ code: ErrorCode.ErrConnectionFailed, message: 'reload failed', retrySafe: true })
+      .mockResolvedValueOnce(makeAlterSpec({ table: 'widgets', fingerprint: 'fp-widgets-1' }))
+
+    const tab = await wsStore.openTableDesigner('pg-cr', 'app_db', 'public', '')
+    const wrapper = mount(TableDesignerView, { props: { tab: tab!, active: true } })
+    await flushPromises()
+
+    await wrapper.find('[data-testid="designer-table-name-input"]').setValue('widgets')
+    await wrapper.find('[data-testid="designer-tab-sql_preview"]').trigger('click')
+    await flushPromises()
+
+    // Copy multi-step SQL terminates step 0 with ';' and avoids doubling ';' on step 1
+    await wrapper.find('[data-testid="designer-copy-sql-btn"]').trigger('click')
+    await flushPromises()
+    expect(copySpy).toHaveBeenCalledWith(
+      'CREATE TABLE "public"."widgets" ("id" BIGINT PRIMARY KEY);\n\nCREATE INDEX idx_w ON "public"."widgets"("id");',
+    )
+
+    // Apply succeeds, but post-create loadTableDesign fails -> consumed plan MUST be invalidated and Apply disabled
+    await wrapper.find('[data-testid="designer-apply-btn"]').trigger('click')
+    await flushPromises()
+    expect(tab!.mode).toBe('alter')
+    expect(tab!.table).toBe('widgets')
+    expect(wrapper.findAll('[data-testid="designer-plan-step"]')).toHaveLength(0)
+    expect((wrapper.find('[data-testid="designer-apply-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    // Simulate another tab closing/replacing the shared DDLReportModal -> per-tab reopen button restores exact report
+    uiStore.closeDdlReportModal()
+    expect(uiStore.ddlReportModal).toBeNull()
+    await wrapper.find('[data-testid="designer-reopen-report-btn"]').trigger('click')
+    expect(uiStore.ddlReportModal?.report).toEqual(report)
+    expect(uiStore.ddlReportModal?.targetSummary).toContain('widgets')
+
+    // Reload succeeds -> live spec loaded cleanly
+    await wrapper.find('[data-testid="designer-reload-live-btn"]').trigger('click')
+    await flushPromises()
+    expect(loadSpy).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps outcome_unknown locked across loadPreview and supports CREATE verification without resetting draft', async () => {
+    const connStore = useConnectionsStore()
+    const wsStore = useWorkspaceStore()
+    const uiStore = useUiStore()
+    const schemaStore = useSchemaStore()
+
+    const conn = makeConn({ id: 'pg-unk', name: 'dev-pg', driver: EngineType.EnginePostgres, envColor: 'green' })
+    connStore.connections = [conn]
+    connStore.activeMap['pg-unk'] = makeConnectResult({
+      connectionId: 'pg-unk',
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'app_db',
+      currentSchema: 'public',
+    })
+    vi.spyOn(schemaStore, 'refreshSchemaAfterDDL').mockResolvedValue({
+      objects: 'refreshed',
+      catalog: 'refreshed',
+      current: () => ({ objects: 'refreshed', catalog: 'refreshed' }),
+    })
+
+    const planResp: TableDesignPlan = {
+      mode: 'create',
+      engine: EngineType.EnginePostgres,
+      targetSnapshot: makeSnapshot({ connectionId: 'pg-unk' }),
+      planAtomicity: DDLAtomicity.AtomicityTransactional,
+      requiresTableRebuild: false,
+      steps: [{ index: 0, title: '建表', sql: 'CREATE TABLE "public"."draft_orders" ("id" BIGINT PRIMARY KEY)' }],
+      canApply: true,
+      confirmTarget: 'dev-pg/app_db/public/draft_orders',
+    }
+    vi.spyOn(api, 'previewTableDesign').mockResolvedValue(planResp)
+    vi.spyOn(api, 'applyTableDesign').mockResolvedValue({
+      planAtomicity: DDLAtomicity.AtomicityTransactional,
+      overallStatus: 'outcome_unknown',
+      stepResults: [
+        {
+          index: 0,
+          targets: ['draft_orders'],
+          title: '建表',
+          sql: 'CREATE TABLE "public"."draft_orders" ("id" BIGINT PRIMARY KEY)',
+          outcome: StepOutcome.StepOutcomeUnknown,
+          recoveryFact: 'verify_table_ddl',
+          rawDbError: 'EOF after COMMIT write',
+        },
+      ],
+      requireInspectDdl: true,
+      succeededCount: 0,
+      failedCount: 0,
+      unknownCount: 1,
+    })
+    const loadSpy = vi.spyOn(api, 'loadTableDesign').mockRejectedValueOnce({
+      code: ErrorCode.ErrNotFound,
+      message: 'table draft_orders not found',
+      retrySafe: true,
+    })
+
+    const tab = await wsStore.openTableDesigner('pg-unk', 'app_db', 'public', '')
+    const wrapper = mount(TableDesignerView, { props: { tab: tab!, active: true } })
+    await flushPromises()
+
+    await wrapper.find('[data-testid="designer-table-name-input"]').setValue('draft_orders')
+    await wrapper.find('[data-testid="designer-tab-sql_preview"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-testid="designer-apply-btn"]').trigger('click')
+    await flushPromises()
+
+    // Persistent outcome_unknown banner locks Apply even after refreshing preview!
+    expect(wrapper.find('[data-testid="designer-unknown-outcome-banner"]').exists()).toBe(true)
+    await wrapper.find('[data-testid="designer-refresh-preview-btn"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="designer-unknown-outcome-banner"]').exists()).toBe(true)
+    expect((wrapper.find('[data-testid="designer-apply-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+    expect((wrapper.find('[data-testid="designer-unknown-ack-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    // Reopen report button inside unknown banner works
+    uiStore.closeDdlReportModal()
+    await wrapper.find('[data-testid="designer-unknown-view-report-btn"]').trigger('click')
+    expect(uiStore.ddlReportModal?.report.overallStatus).toBe('outcome_unknown')
+
+    // Verify target inspects attemptedTable "draft_orders" -> ErrNotFound keeps create draft intact & unlocks ack!
+    await wrapper.find('[data-testid="designer-unknown-verify-btn"]').trigger('click')
+    await flushPromises()
+    expect(loadSpy).toHaveBeenCalledWith('pg-unk', 'app_db', 'public', 'draft_orders')
+    expect((wrapper.find('[data-testid="designer-table-name-input"]').element as HTMLInputElement).value).toBe('draft_orders')
+    expect(wrapper.find('[data-testid="designer-unknown-inspect-msg"]').text()).toContain('未找到表')
+    expect((wrapper.find('[data-testid="designer-unknown-ack-btn"]').element as HTMLButtonElement).disabled).toBe(false)
+
+    // Explicit acknowledgment clears lock so fresh preview can be applied
+    await wrapper.find('[data-testid="designer-unknown-ack-btn"]').trigger('click')
+    await nextTick()
+    expect(wrapper.find('[data-testid="designer-unknown-outcome-banner"]').exists()).toBe(false)
+    expect((wrapper.find('[data-testid="designer-apply-btn"]').element as HTMLButtonElement).disabled).toBe(false)
+  })
+
+  it('rejects stale preview after connection epoch change, confirms before discarding dirty draft from recovery banner, and locks chip controls during loadingSpec', async () => {
+    const connStore = useConnectionsStore()
+    const wsStore = useWorkspaceStore()
+    const uiStore = useUiStore()
+
+    const conn = makeConn({ id: 'pg-race', name: 'dev-pg', driver: EngineType.EnginePostgres, envColor: 'green' })
+    connStore.connections = [conn]
+    connStore.activeMap['pg-race'] = makeConnectResult({
+      connectionId: 'pg-race',
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'app_db',
+      currentSchema: 'public',
+    })
+
+    let resolveReload!: (spec: TableDesignSpec) => void
+    const loadSpy = vi
+      .spyOn(api, 'loadTableDesign')
+      .mockResolvedValueOnce(makeAlterSpec())
+      .mockImplementationOnce(
+        () =>
+          new Promise<TableDesignSpec>((resolve) => {
+            resolveReload = resolve
+          }),
+      )
+
+    let resolveStalePreview!: (plan: TableDesignPlan) => void
+    vi.spyOn(api, 'previewTableDesign')
+      .mockImplementationOnce(
+        () =>
+          new Promise<TableDesignPlan>((resolve) => {
+            resolveStalePreview = resolve
+          }),
+      )
+      .mockRejectedValueOnce({
+        code: ErrorCode.ErrSchemaChanged,
+        message: '表结构已变更',
+        retrySafe: false,
+      })
+
+    const tab = await wsStore.openTableDesigner('pg-race', 'app_db', 'public', 'items')
+    const wrapper = mount(TableDesignerView, { props: { tab: tab!, active: true } })
+    await flushPromises()
+
+    // Start preview on epoch 0, then simulate connection epoch change (e.g. saveConnection) before response resolves
+    await wrapper.find('[data-testid="designer-tab-sql_preview"]').trigger('click')
+    await nextTick()
+    const epochBefore = connStore.getConnectionEpoch('pg-race')
+    vi.spyOn(api, 'saveConnection').mockResolvedValue(conn)
+    vi.spyOn(api, 'listConnections').mockResolvedValue([conn])
+    await connStore.saveConnection({
+      id: 'pg-race',
+      name: 'dev-pg',
+      driver: EngineType.EnginePostgres,
+      envColor: 'green',
+      readOnly: false,
+      params: conn.params,
+      updatePassword: false,
+    })
+    expect(connStore.getConnectionEpoch('pg-race')).toBeGreaterThan(epochBefore)
+
+    // Stale preview resolves -> MUST be rejected (no steps rendered, loadedConnEpoch stays stale)
+    resolveStalePreview({
+      mode: 'alter',
+      engine: EngineType.EnginePostgres,
+      targetSnapshot: makeSnapshot({ connectionId: 'pg-race' }),
+      planAtomicity: DDLAtomicity.AtomicityTransactional,
+      requiresTableRebuild: false,
+      steps: [{ index: 0, title: '过时步骤', sql: 'ALTER TABLE stale' }],
+      canApply: true,
+      confirmTarget: 'dev-pg/app_db/public/items',
+      originalFingerprint: 'fp-items-v1',
+    })
+    await flushPromises()
+    expect(wrapper.findAll('[data-testid="designer-plan-step"]')).toHaveLength(0)
+    expect(tab!.loadedConnEpoch).toBe(epochBefore)
+
+    // Make draft dirty and trigger recovery reload -> canceling confirm keeps banner and skips loadTableDesign
+    await wrapper.find('[data-testid="designer-tab-columns"]').trigger('click')
+    await wrapper.find('[data-testid="designer-col-name-1"]').setValue('price_dirty')
+    expect(tab!.dirty).toBe(true)
+
+    const confirmSpy = vi.spyOn(uiStore, 'requestConfirm').mockResolvedValueOnce(false).mockResolvedValueOnce(true)
+    await wrapper.find('[data-testid="designer-reload-live-btn"]').trigger('click')
+    await flushPromises()
+    expect(confirmSpy).toHaveBeenCalledTimes(1)
+    expect(loadSpy).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-testid="designer-schema-changed-banner"]').exists()).toBe(true)
+
+    // Confirm reload -> enters loadingSpec; verify index column chip remove button is disabled while loading!
+    const reloadPromise = wrapper.find('[data-testid="designer-reload-live-btn"]').trigger('click')
+    await nextTick()
+    await wrapper.find('[data-testid="designer-tab-indexes"]').trigger('click')
+    await nextTick()
+    expect((wrapper.find('[data-testid="designer-idx-col-remove-0-0"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    resolveReload(makeAlterSpec({ fingerprint: 'fp-items-v2' }))
+    await reloadPromise
+    await flushPromises()
+    expect(loadSpy).toHaveBeenCalledTimes(2)
+    expect((wrapper.find('[data-testid="designer-idx-col-remove-0-0"]').element as HTMLButtonElement).disabled).toBe(false)
+  })
+
+  it('preserves exact catalog table names with spaces, loads DB schemas for DB-level New Table, blocks disconnect during in-flight Apply, and hides 设计表 on view browse', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const wsStore = useWorkspaceStore()
+    const uiStore = useUiStore()
+
+    const conn = makeConn({ id: 'pg-edge', name: 'dev-pg', driver: EngineType.EnginePostgres, envColor: 'green' })
+    connStore.connections = [conn]
+    connStore.activeMap['pg-edge'] = makeConnectResult({
+      connectionId: 'pg-edge',
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'app_db',
+      currentSchema: 'other_db_schema',
+    })
+    schemaStore.databasesMap['pg-edge'] = [
+      { name: 'app_db', isSystem: false },
+      { name: 'analytics_db', isSystem: false },
+    ]
+
+    // 1. Exact table name with leading space preserved verbatim
+    const loadDesignSpy = vi.spyOn(api, 'loadTableDesign').mockResolvedValue(makeAlterSpec({ table: ' items' }))
+    const spacedTab = await wsStore.openTableDesigner('pg-edge', 'app_db', 'public', ' items')
+    expect(spacedTab?.mode).toBe('alter')
+    expect(spacedTab?.table).toBe(' items')
+    mount(TableDesignerView, { props: { tab: spacedTab!, active: true } })
+    await flushPromises()
+    expect(loadDesignSpy).toHaveBeenCalledWith('pg-edge', 'app_db', 'public', ' items')
+
+    // 2. DB-level New Table loads schemas for target DB (NEVER falling back to connection-wide currentSchema!)
+    const listSchemasSpy = vi
+      .spyOn(api, 'listSchemaInfos')
+      .mockResolvedValueOnce(makeSchemaInfos(['reporting']))
+      .mockResolvedValueOnce([])
+    const dbNewTab = await wsStore.openTableDesigner('pg-edge', 'analytics_db', '', '')
+    expect(listSchemasSpy).toHaveBeenCalledWith('pg-edge', 'analytics_db')
+    expect(dbNewTab?.mode).toBe('create')
+    expect(dbNewTab?.schema).toBe('reporting')
+
+    // When target DB has no schemas at all, returns null without falling back to "other_db_schema"
+    const emptySchemaTab = await wsStore.openTableDesigner('pg-edge', 'empty_db', '', '')
+    expect(emptySchemaTab).toBeNull()
+
+    // 3. Disconnect blocked when designer Apply starts during confirmation OR during closeTabsByConnection
+    const discSpy = vi.spyOn(api, 'disconnect').mockResolvedValue()
+    wsStore.setDesignerTabState(spacedTab!.id, { dirty: true, applying: false })
+    let resolveConfirm!: (ok: boolean) => void
+    vi.spyOn(uiStore, 'requestConfirm').mockImplementationOnce(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveConfirm = resolve
+        }),
+    )
+    const expWrapper = mount(ExplorerSidebar)
+    await flushPromises()
+    const discClick = expWrapper.find('[title="断开连接"]').trigger('click')
+    await nextTick()
+    // Apply starts while disconnect confirm dialog is awaiting
+    wsStore.setDesignerTabState(spacedTab!.id, { applying: true })
+    resolveConfirm(true)
+    await discClick
+    await flushPromises()
+    expect(discSpy).not.toHaveBeenCalled()
+    expect(connStore.activeMap['pg-edge']).toBeDefined()
+    expect(schemaStore.databasesMap['pg-edge']).toHaveLength(2)
+
+    // Direct connStore.disconnect with beforeClose returning false keeps activeMap & schema cache intact
+    const directRes = await connStore.disconnect('pg-edge', {
+      beforeClose: () => wsStore.closeTabsByConnection('pg-edge'),
+    })
+    expect(directRes).toBe(false)
+    expect(discSpy).not.toHaveBeenCalled()
+    expect(connStore.activeMap['pg-edge']).toBeDefined()
+    expect(schemaStore.databasesMap['pg-edge']).toHaveLength(2)
+
+    // 4. Browsing a view / materialized view hides [设计表] in TableBrowseView while keeping 结构 / DDL
+    const viewBrowseTab = makeBrowseTab({
+      id: 'browse-view-1',
+      connectionId: 'pg-edge',
+      table: 'v_items',
+      objectKind: 'view',
+    })
+    const viewBrowseWrapper = mount(TableBrowseView, { props: { tab: viewBrowseTab, active: true } })
+    await flushPromises()
+    expect(viewBrowseWrapper.find('[data-testid="browse-design-table-btn"]').exists()).toBe(false)
+    expect(viewBrowseWrapper.text()).toContain('结构 / DDL')
   })
 })

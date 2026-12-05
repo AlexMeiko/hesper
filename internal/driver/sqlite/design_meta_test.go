@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -251,8 +252,10 @@ func TestSQLiteInspectTableDesign_UnsupportedAndNotFound(t *testing.T) {
 	c := openTestSQLiteConn(t, ":memory:", true)
 	ctx := context.Background()
 
-	if _, err := c.InspectTableDesign(ctx, "main", "", "missing_tbl"); err == nil {
-		t.Fatalf("expected ErrNotFound for missing table")
+	_, err := c.InspectTableDesign(ctx, "main", "", "missing_tbl")
+	var ae *dto.AppError
+	if !errors.As(err, &ae) || ae.Code != dto.ErrNotFound {
+		t.Fatalf("expected ErrNotFound for missing table, got %v", err)
 	}
 
 	cRW := openTestSQLiteConn(t, ":memory:", false)
@@ -338,5 +341,79 @@ func TestSQLiteInspectTableDesign_DependentViewComplexSQLAndImplicitRefPK(t *tes
 	}
 	if pos["v_subquery"] >= pos["v_hop2"] {
 		t.Fatalf("expected v_subquery before v_hop2, got order %+v", pos)
+	}
+}
+
+func TestSQLiteInspectTableDesign_ScopedCTEPrimaryKeyDescAndDeferrableFK(t *testing.T) {
+	c := openTestSQLiteConn(t, ":memory:", false)
+	ctx := context.Background()
+
+	setup := []string{
+		`CREATE TABLE parents (
+			id INTEGER PRIMARY KEY
+		)`,
+		`CREATE TABLE desc_pk_col (
+			id INTEGER PRIMARY KEY DESC,
+			parent_id INTEGER REFERENCES parents(id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+			other_id INTEGER,
+			CONSTRAINT fk_other FOREIGN KEY (other_id) REFERENCES parents(id) NOT DEFERRABLE INITIALLY IMMEDIATE
+		)`,
+		`CREATE TABLE desc_pk_tbl (
+			id INTEGER,
+			name TEXT,
+			PRIMARY KEY (id DESC)
+		)`,
+		// Outer query references desc_pk_col while an inner EXISTS subquery defines a CTE with the same name!
+		`CREATE VIEW v_outer_with_inner_cte AS
+			SELECT id FROM desc_pk_col
+			WHERE EXISTS (WITH desc_pk_col AS (SELECT 1 AS x) SELECT x FROM desc_pk_col)`,
+		// Outer WITH shadows desc_pk_col completely -> must NOT be included!
+		`CREATE VIEW v_shadowed_by_outer_cte AS
+			WITH desc_pk_col AS (SELECT 1 AS id)
+			SELECT id FROM desc_pk_col`,
+	}
+	for _, stmt := range setup {
+		if _, err := c.Exec(ctx, driver.BoundStatement{SQL: stmt}); err != nil {
+			t.Fatalf("exec %q failed: %v", stmt, err)
+		}
+	}
+
+	spec, err := c.InspectTableDesign(ctx, "main", "", "desc_pk_col")
+	if err != nil {
+		t.Fatalf("InspectTableDesign(desc_pk_col) failed: %v", err)
+	}
+	colByName := make(map[string]dto.DesignerColumn)
+	for _, col := range spec.Columns {
+		colByName[col.Name] = col
+	}
+	if !colByName["id"].PrimaryKey || !colByName["id"].PrimaryKeyDesc || colByName["id"].AutoIncrement {
+		t.Fatalf("expected INTEGER PRIMARY KEY DESC to have PrimaryKey=true, PrimaryKeyDesc=true, AutoIncrement=false; got %+v", colByName["id"])
+	}
+
+	fkByCol := make(map[string]dto.DesignerForeignKey)
+	for _, fk := range spec.ForeignKeys {
+		if len(fk.Columns) == 1 {
+			fkByCol[fk.Columns[0]] = fk
+		}
+	}
+	if fkByCol["parent_id"].Deferrable != "DEFERRABLE INITIALLY DEFERRED" {
+		t.Fatalf("expected parent_id FK Deferrable='DEFERRABLE INITIALLY DEFERRED', got %+v", fkByCol["parent_id"])
+	}
+	if fkByCol["other_id"].Name != "fk_other" || fkByCol["other_id"].Deferrable != "NOT DEFERRABLE INITIALLY IMMEDIATE" {
+		t.Fatalf("expected other_id FK fk_other with 'NOT DEFERRABLE INITIALLY IMMEDIATE', got %+v", fkByCol["other_id"])
+	}
+
+	// Verify scoped CTE detection: v_outer_with_inner_cte MUST be detected, v_shadowed_by_outer_cte MUST NOT!
+	if len(spec.DependentViews) != 1 || spec.DependentViews[0].Name != "v_outer_with_inner_cte" {
+		t.Fatalf("expected exactly [v_outer_with_inner_cte], got %+v", spec.DependentViews)
+	}
+
+	// Verify table-level PRIMARY KEY (id DESC) as well.
+	specTbl, err := c.InspectTableDesign(ctx, "main", "", "desc_pk_tbl")
+	if err != nil {
+		t.Fatalf("InspectTableDesign(desc_pk_tbl) failed: %v", err)
+	}
+	if !specTbl.Columns[0].PrimaryKey || !specTbl.Columns[0].PrimaryKeyDesc || specTbl.Columns[0].AutoIncrement {
+		t.Fatalf("expected table-level PRIMARY KEY (id DESC) to set PrimaryKeyDesc=true AutoIncrement=false, got %+v", specTbl.Columns[0])
 	}
 }

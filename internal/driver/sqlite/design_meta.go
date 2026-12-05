@@ -130,6 +130,7 @@ func (c *Conn) InspectTableDesign(ctx context.Context, db, _, table string) (*dt
 			DefaultExpr:       dfltPtr,
 			PrimaryKey:        pk > 0,
 			PrimaryKeyOrdinal: pk,
+			PrimaryKeyDesc:    parsedDDL.pkDescByCol[lowerName],
 			IsGenerated:       isGen,
 			GeneratedExpr:     parsedDDL.genExprByCol[lowerName],
 			GeneratedStored:   genStored,
@@ -141,17 +142,6 @@ func (c *Conn) InspectTableDesign(ctx context.Context, db, _, table string) (*dt
 		return nil, classifySQLiteError(err)
 	}
 	_ = colRows.Close()
-
-	hasGlobalAutoInc := hasSQLiteAutoIncrementKeyword(rawDDL)
-	for i := range spec.Columns {
-		col := &spec.Columns[i]
-		lowerName := strings.ToLower(col.Name)
-		if pkCount == 1 && col.PrimaryKey && !spec.WithoutRowID && strings.EqualFold(strings.TrimSpace(col.DataType), "INTEGER") {
-			if parsedDDL.autoIncByCol[lowerName] || hasGlobalAutoInc {
-				col.AutoIncrement = true
-			}
-		}
-	}
 
 	// 2. Standalone indexes + inline UNIQUE/PK indexes via PRAGMA index_list/index_info + sqlite_master.
 	idxSQLByName := make(map[string]string)
@@ -186,7 +176,11 @@ func (c *Conn) InspectTableDesign(ctx context.Context, db, _, table string) (*dt
 	if err != nil {
 		return nil, err
 	}
+	pkAutoIndexExists := false
 	for _, meta := range idxMetas {
+		if meta.origin == "pk" {
+			pkAutoIndexExists = true
+		}
 		rawCreate := idxSQLByName[strings.ToLower(meta.name)]
 		whereClause := ""
 		if meta.partial && rawCreate != "" {
@@ -212,6 +206,20 @@ func (c *Conn) InspectTableDesign(ctx context.Context, db, _, table string) (*dt
 		}
 		return strings.ToLower(spec.Indexes[i].Name) < strings.ToLower(spec.Indexes[j].Name)
 	})
+
+	// Only a single-column rowid-alias INTEGER PRIMARY KEY (not DESC, not WITHOUT ROWID, no pk autoindex)
+	// can carry AUTOINCREMENT.
+	hasGlobalAutoInc := hasSQLiteAutoIncrementKeyword(rawDDL)
+	for i := range spec.Columns {
+		col := &spec.Columns[i]
+		lowerName := strings.ToLower(col.Name)
+		if pkCount == 1 && col.PrimaryKey && !col.PrimaryKeyDesc && !spec.WithoutRowID && !pkAutoIndexExists &&
+			strings.EqualFold(strings.TrimSpace(col.DataType), "INTEGER") {
+			if parsedDDL.autoIncByCol[lowerName] || hasGlobalAutoInc {
+				col.AutoIncrement = true
+			}
+		}
+	}
 
 	// 3. Foreign keys via PRAGMA foreign_key_list (grouped by id, ordered by seq).
 	if err := c.loadSQLiteDesignForeignKeys(ctx, db, actualName, master, parsedDDL, spec); err != nil {
@@ -358,13 +366,13 @@ func (c *Conn) loadSQLiteDesignForeignKeys(
 
 	sort.Ints(groupIDs)
 
-	// Collect parsed explicit FK constraint names by signature (cols + refTable).
-	fkNamesBySig := make(map[string][]string)
+	// Collect parsed FK metadata (explicit constraint names & DEFERRABLE clauses) by signature (cols + refTable).
+	fkMetaBySig := make(map[string][]parsedSQLiteFKMeta)
 	usedFKNames := make(map[string]bool)
-	for _, pf := range parsed.fkNames {
+	for _, pf := range parsed.fkMetas {
+		sig := sqliteFKSig(pf.cols, pf.refTable)
+		fkMetaBySig[sig] = append(fkMetaBySig[sig], pf)
 		if pf.name != "" {
-			sig := sqliteFKSig(pf.cols, pf.refTable)
-			fkNamesBySig[sig] = append(fkNamesBySig[sig], pf.name)
 			usedFKNames[strings.ToLower(pf.name)] = true
 		}
 	}
@@ -409,10 +417,13 @@ func (c *Conn) loadSQLiteDesignForeignKeys(
 
 		sig := sqliteFKSig(fromCols, resolvedRefTable)
 		fkName := ""
-		if list := fkNamesBySig[sig]; len(list) > 0 {
-			fkName = list[0]
-			fkNamesBySig[sig] = list[1:]
-		} else {
+		deferrable := ""
+		if list := fkMetaBySig[sig]; len(list) > 0 {
+			fkName = list[0].name
+			deferrable = list[0].deferrable
+			fkMetaBySig[sig] = list[1:]
+		}
+		if fkName == "" {
 			baseIdx := id + 1
 			for {
 				cand := fmt.Sprintf("fk_%s_%d", actualName, baseIdx)
@@ -433,6 +444,7 @@ func (c *Conn) loadSQLiteDesignForeignKeys(
 			RefColumns:   toCols,
 			OnUpdate:     g.onUpdate,
 			OnDelete:     g.onDelete,
+			Deferrable:   deferrable,
 		})
 	}
 	return nil
@@ -837,10 +849,11 @@ type parsedSQLiteCheck struct {
 	expression string
 }
 
-type parsedSQLiteFKName struct {
-	name     string
-	cols     []string
-	refTable string
+type parsedSQLiteFKMeta struct {
+	name       string
+	cols       []string
+	refTable   string
+	deferrable string
 }
 
 type parsedSQLiteTableDDL struct {
@@ -849,8 +862,9 @@ type parsedSQLiteTableDDL struct {
 	genExprByCol   map[string]string
 	collationByCol map[string]string
 	autoIncByCol   map[string]bool
+	pkDescByCol    map[string]bool
 	checks         []parsedSQLiteCheck
-	fkNames        []parsedSQLiteFKName
+	fkMetas        []parsedSQLiteFKMeta
 }
 
 func parseSQLiteCreateTableDDL(ddl string) parsedSQLiteTableDDL {
@@ -858,6 +872,7 @@ func parseSQLiteCreateTableDDL(ddl string) parsedSQLiteTableDDL {
 		genExprByCol:   make(map[string]string),
 		collationByCol: make(map[string]string),
 		autoIncByCol:   make(map[string]bool),
+		pkDescByCol:    make(map[string]bool),
 	}
 	toks := tokenizeSQLite(ddl)
 	if len(toks) == 0 {
@@ -984,11 +999,20 @@ func parseSQLiteTableConstraintElement(ddl string, elem []sqliteToken, out *pars
 				}
 			}
 		}
-	case elem[idx].isKeyword("FOREIGN"):
-		// FOREIGN KEY (col1, col2) REFERENCES ref_table ...
-		if constraintName == "" {
-			return
+	case elem[idx].isKeyword("PRIMARY"):
+		// PRIMARY KEY (col1 [ASC|DESC], col2 [ASC|DESC], ...)
+		j := idx + 1
+		if j < len(elem) && elem[j].isKeyword("KEY") {
+			j++
 		}
+		if j < len(elem) && elem[j].kind == sTokLParen {
+			colClose := findMatchingRParen(elem, j)
+			if colClose > j {
+				parseSQLitePKColumns(elem[j+1:colClose], out)
+			}
+		}
+	case elem[idx].isKeyword("FOREIGN"):
+		// FOREIGN KEY (col1, col2) REFERENCES ref_table [(ref_cols)] ... [NOT] DEFERRABLE [INITIALLY ...]
 		j := idx + 1
 		if j < len(elem) && elem[j].isKeyword("KEY") {
 			j++
@@ -1008,13 +1032,117 @@ func parseSQLiteTableConstraintElement(ddl string, elem []sqliteToken, out *pars
 		}
 		j = colClose + 1
 		if j+1 < len(elem) && elem[j].isKeyword("REFERENCES") && elem[j+1].isIdent() {
-			out.fkNames = append(out.fkNames, parsedSQLiteFKName{
-				name:     constraintName,
-				cols:     cols,
-				refTable: elem[j+1].text,
+			refTable := elem[j+1].text
+			defClause := extractSQLiteFKDeferrable(elem[j+2:], false)
+			out.fkMetas = append(out.fkMetas, parsedSQLiteFKMeta{
+				name:       constraintName,
+				cols:       cols,
+				refTable:   refTable,
+				deferrable: defClause,
 			})
 		}
 	}
+}
+
+func parseSQLitePKColumns(inner []sqliteToken, out *parsedSQLiteTableDDL) {
+	depth := 0
+	segStart := 0
+	handleSeg := func(seg []sqliteToken) {
+		if len(seg) == 0 || !seg[0].isIdent() {
+			return
+		}
+		colName := strings.ToLower(seg[0].text)
+		d := 0
+		for k := 1; k < len(seg); k++ {
+			switch seg[k].kind {
+			case sTokLParen:
+				d++
+			case sTokRParen:
+				if d > 0 {
+					d--
+				}
+			default:
+				if d == 0 && seg[k].isKeyword("DESC") {
+					out.pkDescByCol[colName] = true
+				}
+			}
+		}
+	}
+	for i := 0; i < len(inner); i++ {
+		switch inner[i].kind {
+		case sTokLParen:
+			depth++
+		case sTokRParen:
+			if depth > 0 {
+				depth--
+			}
+		case sTokComma:
+			if depth == 0 {
+				handleSeg(inner[segStart:i])
+				segStart = i + 1
+			}
+		}
+	}
+	if segStart < len(inner) {
+		handleSeg(inner[segStart:])
+	}
+}
+
+func extractSQLiteFKDeferrable(tail []sqliteToken, stopAtColConstraint bool) string {
+	i := 0
+	// Skip optional referenced column list: (col1, col2)
+	if i < len(tail) && tail[i].kind == sTokLParen {
+		closeIdx := findMatchingRParen(tail, i)
+		if closeIdx >= 0 {
+			i = closeIdx + 1
+		}
+	}
+	depth := 0
+	for ; i < len(tail); i++ {
+		tk := tail[i]
+		if tk.kind == sTokLParen {
+			depth++
+			continue
+		}
+		if tk.kind == sTokRParen {
+			if depth > 0 {
+				depth--
+			}
+			continue
+		}
+		if depth != 0 {
+			continue
+		}
+		if tk.isKeyword("NOT") && i+1 < len(tail) && tail[i+1].isKeyword("DEFERRABLE") {
+			if i+3 < len(tail) && tail[i+2].isKeyword("INITIALLY") {
+				if tail[i+3].isKeyword("DEFERRED") {
+					return "NOT DEFERRABLE INITIALLY DEFERRED"
+				}
+				if tail[i+3].isKeyword("IMMEDIATE") {
+					return "NOT DEFERRABLE INITIALLY IMMEDIATE"
+				}
+			}
+			return "NOT DEFERRABLE"
+		}
+		if tk.isKeyword("DEFERRABLE") {
+			if i+2 < len(tail) && tail[i+1].isKeyword("INITIALLY") {
+				if tail[i+2].isKeyword("DEFERRED") {
+					return "DEFERRABLE INITIALLY DEFERRED"
+				}
+				if tail[i+2].isKeyword("IMMEDIATE") {
+					return "DEFERRABLE INITIALLY IMMEDIATE"
+				}
+			}
+			return "DEFERRABLE"
+		}
+		if stopAtColConstraint && (tk.isKeyword("CONSTRAINT") || tk.isKeyword("PRIMARY") ||
+			tk.isKeyword("UNIQUE") || tk.isKeyword("CHECK") || tk.isKeyword("DEFAULT") ||
+			tk.isKeyword("COLLATE") || tk.isKeyword("REFERENCES") || tk.isKeyword("GENERATED") ||
+			tk.isKeyword("AS") || (tk.isKeyword("NOT") && i+1 < len(tail) && tail[i+1].isKeyword("NULL"))) {
+			break
+		}
+	}
+	return ""
 }
 
 func parseSQLiteColumnElement(ddl string, elem []sqliteToken, out *parsedSQLiteTableDDL) {
@@ -1071,15 +1199,23 @@ func parseSQLiteColumnElement(ddl string, elem []sqliteToken, out *parsedSQLiteT
 				continue
 			}
 		}
-		if tk.isKeyword("REFERENCES") && i+1 < len(elem) && elem[i+1].isIdent() {
-			if pendingConstraintName != "" {
-				out.fkNames = append(out.fkNames, parsedSQLiteFKName{
-					name:     pendingConstraintName,
-					cols:     []string{colName},
-					refTable: elem[i+1].text,
-				})
-				pendingConstraintName = ""
+		if tk.isKeyword("PRIMARY") && i+1 < len(elem) && elem[i+1].isKeyword("KEY") {
+			if i+2 < len(elem) && elem[i+2].isKeyword("DESC") {
+				out.pkDescByCol[lowerCol] = true
 			}
+			pendingConstraintName = ""
+			i++
+			continue
+		}
+		if tk.isKeyword("REFERENCES") && i+1 < len(elem) && elem[i+1].isIdent() {
+			defClause := extractSQLiteFKDeferrable(elem[i+2:], true)
+			out.fkMetas = append(out.fkMetas, parsedSQLiteFKMeta{
+				name:       pendingConstraintName,
+				cols:       []string{colName},
+				refTable:   elem[i+1].text,
+				deferrable: defClause,
+			})
+			pendingConstraintName = ""
 			i++
 			continue
 		}
@@ -1220,123 +1356,38 @@ func extractSQLiteViewReferencedRelations(viewSQL, db string) map[string]bool {
 		return refs
 	}
 	body := toks[bodyStart:]
-
-	// First pass: collect CTE names declared via WITH [RECURSIVE] cte_name ... AS (...)
-	cteNames := collectSQLiteCTENames(body)
-
-	// Second pass: walk FROM / JOIN clauses tracking paren frames accurately.
-	type parenFrame struct {
-		isFromClause bool
-		expectTable  bool
-		isFuncCall   bool
-	}
-	stack := []parenFrame{{}}
-	top := func() *parenFrame { return &stack[len(stack)-1] }
-
-	for i := 0; i < len(body); i++ {
-		tk := body[i]
-		frame := top()
-
-		if tk.kind == sTokLParen {
-			nextIsSubquery := i+1 < len(body) &&
-				(body[i+1].isKeyword("SELECT") || body[i+1].isKeyword("WITH") || body[i+1].isKeyword("VALUES"))
-			isParenJoin := frame.expectTable && !nextIsSubquery
-			if frame.expectTable {
-				frame.expectTable = false
-			}
-			isFunc := false
-			if !isParenJoin && !nextIsSubquery && i > 0 && body[i-1].isIdent() && !isNonFuncKeywordBeforeLParen(body[i-1]) {
-				isFunc = true
-			}
-			stack = append(stack, parenFrame{
-				isFromClause: isParenJoin,
-				expectTable:  isParenJoin,
-				isFuncCall:   isFunc,
-			})
-			continue
-		}
-		if tk.kind == sTokRParen {
-			if len(stack) > 1 {
-				stack = stack[:len(stack)-1]
-			}
-			continue
-		}
-		if frame.isFuncCall {
-			continue
-		}
-
-		if tk.isKeyword("FROM") {
-			frame.isFromClause = true
-			frame.expectTable = true
-			continue
-		}
-
-		if frame.isFromClause {
-			if tk.kind == sTokComma {
-				frame.expectTable = true
-				continue
-			}
-			if tk.isKeyword("JOIN") {
-				frame.expectTable = true
-				continue
-			}
-			if isSQLiteFromClauseTerminator(tk) {
-				frame.isFromClause = false
-				frame.expectTable = false
-				continue
-			}
-			if frame.expectTable && tk.isIdent() {
-				// Parse optional schema.table
-				qualSchema := ""
-				targetName := tk.text
-				nextIdx := i + 1
-				if nextIdx+1 < len(body) && body[nextIdx].kind == sTokDot && body[nextIdx+1].isIdent() {
-					qualSchema = tk.text
-					targetName = body[nextIdx+1].text
-					nextIdx += 2
-				}
-				// Skip table-valued functions like json_each(...) or pragma_table_info(...)
-				if nextIdx < len(body) && body[nextIdx].kind == sTokLParen {
-					frame.expectTable = false
-					i = nextIdx - 1
-					continue
-				}
-				if qualSchema != "" {
-					if strings.EqualFold(qualSchema, db) {
-						refs[strings.ToLower(targetName)] = true
-					}
-				} else {
-					lowerTarget := strings.ToLower(targetName)
-					if !cteNames[lowerTarget] {
-						refs[lowerTarget] = true
-					}
-				}
-				frame.expectTable = false
-				i = nextIdx - 1
-				continue
-			}
-		}
-	}
+	scanSQLiteSelectRefs(body, db, nil, refs, false)
 	return refs
 }
 
-func collectSQLiteCTENames(toks []sqliteToken) map[string]bool {
-	names := make(map[string]bool)
-	for i := 0; i < len(toks); i++ {
-		if !toks[i].isKeyword("WITH") {
-			continue
-		}
-		j := i + 1
+// scanSQLiteSelectRefs scans a SQLite SELECT/WITH query or parenthesized join/subquery token slice,
+// tracking CTE definitions strictly per query scope so an inner CTE never shadows outer references.
+func scanSQLiteSelectRefs(toks []sqliteToken, db string, outerCTEs map[string]bool, refs map[string]bool, startInFrom bool) {
+	if len(toks) == 0 {
+		return
+	}
+
+	scopeCTEs := make(map[string]bool, len(outerCTEs))
+	for k, v := range outerCTEs {
+		scopeCTEs[k] = v
+	}
+
+	pos := 0
+	// Parse leading WITH [RECURSIVE] cte_name [(cols)] AS [[NOT] MATERIALIZED] (...) [, ...]
+	if !startInFrom && toks[pos].isKeyword("WITH") {
+		j := pos + 1
+		recursive := false
 		if j < len(toks) && toks[j].isKeyword("RECURSIVE") {
+			recursive = true
 			j++
 		}
+		parsedAny := false
 		for j < len(toks) {
 			if !toks[j].isIdent() {
 				break
 			}
 			cteName := strings.ToLower(toks[j].text)
 			j++
-			// Optional column list: (col1, col2)
 			if j < len(toks) && toks[j].kind == sTokLParen {
 				closeIdx := findMatchingRParen(toks, j)
 				if closeIdx < 0 {
@@ -1348,7 +1399,6 @@ func collectSQLiteCTENames(toks []sqliteToken) map[string]bool {
 				break
 			}
 			j++
-			// Optional [NOT] MATERIALIZED
 			if j < len(toks) && toks[j].isKeyword("NOT") {
 				j++
 			}
@@ -1362,7 +1412,16 @@ func collectSQLiteCTENames(toks []sqliteToken) map[string]bool {
 			if closeIdx < 0 {
 				break
 			}
-			names[cteName] = true
+			bodyCTEs := make(map[string]bool, len(scopeCTEs)+1)
+			for k, v := range scopeCTEs {
+				bodyCTEs[k] = v
+			}
+			if recursive {
+				bodyCTEs[cteName] = true
+			}
+			scanSQLiteSelectRefs(toks[j+1:closeIdx], db, bodyCTEs, refs, false)
+			scopeCTEs[cteName] = true
+			parsedAny = true
 			j = closeIdx + 1
 			if j < len(toks) && toks[j].kind == sTokComma {
 				j++
@@ -1370,8 +1429,125 @@ func collectSQLiteCTENames(toks []sqliteToken) map[string]bool {
 			}
 			break
 		}
+		if parsedAny {
+			pos = j
+		}
 	}
-	return names
+
+	isFromClause := startInFrom
+	expectTable := startInFrom
+
+	for i := pos; i < len(toks); i++ {
+		tk := toks[i]
+
+		if tk.kind == sTokLParen {
+			closeIdx := findMatchingRParen(toks, i)
+			if closeIdx < 0 {
+				break
+			}
+			inner := toks[i+1 : closeIdx]
+			nextIsSubquery := len(inner) > 0 &&
+				(inner[0].isKeyword("SELECT") || inner[0].isKeyword("WITH") || inner[0].isKeyword("VALUES"))
+			isParenJoin := expectTable && !nextIsSubquery
+			if expectTable {
+				expectTable = false
+			}
+			switch {
+			case nextIsSubquery:
+				scanSQLiteSelectRefs(inner, db, scopeCTEs, refs, false)
+			case isParenJoin:
+				scanSQLiteSelectRefs(inner, db, scopeCTEs, refs, true)
+			default:
+				// Scan expression/function-call parenthesized groups ONLY for nested subqueries,
+				// ignoring SQL function syntax like SUBSTRING(s FROM 1 FOR 2).
+				isFunc := i > pos && toks[i-1].isIdent() && !isNonFuncKeywordBeforeLParen(toks[i-1])
+				if isFunc {
+					scanSQLiteExprSubqueries(inner, db, scopeCTEs, refs)
+				} else {
+					scanSQLiteSelectRefs(inner, db, scopeCTEs, refs, false)
+				}
+			}
+			i = closeIdx
+			continue
+		}
+
+		if tk.isKeyword("FROM") {
+			isFromClause = true
+			expectTable = true
+			continue
+		}
+
+		if isFromClause {
+			if tk.kind == sTokComma {
+				expectTable = true
+				continue
+			}
+			if tk.isKeyword("JOIN") {
+				expectTable = true
+				continue
+			}
+			if isSQLiteFromClauseTerminator(tk) {
+				isFromClause = false
+				expectTable = false
+				continue
+			}
+			if expectTable && tk.isIdent() {
+				qualSchema := ""
+				targetName := tk.text
+				nextIdx := i + 1
+				if nextIdx+1 < len(toks) && toks[nextIdx].kind == sTokDot && toks[nextIdx+1].isIdent() {
+					qualSchema = tk.text
+					targetName = toks[nextIdx+1].text
+					nextIdx += 2
+				}
+				// Skip table-valued functions like json_each(...) or pragma_table_info(...),
+				// but still scan their argument list for nested subqueries.
+				if nextIdx < len(toks) && toks[nextIdx].kind == sTokLParen {
+					closeIdx := findMatchingRParen(toks, nextIdx)
+					if closeIdx > nextIdx {
+						scanSQLiteExprSubqueries(toks[nextIdx+1:closeIdx], db, scopeCTEs, refs)
+						i = closeIdx
+					} else {
+						i = nextIdx
+					}
+					expectTable = false
+					continue
+				}
+				if qualSchema != "" {
+					if strings.EqualFold(qualSchema, db) {
+						refs[strings.ToLower(targetName)] = true
+					}
+				} else {
+					lowerTarget := strings.ToLower(targetName)
+					if !scopeCTEs[lowerTarget] {
+						refs[lowerTarget] = true
+					}
+				}
+				expectTable = false
+				i = nextIdx - 1
+				continue
+			}
+		}
+	}
+}
+
+func scanSQLiteExprSubqueries(toks []sqliteToken, db string, scopeCTEs map[string]bool, refs map[string]bool) {
+	for i := 0; i < len(toks); i++ {
+		if toks[i].kind != sTokLParen {
+			continue
+		}
+		closeIdx := findMatchingRParen(toks, i)
+		if closeIdx < 0 {
+			return
+		}
+		inner := toks[i+1 : closeIdx]
+		if len(inner) > 0 && (inner[0].isKeyword("SELECT") || inner[0].isKeyword("WITH") || inner[0].isKeyword("VALUES")) {
+			scanSQLiteSelectRefs(inner, db, scopeCTEs, refs, false)
+		} else {
+			scanSQLiteExprSubqueries(inner, db, scopeCTEs, refs)
+		}
+		i = closeIdx
+	}
 }
 
 func isSQLiteFromClauseTerminator(tk sqliteToken) bool {

@@ -17,12 +17,18 @@ func isSQLiteAutoIndex(idx dto.DesignerIndex) bool {
 // foreign keys, CHECK constraints, and WITHOUT ROWID / STRICT options.
 func buildSQLiteCreateTableSQL(tableName string, draft dto.TableDesignSpec) string {
 	pkCols := orderedPKColumns(draft.Columns)
+	colByKey := make(map[string]dto.DesignerColumn, len(draft.Columns))
+	for _, c := range draft.Columns {
+		colByKey[identKey(dto.EngineSQLite, c.Name)] = c
+	}
+
 	inlinePKCol := ""
+	inlinePKDesc := false
 	if len(pkCols) == 1 && !draft.WithoutRowID {
-		for _, c := range draft.Columns {
-			if identEqual(dto.EngineSQLite, c.Name, pkCols[0]) && strings.EqualFold(strings.TrimSpace(c.DataType), "INTEGER") {
+		if c, ok := colByKey[identKey(dto.EngineSQLite, pkCols[0])]; ok {
+			if strings.EqualFold(strings.TrimSpace(c.DataType), "INTEGER") {
 				inlinePKCol = c.Name
-				break
+				inlinePKDesc = c.PrimaryKeyDesc
 			}
 		}
 	}
@@ -44,13 +50,23 @@ func buildSQLiteCreateTableSQL(tableName string, draft dto.TableDesignSpec) stri
 			} else {
 				sb.WriteString("VIRTUAL")
 			}
+			if !col.Nullable {
+				sb.WriteString(" NOT NULL")
+			}
+			if col.Collation != "" {
+				sb.WriteString(" COLLATE ")
+				sb.WriteString(col.Collation)
+			}
 		} else {
 			if inlinePKCol != "" && identEqual(dto.EngineSQLite, col.Name, inlinePKCol) {
 				sb.WriteString(" PRIMARY KEY")
-				if col.AutoIncrement {
+				if inlinePKDesc {
+					sb.WriteString(" DESC")
+				} else if col.AutoIncrement {
 					sb.WriteString(" AUTOINCREMENT")
 				}
 			}
+			// Preserve NOT NULL when explicitly non-null, or for non-rowid-alias PK columns (composite / WITHOUT ROWID).
 			if !col.Nullable || (col.PrimaryKey && inlinePKCol == "") {
 				sb.WriteString(" NOT NULL")
 			}
@@ -67,7 +83,15 @@ func buildSQLiteCreateTableSQL(tableName string, draft dto.TableDesignSpec) stri
 	}
 
 	if len(pkCols) > 0 && inlinePKCol == "" {
-		defs = append(defs, fmt.Sprintf("  PRIMARY KEY (%s)", joinQuotedCols(dto.EngineSQLite, pkCols)))
+		pkParts := make([]string, len(pkCols))
+		for i, pkCol := range pkCols {
+			part := quoteIdent(dto.EngineSQLite, pkCol)
+			if c, ok := colByKey[identKey(dto.EngineSQLite, pkCol)]; ok && c.PrimaryKeyDesc {
+				part += " DESC"
+			}
+			pkParts[i] = part
+		}
+		defs = append(defs, fmt.Sprintf("  PRIMARY KEY (%s)", strings.Join(pkParts, ", ")))
 	}
 	for _, idx := range draft.Indexes {
 		if !idx.IsPrimary && isSQLiteAutoIndex(idx) && len(idx.Columns) > 0 {
@@ -125,7 +149,7 @@ func planSQLiteAlterTable(
 		return
 	}
 
-	planSQLiteTwelveStepRebuild(origTable, orig, draft, matches, built)
+	planSQLiteTwelveStepRebuild(origTable, orig, draft, matches, renameMap, built)
 }
 
 func sqliteColumnCommentChanged(matches []columnMatch) bool {
@@ -197,6 +221,7 @@ func sqliteNeedsTableRebuild(
 			o.Nullable != d.Nullable ||
 			!defaultExprEqual(o.DefaultExpr, d.DefaultExpr) ||
 			o.AutoIncrement != d.AutoIncrement ||
+			o.PrimaryKeyDesc != d.PrimaryKeyDesc ||
 			!strings.EqualFold(o.Collation, d.Collation) {
 			return true
 		}
@@ -232,6 +257,12 @@ func planSQLiteNativeFastPath(
 	iDiff indexDiff,
 	built *BuiltPlan,
 ) {
+	orderedRenames, renameCycleErr := scheduleColumnRenames(dto.EngineSQLite, matches)
+	if renameCycleErr != "" {
+		built.Plan.UnsupportedReasons = append(built.Plan.UnsupportedReasons, renameCycleErr)
+		return
+	}
+
 	curTable := origTable
 	addStep := func(title, sql string) {
 		built.ExecSteps = append(built.ExecSteps, PlannedStep{
@@ -256,14 +287,12 @@ func planSQLiteNativeFastPath(
 		curTable = draft.Table
 	}
 
-	// 3. Rename renamed columns.
-	for _, cm := range matches {
-		if cm.orig != nil && !identEqual(dto.EngineSQLite, cm.orig.Name, cm.draft.Name) {
-			addStep(
-				fmt.Sprintf("重命名列 %s -> %s", cm.orig.Name, cm.draft.Name),
-				fmt.Sprintf(`ALTER TABLE "main".%s RENAME COLUMN %s TO %s`, quoteIdent(dto.EngineSQLite, curTable), quoteIdent(dto.EngineSQLite, cm.orig.Name), quoteIdent(dto.EngineSQLite, cm.draft.Name)),
-			)
-		}
+	// 3. Rename renamed columns in safe topological order (B -> D before A -> B).
+	for _, cm := range orderedRenames {
+		addStep(
+			fmt.Sprintf("重命名列 %s -> %s", cm.orig.Name, cm.draft.Name),
+			fmt.Sprintf(`ALTER TABLE "main".%s RENAME COLUMN %s TO %s`, quoteIdent(dto.EngineSQLite, curTable), quoteIdent(dto.EngineSQLite, cm.orig.Name), quoteIdent(dto.EngineSQLite, cm.draft.Name)),
+		)
 	}
 
 	// 4. Add simple appended columns.
@@ -308,10 +337,14 @@ func planSQLiteTwelveStepRebuild(
 	orig *dto.TableDesignSpec,
 	draft dto.TableDesignSpec,
 	matches []columnMatch,
+	renameMap map[string]string,
 	built *BuiltPlan,
 ) {
 	newTable := draft.Table
 	tableRenamed := !identEqual(dto.EngineSQLite, origTable, newTable)
+	built.SQLiteOrigTable = origTable
+	built.SQLiteNewTable = newTable
+	built.SQLitePreserveAutoInc = hasSQLiteAutoIncColumn(orig.Columns) && hasSQLiteAutoIncColumn(draft.Columns)
 
 	// Populate AffectedViews and AffectedTriggers so the UI clearly lists every dependent view
 	// and EVERY INSTEAD OF / table trigger participating in the rebuild.
@@ -477,13 +510,46 @@ func planSQLiteTwelveStepRebuild(
 	)
 
 	// Step F: Recreate all non-primary standalone indexes (autoindex UNIQUE constraints are inline in CREATE TABLE).
+	// When the table was not renamed and an unchanged standalone index has verbatim RawCreateSQL whose columns
+	// were not renamed, replay RawCreateSQL verbatim so column collations (COLLATE NOCASE) and DESC sort orders survive!
+	origStandaloneByKey := make(map[string]dto.DesignerIndex)
+	for _, oi := range orig.Indexes {
+		if !oi.IsPrimary && !isSQLiteAutoIndex(oi) {
+			origStandaloneByKey[identKey(dto.EngineSQLite, oi.Name)] = oi
+		}
+	}
 	for _, idx := range draft.Indexes {
 		if idx.IsPrimary || isSQLiteAutoIndex(idx) {
 			continue
 		}
+		createIdxSQL := buildCreateIndexSQL(dto.EngineSQLite, "", "", newTable, idx)
+		if !tableRenamed && !idx.IsExpression {
+			origKey := identKey(dto.EngineSQLite, idx.OriginalName)
+			if origKey == "" {
+				origKey = identKey(dto.EngineSQLite, idx.Name)
+			}
+			if oi, ok := origStandaloneByKey[origKey]; ok && strings.TrimSpace(oi.RawCreateSQL) != "" {
+				colRenamed := false
+				for _, col := range oi.Columns {
+					if _, renamed := renameMap[identKey(dto.EngineSQLite, col)]; renamed {
+						colRenamed = true
+						break
+					}
+				}
+				same := !colRenamed &&
+					identEqual(dto.EngineSQLite, oi.Name, idx.Name) &&
+					oi.Unique == idx.Unique &&
+					normalizeIndexMethod(dto.EngineSQLite, oi.Method) == normalizeIndexMethod(dto.EngineSQLite, idx.Method) &&
+					strings.TrimSpace(oi.WhereClause) == strings.TrimSpace(idx.WhereClause) &&
+					stringSliceEqual(dto.EngineSQLite, oi.Columns, idx.Columns)
+				if same {
+					createIdxSQL = strings.TrimRight(strings.TrimSpace(oi.RawCreateSQL), ";")
+				}
+			}
+		}
 		addStep(
 			fmt.Sprintf("重建索引 %s", idx.Name),
-			buildCreateIndexSQL(dto.EngineSQLite, "", "", newTable, idx),
+			createIdxSQL,
 		)
 	}
 
@@ -509,6 +575,23 @@ func planSQLiteTwelveStepRebuild(
 		}
 	}
 
+	// Step H2: Verify every recreated dependent view resolves cleanly against the rebuilt table
+	// before COMMIT so renaming/dropping a column referenced by a view rolls back atomically!
+	for _, v := range orig.DependentViews {
+		checkSQL := fmt.Sprintf(`SELECT 1 FROM "main".%s WHERE 0`, quoteIdent(dto.EngineSQLite, v.Name))
+		built.ExecSteps = append(built.ExecSteps, PlannedStep{
+			Preview: dto.MigrationStepPreview{
+				Title: fmt.Sprintf("校验依赖视图定义 (%s)", v.Name),
+				SQL:   checkSQL,
+				Notes: []string{"提交前校验重建后的依赖视图可正常解析，若视图引用的列已变更或删除则立即回滚整个事务"},
+			},
+			Kind:      StepKindSQLiteViewCheck,
+			SQL:       checkSQL,
+			Targets:   []string{newTable, v.Name},
+			CheckView: v.Name,
+		})
+	}
+
 	// Step I: Run PRAGMA foreign_key_check before COMMIT; any returned violation row fails & rolls back entire tx.
 	built.ExecSteps = append(built.ExecSteps, PlannedStep{
 		Preview: dto.MigrationStepPreview{
@@ -521,6 +604,15 @@ func planSQLiteTwelveStepRebuild(
 		Targets:    []string{newTable},
 		CheckTable: newTable,
 	})
+}
+
+func hasSQLiteAutoIncColumn(cols []dto.DesignerColumn) bool {
+	for _, c := range cols {
+		if c.AutoIncrement && c.PrimaryKey && !c.PrimaryKeyDesc {
+			return true
+		}
+	}
+	return false
 }
 
 func chooseDeterministicTempTableName(origTable, newTable string, orig *dto.TableDesignSpec, draft dto.TableDesignSpec) string {

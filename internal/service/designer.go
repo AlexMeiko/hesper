@@ -20,8 +20,9 @@ type DesignerService struct {
 	prepareSSHSecret func(ctx context.Context, connID string, carrier *runtimeSSHSecret)
 	executor         *designer.MigrationExecutor
 
-	opMu     sync.Mutex
-	activeOp map[string]struct{}
+	opMu              sync.Mutex
+	activeOp          map[string]struct{}
+	unresolvedUnknown map[string]struct{}
 }
 
 func NewDesignerService(sessMgr *session.Manager) *DesignerService {
@@ -63,6 +64,47 @@ func (s *DesignerService) tryAcquireDesignerScope(connID, database string) (func
 			s.opMu.Unlock()
 		})
 	}, true
+}
+
+func designerTargetKey(connID, database, schema, table string) string {
+	return connID + "\x00" + database + "\x00" + schema + "\x00" + table
+}
+
+func (s *DesignerService) markOutcomeUnknown(connID, database, schema string, tables ...string) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if s.unresolvedUnknown == nil {
+		s.unresolvedUnknown = make(map[string]struct{})
+	}
+	for _, tbl := range tables {
+		if strings.TrimSpace(tbl) == "" {
+			continue
+		}
+		s.unresolvedUnknown[designerTargetKey(connID, database, schema, tbl)] = struct{}{}
+	}
+}
+
+func (s *DesignerService) hasOutcomeUnknown(connID, database, schema string, tables ...string) (string, bool) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	for _, tbl := range tables {
+		if strings.TrimSpace(tbl) == "" {
+			continue
+		}
+		if _, blocked := s.unresolvedUnknown[designerTargetKey(connID, database, schema, tbl)]; blocked {
+			return tbl, true
+		}
+	}
+	return "", false
+}
+
+func (s *DesignerService) clearOutcomeUnknown(connID, database, schema, table string) {
+	if strings.TrimSpace(table) == "" {
+		return
+	}
+	s.opMu.Lock()
+	delete(s.unresolvedUnknown, designerTargetKey(connID, database, schema, table))
+	s.opMu.Unlock()
 }
 
 // LoadTableDesign inspects the live structural metadata of an existing table for the Table Designer.
@@ -114,6 +156,10 @@ func (s *DesignerService) loadTableDesignInternal(
 		effectiveDB = info.Snapshot.Database
 		effectiveSchema = info.Snapshot.Schema
 		isConnReadOnly = info.Snapshot.ReadOnly
+		ctx = withExpectedConfigVersion(ctx, info.Snapshot.ConfigVersion)
+		if carrier != nil {
+			carrier.expectedCfgVer = info.Snapshot.ConfigVersion
+		}
 	}
 
 	if s.prepareSSHSecret != nil {
@@ -148,9 +194,15 @@ func (s *DesignerService) loadTableDesignInternal(
 	})
 	if err != nil {
 		appErr := asAppError(err, dto.ErrInternal, "加载表结构设计信息失败")
+		if appErr.Code == dto.ErrNotFound {
+			// Live catalog definitively confirmed the table does not exist (e.g. verifying an unknown CREATE).
+			s.clearOutcomeUnknown(connID, effectiveDB, effectiveSchema, table)
+		}
 		attachSaveOutcomeToError(appErr, carrier)
 		return nil, appErr
 	}
+	// Live catalog inspection succeeded: clear any unresolved outcome_unknown reconciliation lock for this target.
+	s.clearOutcomeUnknown(connID, effectiveDB, effectiveSchema, table)
 	return spec, nil
 }
 
@@ -231,11 +283,12 @@ func (s *DesignerService) previewTableDesignInternal(
 	}
 
 	// Alter mode: inspect live table via WithMetaConn pinned to info.Snapshot.ConfigVersion.
-	origTable := strings.TrimSpace(req.OriginalTable)
-	if origTable == "" {
-		origTable = strings.TrimSpace(req.Draft.Table)
+	// Preserve exact catalog table names (do not TrimSpace non-blank identifiers).
+	origTable := req.OriginalTable
+	if strings.TrimSpace(origTable) == "" {
+		origTable = req.Draft.Table
 	}
-	if origTable == "" {
+	if strings.TrimSpace(origTable) == "" {
 		appErr := dto.NewAppError(dto.ErrInvalidArgument, "修改表结构必须指定原表名", "")
 		attachSaveOutcomeToError(appErr, carrier)
 		return nil, appErr
@@ -400,6 +453,27 @@ func (s *DesignerService) applyTableDesignInternal(
 		}
 	}
 
+	effectiveDB := req.Database
+	if effectiveDB == "" {
+		effectiveDB = expected.Target.Database
+	}
+	effectiveSchema := req.Schema
+	if effectiveSchema == "" {
+		effectiveSchema = req.TargetSnapshot.Schema
+	}
+
+	// Reject blind retry on a target with an unresolved outcome_unknown migration until
+	// LoadTableDesign verifies live catalog state (before accessing SSH secrets or dialing).
+	if blockedTbl, blocked := s.hasOutcomeUnknown(req.ConnectionID, effectiveDB, effectiveSchema, req.OriginalTable, req.Draft.Table); blocked {
+		appErr := dto.NewAppError(
+			dto.ErrCommitOutcomeUnknown,
+			fmt.Sprintf("目标表 %s 上一次变更结果未知，禁止盲目重试；请先重新加载表结构核实当前状态后再操作", blockedTbl),
+			fmt.Sprintf("conn=%s db=%s schema=%s table=%s", req.ConnectionID, effectiveDB, effectiveSchema, blockedTbl),
+		)
+		attachSaveOutcomeToError(appErr, carrier)
+		return nil, appErr
+	}
+
 	// Pin expectedConfigVersion BEFORE preparing SSH secrets or dialing so stale snapshots fail closed
 	// before accessing stored credentials or opening a tunnel to an edited host.
 	ctx = withExpectedConfigVersion(ctx, expected.ConfigVersion)
@@ -408,15 +482,6 @@ func (s *DesignerService) applyTableDesignInternal(
 	}
 	if s.prepareSSHSecret != nil {
 		s.prepareSSHSecret(ctx, req.ConnectionID, carrier)
-	}
-
-	effectiveDB := req.Database
-	if effectiveDB == "" {
-		effectiveDB = expected.Target.Database
-	}
-	effectiveSchema := req.Schema
-	if effectiveSchema == "" {
-		effectiveSchema = req.TargetSnapshot.Schema
 	}
 
 	releaseScope, acquired := s.tryAcquireDesignerScope(req.ConnectionID, effectiveDB)
@@ -472,9 +537,19 @@ func (s *DesignerService) applyTableDesignInternal(
 		return nil, appErr
 	}
 
+	if report != nil && (report.OverallStatus == "outcome_unknown" || report.RequireInspectDDL) {
+		s.markOutcomeUnknown(req.ConnectionID, effectiveDB, effectiveSchema, req.OriginalTable, req.Draft.Table)
+	}
+
 	if carrier != nil && report != nil {
 		report.CredentialSaved = carrier.credentialSaved.Load()
-		report.SaveWarning = carrier.getSaveWarning()
+		if warn := carrier.getSaveWarning(); warn != "" {
+			if report.SaveWarning != "" {
+				report.SaveWarning += "; " + warn
+			} else {
+				report.SaveWarning = warn
+			}
+		}
 	}
 	return report, nil
 }

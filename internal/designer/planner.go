@@ -13,8 +13,9 @@ import (
 type ExecStepKind string
 
 const (
-	StepKindSQL           ExecStepKind = "sql"
-	StepKindSQLiteFKCheck ExecStepKind = "sqlite_fk_check"
+	StepKindSQL             ExecStepKind = "sql"
+	StepKindSQLiteFKCheck   ExecStepKind = "sqlite_fk_check"
+	StepKindSQLiteViewCheck ExecStepKind = "sqlite_view_check"
 )
 
 // PlannedStep pairs a preview step shown to the user with the exact execution metadata
@@ -25,14 +26,18 @@ type PlannedStep struct {
 	SQL        string
 	Targets    []string
 	CheckTable string // non-empty for StepKindSQLiteFKCheck
+	CheckView  string // non-empty for StepKindSQLiteViewCheck
 }
 
 // BuiltPlan is the authoritative output of BuildPlan shared verbatim by PreviewTableDesign
 // and ApplyTableDesign.
 type BuiltPlan struct {
-	Plan          dto.TableDesignPlan
-	ExecSteps     []PlannedStep
-	SQLiteRebuild bool
+	Plan                  dto.TableDesignPlan
+	ExecSteps             []PlannedStep
+	SQLiteRebuild         bool
+	SQLitePreserveAutoInc bool
+	SQLiteOrigTable       string
+	SQLiteNewTable        string
 }
 
 // PlanInput contains all inputs needed to produce a deterministic BuiltPlan.
@@ -108,15 +113,17 @@ func BuildPlan(in PlanInput) (*BuiltPlan, error) {
 		schema = "public"
 	}
 
-	origTable := strings.TrimSpace(in.OriginalTable)
-	if mode == dto.TableDesignModeAlter && origTable == "" && in.Original != nil {
-		origTable = strings.TrimSpace(in.Original.Table)
+	origTable := in.OriginalTable
+	if mode == dto.TableDesignModeAlter && strings.TrimSpace(origTable) == "" && in.Original != nil {
+		origTable = in.Original.Table
 	}
 
 	draft := cloneTableDesignSpec(in.Draft)
 	draft.Database = db
 	draft.Schema = schema
-	draft.Table = strings.TrimSpace(draft.Table)
+	if strings.TrimSpace(draft.Table) == "" {
+		draft.Table = ""
+	}
 
 	built := &BuiltPlan{
 		Plan: dto.TableDesignPlan{
@@ -171,6 +178,14 @@ func BuildPlan(in PlanInput) (*BuiltPlan, error) {
 		}
 	}
 
+	if len(built.Plan.UnsupportedReasons) > 0 {
+		built.ExecSteps = nil
+		built.Plan.Steps = []dto.MigrationStepPreview{}
+		built.Plan.PlanAtomicity = defaultAtomicityForDialect(dialect, 0)
+		built.Plan.CanApply = false
+		return built, nil
+	}
+
 	// Materialize 0-indexed MigrationStepPreview slice directly from ExecSteps (single source).
 	previewSteps := make([]dto.MigrationStepPreview, len(built.ExecSteps))
 	for i := range built.ExecSteps {
@@ -192,11 +207,11 @@ func BuildPlan(in PlanInput) (*BuiltPlan, error) {
 
 // ComputeConfirmTarget computes the deterministic confirmation text required for red-production connections.
 func ComputeConfirmTarget(mode, originalTable, draftTable, db, schema, connName string) string {
-	tbl := strings.TrimSpace(draftTable)
+	tbl := draftTable
 	if mode == dto.TableDesignModeAlter && strings.TrimSpace(originalTable) != "" {
-		tbl = strings.TrimSpace(originalTable)
+		tbl = originalTable
 	}
-	if tbl != "" {
+	if strings.TrimSpace(tbl) != "" {
 		return tbl
 	}
 	if strings.TrimSpace(db) != "" {
@@ -237,6 +252,9 @@ func cloneTableDesignSpec(in dto.TableDesignSpec) dto.TableDesignSpec {
 	for i, idx := range in.Indexes {
 		ii := idx
 		ii.Columns = append([]string(nil), idx.Columns...)
+		if len(idx.PrefixLengths) > 0 {
+			ii.PrefixLengths = append([]int(nil), idx.PrefixLengths...)
+		}
 		out.Indexes[i] = ii
 	}
 	out.ForeignKeys = make([]dto.DesignerForeignKey, len(in.ForeignKeys))
@@ -493,6 +511,11 @@ func validateAndMatchDraft(
 		})
 	}
 
+	// Reject column reordering / inserting new columns before existing columns on engines that do not support it.
+	if mode == dto.TableDesignModeAlter && (dialect == dto.EnginePostgres || dialect == dto.EngineOracle) && hasColumnReordering(matches) {
+		addReason(fmt.Sprintf("%s 不支持调整已有列顺序或在已有列之前插入新列；请保持原有列顺序并将新增列追加到末尾", dialectDisplayName(dialect)))
+	}
+
 	// Engine-specific column checks.
 	if (dialect == dto.EngineMySQL || dialect == dto.EngineMariaDB || dialect == dto.EngineSQLite) && autoIncCount > 1 {
 		addReason("当前数据库引擎每张表最多只能有一个自增列")
@@ -500,8 +523,8 @@ func validateAndMatchDraft(
 	if dialect == dto.EngineSQLite {
 		for _, c := range draft.Columns {
 			if c.AutoIncrement {
-				if !c.PrimaryKey || pkCols != 1 || !strings.EqualFold(strings.TrimSpace(c.DataType), "INTEGER") {
-					addReason(fmt.Sprintf("SQLite 的 AUTOINCREMENT 仅允许用于单列 INTEGER PRIMARY KEY (列 %s)", c.Name))
+				if !c.PrimaryKey || pkCols != 1 || !strings.EqualFold(strings.TrimSpace(c.DataType), "INTEGER") || c.PrimaryKeyDesc {
+					addReason(fmt.Sprintf("SQLite 的 AUTOINCREMENT 仅允许用于单列升序 INTEGER PRIMARY KEY (列 %s)", c.Name))
 				}
 				if draft.WithoutRowID {
 					addReason(fmt.Sprintf("SQLite WITHOUT ROWID 表不支持 AUTOINCREMENT (列 %s)", c.Name))
@@ -627,6 +650,14 @@ func validateAndMatchDraft(
 				addReason(fmt.Sprintf("索引 %s 引用了不存在的列: %s", idx.Name, colName))
 			}
 		}
+		if len(idx.PrefixLengths) > len(idx.Columns) {
+			addReason(fmt.Sprintf("索引 %s 的前缀长度数量 (%d) 超过索引列数量 (%d)", idx.Name, len(idx.PrefixLengths), len(idx.Columns)))
+		}
+		for _, plen := range idx.PrefixLengths {
+			if plen < 0 {
+				addReason(fmt.Sprintf("索引 %s 包含无效的前缀长度: %d", idx.Name, plen))
+			}
+		}
 	}
 
 	// Validate foreign keys.
@@ -639,6 +670,7 @@ func validateAndMatchDraft(
 		fk.RefTable = strings.TrimSpace(fk.RefTable)
 		fk.OnUpdate = strings.ToUpper(strings.TrimSpace(fk.OnUpdate))
 		fk.OnDelete = strings.ToUpper(strings.TrimSpace(fk.OnDelete))
+		fk.Deferrable = normalizeFKDeferrable(fk.Deferrable)
 
 		if fk.Name != "" {
 			if msg := validateIdent(dialect, fk.Name, fmt.Sprintf("第 %d 个外键名称", i+1)); msg != "" {
@@ -683,6 +715,17 @@ func validateAndMatchDraft(
 		if !validFKActions[fk.OnDelete] {
 			addReason(fmt.Sprintf("外键 %s 的 ON DELETE 动作无效: %s", fkLabel(*fk, i), fk.OnDelete))
 		}
+		if fk.Deferrable != "" && !validFKDeferrable(fk.Deferrable) {
+			addReason(fmt.Sprintf("外键 %s 的延迟约束属性无效: %s", fkLabel(*fk, i), fk.Deferrable))
+		}
+		if dialect == dto.EngineMySQL || dialect == dto.EngineMariaDB {
+			if fk.OnDelete == "SET DEFAULT" {
+				addReason(fmt.Sprintf("%s InnoDB 外键 %s 不支持 ON DELETE SET DEFAULT", dialectDisplayName(dialect), fkLabel(*fk, i)))
+			}
+			if fk.OnUpdate == "SET DEFAULT" {
+				addReason(fmt.Sprintf("%s InnoDB 外键 %s 不支持 ON UPDATE SET DEFAULT", dialectDisplayName(dialect), fkLabel(*fk, i)))
+			}
+		}
 		if dialect == dto.EngineOracle {
 			if fk.OnUpdate != "" && fk.OnUpdate != "NO ACTION" {
 				addReason(fmt.Sprintf("Oracle 外键 %s 不支持 ON UPDATE %s 动作", fkLabel(*fk, i), fk.OnUpdate))
@@ -700,6 +743,10 @@ func validateAndMatchDraft(
 		chk.Name = strings.TrimSpace(chk.Name)
 		chk.OriginalName = strings.TrimSpace(chk.OriginalName)
 		chk.Expression = strings.TrimSpace(chk.Expression)
+		chk.Modifier = normalizeCheckModifier(chk.Modifier)
+		if chk.Modifier != "" && !validCheckModifier(chk.Modifier) {
+			addReason(fmt.Sprintf("检查约束 %s 的修饰符无效: %s", chkLabel(*chk, i), chk.Modifier))
+		}
 
 		if chk.Name != "" {
 			if msg := validateIdent(dialect, chk.Name, fmt.Sprintf("第 %d 个检查约束名称", i+1)); msg != "" {
@@ -912,6 +959,10 @@ func buildForeignKeyClause(dialect dto.EngineType, defaultSchema string, fk dto.
 			sb.WriteString(" ON DELETE ")
 			sb.WriteString(fk.OnDelete)
 		}
+		if defClause := normalizeFKDeferrable(fk.Deferrable); defClause != "" {
+			sb.WriteString(" ")
+			sb.WriteString(defClause)
+		}
 		return sb.String()
 	}
 
@@ -923,15 +974,25 @@ func buildForeignKeyClause(dialect dto.EngineType, defaultSchema string, fk dto.
 		sb.WriteString(" ON UPDATE ")
 		sb.WriteString(fk.OnUpdate)
 	}
+	if (dialect == dto.EngineSQLite || dialect == dto.EnginePostgres) && normalizeFKDeferrable(fk.Deferrable) != "" {
+		sb.WriteString(" ")
+		sb.WriteString(normalizeFKDeferrable(fk.Deferrable))
+	}
 	return sb.String()
 }
 
 func buildCheckClause(dialect dto.EngineType, chk dto.DesignerCheck) string {
 	expr := "(" + normalizeCheckExpr(chk.Expression) + ")"
-	if chk.Name != "" {
-		return fmt.Sprintf("CONSTRAINT %s CHECK %s", quoteIdent(dialect, chk.Name), expr)
+	suffix := ""
+	if dialect == dto.EnginePostgres {
+		if mod := normalizeCheckModifier(chk.Modifier); mod != "" {
+			suffix = " " + mod
+		}
 	}
-	return fmt.Sprintf("CHECK %s", expr)
+	if chk.Name != "" {
+		return fmt.Sprintf("CONSTRAINT %s CHECK %s%s", quoteIdent(dialect, chk.Name), expr, suffix)
+	}
+	return fmt.Sprintf("CHECK %s%s", expr, suffix)
 }
 
 func formatMySQLColumnDef(dialect dto.EngineType, col dto.DesignerColumn) string {
@@ -969,6 +1030,10 @@ func formatMySQLColumnDef(dialect dto.EngineType, col dto.DesignerColumn) string
 			sb.WriteString(" DEFAULT ")
 			sb.WriteString(def)
 		}
+		if onUpd := strings.TrimSpace(col.OnUpdateExpr); onUpd != "" && !col.AutoIncrement {
+			sb.WriteString(" ON UPDATE ")
+			sb.WriteString(onUpd)
+		}
 		if col.AutoIncrement {
 			sb.WriteString(" AUTO_INCREMENT")
 		}
@@ -980,15 +1045,22 @@ func formatMySQLColumnDef(dialect dto.EngineType, col dto.DesignerColumn) string
 	return sb.String()
 }
 
+func formatPostgresCollationClause(col dto.DesignerColumn) string {
+	if strings.TrimSpace(col.Collation) == "" {
+		return ""
+	}
+	if strings.TrimSpace(col.CollationSchema) != "" {
+		return fmt.Sprintf(" COLLATE %s.%s", quoteIdent(dto.EnginePostgres, col.CollationSchema), quoteIdent(dto.EnginePostgres, col.Collation))
+	}
+	return " COLLATE " + quoteIdent(dto.EnginePostgres, col.Collation)
+}
+
 func formatPostgresColumnDef(col dto.DesignerColumn) string {
 	var sb strings.Builder
 	sb.WriteString(quoteIdent(dto.EnginePostgres, col.Name))
 	sb.WriteString(" ")
 	sb.WriteString(col.DataType)
-	if col.Collation != "" {
-		sb.WriteString(" COLLATE ")
-		sb.WriteString(quoteIdent(dto.EnginePostgres, col.Collation))
-	}
+	sb.WriteString(formatPostgresCollationClause(col))
 	if col.IsGenerated {
 		sb.WriteString(" GENERATED ALWAYS AS (")
 		sb.WriteString(col.GeneratedExpr)
@@ -1104,7 +1176,7 @@ func buildCreateIndexSQL(dialect dto.EngineType, db, schema, table string, idx d
 			quoteIdent(dialect, idx.Name),
 			methodSQL,
 			qualifyTable(dialect, db, schema, table),
-			colsSQL,
+			joinMySQLIndexCols(dialect, idx.Columns, idx.PrefixLengths),
 		)
 	}
 }
@@ -1358,7 +1430,7 @@ func diffIndexes(dialect dto.EngineType, origIdxs, draftIdxs []dto.DesignerIndex
 			normalizeIndexMethod(dialect, oi.Method) == normalizeIndexMethod(dialect, di.Method) &&
 			strings.TrimSpace(oi.WhereClause) == strings.TrimSpace(di.WhereClause) &&
 			oi.IsExpression == di.IsExpression &&
-			(oi.IsExpression || stringSliceEqual(dialect, origColsAfterRename, di.Columns))
+			(oi.IsExpression || (stringSliceEqual(dialect, origColsAfterRename, di.Columns) && prefixLengthsEqual(oi.PrefixLengths, di.PrefixLengths, len(di.Columns))))
 		if !same {
 			res.drop = append(res.drop, oi)
 			res.create = append(res.create, di)
@@ -1387,7 +1459,8 @@ func fkStructEqual(dialect dto.EngineType, a, b dto.DesignerForeignKey, renameMa
 		identEqual(dialect, a.RefTable, b.RefTable) &&
 		stringSliceEqual(dialect, a.RefColumns, b.RefColumns) &&
 		normAction(a.OnUpdate) == normAction(b.OnUpdate) &&
-		normAction(a.OnDelete) == normAction(b.OnDelete)
+		normAction(a.OnDelete) == normAction(b.OnDelete) &&
+		normalizeFKDeferrable(a.Deferrable) == normalizeFKDeferrable(b.Deferrable)
 }
 
 func diffForeignKeys(dialect dto.EngineType, origFKs, draftFKs []dto.DesignerForeignKey, renameMap map[string]string) fkDiff {
@@ -1471,7 +1544,170 @@ func formatMySQLInlineIndexDef(dialect dto.EngineType, idx dto.DesignerIndex, fo
 			methodSQL = " USING " + upperMethod
 		}
 	}
-	return fmt.Sprintf("%s %s (%s)%s", keyType, quoteIdent(dialect, idx.Name), joinQuotedCols(dialect, idx.Columns), methodSQL)
+	return fmt.Sprintf("%s %s (%s)%s", keyType, quoteIdent(dialect, idx.Name), joinMySQLIndexCols(dialect, idx.Columns, idx.PrefixLengths), methodSQL)
+}
+
+func joinMySQLIndexCols(dialect dto.EngineType, cols []string, prefixLengths []int) string {
+	parts := make([]string, len(cols))
+	for i, c := range cols {
+		q := quoteIdent(dialect, c)
+		if i < len(prefixLengths) && prefixLengths[i] > 0 {
+			q = fmt.Sprintf("%s(%d)", q, prefixLengths[i])
+		}
+		parts[i] = q
+	}
+	return strings.Join(parts, ", ")
+}
+
+func prefixLengthsEqual(a, b []int, colCount int) bool {
+	for i := 0; i < colCount; i++ {
+		va, vb := 0, 0
+		if i < len(a) && a[i] > 0 {
+			va = a[i]
+		}
+		if i < len(b) && b[i] > 0 {
+			vb = b[i]
+		}
+		if va != vb {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeFKDeferrable(s string) string {
+	return strings.Join(strings.Fields(strings.ToUpper(strings.TrimSpace(s))), " ")
+}
+
+func validFKDeferrable(norm string) bool {
+	switch norm {
+	case "", "DEFERRABLE", "DEFERRABLE INITIALLY DEFERRED", "DEFERRABLE INITIALLY IMMEDIATE",
+		"NOT DEFERRABLE", "NOT DEFERRABLE INITIALLY IMMEDIATE", "NOT DEFERRABLE INITIALLY DEFERRED":
+		return true
+	default:
+		return false
+	}
+}
+
+func normalizeCheckModifier(s string) string {
+	return strings.Join(strings.Fields(strings.ToUpper(strings.TrimSpace(s))), " ")
+}
+
+func validCheckModifier(norm string) bool {
+	switch norm {
+	case "", "NOT VALID", "NO INHERIT", "NO INHERIT NOT VALID", "NOT VALID NO INHERIT":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasColumnReordering(matches []columnMatch) bool {
+	lastOrig := -1
+	seenNew := false
+	for _, cm := range matches {
+		if cm.origIdx < 0 {
+			seenNew = true
+			continue
+		}
+		if seenNew || cm.origIdx < lastOrig {
+			return true
+		}
+		lastOrig = cm.origIdx
+	}
+	return false
+}
+
+// scheduleColumnRenames topologically orders column renames so a chain like B -> D, A -> B
+// executes B -> D BEFORE A -> B. Returns a non-empty reason if a rename cycle (e.g. A <-> B)
+// cannot be executed sequentially without a temporary column.
+func scheduleColumnRenames(dialect dto.EngineType, matches []columnMatch) ([]columnMatch, string) {
+	var pending []columnMatch
+	for _, cm := range matches {
+		if cm.orig != nil && !identEqual(dialect, cm.orig.Name, cm.draft.Name) {
+			pending = append(pending, cm)
+		}
+	}
+	if len(pending) <= 1 {
+		return pending, ""
+	}
+
+	scheduled := make([]bool, len(pending))
+	ordered := make([]columnMatch, 0, len(pending))
+	for len(ordered) < len(pending) {
+		remainingOrig := make(map[string]bool, len(pending))
+		for i, cm := range pending {
+			if !scheduled[i] {
+				remainingOrig[identKey(dialect, cm.orig.Name)] = true
+			}
+		}
+		progressed := false
+		for i, cm := range pending {
+			if scheduled[i] {
+				continue
+			}
+			if !remainingOrig[identKey(dialect, cm.draft.Name)] {
+				scheduled[i] = true
+				ordered = append(ordered, cm)
+				progressed = true
+			}
+		}
+		if !progressed {
+			var cycNames []string
+			for i, cm := range pending {
+				if !scheduled[i] {
+					cycNames = append(cycNames, fmt.Sprintf("%s -> %s", cm.orig.Name, cm.draft.Name))
+				}
+			}
+			return nil, fmt.Sprintf("检测到循环列重命名 (%s)，无法按顺序直接执行，请分步重命名", strings.Join(cycNames, ", "))
+		}
+	}
+	return ordered, ""
+}
+
+// sqlTypeEqualQuoteAware compares two SQL column type strings case-insensitively outside
+// quoted literals while preserving exact case inside single-quoted string values (such as
+// MySQL ENUM('pending') vs ENUM('PENDING')).
+func sqlTypeEqualQuoteAware(a, b string) bool {
+	return normalizeSQLTypeQuoteAware(a) == normalizeSQLTypeQuoteAware(b)
+}
+
+func normalizeSQLTypeQuoteAware(s string) string {
+	trimmed := strings.TrimSpace(s)
+	var sb strings.Builder
+	sb.Grow(len(trimmed))
+	var quote byte
+	for i := 0; i < len(trimmed); i++ {
+		ch := trimmed[i]
+		if quote != 0 {
+			sb.WriteByte(ch)
+			if ch == '\\' && i+1 < len(trimmed) {
+				i++
+				sb.WriteByte(trimmed[i])
+				continue
+			}
+			if ch == quote {
+				if i+1 < len(trimmed) && trimmed[i+1] == quote {
+					i++
+					sb.WriteByte(trimmed[i])
+					continue
+				}
+				quote = 0
+			}
+			continue
+		}
+		if ch == '\'' || ch == '"' || ch == '`' {
+			quote = ch
+			sb.WriteByte(ch)
+			continue
+		}
+		if ch >= 'A' && ch <= 'Z' {
+			sb.WriteByte(ch + ('a' - 'A'))
+		} else {
+			sb.WriteByte(ch)
+		}
+	}
+	return sb.String()
 }
 
 func hasBalancedOuterParens(s string) bool {
@@ -1553,7 +1789,8 @@ func diffChecks(dialect dto.EngineType, origChecks, draftChecks []dto.DesignerCh
 		}
 		matched[foundIdx] = true
 		same := identEqual(dialect, origChecks[foundIdx].Name, dchk.Name) &&
-			normalizeCheckExpr(origChecks[foundIdx].Expression) == normalizeCheckExpr(dchk.Expression)
+			normalizeCheckExpr(origChecks[foundIdx].Expression) == normalizeCheckExpr(dchk.Expression) &&
+			normalizeCheckModifier(origChecks[foundIdx].Modifier) == normalizeCheckModifier(dchk.Modifier)
 		if !same {
 			res.drop = append(res.drop, origChecks[foundIdx])
 			res.add = append(res.add, dchk)
@@ -1609,6 +1846,12 @@ func planPostgresAlterTable(schema, origTable string, orig *dto.TableDesignSpec,
 	cDiff := diffChecks(dto.EnginePostgres, orig.Checks, draft.Checks)
 	droppedCols := droppedOriginalColumns(orig, matches)
 
+	orderedRenames, renameCycleErr := scheduleColumnRenames(dto.EnginePostgres, matches)
+	if renameCycleErr != "" {
+		built.Plan.UnsupportedReasons = append(built.Plan.UnsupportedReasons, renameCycleErr)
+		return
+	}
+
 	curTable := origTable
 	qTbl := func() string { return qualifyTable(dto.EnginePostgres, "", schema, curTable) }
 	addStep := func(title, sql string) {
@@ -1636,7 +1879,14 @@ func planPostgresAlterTable(schema, origTable string, orig *dto.TableDesignSpec,
 		addStep(fmt.Sprintf("删除检查约束 %s", chk.Name), fmt.Sprintf("ALTER TABLE %s DROP CONSTRAINT %s", qTbl(), quoteIdent(dto.EnginePostgres, chk.Name)))
 	}
 	for _, idx := range iDiff.drop {
-		addStep(fmt.Sprintf("删除索引 %s", idx.Name), fmt.Sprintf("DROP INDEX %s", qualifyIndex(dto.EnginePostgres, "", schema, idx.Name)))
+		if strings.TrimSpace(idx.ConstraintName) != "" {
+			addStep(
+				fmt.Sprintf("删除唯一约束 %s", idx.ConstraintName),
+				fmt.Sprintf("ALTER TABLE %s DROP CONSTRAINT %s", qTbl(), quoteIdent(dto.EnginePostgres, idx.ConstraintName)),
+			)
+		} else {
+			addStep(fmt.Sprintf("删除索引 %s", idx.Name), fmt.Sprintf("DROP INDEX %s", qualifyIndex(dto.EnginePostgres, "", schema, idx.Name)))
+		}
 	}
 	if pkChanged && hadOrigPK {
 		pkName := findOrigPrimaryIndexName(orig)
@@ -1651,14 +1901,12 @@ func planPostgresAlterTable(schema, origTable string, orig *dto.TableDesignSpec,
 		addStep(fmt.Sprintf("删除列 %s", oc.Name), fmt.Sprintf("ALTER TABLE %s DROP COLUMN %s", qTbl(), quoteIdent(dto.EnginePostgres, oc.Name)))
 	}
 
-	// 3. Rename renamed columns.
-	for _, cm := range matches {
-		if cm.orig != nil && cm.orig.Name != cm.draft.Name {
-			addStep(
-				fmt.Sprintf("重命名列 %s -> %s", cm.orig.Name, cm.draft.Name),
-				fmt.Sprintf("ALTER TABLE %s RENAME COLUMN %s TO %s", qTbl(), quoteIdent(dto.EnginePostgres, cm.orig.Name), quoteIdent(dto.EnginePostgres, cm.draft.Name)),
-			)
-		}
+	// 3. Rename renamed columns in safe topological order (B -> D before A -> B).
+	for _, cm := range orderedRenames {
+		addStep(
+			fmt.Sprintf("重命名列 %s -> %s", cm.orig.Name, cm.draft.Name),
+			fmt.Sprintf("ALTER TABLE %s RENAME COLUMN %s TO %s", qTbl(), quoteIdent(dto.EnginePostgres, cm.orig.Name), quoteIdent(dto.EnginePostgres, cm.draft.Name)),
+		)
 	}
 
 	// 4. Add new columns & alter existing columns.
@@ -1675,16 +1923,15 @@ func planPostgresAlterTable(schema, origTable string, orig *dto.TableDesignSpec,
 		qCol := quoteIdent(dto.EnginePostgres, d.Name)
 
 		// DataType / Collation change.
-		if !strings.EqualFold(strings.TrimSpace(o.DataType), strings.TrimSpace(d.DataType)) || strings.TrimSpace(o.Collation) != strings.TrimSpace(d.Collation) {
+		if !strings.EqualFold(strings.TrimSpace(o.DataType), strings.TrimSpace(d.DataType)) ||
+			strings.TrimSpace(o.Collation) != strings.TrimSpace(d.Collation) ||
+			strings.TrimSpace(o.CollationSchema) != strings.TrimSpace(d.CollationSchema) {
 			upperType := strings.ToUpper(strings.TrimSpace(d.DataType))
 			if upperType == "SERIAL" || upperType == "BIGSERIAL" || upperType == "SMALLSERIAL" {
 				built.Plan.UnsupportedReasons = append(built.Plan.UnsupportedReasons, fmt.Sprintf("PostgreSQL 不支持将已有列 %s 类型直接修改为 %s，请改用 INTEGER/BIGINT 配合 IDENTITY", d.Name, d.DataType))
 				return
 			}
-			collClause := ""
-			if d.Collation != "" {
-				collClause = " COLLATE " + quoteIdent(dto.EnginePostgres, d.Collation)
-			}
+			collClause := formatPostgresCollationClause(d)
 			addStep(
 				fmt.Sprintf("修改列类型 %s (%s)", d.Name, d.DataType),
 				fmt.Sprintf("ALTER TABLE %s ALTER COLUMN %s TYPE %s%s USING %s::%s", qTbl(), qCol, d.DataType, collClause, qCol, d.DataType),
@@ -1997,9 +2244,10 @@ func planMySQLAlterTable(dialect dto.EngineType, db, origTable string, orig *dto
 }
 
 func mysqlColumnChanged(o, d dto.DesignerColumn) bool {
-	return !strings.EqualFold(strings.TrimSpace(o.DataType), strings.TrimSpace(d.DataType)) ||
+	return !sqlTypeEqualQuoteAware(o.DataType, d.DataType) ||
 		o.Nullable != d.Nullable ||
 		!defaultExprEqual(o.DefaultExpr, d.DefaultExpr) ||
+		!strings.EqualFold(strings.TrimSpace(o.OnUpdateExpr), strings.TrimSpace(d.OnUpdateExpr)) ||
 		o.AutoIncrement != d.AutoIncrement ||
 		o.Comment != d.Comment ||
 		!strings.EqualFold(o.Charset, d.Charset) ||
@@ -2042,6 +2290,12 @@ func planOracleAlterTable(schema, origTable string, orig *dto.TableDesignSpec, d
 	cDiff := diffChecks(dto.EngineOracle, orig.Checks, draft.Checks)
 	droppedCols := droppedOriginalColumns(orig, matches)
 
+	orderedRenames, renameCycleErr := scheduleColumnRenames(dto.EngineOracle, matches)
+	if renameCycleErr != "" {
+		built.Plan.UnsupportedReasons = append(built.Plan.UnsupportedReasons, renameCycleErr)
+		return
+	}
+
 	curTable := origTable
 	qTbl := func() string { return qualifyTable(dto.EngineOracle, "", schema, curTable) }
 	addStep := func(title, sql string) {
@@ -2080,14 +2334,12 @@ func planOracleAlterTable(schema, origTable string, orig *dto.TableDesignSpec, d
 		addStep(fmt.Sprintf("删除列 %s", oc.Name), fmt.Sprintf("ALTER TABLE %s DROP COLUMN %s", qTbl(), quoteIdent(dto.EngineOracle, oc.Name)))
 	}
 
-	// 3. Rename renamed columns.
-	for _, cm := range matches {
-		if cm.orig != nil && cm.orig.Name != cm.draft.Name {
-			addStep(
-				fmt.Sprintf("重命名列 %s -> %s", cm.orig.Name, cm.draft.Name),
-				fmt.Sprintf("ALTER TABLE %s RENAME COLUMN %s TO %s", qTbl(), quoteIdent(dto.EngineOracle, cm.orig.Name), quoteIdent(dto.EngineOracle, cm.draft.Name)),
-			)
-		}
+	// 3. Rename renamed columns in safe topological order (B -> D before A -> B).
+	for _, cm := range orderedRenames {
+		addStep(
+			fmt.Sprintf("重命名列 %s -> %s", cm.orig.Name, cm.draft.Name),
+			fmt.Sprintf("ALTER TABLE %s RENAME COLUMN %s TO %s", qTbl(), quoteIdent(dto.EngineOracle, cm.orig.Name), quoteIdent(dto.EngineOracle, cm.draft.Name)),
+		)
 	}
 
 	// 4. Add new columns & modify existing columns.

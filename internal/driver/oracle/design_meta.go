@@ -418,7 +418,7 @@ func loadOracleDesignIndexes(ctx context.Context, q sqlQuerier, owner, table str
 }
 
 func loadOracleDesignTriggers(ctx context.Context, q sqlQuerier, owner, table string) ([]dto.DesignerTrigger, error) {
-	const trigSQL = `SELECT owner, trigger_name, trigger_type, triggering_event, description, when_clause, trigger_body, action_type
+	const trigSQL = `SELECT owner, trigger_name, trigger_type, triggering_event, description, when_clause, trigger_body, action_type, status
 		FROM SYS.ALL_TRIGGERS
 		WHERE table_owner = :1
 		  AND table_name = :2
@@ -431,10 +431,10 @@ func loadOracleDesignTriggers(ctx context.Context, q sqlQuerier, owner, table st
 	var out []dto.DesignerTrigger
 	for rows.Next() {
 		var (
-			trigOwner, trigName                               string
-			trigType, trigEvent, desc, whenClause, body, act  sql.NullString
+			trigOwner, trigName                                      string
+			trigType, trigEvent, desc, whenClause, body, act, status sql.NullString
 		)
-		if scanErr := rows.Scan(&trigOwner, &trigName, &trigType, &trigEvent, &desc, &whenClause, &body, &act); scanErr != nil {
+		if scanErr := rows.Scan(&trigOwner, &trigName, &trigType, &trigEvent, &desc, &whenClause, &body, &act, &status); scanErr != nil {
 			_ = rows.Close()
 			return nil, scanErr
 		}
@@ -448,6 +448,7 @@ func loadOracleDesignTriggers(ctx context.Context, q sqlQuerier, owner, table st
 			Name:       trigName,
 			Timing:     normalizeOracleTriggerTiming(trigType.String),
 			Event:      strings.ToUpper(strings.TrimSpace(trigEvent.String)),
+			Status:     strings.ToUpper(strings.TrimSpace(status.String)),
 			Definition: def,
 		})
 	}
@@ -477,14 +478,16 @@ func normalizeOracleTriggerTiming(rawType string) string {
 	}
 }
 
+const maxOracleDependentViewBytes = 65536
+
 func loadOracleDependentViews(ctx context.Context, q sqlQuerier, owner, table string) ([]dto.DesignerDependentView, error) {
-	const depSQL = `SELECT DISTINCT d.owner, d.name
+	const depSQL = `SELECT DISTINCT d.owner, d.name, d.type
 		FROM SYS.ALL_DEPENDENCIES d
 		WHERE d.referenced_owner = :1
 		  AND d.referenced_name = :2
 		  AND d.referenced_type = 'TABLE'
 		  AND d.type IN ('VIEW', 'MATERIALIZED VIEW')
-		ORDER BY d.owner, d.name`
+		ORDER BY d.owner, d.name, d.type`
 
 	rows, err := q.QueryContext(ctx, depSQL, owner, table)
 	if err != nil {
@@ -493,19 +496,22 @@ func loadOracleDependentViews(ctx context.Context, q sqlQuerier, owner, table st
 		}
 		return nil, err
 	}
-	var out []dto.DesignerDependentView
+	type depItem struct {
+		owner   string
+		name    string
+		objType string
+	}
+	var items []depItem
 	for rows.Next() {
-		var vOwner, vName string
-		if scanErr := rows.Scan(&vOwner, &vName); scanErr != nil {
+		var vOwner, vName, vType string
+		if scanErr := rows.Scan(&vOwner, &vName, &vType); scanErr != nil {
 			_ = rows.Close()
 			return nil, scanErr
 		}
-		displayName := vName
-		if vOwner != "" && vOwner != owner {
-			displayName = vOwner + "." + vName
-		}
-		out = append(out, dto.DesignerDependentView{
-			Name: displayName,
+		items = append(items, depItem{
+			owner:   vOwner,
+			name:    vName,
+			objType: strings.ToUpper(strings.TrimSpace(vType)),
 		})
 	}
 	if rErr := rows.Err(); rErr != nil {
@@ -515,7 +521,90 @@ func loadOracleDependentViews(ctx context.Context, q sqlQuerier, owner, table st
 	if cErr := rows.Close(); cErr != nil {
 		return nil, cErr
 	}
+
+	out := make([]dto.DesignerDependentView, 0, len(items))
+	for _, it := range items {
+		displayName := it.name
+		if it.owner != "" && it.owner != owner {
+			displayName = it.owner + "." + it.name
+		}
+		def, dErr := loadOracleDependentViewDefinition(ctx, q, it.owner, it.name, it.objType)
+		if dErr != nil {
+			return nil, dErr
+		}
+		out = append(out, dto.DesignerDependentView{
+			Name:       displayName,
+			Definition: def,
+		})
+	}
 	return out, nil
+}
+
+func loadOracleDependentViewDefinition(ctx context.Context, q sqlQuerier, vOwner, vName, vType string) (string, error) {
+	var textLen sql.NullInt64
+	var rawText sql.NullString
+	var err error
+
+	switch vType {
+	case "VIEW":
+		err = q.QueryRowContext(ctx,
+			`SELECT text_length, text
+			 FROM SYS.ALL_VIEWS
+			 WHERE owner = :1 AND view_name = :2
+			   AND text_length IS NOT NULL AND text_length > 0 AND text_length <= :3`,
+			vOwner, vName, maxOracleDependentViewBytes).Scan(&textLen, &rawText)
+		if errors.Is(err, sql.ErrNoRows) {
+			// Distinguish oversized/empty view from denied/missing so definition edits invalidate fingerprint.
+			var actualLen sql.NullInt64
+			lenErr := q.QueryRowContext(ctx,
+				`SELECT text_length FROM SYS.ALL_VIEWS WHERE owner = :1 AND view_name = :2`,
+				vOwner, vName).Scan(&actualLen)
+			if lenErr != nil && !errors.Is(lenErr, sql.ErrNoRows) && !isOracleOptionalDictDenied(lenErr) {
+				return "", lenErr
+			}
+			if actualLen.Valid {
+				return fmt.Sprintf("-- unavailable:%s:%s.%s:len=%d", vType, vOwner, vName, actualLen.Int64), nil
+			}
+			return fmt.Sprintf("-- unavailable:%s:%s.%s", vType, vOwner, vName), nil
+		}
+	case "MATERIALIZED VIEW":
+		err = q.QueryRowContext(ctx,
+			`SELECT query_len, query
+			 FROM SYS.ALL_MVIEWS
+			 WHERE owner = :1 AND mview_name = :2
+			   AND query_len IS NOT NULL AND query_len > 0 AND query_len <= :3`,
+			vOwner, vName, maxOracleDependentViewBytes).Scan(&textLen, &rawText)
+		if errors.Is(err, sql.ErrNoRows) {
+			var actualLen sql.NullInt64
+			lenErr := q.QueryRowContext(ctx,
+				`SELECT query_len FROM SYS.ALL_MVIEWS WHERE owner = :1 AND mview_name = :2`,
+				vOwner, vName).Scan(&actualLen)
+			if lenErr != nil && !errors.Is(lenErr, sql.ErrNoRows) && !isOracleOptionalDictDenied(lenErr) {
+				return "", lenErr
+			}
+			if actualLen.Valid {
+				return fmt.Sprintf("-- unavailable:%s:%s.%s:len=%d", vType, vOwner, vName, actualLen.Int64), nil
+			}
+			return fmt.Sprintf("-- unavailable:%s:%s.%s", vType, vOwner, vName), nil
+		}
+	default:
+		return fmt.Sprintf("-- unavailable:%s:%s.%s", vType, vOwner, vName), nil
+	}
+
+	if err != nil {
+		if isOracleOptionalDictDenied(err) {
+			return fmt.Sprintf("-- unavailable:%s:%s.%s", vType, vOwner, vName), nil
+		}
+		return "", err
+	}
+	trimmed := strings.TrimSpace(rawText.String)
+	if !rawText.Valid || trimmed == "" {
+		if textLen.Valid {
+			return fmt.Sprintf("-- unavailable:%s:%s.%s:len=%d", vType, vOwner, vName, textLen.Int64), nil
+		}
+		return fmt.Sprintf("-- unavailable:%s:%s.%s", vType, vOwner, vName), nil
+	}
+	return trimmed, nil
 }
 
 // ExecOracleDesignerDDL implements driver.OracleDesignerExecutor strictly for OperationLease

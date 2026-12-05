@@ -15,27 +15,32 @@ type DesignerColumn struct {
 	DefaultExpr       *string `json:"defaultExpr,omitempty"`
 	PrimaryKey        bool    `json:"primaryKey"`
 	PrimaryKeyOrdinal int     `json:"primaryKeyOrdinal,omitempty"`
+	PrimaryKeyDesc    bool    `json:"primaryKeyDesc,omitempty"`
 	AutoIncrement     bool    `json:"autoIncrement"`
 	IdentityKind      string  `json:"identityKind,omitempty"` // "" | "always" | "by_default" | "by_default_on_null"
 	IsGenerated       bool    `json:"isGenerated"`
 	GeneratedExpr     string  `json:"generatedExpr,omitempty"`
 	GeneratedStored   bool    `json:"generatedStored"`
+	OnUpdateExpr      string  `json:"onUpdateExpr,omitempty"`
 	Comment           string  `json:"comment,omitempty"`
 	Charset           string  `json:"charset,omitempty"`
+	CollationSchema   string  `json:"collationSchema,omitempty"`
 	Collation         string  `json:"collation,omitempty"`
 }
 
 // DesignerIndex describes one index on the designed table.
 type DesignerIndex struct {
-	OriginalName string   `json:"originalName,omitempty"`
-	Name         string   `json:"name"`
-	Unique       bool     `json:"unique"`
-	Method       string   `json:"method,omitempty"`
-	Columns      []string `json:"columns"`
-	IsPrimary    bool     `json:"isPrimary"`
-	IsExpression bool     `json:"isExpression"`
-	RawCreateSQL string   `json:"rawCreateSql,omitempty"`
-	WhereClause  string   `json:"whereClause,omitempty"`
+	OriginalName   string   `json:"originalName,omitempty"`
+	Name           string   `json:"name"`
+	Unique         bool     `json:"unique"`
+	Method         string   `json:"method,omitempty"`
+	Columns        []string `json:"columns"`
+	PrefixLengths  []int    `json:"prefixLengths,omitempty"`
+	ConstraintName string   `json:"constraintName,omitempty"`
+	IsPrimary      bool     `json:"isPrimary"`
+	IsExpression   bool     `json:"isExpression"`
+	RawCreateSQL   string   `json:"rawCreateSql,omitempty"`
+	WhereClause    string   `json:"whereClause,omitempty"`
 }
 
 // DesignerForeignKey describes one foreign key constraint on the designed table.
@@ -48,6 +53,7 @@ type DesignerForeignKey struct {
 	RefColumns   []string `json:"refColumns"`
 	OnUpdate     string   `json:"onUpdate,omitempty"`
 	OnDelete     string   `json:"onDelete,omitempty"`
+	Deferrable   string   `json:"deferrable,omitempty"`
 }
 
 // DesignerCheck describes one CHECK constraint on the designed table.
@@ -55,6 +61,7 @@ type DesignerCheck struct {
 	OriginalName string `json:"originalName,omitempty"`
 	Name         string `json:"name"`
 	Expression   string `json:"expression"`
+	Modifier     string `json:"modifier,omitempty"`
 }
 
 // DesignerTrigger describes a trigger attached to the table or a dependent view (e.g. SQLite INSTEAD OF trigger).
@@ -62,6 +69,7 @@ type DesignerTrigger struct {
 	Name       string `json:"name"`
 	Timing     string `json:"timing,omitempty"`
 	Event      string `json:"event,omitempty"`
+	Status     string `json:"status,omitempty"`
 	Definition string `json:"definition"`
 	TargetView string `json:"targetView,omitempty"`
 }

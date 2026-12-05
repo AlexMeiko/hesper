@@ -413,9 +413,11 @@ func TestBuildPlan_SQLiteNativeFastPathVsTwelveStepRebuild(t *testing.T) {
 		// 9: CREATE TRIGGER trg_v_items_ins
 		// 10: CREATE TRIGGER trg_v_items_upd
 		// 11: CREATE VIEW v_items_top
-		// 12: PRAGMA "main".foreign_key_check
-		if len(built.ExecSteps) != 13 {
-			t.Fatalf("expected 13 rebuild steps, got %d:\n%+v", len(built.ExecSteps), built.Plan.Steps)
+		// 12: SELECT 1 FROM "main"."v_items" WHERE 0 (verify recreated view resolves!)
+		// 13: SELECT 1 FROM "main"."v_items_top" WHERE 0 (verify recreated chained view resolves!)
+		// 14: PRAGMA "main".foreign_key_check
+		if len(built.ExecSteps) != 15 {
+			t.Fatalf("expected 15 rebuild steps, got %d:\n%+v", len(built.ExecSteps), built.Plan.Steps)
 		}
 		if !strings.Contains(built.ExecSteps[0].SQL, `DROP VIEW IF EXISTS "main"."v_items_top"`) {
 			t.Errorf("step 0 should drop dependent leaf view first: %s", built.ExecSteps[0].SQL)
@@ -437,8 +439,11 @@ func TestBuildPlan_SQLiteNativeFastPathVsTwelveStepRebuild(t *testing.T) {
 		if built.ExecSteps[11].SQL != orig.DependentViews[1].Definition {
 			t.Errorf("step 11 should restore v_items_top verbatim: %s", built.ExecSteps[11].SQL)
 		}
-		if built.ExecSteps[12].Kind != StepKindSQLiteFKCheck {
-			t.Errorf("final step must be StepKindSQLiteFKCheck, got %s", built.ExecSteps[12].Kind)
+		if built.ExecSteps[12].Kind != StepKindSQLiteViewCheck || built.ExecSteps[13].Kind != StepKindSQLiteViewCheck {
+			t.Errorf("steps 12/13 must be StepKindSQLiteViewCheck, got %s/%s", built.ExecSteps[12].Kind, built.ExecSteps[13].Kind)
+		}
+		if built.ExecSteps[14].Kind != StepKindSQLiteFKCheck {
+			t.Errorf("final step must be StepKindSQLiteFKCheck, got %s", built.ExecSteps[14].Kind)
 		}
 	})
 }
@@ -597,8 +602,9 @@ func TestBuildPlan_AuditRegressions_CheckParensIndexMethodsAndSQLiteExprIndex(t 
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(alterBuilt.Plan.Steps) != 0 {
-			t.Fatalf("equivalent CHECK expressions must produce 0 alter steps, got: %+v", alterBuilt.Plan.Steps)
+		if len(alterBuilt.Plan.UnsupportedReasons) != 0 || len(alterBuilt.Plan.Steps) != 0 {
+			t.Fatalf("equivalent CHECK expressions must produce 0 alter steps & 0 blockers, got steps=%+v reasons=%v",
+				alterBuilt.Plan.Steps, alterBuilt.Plan.UnsupportedReasons)
 		}
 	})
 
@@ -649,8 +655,9 @@ func TestBuildPlan_AuditRegressions_CheckParensIndexMethodsAndSQLiteExprIndex(t 
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(noOpBuilt.Plan.Steps) != 0 {
-			t.Fatalf("Oracle NORMAL vs empty index method must be no-op, got: %+v", noOpBuilt.Plan.Steps)
+		if len(noOpBuilt.Plan.UnsupportedReasons) != 0 || len(noOpBuilt.Plan.Steps) != 0 {
+			t.Fatalf("Oracle NORMAL vs empty index method must be no-op with 0 blockers, got steps=%+v reasons=%v",
+				noOpBuilt.Plan.Steps, noOpBuilt.Plan.UnsupportedReasons)
 		}
 	})
 
@@ -746,6 +753,258 @@ func TestBuildPlan_AuditRegressions_CheckParensIndexMethodsAndSQLiteExprIndex(t 
 		}
 		if built.Plan.CanApply || len(built.Plan.UnsupportedReasons) == 0 {
 			t.Fatalf("expected SQLite rename+rebuild with surviving expression index to be blocked, got plan=%+v", built.Plan)
+		}
+	})
+
+	t.Run("PGAndOracle_RejectColumnReorderingAndInsertBeforeExisting", func(t *testing.T) {
+		for _, dialect := range []dto.EngineType{dto.EnginePostgres, dto.EngineOracle} {
+			orig := &dto.TableDesignSpec{
+				Table:       "items",
+				Schema:      "public",
+				Fingerprint: "fp-order",
+				Columns: []dto.DesignerColumn{
+					{OriginalName: "a", Name: "a", DataType: "INT", PrimaryKey: true},
+					{OriginalName: "b", Name: "b", DataType: "INT"},
+				},
+			}
+			// Reordering existing columns b before a must be blocked!
+			reorderDraft := cloneTableDesignSpec(*orig)
+			reorderDraft.Columns = []dto.DesignerColumn{orig.Columns[1], orig.Columns[0]}
+			b1, err := BuildPlan(PlanInput{
+				Dialect: dialect, Schema: "public", Mode: dto.TableDesignModeAlter,
+				OriginalTable: "items", Original: orig, Draft: reorderDraft,
+			})
+			if err != nil || b1.Plan.CanApply || len(b1.Plan.UnsupportedReasons) == 0 {
+				t.Fatalf("%s reorder existing cols must be rejected: err=%v plan=%+v", dialect, err, b1.Plan)
+			}
+
+			// Inserting new column before existing column b must be blocked!
+			insertMidDraft := cloneTableDesignSpec(*orig)
+			insertMidDraft.Columns = []dto.DesignerColumn{
+				orig.Columns[0],
+				{Name: "mid", DataType: "INT", Nullable: true},
+				orig.Columns[1],
+			}
+			b2, err := BuildPlan(PlanInput{
+				Dialect: dialect, Schema: "public", Mode: dto.TableDesignModeAlter,
+				OriginalTable: "items", Original: orig, Draft: insertMidDraft,
+			})
+			if err != nil || b2.Plan.CanApply || len(b2.Plan.UnsupportedReasons) == 0 {
+				t.Fatalf("%s insert column before existing col must be rejected: err=%v plan=%+v", dialect, err, b2.Plan)
+			}
+		}
+	})
+
+	t.Run("PG_UniqueConstraintDrop_CollationSchema_CheckModifier", func(t *testing.T) {
+		orig := &dto.TableDesignSpec{
+			Table:       "docs",
+			Schema:      "app",
+			Fingerprint: "fp-pg-meta",
+			Columns: []dto.DesignerColumn{
+				{OriginalName: "id", Name: "id", DataType: "bigint", PrimaryKey: true},
+				{OriginalName: "code", Name: "code", DataType: "text", CollationSchema: "pg_catalog", Collation: "C"},
+			},
+			Indexes: []dto.DesignerIndex{
+				{OriginalName: "uq_docs_code", Name: "uq_docs_code", Unique: true, Columns: []string{"code"}, ConstraintName: "uq_docs_code"},
+			},
+			Checks: []dto.DesignerCheck{
+				{OriginalName: "chk_code", Name: "chk_code", Expression: "length(code) > 0", Modifier: "NOT VALID"},
+			},
+		}
+		draft := cloneTableDesignSpec(*orig)
+		draft.Columns[1].CollationSchema = "custom_sch"
+		draft.Columns[1].Collation = "my_ci"
+		draft.Indexes = nil // drop constraint-owned unique index -> must emit ALTER TABLE DROP CONSTRAINT!
+		draft.Checks[0].Modifier = "NO INHERIT"
+		built, err := BuildPlan(PlanInput{
+			Dialect: dto.EnginePostgres, Schema: "app", Mode: dto.TableDesignModeAlter,
+			OriginalTable: "docs", Original: orig, Draft: draft,
+		})
+		if err != nil || !built.Plan.CanApply {
+			t.Fatalf("PG constraint/collation/modifier alter failed: err=%v plan=%+v", err, built.Plan)
+		}
+		allSQL := ""
+		for _, s := range built.Plan.Steps {
+			allSQL += s.SQL + "\n"
+		}
+		for _, want := range []string{
+			`ALTER TABLE "app"."docs" DROP CONSTRAINT "uq_docs_code"`,
+			`COLLATE "custom_sch"."my_ci"`,
+			`ADD CONSTRAINT "chk_code" CHECK (length(code) > 0) NO INHERIT`,
+		} {
+			if !strings.Contains(allSQL, want) {
+				t.Errorf("PG alter SQL missing %q:\n%s", want, allSQL)
+			}
+		}
+	})
+
+	t.Run("MySQL_RejectSetDefault_OnUpdate_PrefixLengths_QuoteAwareEnum", func(t *testing.T) {
+		// Reject InnoDB FK SET DEFAULT.
+		badFK, err := BuildPlan(PlanInput{
+			Dialect: dto.EngineMySQL, Database: "app", Mode: dto.TableDesignModeCreate,
+			Draft: dto.TableDesignSpec{
+				Table:   "child",
+				Columns: []dto.DesignerColumn{{Name: "id", DataType: "INT", PrimaryKey: true}, {Name: "pid", DataType: "INT"}},
+				ForeignKeys: []dto.DesignerForeignKey{
+					{Name: "fk_p", Columns: []string{"pid"}, RefTable: "parent", RefColumns: []string{"id"}, OnDelete: "SET DEFAULT"},
+				},
+			},
+		})
+		if err != nil || badFK.Plan.CanApply || len(badFK.Plan.UnsupportedReasons) == 0 {
+			t.Fatalf("expected MySQL ON DELETE SET DEFAULT rejection, got plan=%+v err=%v", badFK.Plan, err)
+		}
+
+		// Preserve OnUpdateExpr, PrefixLengths, and detect ENUM('pending') -> ENUM('PENDING')!
+		orig := &dto.TableDesignSpec{
+			Table:       "events",
+			Fingerprint: "fp-ev",
+			Columns: []dto.DesignerColumn{
+				{OriginalName: "id", Name: "id", DataType: "bigint", PrimaryKey: true, AutoIncrement: true},
+				{OriginalName: "state", Name: "state", DataType: "enum('pending','done')", Nullable: false},
+				{OriginalName: "updated_at", Name: "updated_at", DataType: "timestamp(6)", Nullable: false, DefaultExpr: strPtr("CURRENT_TIMESTAMP(6)"), OnUpdateExpr: "CURRENT_TIMESTAMP(6)"},
+				{OriginalName: "code", Name: "code", DataType: "varchar(255)", Nullable: false},
+			},
+			Indexes: []dto.DesignerIndex{
+				{OriginalName: "idx_code", Name: "idx_code", Columns: []string{"code"}, PrefixLengths: []int{8}},
+			},
+		}
+		draft := cloneTableDesignSpec(*orig)
+		draft.Columns[1].DataType = "enum('PENDING','done')" // case change INSIDE quotes MUST trigger MODIFY!
+		draft.Indexes[0].PrefixLengths = []int{16}           // prefix length change MUST rebuild index!
+
+		built, err := BuildPlan(PlanInput{
+			Dialect: dto.EngineMySQL, Database: "app", Mode: dto.TableDesignModeAlter,
+			OriginalTable: "events", Original: orig, Draft: draft,
+		})
+		if err != nil || !built.Plan.CanApply {
+			t.Fatalf("MySQL OnUpdate/Prefix/ENUM alter failed: err=%v plan=%+v", err, built.Plan)
+		}
+		sql := built.Plan.Steps[0].SQL
+		for _, want := range []string{
+			"MODIFY COLUMN `state` enum('PENDING','done')",
+			"ADD INDEX `idx_code` (`code`(16))",
+		} {
+			if !strings.Contains(sql, want) {
+				t.Errorf("MySQL alter SQL missing %q:\n%s", want, sql)
+			}
+		}
+
+		// Creating table preserves ON UPDATE CURRENT_TIMESTAMP(6) and prefix length (8)!
+		cBuilt, err := BuildPlan(PlanInput{
+			Dialect: dto.EngineMySQL, Database: "app", Mode: dto.TableDesignModeCreate,
+			Draft: *orig,
+		})
+		if err != nil || !cBuilt.Plan.CanApply {
+			t.Fatalf("MySQL create failed: err=%v plan=%+v", err, cBuilt.Plan)
+		}
+		cSQL := cBuilt.Plan.Steps[0].SQL
+		if !strings.Contains(cSQL, "ON UPDATE CURRENT_TIMESTAMP(6)") || !strings.Contains(cSQL, "KEY `idx_code` (`code`(8))") {
+			t.Errorf("MySQL CREATE missing OnUpdateExpr or PrefixLength:\n%s", cSQL)
+		}
+	})
+
+	t.Run("TopologicalColumnRenames_And_CycleRejection", func(t *testing.T) {
+		orig := &dto.TableDesignSpec{
+			Table:       "t_ren",
+			Schema:      "HESPER_OWNER",
+			Fingerprint: "fp-ren",
+			Columns: []dto.DesignerColumn{
+				{OriginalName: "ID", Name: "ID", DataType: "NUMBER(10)", PrimaryKey: true},
+				{OriginalName: "A", Name: "A", DataType: "VARCHAR2(20)"},
+				{OriginalName: "B", Name: "B", DataType: "VARCHAR2(20)"},
+			},
+		}
+		// Chain: A -> B, B -> D. Planner MUST emit B -> D BEFORE A -> B!
+		chainDraft := cloneTableDesignSpec(*orig)
+		chainDraft.Columns[1].Name = "B"
+		chainDraft.Columns[2].Name = "D"
+		for _, dialect := range []dto.EngineType{dto.EngineOracle, dto.EnginePostgres, dto.EngineSQLite} {
+			built, err := BuildPlan(PlanInput{
+				Dialect: dialect, Schema: "HESPER_OWNER", Database: "main", Mode: dto.TableDesignModeAlter,
+				OriginalTable: "t_ren", Original: orig, Draft: chainDraft,
+			})
+			if err != nil || !built.Plan.CanApply || len(built.Plan.Steps) != 2 {
+				t.Fatalf("%s chain rename failed: err=%v plan=%+v", dialect, err, built.Plan)
+			}
+			if !strings.Contains(built.Plan.Steps[0].SQL, `RENAME COLUMN "B" TO "D"`) ||
+				!strings.Contains(built.Plan.Steps[1].SQL, `RENAME COLUMN "A" TO "B"`) {
+				t.Errorf("%s chain rename order wrong:\n0: %s\n1: %s", dialect, built.Plan.Steps[0].SQL, built.Plan.Steps[1].SQL)
+			}
+		}
+
+		// Cycle: A -> B, B -> A must be rejected with 0 steps on Oracle/PG/SQLite fast path!
+		cycleDraft := cloneTableDesignSpec(*orig)
+		cycleDraft.Columns[1].Name = "B"
+		cycleDraft.Columns[2].Name = "A"
+		for _, dialect := range []dto.EngineType{dto.EngineOracle, dto.EnginePostgres, dto.EngineSQLite} {
+			built, err := BuildPlan(PlanInput{
+				Dialect: dialect, Schema: "HESPER_OWNER", Database: "main", Mode: dto.TableDesignModeAlter,
+				OriginalTable: "t_ren", Original: orig, Draft: cycleDraft,
+			})
+			if err != nil || built.Plan.CanApply || len(built.Plan.UnsupportedReasons) == 0 || len(built.Plan.Steps) != 0 {
+				t.Fatalf("%s cycle rename must fail closed with 0 steps: err=%v plan=%+v", dialect, err, built.Plan)
+			}
+		}
+	})
+
+	t.Run("SQLite_GeneratedNotNullCollate_PrimaryKeyDesc_DeferrableFK_VerbatimIndex", func(t *testing.T) {
+		orig := &dto.TableDesignSpec{
+			Table:       "items",
+			Fingerprint: "fp-sq-meta",
+			Columns: []dto.DesignerColumn{
+				{OriginalName: "id", Name: "id", DataType: "INTEGER", PrimaryKey: true, PrimaryKeyDesc: true},
+				{OriginalName: "parent_id", Name: "parent_id", DataType: "INTEGER", Nullable: true},
+				{OriginalName: "name", Name: "name", DataType: "TEXT", Nullable: true},
+				{OriginalName: "upper_name", Name: "upper_name", DataType: "TEXT", Nullable: false, IsGenerated: true, GeneratedExpr: "upper(name)", GeneratedStored: true, Collation: "NOCASE"},
+			},
+			Indexes: []dto.DesignerIndex{
+				{
+					OriginalName: "idx_items_name_ci",
+					Name:         "idx_items_name_ci",
+					Columns:      []string{"name"},
+					RawCreateSQL: `CREATE INDEX idx_items_name_ci ON items (name COLLATE NOCASE DESC);`,
+				},
+			},
+			ForeignKeys: []dto.DesignerForeignKey{
+				{
+					OriginalName: "fk_parent",
+					Name:         "fk_parent",
+					Columns:      []string{"parent_id"},
+					RefTable:     "parents",
+					RefColumns:   []string{"id"},
+					OnDelete:     "CASCADE",
+					Deferrable:   "DEFERRABLE INITIALLY DEFERRED",
+				},
+			},
+		}
+		draft := cloneTableDesignSpec(*orig)
+		draft.Columns[2].Nullable = false // force 12-step rebuild!
+		built, err := BuildPlan(PlanInput{
+			Dialect: dto.EngineSQLite, Database: "main", Mode: dto.TableDesignModeAlter,
+			OriginalTable: "items", Original: orig, Draft: draft,
+		})
+		if err != nil || !built.Plan.CanApply || !built.SQLiteRebuild {
+			t.Fatalf("SQLite metadata rebuild failed: err=%v plan=%+v", err, built.Plan)
+		}
+		createStep := built.ExecSteps[0].SQL
+		for _, want := range []string{
+			`"id" INTEGER PRIMARY KEY DESC`,
+			`"upper_name" TEXT GENERATED ALWAYS AS (upper(name)) STORED NOT NULL COLLATE NOCASE`,
+			`DEFERRABLE INITIALLY DEFERRED`,
+		} {
+			if !strings.Contains(createStep, want) {
+				t.Errorf("SQLite rebuild CREATE TABLE missing %q:\n%s", want, createStep)
+			}
+		}
+		foundVerbatimIdx := false
+		for _, st := range built.ExecSteps {
+			if st.SQL == `CREATE INDEX idx_items_name_ci ON items (name COLLATE NOCASE DESC)` {
+				foundVerbatimIdx = true
+				break
+			}
+		}
+		if !foundVerbatimIdx {
+			t.Errorf("expected unchanged SQLite standalone index to replay RawCreateSQL verbatim preserving COLLATE NOCASE DESC; steps=%+v", built.Plan.Steps)
 		}
 	})
 }

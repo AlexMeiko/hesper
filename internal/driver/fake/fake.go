@@ -805,6 +805,9 @@ func cloneFakeTableDesignSpec(in *dto.TableDesignSpec) *dto.TableDesignSpec {
 		cp.Indexes = make([]dto.DesignerIndex, len(in.Indexes))
 		for i, idx := range in.Indexes {
 			idx.Columns = append([]string(nil), idx.Columns...)
+			if idx.PrefixLengths != nil {
+				idx.PrefixLengths = append([]int(nil), idx.PrefixLengths...)
+			}
 			cp.Indexes[i] = idx
 		}
 	}

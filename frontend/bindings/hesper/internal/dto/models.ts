@@ -1770,6 +1770,7 @@ export interface DesignerColumn {
     "defaultExpr"?: string | null;
     "primaryKey": boolean;
     "primaryKeyOrdinal"?: number;
+    "primaryKeyDesc"?: boolean;
     "autoIncrement": boolean;
     /**
      * "" | "always" | "by_default" | "by_default_on_null"
@@ -1778,8 +1779,10 @@ export interface DesignerColumn {
     "isGenerated": boolean;
     "generatedExpr"?: string;
     "generatedStored": boolean;
+    "onUpdateExpr"?: string;
     "comment"?: string;
     "charset"?: string;
+    "collationSchema"?: string;
     "collation"?: string;
 }
 
@@ -1792,6 +1795,8 @@ export interface DesignerIndex {
     "unique": boolean;
     "method"?: string;
     "columns": string[] | null;
+    "prefixLengths"?: number[] | null;
+    "constraintName"?: string;
     "isPrimary": boolean;
     "isExpression": boolean;
     "rawCreateSql"?: string;
@@ -1810,6 +1815,7 @@ export interface DesignerForeignKey {
     "refColumns": string[] | null;
     "onUpdate"?: string;
     "onDelete"?: string;
+    "deferrable"?: string;
 }
 
 /**
@@ -1819,6 +1825,7 @@ export interface DesignerCheck {
     "originalName"?: string;
     "name": string;
     "expression": string;
+    "modifier"?: string;
 }
 
 /**
@@ -1828,6 +1835,7 @@ export interface DesignerTrigger {
     "name": string;
     "timing"?: string;
     "event"?: string;
+    "status"?: string;
     "definition": string;
     "targetView"?: string;
 }

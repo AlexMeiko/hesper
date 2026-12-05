@@ -51,12 +51,14 @@ export const useConnectionsStore = defineStore('connections', () => {
     return Boolean(savingConnectionMap.value[connId])
   }
 
-  function invalidateConnection(connId: string): number {
+  function invalidateConnection(connId: string, clearCache = true): number {
     const nextEpoch = bumpConnectionEpoch(connId)
     delete activeMap.value[connId]
     connectingMap.value[connId] = false
     inflightConnects.delete(connId)
-    useSchemaStore().clearConnectionCache(connId)
+    if (clearCache) {
+      useSchemaStore().clearConnectionCache(connId)
+    }
     return nextEpoch
   }
 
@@ -142,23 +144,49 @@ export const useConnectionsStore = defineStore('connections', () => {
     return saved
   }
 
-  async function deleteConnection(id: string, opts?: { beforeDelete?: () => Promise<void> }) {
+  async function deleteConnection(
+    id: string,
+    opts?: { beforeDelete?: () => Promise<boolean | void>; canProceed?: () => boolean },
+  ): Promise<boolean> {
     const uiStore = useUiStore()
-    // Immediately invalidate epoch, active state, connecting spinner, and cache BEFORE closing tabs
+    if (useWorkspaceStore().hasSubmittingTabs(id) || (opts?.canProceed && !opts.canProceed())) {
+      uiStore.notify('warning', '该连接有变更正在提交中', '请等待当前提交结果返回后再删除连接')
+      return false
+    }
+    const prevActive = activeMap.value[id]
+    // Immediately invalidate epoch, active state, and connecting spinner BEFORE closing tabs
     // or calling backend RPC so in-flight connect/openQueryTab cannot resurrect tabs or stay spinning.
-    invalidateConnection(id)
+    // Defer clearing schema cache until beforeDelete confirms teardown can proceed.
+    const delEpoch = invalidateConnection(id, false)
     try {
+      let abortedByBeforeDelete = false
       await enqueueLifecycle(id, async () => {
         if (opts?.beforeDelete) {
-          await opts.beforeDelete()
+          const ok = await opts.beforeDelete()
+          if (ok === false) {
+            abortedByBeforeDelete = true
+            return
+          }
         }
+        useSchemaStore().clearConnectionCache(id)
         await api.deleteConnection(id)
       })
+      if (abortedByBeforeDelete) {
+        if (getConnectionEpoch(id) === delEpoch && prevActive) {
+          activeMap.value[id] = prevActive
+        }
+        return false
+      }
       await loadConnections()
       uiStore.notify('info', '已删除连接配置')
+      return true
     } catch (err) {
+      if (getConnectionEpoch(id) === delEpoch) {
+        useSchemaStore().clearConnectionCache(id)
+      }
       const e = parseAppError(err)
       uiStore.notify('error', '删除连接失败', e.message)
+      return false
     }
   }
 
@@ -243,11 +271,16 @@ export const useConnectionsStore = defineStore('connections', () => {
 
   async function disconnect(
     connId: string,
-    opts?: { beforeClose?: () => Promise<void>; confirmActiveTransfer?: boolean },
+    opts?: {
+      beforeClose?: () => Promise<boolean | void>
+      canProceed?: () => boolean
+      confirmActiveTransfer?: boolean
+    },
   ): Promise<boolean> {
     const uiStore = useUiStore()
     const schemaStore = useSchemaStore()
     const transferStore = useTransferStore()
+    const wsStore = useWorkspaceStore()
     if (opts?.confirmActiveTransfer && transferStore.hasActiveTransfers(connId)) {
       const conn = getConnection(connId)
       const confirmed = await uiStore.requestConfirm({
@@ -260,25 +293,39 @@ export const useConnectionsStore = defineStore('connections', () => {
       if (!confirmed) return false
       await transferStore.cancelActiveTransfers(connId)
     }
-    // Invalidate immediately BEFORE closing tabs or awaiting backend RPC so any concurrent
-    // openQueryTab() or connect() aborts cleanly instead of leaving orphan tabs or stale caches.
-    const discEpoch = invalidateConnection(connId)
+    if (wsStore.hasSubmittingTabs(connId) || (opts?.canProceed && !opts.canProceed())) {
+      uiStore.notify('warning', '该连接有变更正在提交中', '请等待当前提交结果返回后再断开连接')
+      return false
+    }
+    const prevActive = activeMap.value[connId]
+    // Invalidate epoch & active state immediately BEFORE closing tabs so concurrent openQueryTab/connect
+    // aborts cleanly, while deferring schema cache wipe until beforeClose confirms teardown can proceed.
+    const discEpoch = invalidateConnection(connId, false)
+    let abortedByBeforeClose = false
     try {
       await enqueueLifecycle(connId, async () => {
         if (opts?.beforeClose) {
-          await opts.beforeClose()
+          const ok = await opts.beforeClose()
+          if (ok === false) {
+            abortedByBeforeClose = true
+            return
+          }
         }
         await api.disconnect(connId)
       })
     } finally {
-      // Never wipe state/caches belonging to a newer reconnect that started after this disconnect!
-      if (getConnectionEpoch(connId) === discEpoch) {
+      if (abortedByBeforeClose) {
+        if (getConnectionEpoch(connId) === discEpoch && prevActive) {
+          activeMap.value[connId] = prevActive
+        }
+      } else if (getConnectionEpoch(connId) === discEpoch) {
+        // Never wipe state/caches belonging to a newer reconnect that started after this disconnect!
         delete activeMap.value[connId]
         schemaStore.clearConnectionCache(connId)
         uiStore.notify('info', '已断开连接并释放会话与缓存')
       }
     }
-    return true
+    return !abortedByBeforeClose
   }
 
   function getConnection(connId: string): ConnectionDTO | undefined {

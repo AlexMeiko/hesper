@@ -67,14 +67,19 @@ func (e *MigrationExecutor) Execute(ctx context.Context, conn driver.Conn, in Ex
 	}
 	in.Dialect = dialect
 
-	// In alter mode, ALWAYS re-inspect live schema inside the OperationLease and verify
-	// OriginalFingerprint BEFORE building/dispatching any DDL so concurrent DDL fails closed.
+	// In alter mode, ALWAYS re-inspect live schema on the OperationLease and verify
+	// OriginalFingerprint BEFORE building any DDL. For transactional DDL engines (PostgreSQL
+	// and SQLite), the fingerprint is ALSO re-verified under the transaction lock (PG LOCK TABLE
+	// IN ACCESS EXCLUSIVE MODE NOWAIT; SQLite BEGIN IMMEDIATE) before step 0 so concurrent DDL
+	// cannot race between pre-tx inspection and execution; MySQL/MariaDB/Oracle DDL statements
+	// implicitly commit so pre-step inspection guards the boundary before step 0.
+	var inTxGuard *inTxFingerprintGuard
 	if mode == dto.TableDesignModeAlter {
-		origTable := strings.TrimSpace(in.OriginalTable)
-		if origTable == "" {
-			origTable = strings.TrimSpace(in.Draft.Table)
+		origTable := in.OriginalTable
+		if strings.TrimSpace(origTable) == "" {
+			origTable = in.Draft.Table
 		}
-		if origTable == "" {
+		if strings.TrimSpace(origTable) == "" {
 			return nil, dto.NewAppError(dto.ErrInvalidArgument, "修改表结构必须提供原表名", "")
 		}
 		inspector, ok := conn.(driver.TableDesignInspector)
@@ -105,6 +110,13 @@ func (e *MigrationExecutor) Execute(ctx context.Context, conn driver.Conn, in Ex
 		}
 		in.Original = liveSpec
 		in.OriginalTable = origTable
+		inTxGuard = &inTxFingerprintGuard{
+			inspector:           inspector,
+			database:            in.Database,
+			schema:              in.Schema,
+			table:               origTable,
+			expectedFingerprint: expectedFP,
+		}
 	}
 
 	// Single-source SQL: Apply calls the EXACT same BuildPlan(...) function as Preview!
@@ -131,11 +143,23 @@ func (e *MigrationExecutor) Execute(ctx context.Context, conn driver.Conn, in Ex
 		}
 	}
 
-	return e.ExecuteBuiltPlan(ctx, conn, built)
+	return e.executeBuiltPlanWithGuard(ctx, conn, built, inTxGuard)
+}
+
+type inTxFingerprintGuard struct {
+	inspector           driver.TableDesignInspector
+	database            string
+	schema              string
+	table               string
+	expectedFingerprint string
 }
 
 // ExecuteBuiltPlan dispatches an already-built plan onto conn with full five-state tracking.
 func (e *MigrationExecutor) ExecuteBuiltPlan(ctx context.Context, conn driver.Conn, built *BuiltPlan) (*dto.MigrationReport, error) {
+	return e.executeBuiltPlanWithGuard(ctx, conn, built, nil)
+}
+
+func (e *MigrationExecutor) executeBuiltPlanWithGuard(ctx context.Context, conn driver.Conn, built *BuiltPlan, guard *inTxFingerprintGuard) (*dto.MigrationReport, error) {
 	if built == nil || len(built.ExecSteps) == 0 {
 		return nil, dto.NewAppError(dto.ErrInvalidArgument, "变更计划为空", "")
 	}
@@ -156,20 +180,23 @@ func (e *MigrationExecutor) ExecuteBuiltPlan(ctx context.Context, conn driver.Co
 	ctxExec, _ := conn.(driver.ContextExecutor)
 
 	if dialect == dto.EngineSQLite {
-		return executeSQLitePlan(ctx, conn, qExec, ctxExec, built), nil
+		return executeSQLitePlan(ctx, conn, qExec, ctxExec, built, guard)
 	}
 	if built.Plan.PlanAtomicity == dto.AtomicityTransactional {
-		return executeTransactionalPlan(ctx, conn, qExec, ctxExec, dialect, built), nil
+		return executeTransactionalPlan(ctx, conn, qExec, ctxExec, dialect, built, guard)
 	}
 	return executeNonAtomicPlan(ctx, conn, qExec, ctxExec, nil, dialect, built), nil
 }
 
-func runExecStmt(ctx context.Context, qExec driver.QueryExecutor, ctxExec driver.ContextExecutor, sql string) (driver.ExecFact, error) {
-	stmt := driver.BoundStatement{SQL: sql}
+func runExecBoundStmt(ctx context.Context, qExec driver.QueryExecutor, ctxExec driver.ContextExecutor, stmt driver.BoundStatement) (driver.ExecFact, error) {
 	if ctxExec != nil {
 		return ctxExec.ExecWithContext(ctx, stmt)
 	}
 	return qExec.Exec(ctx, stmt)
+}
+
+func runExecStmt(ctx context.Context, qExec driver.QueryExecutor, ctxExec driver.ContextExecutor, sql string) (driver.ExecFact, error) {
+	return runExecBoundStmt(ctx, qExec, ctxExec, driver.BoundStatement{SQL: sql})
 }
 
 // --- Engine Path 1: SQLite (BEGIN IMMEDIATE + optional PRAGMA foreign_keys=OFF outside tx + PRAGMA foreign_key_check) ---
@@ -180,46 +207,71 @@ func executeSQLitePlan(
 	qExec driver.QueryExecutor,
 	ctxExec driver.ContextExecutor,
 	built *BuiltPlan,
-) *dto.MigrationReport {
+	guard *inTxFingerprintGuard,
+) (report *dto.MigrationReport, retErr error) {
 	n := len(built.ExecSteps)
-	report := newEmptyMigrationReport(built)
+	report = newEmptyMigrationReport(built)
 
 	// Step 0 (SQLite 12-step rebuild only): PRAGMA foreign_keys MUST be toggled OUTSIDE the transaction,
-	// recorded beforehand, and ALWAYS restored in defer after COMMIT/ROLLBACK completes.
+	// recorded beforehand, and ALWAYS restored & verified in defer after COMMIT/ROLLBACK completes.
 	origFKEnabled := false
 	fkDisabled := false
 	if built.SQLiteRebuild {
 		fkOn, err := querySQLiteForeignKeysPragma(ctx, qExec)
 		if err != nil {
 			failAllPreBegin(conn, report, err)
-			return report
+			return report, nil
 		}
 		origFKEnabled = fkOn
 		if origFKEnabled {
 			if _, err := runExecStmt(ctx, qExec, ctxExec, `PRAGMA foreign_keys = OFF`); err != nil {
 				failAllPreBegin(conn, report, err)
-				return report
+				return report, nil
 			}
 			fkDisabled = true
 		}
 	}
 	defer func() {
-		if fkDisabled && origFKEnabled {
-			restoreCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			_, _ = runExecStmt(restoreCtx, qExec, ctxExec, `PRAGMA foreign_keys = ON`)
+		if !fkDisabled || !origFKEnabled {
+			return
+		}
+		restoreCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		restoreErr := error(nil)
+		if _, err := runExecStmt(restoreCtx, qExec, ctxExec, `PRAGMA foreign_keys = ON`); err != nil {
+			restoreErr = err
+		} else {
+			restoredOn, verifyErr := querySQLiteForeignKeysPragma(restoreCtx, qExec)
+			if verifyErr != nil {
+				restoreErr = verifyErr
+			} else if !restoredOn {
+				restoreErr = errors.New("PRAGMA foreign_keys remained OFF after restore attempt")
+			}
+		}
+		if restoreErr != nil {
+			// Discard the dirty physical connection so foreign_keys=OFF can never leak to reuse,
+			// while preserving the confirmed DDL outcome on report and attaching a clear diagnostic!
+			_ = conn.Close()
+			if report != nil {
+				diag := fmt.Sprintf("SQLite 重建结束后恢复 PRAGMA foreign_keys = ON 失败，已主动关闭该物理连接 (%v)", restoreErr)
+				if report.SaveWarning != "" {
+					report.SaveWarning += "; " + diag
+				} else {
+					report.SaveWarning = diag
+				}
+			}
 		}
 	}()
 
 	if err := ctx.Err(); err != nil {
 		markAllNotRun(report)
 		report.OverallStatus = "failed"
-		return report
+		return report, nil
 	}
 
 	if _, err := runExecStmt(ctx, qExec, ctxExec, "BEGIN IMMEDIATE"); err != nil {
 		failAllPreBegin(conn, report, err)
-		return report
+		return report, nil
 	}
 
 	rollbackSQLiteTx := func() error {
@@ -232,17 +284,64 @@ func executeSQLitePlan(
 		return rbErr
 	}
 
+	// Re-verify OriginalFingerprint AFTER BEGIN IMMEDIATE (under SQLite write lock!) before step 0
+	// so any concurrent writer modifying the table between pre-tx inspect and BEGIN IMMEDIATE fails closed!
+	if guard != nil && guard.inspector != nil {
+		liveSpec, ierr := guard.inspector.InspectTableDesign(ctx, guard.database, guard.schema, guard.table)
+		if ierr != nil {
+			if rbErr := rollbackSQLiteTx(); rbErr != nil {
+				_ = conn.Close()
+			}
+			classified := conn.ClassifyError(ierr, true)
+			if classified != nil && classified.Code != "" {
+				return nil, classified
+			}
+			return nil, dto.NewAppError(dto.ErrInternal, "事务加锁后核对 SQLite 表结构失败", ierr.Error()).WithCause(ierr)
+		}
+		if liveSpec == nil || liveSpec.Fingerprint != guard.expectedFingerprint {
+			if rbErr := rollbackSQLiteTx(); rbErr != nil {
+				_ = conn.Close()
+			}
+			liveFP := ""
+			if liveSpec != nil {
+				liveFP = liveSpec.Fingerprint
+			}
+			return nil, dto.NewAppError(
+				dto.ErrSchemaChanged,
+				"获取 SQLite 写锁后检测到目标表结构已发生变更 (指纹不匹配)，已回滚事务，请重新加载表结构并预览",
+				fmt.Sprintf("expected=%s live=%s", guard.expectedFingerprint, liveFP),
+			)
+		}
+	}
+
+	// Capture original AUTOINCREMENT high-water mark inside the rebuild transaction BEFORE dropping origTable.
+	var origAutoIncSeq int64
+	var hasOrigAutoIncSeq bool
+	if built.SQLiteRebuild && built.SQLitePreserveAutoInc && built.SQLiteOrigTable != "" {
+		seq, ok, seqErr := querySQLiteSequenceValue(ctx, qExec, built.SQLiteOrigTable)
+		if seqErr != nil {
+			rbErr := rollbackSQLiteTx()
+			finalizeSQLiteTxFailure(conn, report, 0, seqErr, rbErr, false)
+			return report, nil
+		}
+		origAutoIncSeq = seq
+		hasOrigAutoIncSeq = ok
+	}
+
 	for i, step := range built.ExecSteps {
 		if cerr := ctx.Err(); cerr != nil {
 			rbErr := rollbackSQLiteTx()
 			finalizeSQLiteTxFailure(conn, report, i, cerr, rbErr, true)
-			return report
+			return report, nil
 		}
 
 		var stepErr error
-		if step.Kind == StepKindSQLiteFKCheck {
+		switch step.Kind {
+		case StepKindSQLiteFKCheck:
 			stepErr = runSQLiteForeignKeyCheck(ctx, qExec, step.SQL)
-		} else {
+		case StepKindSQLiteViewCheck:
+			stepErr = runSQLiteViewCheck(ctx, qExec, step.CheckView, step.SQL)
+		default:
 			conn.ResetWireTracker()
 			_, stepErr = runExecStmt(ctx, qExec, ctxExec, step.SQL)
 		}
@@ -250,17 +349,27 @@ func executeSQLitePlan(
 		if stepErr != nil {
 			rbErr := rollbackSQLiteTx()
 			finalizeSQLiteTxFailure(conn, report, i, stepErr, rbErr, false)
-			return report
+			return report, nil
 		}
 
 		report.StepResults[i].Outcome = dto.StepApplied
+	}
+
+	// Restore AUTOINCREMENT high-water mark inside the rebuild transaction BEFORE COMMIT so
+	// sqlite_sequence.seq = max(origSeq, newSeq) even when highest rows were deleted or table is empty!
+	if built.SQLiteRebuild && built.SQLitePreserveAutoInc && hasOrigAutoIncSeq && origAutoIncSeq > 0 && built.SQLiteNewTable != "" {
+		if seqErr := ensureSQLiteSequenceHighWater(ctx, qExec, ctxExec, built.SQLiteNewTable, origAutoIncSeq); seqErr != nil {
+			rbErr := rollbackSQLiteTx()
+			finalizeSQLiteTxFailure(conn, report, n-1, seqErr, rbErr, false)
+			return report, nil
+		}
 	}
 
 	// Check cancellation before COMMIT.
 	if cerr := ctx.Err(); cerr != nil {
 		rbErr := rollbackSQLiteTx()
 		finalizeSQLiteCommitFailure(conn, report, cerr, rbErr, false)
-		return report
+		return report, nil
 	}
 
 	// COMMIT the entire SQLite transaction.
@@ -272,12 +381,12 @@ func executeSQLitePlan(
 		// On SQLite COMMIT failure: ONLY an explicit nil ROLLBACK proves COMMIT did NOT commit.
 		// Even "no transaction is active" after COMMIT cannot prove COMMIT did not succeed!
 		finalizeSQLiteCommitFailure(conn, report, commitErr, rbErr, true)
-		return report
+		return report, nil
 	}
 
 	report.SucceededCount = n
 	report.OverallStatus = "succeeded"
-	return report
+	return report, nil
 }
 
 func querySQLiteForeignKeysPragma(ctx context.Context, qExec driver.QueryExecutor) (bool, error) {
@@ -323,11 +432,108 @@ func runSQLiteForeignKeyCheck(ctx context.Context, qExec driver.QueryExecutor, s
 	if len(violations) > 0 {
 		return dto.NewAppError(
 			dto.ErrTxAborted,
-			"PRAGMA foreign_key_check 检测到外键完整性违例，已中止提交并回滚重建事务",
+			"PRAGMA foreign_key_check 检测到外键完整性违例，已阻止提交",
 			strings.Join(violations, "; "),
 		)
 	}
 	return nil
+}
+
+func runSQLiteViewCheck(ctx context.Context, qExec driver.QueryExecutor, viewName, sql string) error {
+	stream, err := qExec.Query(ctx, driver.BoundStatement{SQL: sql})
+	if err != nil {
+		return dto.NewAppError(
+			dto.ErrTxAborted,
+			fmt.Sprintf("依赖视图 %s 在重建后无法解析 (可能引用了已删除或重命名的列)，已阻止提交", viewName),
+			err.Error(),
+		).WithCause(err)
+	}
+	for {
+		_, ok, nextErr := stream.Next(nil)
+		if nextErr != nil {
+			_ = stream.Close()
+			return dto.NewAppError(
+				dto.ErrTxAborted,
+				fmt.Sprintf("依赖视图 %s 在重建后解析失败，已阻止提交", viewName),
+				nextErr.Error(),
+			).WithCause(nextErr)
+		}
+		if !ok {
+			break
+		}
+	}
+	_ = stream.Close()
+	return nil
+}
+
+func querySQLiteSequenceValue(ctx context.Context, qExec driver.QueryExecutor, tableName string) (int64, bool, error) {
+	existsStream, err := qExec.Query(ctx, driver.BoundStatement{
+		SQL: `SELECT 1 FROM "main".sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence' LIMIT 1`,
+	})
+	if err != nil {
+		return 0, false, err
+	}
+	_, hasTable, nextErr := existsStream.Next(nil)
+	_ = existsStream.Close()
+	if nextErr != nil {
+		return 0, false, nextErr
+	}
+	if !hasTable {
+		return 0, false, nil
+	}
+
+	seqStream, err := qExec.Query(ctx, driver.BoundStatement{
+		SQL:  `SELECT seq FROM "main".sqlite_sequence WHERE name = ? COLLATE NOCASE LIMIT 1`,
+		Args: []any{tableName},
+	})
+	if err != nil {
+		return 0, false, err
+	}
+	row, ok, nextErr := seqStream.Next(nil)
+	_ = seqStream.Close()
+	if nextErr != nil {
+		return 0, false, nextErr
+	}
+	if !ok || len(row) == 0 {
+		return 0, false, nil
+	}
+	val, parseErr := strconv.ParseInt(strings.TrimSpace(row[0].Text), 10, 64)
+	if parseErr != nil {
+		return 0, false, nil
+	}
+	return val, true, nil
+}
+
+func ensureSQLiteSequenceHighWater(
+	ctx context.Context,
+	qExec driver.QueryExecutor,
+	ctxExec driver.ContextExecutor,
+	tableName string,
+	origSeq int64,
+) error {
+	curSeq, hasRow, err := querySQLiteSequenceValue(ctx, qExec, tableName)
+	if err != nil {
+		return err
+	}
+	targetSeq := origSeq
+	if hasRow && curSeq > targetSeq {
+		targetSeq = curSeq
+	}
+	if hasRow {
+		if curSeq >= targetSeq {
+			return nil
+		}
+		_, err = runExecBoundStmt(ctx, qExec, ctxExec, driver.BoundStatement{
+			SQL:  `UPDATE "main".sqlite_sequence SET seq = ? WHERE name = ? COLLATE NOCASE`,
+			Args: []any{targetSeq, tableName},
+		})
+		return err
+	}
+	_, err = runExecBoundStmt(ctx, qExec, ctxExec, driver.BoundStatement{
+		SQL:  `INSERT INTO "main".sqlite_sequence (name, seq) VALUES (?, ?)`,
+		Args: []any{tableName, targetSeq},
+	})
+	return err
 }
 
 func cellTextAt(row []dto.CellValue, idx int) string {
@@ -347,17 +553,28 @@ func finalizeSQLiteTxFailure(conn driver.Conn, report *dto.MigrationReport, fail
 
 	if rbErr != nil {
 		// Rollback could NOT be confirmed -> conservative outcome_unknown + RequireInspectDDL!
+		// Keep undispatched step failIdx marked StepNotRun when canceledBeforeDispatch is true.
 		report.RequireInspectDDL = true
 		for j := 0; j < failIdx; j++ {
 			report.StepResults[j].Outcome = dto.StepOutcomeUnknown
 			report.StepResults[j].RecoveryFact = recoveryFactVerifyTableDDL
 			report.UnknownCount++
 		}
-		report.StepResults[failIdx].Outcome = dto.StepOutcomeUnknown
-		report.StepResults[failIdx].ErrorCode = dto.ErrCommitOutcomeUnknown
-		report.StepResults[failIdx].RawDBError = rawMsg
-		report.StepResults[failIdx].RecoveryFact = recoveryFactVerifyTableDDL
-		report.UnknownCount++
+		if canceledBeforeDispatch {
+			report.StepResults[failIdx].Outcome = dto.StepNotRun
+			if failIdx > 0 {
+				report.StepResults[failIdx-1].ErrorCode = dto.ErrCommitOutcomeUnknown
+				report.StepResults[failIdx-1].RawDBError = rawMsg
+			} else if report.SaveWarning == "" {
+				report.SaveWarning = rawMsg
+			}
+		} else {
+			report.StepResults[failIdx].Outcome = dto.StepOutcomeUnknown
+			report.StepResults[failIdx].ErrorCode = dto.ErrCommitOutcomeUnknown
+			report.StepResults[failIdx].RawDBError = rawMsg
+			report.StepResults[failIdx].RecoveryFact = recoveryFactVerifyTableDDL
+			report.UnknownCount++
+		}
 		for j := failIdx + 1; j < n; j++ {
 			report.StepResults[j].Outcome = dto.StepNotRun
 		}
@@ -447,27 +664,80 @@ func executeTransactionalPlan(
 	ctxExec driver.ContextExecutor,
 	dialect dto.EngineType,
 	built *BuiltPlan,
-) *dto.MigrationReport {
+	guard *inTxFingerprintGuard,
+) (*dto.MigrationReport, error) {
 	n := len(built.ExecSteps)
 	report := newEmptyMigrationReport(built)
 
 	if err := ctx.Err(); err != nil {
 		markAllNotRun(report)
 		report.OverallStatus = "failed"
-		return report
+		return report, nil
 	}
 
 	conn.ResetWireTracker()
 	if _, err := runExecStmt(ctx, qExec, ctxExec, "BEGIN"); err != nil {
 		failAllPreBegin(conn, report, err)
-		return report
+		return report, nil
+	}
+
+	// For PostgreSQL alter mode, acquire an ACCESS EXCLUSIVE NOWAIT lock on the target table
+	// and re-verify OriginalFingerprint inside the transaction (using a SAVEPOINT in InspectTableDesign)
+	// before dispatching step 0 so concurrent table replacement or DDL fails closed!
+	if dialect == dto.EnginePostgres && guard != nil && guard.inspector != nil {
+		lockSQL := fmt.Sprintf(
+			"LOCK TABLE %s IN ACCESS EXCLUSIVE MODE NOWAIT",
+			qualifyTable(dto.EnginePostgres, guard.database, guard.schema, guard.table),
+		)
+		if _, lockErr := runExecStmt(ctx, qExec, ctxExec, lockSQL); lockErr != nil {
+			if rbErr := execBestEffortRollback(qExec, ctxExec); rbErr != nil {
+				_ = conn.Close()
+			}
+			classified := conn.ClassifyError(lockErr, true)
+			if classified != nil && classified.SQLState == "42P01" {
+				return nil, dto.NewAppError(dto.ErrSchemaChanged, "目标表已被删除或重命名，请刷新表列表后重试", formatRawError(lockErr, classified))
+			}
+			if classified != nil && classified.SQLState == "55P03" {
+				return nil, dto.NewAppError(dto.ErrConcurrencyConflict, "目标表当前被其他会话锁定，无法获取排他锁，请稍后重试", formatRawError(lockErr, classified))
+			}
+			if classified != nil && classified.Code != "" {
+				return nil, classified
+			}
+			return nil, dto.NewAppError(dto.ErrInternal, "事务内锁定目标表失败", lockErr.Error()).WithCause(lockErr)
+		}
+
+		liveSpec, ierr := guard.inspector.InspectTableDesign(ctx, guard.database, guard.schema, guard.table)
+		if ierr != nil {
+			if rbErr := execBestEffortRollback(qExec, ctxExec); rbErr != nil {
+				_ = conn.Close()
+			}
+			classified := conn.ClassifyError(ierr, true)
+			if classified != nil && classified.Code != "" {
+				return nil, classified
+			}
+			return nil, dto.NewAppError(dto.ErrInternal, "锁表后核对 PostgreSQL 表结构失败", ierr.Error()).WithCause(ierr)
+		}
+		if liveSpec == nil || liveSpec.Fingerprint != guard.expectedFingerprint {
+			if rbErr := execBestEffortRollback(qExec, ctxExec); rbErr != nil {
+				_ = conn.Close()
+			}
+			liveFP := ""
+			if liveSpec != nil {
+				liveFP = liveSpec.Fingerprint
+			}
+			return nil, dto.NewAppError(
+				dto.ErrSchemaChanged,
+				"获取表锁后检测到目标表结构已发生变更 (指纹不匹配)，已回滚事务，请重新加载表结构并预览",
+				fmt.Sprintf("expected=%s live=%s", guard.expectedFingerprint, liveFP),
+			)
+		}
 	}
 
 	for i, step := range built.ExecSteps {
 		if cerr := ctx.Err(); cerr != nil {
 			rbErr := execBestEffortRollback(qExec, ctxExec)
 			finalizeTransactionalStepError(conn, report, i, cerr, rbErr, true, false)
-			return report
+			return report, nil
 		}
 
 		conn.ResetWireTracker()
@@ -483,7 +753,7 @@ func executeTransactionalPlan(
 		if !writeSent && ctx.Err() != nil {
 			rbErr := execBestEffortRollback(qExec, ctxExec)
 			finalizeTransactionalStepError(conn, report, i, execErr, rbErr, true, false)
-			return report
+			return report, nil
 		}
 
 		classified := conn.ClassifyError(execErr, true)
@@ -492,20 +762,20 @@ func executeTransactionalPlan(
 			// Wire-sent disconnect / partial-response / timeout -> MUST return StepOutcomeUnknown
 			// + RequireInspectDDL = true and halt immediately marking later steps StepNotRun!
 			finalizeTransactionalStepError(conn, report, i, execErr, nil, false, true)
-			return report
+			return report, nil
 		}
 
 		// Definitive server rejection inside transaction -> explicitly ROLLBACK and verify!
 		rbErr := execBestEffortRollback(qExec, ctxExec)
 		finalizeTransactionalStepError(conn, report, i, execErr, rbErr, false, false)
-		return report
+		return report, nil
 	}
 
 	// Check cancellation before dispatching COMMIT.
 	if cerr := ctx.Err(); cerr != nil {
 		rbErr := execBestEffortRollback(qExec, ctxExec)
 		finalizeTransactionalCommitError(conn, dialect, report, cerr, rbErr, false)
-		return report
+		return report, nil
 	}
 
 	conn.ResetWireTracker()
@@ -525,24 +795,24 @@ func executeTransactionalPlan(
 				report.StepResults[n-1].RawDBError = "服务端对 COMMIT 回复了 ROLLBACK，本次表结构变更未生效"
 			}
 			report.OverallStatus = "rolled_back"
-			return report
+			return report, nil
 		}
 		report.SucceededCount = n
 		report.OverallStatus = "succeeded"
-		return report
+		return report, nil
 	}
 
 	classified := conn.ClassifyError(commitErr, true)
 	if isDesignerOutcomeUnknown(dialect, commitErr, classified, commitWriteSent) ||
 		(commitWriteSent && !hasDefinitiveDesignerRejection(dialect, classified)) {
 		finalizeTransactionalCommitError(conn, dialect, report, commitErr, nil, true)
-		return report
+		return report, nil
 	}
 
 	if !commitWriteSent {
 		rbErr := execBestEffortRollback(qExec, ctxExec)
 		finalizeTransactionalCommitError(conn, dialect, report, commitErr, rbErr, false)
-		return report
+		return report, nil
 	}
 
 	// Server definitively rejected COMMIT (e.g., deferred constraint violation) -> transaction rolled back.
@@ -558,7 +828,7 @@ func executeTransactionalPlan(
 		report.StepResults[n-1].RawDBError = formatRawError(commitErr, classified)
 	}
 	report.OverallStatus = "rolled_back"
-	return report
+	return report, nil
 }
 
 func execBestEffortRollback(qExec driver.QueryExecutor, ctxExec driver.ContextExecutor) error {
@@ -591,11 +861,21 @@ func finalizeTransactionalStepError(
 			report.StepResults[j].RecoveryFact = recoveryFactVerifyTableDDL
 			report.UnknownCount++
 		}
-		report.StepResults[failIdx].Outcome = dto.StepOutcomeUnknown
-		report.StepResults[failIdx].ErrorCode = dto.ErrCommitOutcomeUnknown
-		report.StepResults[failIdx].RawDBError = rawMsg
-		report.StepResults[failIdx].RecoveryFact = recoveryFactVerifyTableDDL
-		report.UnknownCount++
+		if canceledBeforeDispatch && !wireOutcomeUnknown {
+			report.StepResults[failIdx].Outcome = dto.StepNotRun
+			if failIdx > 0 {
+				report.StepResults[failIdx-1].ErrorCode = dto.ErrCommitOutcomeUnknown
+				report.StepResults[failIdx-1].RawDBError = rawMsg
+			} else if report.SaveWarning == "" {
+				report.SaveWarning = rawMsg
+			}
+		} else {
+			report.StepResults[failIdx].Outcome = dto.StepOutcomeUnknown
+			report.StepResults[failIdx].ErrorCode = dto.ErrCommitOutcomeUnknown
+			report.StepResults[failIdx].RawDBError = rawMsg
+			report.StepResults[failIdx].RecoveryFact = recoveryFactVerifyTableDDL
+			report.UnknownCount++
+		}
 		for j := failIdx + 1; j < n; j++ {
 			report.StepResults[j].Outcome = dto.StepNotRun
 		}

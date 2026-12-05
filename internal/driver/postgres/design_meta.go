@@ -41,6 +41,9 @@ func (c *Conn) InspectTableDesign(ctx context.Context, db, schema, table string)
 	case 'E':
 		return nil, dto.NewAppError(dto.ErrTxAborted, "PostgreSQL 当前事务已中止，无法读取表设计元数据", "")
 	case 'T':
+		// Inside a caller-managed transaction, we cannot change isolation level; the savepoint
+		// preserves the caller's existing transaction/snapshot isolation (callers requiring
+		// cross-query snapshot isolation in an open tx should lock the target table first).
 		if _, err := c.conn.Exec(ctx, "SAVEPOINT hesper_design_meta"); err != nil {
 			return nil, c.classifyError(err)
 		}
@@ -54,7 +57,7 @@ func (c *Conn) InspectTableDesign(ctx context.Context, db, schema, table string)
 			_, _ = c.conn.Exec(cleanCtx, "RELEASE SAVEPOINT hesper_design_meta")
 		}()
 	default:
-		if _, err := c.conn.Exec(ctx, "BEGIN READ ONLY"); err != nil {
+		if _, err := c.conn.Exec(ctx, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"); err != nil {
 			return nil, c.classifyError(err)
 		}
 		defer func() {
@@ -154,11 +157,13 @@ func (c *Conn) inspectTableDesignInScope(ctx context.Context, db, schema, table 
 		       COALESCE(pg_catalog.col_description(a.attrelid, a.attnum), ''),
 		       a.attcollation,
 		       t.typcollation,
+		       COALESCE(cn.nspname, ''),
 		       COALESCE(coll.collname, '')
 		FROM pg_catalog.pg_attribute a
 		JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
 		LEFT JOIN pg_catalog.pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
 		LEFT JOIN pg_catalog.pg_collation coll ON coll.oid = a.attcollation
+		LEFT JOIN pg_catalog.pg_namespace cn ON cn.oid = coll.collnamespace
 		WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped
 		ORDER BY a.attnum`, pgx.QueryExecModeExec, relOID)
 	if err != nil {
@@ -174,12 +179,12 @@ func (c *Conn) inspectTableDesignInScope(ctx context.Context, db, schema, table 
 			notNull, hasDefault                      bool
 			attGenerated, attIdentity, colComment    string
 			attCollation, typCollation               uint32
-			collName                                 string
+			collSchema, collName                     string
 		)
 		if scanErr := colRows.Scan(
 			&attNum, &colName, &formatType, &notNull, &defaultExpr, &hasDefault,
 			&attGenerated, &attIdentity, &colComment,
-			&attCollation, &typCollation, &collName,
+			&attCollation, &typCollation, &collSchema, &collName,
 		); scanErr != nil {
 			colRows.Close()
 			return nil, c.classifyError(scanErr)
@@ -202,8 +207,10 @@ func (c *Conn) inspectTableDesignInScope(ctx context.Context, db, schema, table 
 			v := strings.TrimSpace(defaultExpr)
 			defaultPtr = &v
 		}
+		colCollSchema := ""
 		colColl := ""
 		if attCollation != 0 && attCollation != typCollation && collName != "" {
+			colCollSchema = collSchema
 			colColl = collName
 		}
 
@@ -221,13 +228,18 @@ func (c *Conn) inspectTableDesignInScope(ctx context.Context, db, schema, table 
 			GeneratedExpr:   genExpr,
 			GeneratedStored: genStored,
 			Comment:         colComment,
+			CollationSchema: colCollSchema,
 			Collation:       colColl,
 		})
 
 		var colDef strings.Builder
 		fmt.Fprintf(&colDef, "  %s %s", QuoteIdent(colName), formatType)
 		if colColl != "" {
-			fmt.Fprintf(&colDef, " COLLATE %s", QuoteIdent(colColl))
+			if colCollSchema != "" {
+				fmt.Fprintf(&colDef, " COLLATE %s.%s", QuoteIdent(colCollSchema), QuoteIdent(colColl))
+			} else {
+				fmt.Fprintf(&colDef, " COLLATE %s", QuoteIdent(colColl))
+			}
 		}
 		switch {
 		case attGenerated == "s":
@@ -316,10 +328,12 @@ func (c *Conn) inspectTableDesignInScope(ctx context.Context, db, schema, table 
 				}
 			}
 		case "c":
+			expr, mod := extractPGCheckDefinition(conDef)
 			spec.Checks = append(spec.Checks, dto.DesignerCheck{
 				OriginalName: conName,
 				Name:         conName,
-				Expression:   extractPGCheckExpression(conDef),
+				Expression:   expr,
+				Modifier:     mod,
 			})
 		case "f":
 			localCols := make([]string, 0, len(conKey))
@@ -363,10 +377,15 @@ func (c *Conn) inspectTableDesignInScope(ctx context.Context, db, schema, table 
 		       i.indnkeyatts,
 		       COALESCE(pg_catalog.pg_get_expr(i.indexprs, i.indrelid), ''),
 		       COALESCE(pg_catalog.pg_get_expr(i.indpred, i.indrelid), ''),
-		       pg_catalog.pg_get_indexdef(i.indexrelid)
+		       pg_catalog.pg_get_indexdef(i.indexrelid),
+		       COALESCE(con.conname, '')
 		FROM pg_catalog.pg_index i
 		JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
 		LEFT JOIN pg_catalog.pg_am am ON am.oid = ic.relam
+		LEFT JOIN pg_catalog.pg_constraint con
+		  ON con.conrelid = $1
+		 AND con.contype = 'u'
+		 AND con.conindid = i.indexrelid
 		WHERE i.indrelid = $1
 		  AND i.indisvalid
 		ORDER BY i.indisprimary DESC, ic.relname`, pgx.QueryExecModeExec, relOID)
@@ -375,14 +394,14 @@ func (c *Conn) inspectTableDesignInScope(ctx context.Context, db, schema, table 
 	}
 	for idxRows.Next() {
 		var (
-			idxName, am, idxExprs, idxPred, idxDef string
-			isUnique, isPrimary                    bool
-			indKey                                 []int16
-			indNKeyAtts                            int16
+			idxName, am, idxExprs, idxPred, idxDef, conName string
+			isUnique, isPrimary                             bool
+			indKey                                          []int16
+			indNKeyAtts                                     int16
 		)
 		if scanErr := idxRows.Scan(
 			&idxName, &isUnique, &isPrimary, &am, &indKey, &indNKeyAtts,
-			&idxExprs, &idxPred, &idxDef,
+			&idxExprs, &idxPred, &idxDef, &conName,
 		); scanErr != nil {
 			idxRows.Close()
 			return nil, c.classifyError(scanErr)
@@ -403,15 +422,16 @@ func (c *Conn) inspectTableDesignInScope(ctx context.Context, db, schema, table 
 			}
 		}
 		spec.Indexes = append(spec.Indexes, dto.DesignerIndex{
-			OriginalName: idxName,
-			Name:         idxName,
-			Unique:       isUnique,
-			Method:       strings.ToLower(strings.TrimSpace(am)),
-			Columns:      cols,
-			IsPrimary:    isPrimary,
-			IsExpression: isExpr,
-			RawCreateSQL: strings.TrimRight(strings.TrimSpace(idxDef), ";") + ";",
-			WhereClause:  strings.TrimSpace(idxPred),
+			OriginalName:   idxName,
+			Name:           idxName,
+			Unique:         isUnique,
+			Method:         strings.ToLower(strings.TrimSpace(am)),
+			Columns:        cols,
+			ConstraintName: conName,
+			IsPrimary:      isPrimary,
+			IsExpression:   isExpr,
+			RawCreateSQL:   strings.TrimRight(strings.TrimSpace(idxDef), ";") + ";",
+			WhereClause:    strings.TrimSpace(idxPred),
 		})
 	}
 	if err := c.rowsError(idxRows); err != nil {
@@ -424,6 +444,7 @@ func (c *Conn) inspectTableDesignInScope(ctx context.Context, db, schema, table 
 	trigRows, err := c.conn.Query(ctx, `
 		SELECT t.tgname,
 		       t.tgtype,
+		       t.tgenabled::text,
 		       pg_catalog.pg_get_triggerdef(t.oid, true)
 		FROM pg_catalog.pg_trigger t
 		WHERE t.tgrelid = $1 AND NOT t.tgisinternal
@@ -432,9 +453,9 @@ func (c *Conn) inspectTableDesignInScope(ctx context.Context, db, schema, table 
 		return nil, c.classifyError(err)
 	}
 	for trigRows.Next() {
-		var tgName, tgDef string
+		var tgName, tgEnabled, tgDef string
 		var tgType int16
-		if scanErr := trigRows.Scan(&tgName, &tgType, &tgDef); scanErr != nil {
+		if scanErr := trigRows.Scan(&tgName, &tgType, &tgEnabled, &tgDef); scanErr != nil {
 			trigRows.Close()
 			return nil, c.classifyError(scanErr)
 		}
@@ -443,6 +464,7 @@ func (c *Conn) inspectTableDesignInScope(ctx context.Context, db, schema, table 
 			Name:       tgName,
 			Timing:     timing,
 			Event:      event,
+			Status:     decodePGTriggerStatus(tgEnabled),
 			Definition: strings.TrimRight(strings.TrimSpace(tgDef), ";") + ";",
 		})
 	}
@@ -557,7 +579,22 @@ func decodePGTriggerType(tgType int16) (timing, event string) {
 	return timing, strings.Join(events, " OR ")
 }
 
-func extractPGCheckExpression(conDef string) string {
+func decodePGTriggerStatus(code string) string {
+	switch strings.ToUpper(strings.TrimSpace(code)) {
+	case "O":
+		return "ENABLED"
+	case "D":
+		return "DISABLED"
+	case "R":
+		return "REPLICA"
+	case "A":
+		return "ALWAYS"
+	default:
+		return strings.TrimSpace(code)
+	}
+}
+
+func extractPGCheckDefinition(conDef string) (expr string, modifier string) {
 	trimmed := strings.TrimSpace(conDef)
 	upper := strings.ToUpper(trimmed)
 	if strings.HasPrefix(upper, "CHECK ") {
@@ -565,20 +602,31 @@ func extractPGCheckExpression(conDef string) string {
 	} else if strings.HasPrefix(upper, "CHECK(") {
 		trimmed = strings.TrimSpace(trimmed[len("CHECK"):])
 	}
-	// Strip optional trailing " NOT VALID" or " NO INHERIT" markers after outer parens if present
-	// only when unwrapping balanced outer parens cleanly.
-	return stripPGBalancedOuterParens(trimmed)
+	if len(trimmed) < 2 || trimmed[0] != '(' {
+		return trimmed, ""
+	}
+	closeIdx := findPGMatchingRParen(trimmed, 0)
+	if closeIdx < 0 {
+		return trimmed, ""
+	}
+	expr = strings.TrimSpace(trimmed[1:closeIdx])
+	modifier = strings.TrimSpace(trimmed[closeIdx+1:])
+	return expr, modifier
 }
 
-func stripPGBalancedOuterParens(s string) string {
-	s = strings.TrimSpace(s)
-	if len(s) < 2 || s[0] != '(' || s[len(s)-1] != ')' {
-		return s
+func extractPGCheckExpression(conDef string) string {
+	expr, _ := extractPGCheckDefinition(conDef)
+	return expr
+}
+
+func findPGMatchingRParen(s string, openIdx int) int {
+	if openIdx < 0 || openIdx >= len(s) || s[openIdx] != '(' {
+		return -1
 	}
 	depth := 0
 	inSingle := false
 	inDouble := false
-	for i := 0; i < len(s); i++ {
+	for i := openIdx; i < len(s); i++ {
 		ch := s[i]
 		if inSingle {
 			if ch == '\'' {
@@ -609,15 +657,12 @@ func stripPGBalancedOuterParens(s string) string {
 			depth++
 		case ')':
 			depth--
-			if depth == 0 && i < len(s)-1 {
-				return s
+			if depth == 0 {
+				return i
 			}
 		}
 	}
-	if depth == 0 {
-		return strings.TrimSpace(s[1 : len(s)-1])
-	}
-	return s
+	return -1
 }
 
 func computePGDesignFingerprint(spec *dto.TableDesignSpec, relFileNode uint32) string {

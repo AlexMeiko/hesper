@@ -40,13 +40,14 @@ import {
   type DesignerIndex,
   type DesignerTrigger,
   type MigrationReport,
+  type TableDesignMode,
   type TableDesignPlan,
   type TableDesignPlanRequest,
   type TableDesignSpec,
 } from '@/api/types'
 import { useConnectionsStore } from '@/stores/connections'
 import { useSchemaStore } from '@/stores/schema'
-import { useUiStore } from '@/stores/ui'
+import { useUiStore, type DDLReportModalState } from '@/stores/ui'
 import { useWorkspaceStore, type DesignerSection, type DesignerTab } from '@/stores/workspace'
 import { copyToClipboard } from '@/utils/clipboard'
 import { engineLabel, envColorHex } from '@/utils/format'
@@ -99,6 +100,23 @@ const applying = ref(false)
 const applyError = ref<AppError | null>(null)
 const schemaChangedPrompt = ref('')
 const planInvalidatedPrompt = ref('')
+const reloadRequiredAfterApply = ref(false)
+const lastReportPayload = ref<DDLReportModalState | null>(null)
+
+interface UnknownOutcomeState {
+  mode: TableDesignMode
+  attemptedTable: string
+  originalTable: string
+  targetSummary: string
+  reportPayload: DDLReportModalState
+  inspected: boolean
+  inspectMessage: string
+  tableMissingConfirmed: boolean
+}
+const unknownOutcomeState = ref<UnknownOutcomeState | null>(null)
+const verifyingUnknown = ref(false)
+
+const editLocked = computed(() => applying.value || loadingSpec.value || verifyingUnknown.value)
 
 const prodConfirmOpen = ref(false)
 const typedConfirm = ref('')
@@ -226,13 +244,16 @@ function normalizeSpec(spec: TableDesignSpec, preserveOriginalNames: boolean): T
     defaultExpr: c.defaultExpr ?? null,
     primaryKey: Boolean(c.primaryKey),
     primaryKeyOrdinal: c.primaryKeyOrdinal ?? 0,
+    ...(c.primaryKeyDesc ? { primaryKeyDesc: true } : {}),
     autoIncrement: Boolean(c.autoIncrement),
     identityKind: c.identityKind ?? '',
     isGenerated: Boolean(c.isGenerated),
     generatedExpr: c.generatedExpr ?? '',
     generatedStored: Boolean(c.generatedStored),
+    ...(c.onUpdateExpr ? { onUpdateExpr: c.onUpdateExpr } : {}),
     comment: c.comment ?? '',
     charset: c.charset ?? '',
+    ...(c.collationSchema ? { collationSchema: c.collationSchema } : {}),
     collation: c.collation ?? '',
   }))
   const idxs: DesignerIndex[] = (spec.indexes ?? []).map((i) => ({
@@ -241,6 +262,8 @@ function normalizeSpec(spec: TableDesignSpec, preserveOriginalNames: boolean): T
     unique: Boolean(i.unique),
     method: i.method ?? '',
     columns: [...(i.columns ?? [])],
+    ...(i.prefixLengths && i.prefixLengths.length > 0 ? { prefixLengths: [...i.prefixLengths] } : {}),
+    ...(i.constraintName ? { constraintName: i.constraintName } : {}),
     isPrimary: Boolean(i.isPrimary),
     isExpression: Boolean(i.isExpression),
     rawCreateSql: i.rawCreateSql ?? '',
@@ -255,16 +278,19 @@ function normalizeSpec(spec: TableDesignSpec, preserveOriginalNames: boolean): T
     refColumns: [...(f.refColumns ?? [])],
     onUpdate: f.onUpdate ?? '',
     onDelete: f.onDelete ?? '',
+    ...(f.deferrable ? { deferrable: f.deferrable } : {}),
   }))
   const chks: DesignerCheck[] = (spec.checks ?? []).map((ck) => ({
     originalName: preserveOriginalNames ? (ck.originalName || ck.name) : (ck.originalName ?? ''),
     name: ck.name ?? '',
     expression: ck.expression ?? '',
+    ...(ck.modifier ? { modifier: ck.modifier } : {}),
   }))
   const trigs: DesignerTrigger[] = (spec.triggers ?? []).map((t) => ({
     name: t.name ?? '',
     timing: t.timing ?? '',
     event: t.event ?? '',
+    ...(t.status ? { status: t.status } : {}),
     definition: t.definition ?? '',
     targetView: t.targetView ?? '',
   }))
@@ -275,6 +301,7 @@ function normalizeSpec(spec: TableDesignSpec, preserveOriginalNames: boolean): T
       name: t.name ?? '',
       timing: t.timing ?? '',
       event: t.event ?? '',
+      ...(t.status ? { status: t.status } : {}),
       definition: t.definition ?? '',
       targetView: t.targetView || v.name,
     })),
@@ -508,9 +535,13 @@ const previewOutdated = computed(
 
 const applyDisabledReason = computed(() => {
   if (isReadOnly.value) return '当前连接处于只读模式，仅支持查看结构与预览 SQL，已禁用应用变更'
+  if (unknownOutcomeState.value) return '上次变更存在结果未知步骤，请先核实目标表结构并显式确认解除锁定，切勿直接重试'
   if (applying.value) return '正在执行表结构变更...'
   if (previewLoading.value) return '正在生成 SQL 预览...'
-  if (loadingSpec.value) return '正在加载表结构...'
+  if (loadingSpec.value || verifyingUnknown.value) return '正在加载表结构...'
+  if (props.tab.mode === 'alter' && (!originalSpec.value || reloadRequiredAfterApply.value)) {
+    return '请先重新加载最新表结构后再预览并应用'
+  }
   if (schemaChangedPrompt.value) return '表结构已被其他会话修改，请先重新加载最新表结构'
   if (planInvalidatedPrompt.value || isConnEpochStale.value || props.tab.staleNotice) {
     return '连接状态或目标已变化，请先重新加载或刷新预览'
@@ -555,7 +586,13 @@ const designerTabs = computed<Array<{ id: DesignerSection; label: string; badge?
 function switchSection(section: DesignerSection) {
   wsStore.setDesignerTabState(props.tab.id, { activeSection: section })
   if (section === 'sql_preview') {
-    if (!previewLoading.value && (!plan.value || previewOutdated.value || Boolean(planInvalidatedPrompt.value))) {
+    const needsReloadFirst = props.tab.mode === 'alter' && (!originalSpec.value || reloadRequiredAfterApply.value)
+    if (
+      !previewLoading.value &&
+      !loadingSpec.value &&
+      !needsReloadFirst &&
+      (!plan.value || previewOutdated.value || Boolean(planInvalidatedPrompt.value))
+    ) {
       void loadPreview()
     }
   }
@@ -564,6 +601,7 @@ function switchSection(section: DesignerSection) {
 // --- Column Operations ---
 
 function addColumn() {
+  if (editLocked.value) return
   if (!draft.value.columns) draft.value.columns = []
   const idx = draft.value.columns.length + 1
   const defaultType = isSQLite.value
@@ -591,7 +629,7 @@ function addColumn() {
 }
 
 function removeColumn(index: number) {
-  if (!draft.value.columns) return
+  if (editLocked.value || !draft.value.columns) return
   const target = draft.value.columns[index]
   if (!target || target.isGenerated) return
   draft.value.columns.splice(index, 1)
@@ -599,6 +637,7 @@ function removeColumn(index: number) {
 }
 
 function moveColumn(index: number, delta: -1 | 1) {
+  if (editLocked.value) return
   const list = draft.value.columns
   if (!list) return
   const targetIdx = index + delta
@@ -622,7 +661,7 @@ function renumberPrimaryKeys() {
 }
 
 function toggleColumnPrimaryKey(col: DesignerColumn, checked: boolean) {
-  if (col.isGenerated) return
+  if (editLocked.value || col.isGenerated) return
   col.primaryKey = checked
   if (checked) {
     col.nullable = false
@@ -644,7 +683,7 @@ function getAutoIdentityValue(col: DesignerColumn): string {
 }
 
 function setAutoIdentityValue(col: DesignerColumn, value: string) {
-  if (col.isGenerated) return
+  if (editLocked.value || col.isGenerated) return
   if (value === 'auto_increment') {
     col.autoIncrement = true
     col.identityKind = ''
@@ -658,13 +697,14 @@ function setAutoIdentityValue(col: DesignerColumn, value: string) {
 }
 
 function onColumnDefaultInput(col: DesignerColumn, val: string) {
-  if (col.isGenerated) return
+  if (editLocked.value || col.isGenerated) return
   col.defaultExpr = val === '' ? null : val
 }
 
 // --- Index Operations ---
 
 function addIndex() {
+  if (editLocked.value) return
   if (!draft.value.indexes) draft.value.indexes = []
   const seq = draft.value.indexes.length + 1
   const baseName = (draft.value.table || 'tbl').replace(/\s+/g, '_')
@@ -682,13 +722,13 @@ function addIndex() {
 }
 
 function removeIndex(index: number) {
-  if (!draft.value.indexes) return
+  if (editLocked.value || !draft.value.indexes) return
   if (draft.value.indexes[index]?.isPrimary) return
   draft.value.indexes.splice(index, 1)
 }
 
 function addColumnToIndex(idxObj: DesignerIndex, colName: string) {
-  if (!colName || idxObj.isPrimary || idxObj.isExpression) return
+  if (editLocked.value || !colName || idxObj.isPrimary || idxObj.isExpression) return
   if (!idxObj.columns) idxObj.columns = []
   if (!idxObj.columns.includes(colName)) {
     idxObj.columns.push(colName)
@@ -696,13 +736,14 @@ function addColumnToIndex(idxObj: DesignerIndex, colName: string) {
 }
 
 function removeColumnFromIndex(idxObj: DesignerIndex, colIdx: number) {
-  if (!idxObj.columns || idxObj.isPrimary || idxObj.isExpression) return
+  if (editLocked.value || !idxObj.columns || idxObj.isPrimary || idxObj.isExpression) return
   idxObj.columns.splice(colIdx, 1)
 }
 
 // --- Foreign Key Operations ---
 
 function addForeignKey() {
+  if (editLocked.value) return
   if (!draft.value.foreignKeys) draft.value.foreignKeys = []
   const seq = draft.value.foreignKeys.length + 1
   const baseName = (draft.value.table || 'tbl').replace(/\s+/g, '_')
@@ -719,12 +760,16 @@ function addForeignKey() {
 }
 
 function removeForeignKey(index: number) {
-  if (!draft.value.foreignKeys) return
+  if (editLocked.value || !draft.value.foreignKeys) return
+  const target = draft.value.foreignKeys[index]
+  if (target) {
+    fkRefColDraft.delete(toRaw(target))
+  }
   draft.value.foreignKeys.splice(index, 1)
 }
 
 function addLocalColumnToFk(fk: DesignerForeignKey, colName: string) {
-  if (!colName) return
+  if (editLocked.value || !colName) return
   if (!fk.columns) fk.columns = []
   if (!fk.columns.includes(colName)) {
     fk.columns.push(colName)
@@ -732,37 +777,43 @@ function addLocalColumnToFk(fk: DesignerForeignKey, colName: string) {
 }
 
 function removeLocalColumnFromFk(fk: DesignerForeignKey, colIdx: number) {
-  if (!fk.columns) return
+  if (editLocked.value || !fk.columns) return
   fk.columns.splice(colIdx, 1)
 }
 
-const fkRefColsRaw = new WeakMap<DesignerForeignKey, string>()
-const fkRefColsTick = ref(0)
+const fkRefColDraft = new WeakMap<DesignerForeignKey, string>()
+const fkRefColDraftTick = ref(0)
 
-function getFkRefColsInput(fk: DesignerForeignKey): string {
-  void fkRefColsTick.value
-  const raw = fkRefColsRaw.get(toRaw(fk))
-  if (raw !== undefined) return raw
-  return (fk.refColumns ?? []).join(', ')
+function getFkRefColDraft(fk: DesignerForeignKey): string {
+  void fkRefColDraftTick.value
+  return fkRefColDraft.get(toRaw(fk)) ?? ''
 }
 
-function setFkRefColumns(fk: DesignerForeignKey, raw: string) {
-  fkRefColsRaw.set(toRaw(fk), raw)
-  fkRefColsTick.value++
-  fk.refColumns = raw
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean)
+function setFkRefColDraft(fk: DesignerForeignKey, raw: string) {
+  fkRefColDraft.set(toRaw(fk), raw)
+  fkRefColDraftTick.value++
 }
 
-function onFkRefColumnsBlur(fk: DesignerForeignKey) {
-  fkRefColsRaw.delete(toRaw(fk))
-  fkRefColsTick.value++
+function commitFkRefColDraft(fk: DesignerForeignKey) {
+  if (editLocked.value) return
+  const key = toRaw(fk)
+  const raw = fkRefColDraft.get(key) ?? ''
+  if (raw === '') return
+  if (!fk.refColumns) fk.refColumns = []
+  fk.refColumns.push(raw)
+  fkRefColDraft.delete(key)
+  fkRefColDraftTick.value++
+}
+
+function removeFkRefColumn(fk: DesignerForeignKey, colIdx: number) {
+  if (editLocked.value || !fk.refColumns) return
+  fk.refColumns.splice(colIdx, 1)
 }
 
 // --- Check Constraint Operations ---
 
 function addCheck() {
+  if (editLocked.value) return
   if (!draft.value.checks) draft.value.checks = []
   const seq = draft.value.checks.length + 1
   const baseName = (draft.value.table || 'tbl').replace(/\s+/g, '_')
@@ -774,15 +825,19 @@ function addCheck() {
 }
 
 function removeCheck(index: number) {
-  if (!draft.value.checks) return
+  if (editLocked.value || !draft.value.checks) return
   draft.value.checks.splice(index, 1)
 }
 
 // --- Load, Preview & Apply ---
 
-async function loadLiveSpec(targetTableOverride?: string) {
-  const tableName = (targetTableOverride ?? props.tab.table).trim()
-  if (!tableName) {
+async function loadLiveSpec(targetTableOverride?: string): Promise<boolean> {
+  // Invalidate any in-flight preview started before this reload so stale plans cannot be installed.
+  previewSeq++
+  previewLoading.value = false
+
+  const rawTable = targetTableOverride ?? props.tab.table
+  if (rawTable.trim() === '') {
     const starter = createStarterSpec()
     originalSpec.value = null
     originalFingerprint.value = ''
@@ -793,19 +848,19 @@ async function loadLiveSpec(targetTableOverride?: string) {
     loadError.value = null
     schemaChangedPrompt.value = ''
     planInvalidatedPrompt.value = ''
+    reloadRequiredAfterApply.value = false
     wsStore.setDesignerTabState(props.tab.id, {
       dirty: false,
       staleNotice: '',
       loadedConnEpoch: connStore.getConnectionEpoch(props.tab.connectionId),
     })
-    return
+    return true
   }
+  const tableName = rawTable
 
   const seq = ++loadSeq
   loadingSpec.value = true
   loadError.value = null
-  schemaChangedPrompt.value = ''
-  planInvalidatedPrompt.value = ''
   const startEpoch = connStore.getConnectionEpoch(props.tab.connectionId)
 
   try {
@@ -821,21 +876,42 @@ async function loadLiveSpec(targetTableOverride?: string) {
               secret.saveSecret,
             )
           : api.loadTableDesign(props.tab.connectionId, props.tab.database, props.tab.schema, tableName),
-      isStillCurrent: () => seq === loadSeq && Boolean(wsStore.findDesignerTab(props.tab.id)),
+      isStillCurrent: () =>
+        seq === loadSeq &&
+        Boolean(wsStore.findDesignerTab(props.tab.id)) &&
+        connStore.getConnectionEpoch(props.tab.connectionId) === startEpoch,
+      canRetry: () =>
+        seq === loadSeq &&
+        Boolean(wsStore.findDesignerTab(props.tab.id)) &&
+        connStore.getConnectionEpoch(props.tab.connectionId) === startEpoch,
       onTrustHostKey: (hostPort, algorithm, fingerprint) => api.trustSSHHostKey(hostPort, algorithm, fingerprint),
       onCredentialSaved: () => {
         void connStore.loadConnections()
       },
     })
-    if (seq !== loadSeq || !wsStore.findDesignerTab(props.tab.id)) return
+    if (
+      seq !== loadSeq ||
+      !wsStore.findDesignerTab(props.tab.id) ||
+      connStore.getConnectionEpoch(props.tab.connectionId) !== startEpoch
+    ) {
+      return false
+    }
     if (!outcome.ok) {
-      if (outcome.canceled || outcome.aborted) return
+      if (outcome.canceled || outcome.aborted) {
+        if (reloadRequiredAfterApply.value) {
+          planInvalidatedPrompt.value = '变更已生效，但重新加载最新表结构已取消，请点击重新加载后再继续预览或应用'
+        }
+        return false
+      }
       loadError.value = outcome.error ?? {
         code: ErrorCode.ErrInternal,
         message: '加载表结构失败',
         retrySafe: false,
       }
-      return
+      if (reloadRequiredAfterApply.value) {
+        planInvalidatedPrompt.value = '变更已生效，但重新加载最新表结构失败，请先重新加载后再继续预览或应用'
+      }
+      return false
     }
     const normalized = normalizeSpec(outcome.value, true)
     originalSpec.value = normalizeSpec(outcome.value, true)
@@ -846,11 +922,15 @@ async function loadLiveSpec(targetTableOverride?: string) {
     lastPreviewDraftJson.value = ''
     previewError.value = null
     applyError.value = null
+    schemaChangedPrompt.value = ''
+    planInvalidatedPrompt.value = ''
+    reloadRequiredAfterApply.value = false
     wsStore.setDesignerTabState(props.tab.id, {
       dirty: false,
       staleNotice: '',
       loadedConnEpoch: startEpoch,
     })
+    return true
   } finally {
     if (seq === loadSeq) {
       loadingSpec.value = false
@@ -858,34 +938,160 @@ async function loadLiveSpec(targetTableOverride?: string) {
   }
 }
 
+async function confirmDiscardDirtyForReload(): Promise<boolean> {
+  if (!isDirty.value) return true
+  return uiStore.requestConfirm({
+    title: props.tab.mode === 'create' ? '重置新建表草稿' : '重新加载数据库表结构',
+    message:
+      props.tab.mode === 'create'
+        ? '当前新建表草稿存在未应用的编辑内容，重置将清空草稿，确认继续吗？'
+        : `表「${props.tab.table}」存在未应用的修改草稿，重新加载将丢弃本地草稿并读取最新数据库结构，确认继续吗？`,
+    tone: 'warning',
+    confirmLabel: '放弃草稿并重新加载',
+    cancelLabel: '保留草稿',
+  })
+}
+
 async function handleReloadClick() {
-  if (applying.value || loadingSpec.value) return
-  if (isDirty.value) {
-    const ok = await uiStore.requestConfirm({
-      title: props.tab.mode === 'create' ? '重置新建表草稿' : '重新加载数据库表结构',
-      message:
-        props.tab.mode === 'create'
-          ? '当前新建表草稿存在未应用的编辑内容，重置将清空草稿，确认继续吗？'
-          : `表「${props.tab.table}」存在未应用的修改草稿，重新加载将丢弃本地草稿并读取最新数据库结构，确认继续吗？`,
-      tone: 'warning',
-      confirmLabel: '放弃草稿并重新加载',
-      cancelLabel: '保留草稿',
-    })
-    if (!ok) return
-  }
-  await loadLiveSpec()
-  if (props.tab.activeSection === 'sql_preview' && !loadError.value) {
+  if (applying.value || loadingSpec.value || verifyingUnknown.value) return
+  if (!(await confirmDiscardDirtyForReload())) return
+  const ok = await loadLiveSpec()
+  if (ok && props.tab.activeSection === 'sql_preview' && !loadError.value) {
     await loadPreview()
   }
 }
 
 async function handleReloadFromPrompt() {
-  schemaChangedPrompt.value = ''
-  planInvalidatedPrompt.value = ''
-  await loadLiveSpec()
-  if (props.tab.activeSection === 'sql_preview' && !loadError.value) {
+  if (applying.value || loadingSpec.value || verifyingUnknown.value) return
+  if (!(await confirmDiscardDirtyForReload())) return
+  const ok = await loadLiveSpec()
+  if (ok && props.tab.activeSection === 'sql_preview' && !loadError.value) {
     await loadPreview()
   }
+}
+
+function reopenLastReport() {
+  if (lastReportPayload.value) {
+    uiStore.openDdlReportModal(lastReportPayload.value)
+  }
+}
+
+function reopenUnknownReport() {
+  if (unknownOutcomeState.value) {
+    uiStore.openDdlReportModal(unknownOutcomeState.value.reportPayload)
+  }
+}
+
+async function verifyUnknownOutcomeTarget() {
+  const curUnknown = unknownOutcomeState.value
+  if (!curUnknown || verifyingUnknown.value || applying.value || loadingSpec.value || isConnEpochStale.value) return
+  verifyingUnknown.value = true
+  previewSeq++
+  previewLoading.value = false
+  const startEpoch = connStore.getConnectionEpoch(props.tab.connectionId)
+  const isStillValid = () =>
+    unknownOutcomeState.value === curUnknown &&
+    Boolean(wsStore.findDesignerTab(props.tab.id)) &&
+    connStore.getConnectionEpoch(props.tab.connectionId) === startEpoch
+
+  const inspectOne = (targetTable: string) =>
+    runWithSSHChallenges<TableDesignSpec & SaveFeedbackPayload>({
+      run: (secret) =>
+        secret
+          ? api.loadTableDesignWithSSHSecret(
+              props.tab.connectionId,
+              props.tab.database,
+              props.tab.schema,
+              targetTable,
+              secret.secret,
+              secret.saveSecret,
+            )
+          : api.loadTableDesign(props.tab.connectionId, props.tab.database, props.tab.schema, targetTable),
+      isStillCurrent: isStillValid,
+      canRetry: isStillValid,
+      onTrustHostKey: (hostPort, algorithm, fingerprint) => api.trustSSHHostKey(hostPort, algorithm, fingerprint),
+      onCredentialSaved: () => {
+        void connStore.loadConnections()
+      },
+    })
+
+  try {
+    const primaryTarget = curUnknown.attemptedTable || curUnknown.originalTable
+    if (primaryTarget.trim() === '') {
+      curUnknown.inspected = true
+      curUnknown.inspectMessage = '缺少目标表名，请手动核实数据库现状后解除锁定。'
+      return
+    }
+    let outcome = await inspectOne(primaryTarget)
+    if (!isStillValid()) return
+
+    // If an ALTER rename target is missing, also inspect the original table name.
+    if (
+      !outcome.ok &&
+      outcome.error?.code === ErrorCode.ErrNotFound &&
+      curUnknown.mode === 'alter' &&
+      curUnknown.originalTable &&
+      curUnknown.originalTable !== primaryTarget
+    ) {
+      const fallback = await inspectOne(curUnknown.originalTable)
+      if (!isStillValid()) return
+      if (fallback.ok) {
+        outcome = fallback
+      }
+    }
+
+    if (outcome.ok) {
+      const spec = normalizeSpec(outcome.value, true)
+      const resolvedTable = spec.table || primaryTarget
+      originalSpec.value = normalizeSpec(outcome.value, true)
+      originalFingerprint.value = spec.fingerprint ?? ''
+      draft.value = spec
+      baselineJson.value = serializeEditableDraft(spec)
+      plan.value = null
+      lastPreviewDraftJson.value = ''
+      reloadRequiredAfterApply.value = false
+      schemaChangedPrompt.value = ''
+      planInvalidatedPrompt.value = ''
+      wsStore.setDesignerTabState(props.tab.id, {
+        mode: 'alter',
+        table: resolvedTable,
+        title: `设计表: ${resolvedTable}`,
+        dirty: false,
+        staleNotice: '',
+        loadedConnEpoch: startEpoch,
+      })
+      curUnknown.inspected = true
+      curUnknown.tableMissingConfirmed = false
+      curUnknown.inspectMessage =
+        curUnknown.mode === 'create'
+          ? `核实结果：目标表「${resolvedTable}」已存在于数据库并已载入最新结构，请对照执行报告核实后解除锁定。`
+          : `核实结果：已读取表「${resolvedTable}」的最新数据库结构，请对照执行报告核实实际生效状态后解除锁定。`
+      return
+    }
+
+    if (outcome.canceled || outcome.aborted) return
+
+    if (outcome.error?.code === ErrorCode.ErrNotFound) {
+      curUnknown.inspected = true
+      curUnknown.tableMissingConfirmed = true
+      curUnknown.inspectMessage =
+        curUnknown.mode === 'create'
+          ? `核实结果：数据库中未找到表「${primaryTarget}」(建表可能未生效)，原新建表草稿已保留，确认后可解除锁定。`
+          : `核实结果：数据库中未找到表「${primaryTarget}」，请手动核实表名或对象状态后再决定下一步操作。`
+      return
+    }
+
+    curUnknown.inspected = true
+    curUnknown.inspectMessage = `核实失败：${outcome.error?.message || '未知错误'}。请手动核实数据库现状后再解除锁定。`
+  } finally {
+    verifyingUnknown.value = false
+  }
+}
+
+function acknowledgeUnknownOutcome() {
+  if (!unknownOutcomeState.value) return
+  if (!unknownOutcomeState.value.inspected && !isConnEpochStale.value) return
+  unknownOutcomeState.value = null
 }
 
 function buildPlanDraftPayload(): TableDesignSpec {
@@ -903,8 +1109,24 @@ function buildPlanDraftPayload(): TableDesignSpec {
 }
 
 async function loadPreview() {
-  if (applying.value) return
+  if (applying.value || loadingSpec.value || verifyingUnknown.value) return
+  if (props.tab.mode === 'alter' && (!originalSpec.value || reloadRequiredAfterApply.value)) {
+    planInvalidatedPrompt.value = '请先重新加载最新表结构后再刷新 SQL 预览'
+    return
+  }
   const seq = ++previewSeq
+  const startEpoch = connStore.getConnectionEpoch(props.tab.connectionId)
+  const requestedMode = props.tab.mode
+  const requestedTable = props.tab.table
+  const requestedFingerprint = requestedMode === 'alter' ? originalFingerprint.value : ''
+  const isPreviewContextStillCurrent = () =>
+    seq === previewSeq &&
+    Boolean(wsStore.findDesignerTab(props.tab.id)) &&
+    connStore.getConnectionEpoch(props.tab.connectionId) === startEpoch &&
+    props.tab.mode === requestedMode &&
+    props.tab.table === requestedTable &&
+    (requestedMode !== 'alter' || originalFingerprint.value === requestedFingerprint)
+
   previewLoading.value = true
   previewError.value = null
   applyError.value = null
@@ -914,10 +1136,10 @@ async function loadPreview() {
     connectionId: props.tab.connectionId,
     database: props.tab.database,
     schema: props.tab.schema,
-    mode: props.tab.mode,
-    originalTable: props.tab.mode === 'alter' ? props.tab.table : '',
+    mode: requestedMode,
+    originalTable: requestedMode === 'alter' ? requestedTable : '',
     draft: buildPlanDraftPayload(),
-    originalFingerprint: props.tab.mode === 'alter' ? originalFingerprint.value : '',
+    originalFingerprint: requestedFingerprint,
   }
 
   try {
@@ -926,13 +1148,14 @@ async function loadPreview() {
         secret
           ? api.previewTableDesignWithSSHSecret(req, secret.secret, secret.saveSecret)
           : api.previewTableDesign(req),
-      isStillCurrent: () => seq === previewSeq && Boolean(wsStore.findDesignerTab(props.tab.id)),
+      isStillCurrent: isPreviewContextStillCurrent,
+      canRetry: isPreviewContextStillCurrent,
       onTrustHostKey: (hostPort, algorithm, fingerprint) => api.trustSSHHostKey(hostPort, algorithm, fingerprint),
       onCredentialSaved: () => {
         void connStore.loadConnections()
       },
     })
-    if (seq !== previewSeq || !wsStore.findDesignerTab(props.tab.id)) return
+    if (!isPreviewContextStillCurrent()) return
     if (!outcome.ok) {
       if (outcome.canceled || outcome.aborted) return
       const err = outcome.error ?? {
@@ -956,7 +1179,7 @@ async function loadPreview() {
     planInvalidatedPrompt.value = ''
     wsStore.setDesignerTabState(props.tab.id, {
       staleNotice: '',
-      loadedConnEpoch: connStore.getConnectionEpoch(props.tab.connectionId),
+      loadedConnEpoch: startEpoch,
     })
   } finally {
     if (seq === previewSeq) {
@@ -968,7 +1191,11 @@ async function loadPreview() {
 async function copyAllPreviewSql() {
   const steps = plan.value?.steps ?? []
   if (steps.length === 0) return
-  const text = steps.map((s) => s.sql.trim()).filter(Boolean).join('\n\n')
+  const text = steps
+    .map((s) => s.sql.trim())
+    .filter(Boolean)
+    .map((sql) => (sql.endsWith(';') ? sql : `${sql};`))
+    .join('\n\n')
   if (text && (await copyToClipboard(text))) {
     uiStore.notify('success', `已复制 ${steps.length} 步迁移 SQL`)
   } else {
@@ -1012,7 +1239,7 @@ function buildTargetSummary(curPlan: TableDesignPlan): string {
   }
   if (props.tab.database) parts.push(props.tab.database)
   if (props.tab.schema) parts.push(props.tab.schema)
-  const tbl = draft.value.table.trim() || props.tab.table
+  const tbl = draft.value.table.trim() === '' ? props.tab.table : draft.value.table
   if (tbl) parts.push(tbl)
   return parts.join(' · ')
 }
@@ -1024,17 +1251,18 @@ async function executeApply(confirmText: string) {
   applyError.value = null
   wsStore.setDesignerTabState(props.tab.id, { applying: true })
 
-  const originalTable = props.tab.mode === 'alter' ? props.tab.table : ''
-  const targetTableName = draft.value.table.trim() || originalTable
+  const appliedMode = props.tab.mode
+  const originalTable = appliedMode === 'alter' ? props.tab.table : ''
+  const targetTableName = draft.value.table.trim() === '' ? originalTable : draft.value.table
   const capturedEpoch = connStore.getConnectionEpoch(props.tab.connectionId)
   const req: ApplyTableDesignRequest = {
     connectionId: props.tab.connectionId,
     database: props.tab.database,
     schema: props.tab.schema,
-    mode: props.tab.mode,
+    mode: appliedMode,
     originalTable,
     draft: buildPlanDraftPayload(),
-    originalFingerprint: props.tab.mode === 'alter' ? (curPlan.originalFingerprint || originalFingerprint.value) : '',
+    originalFingerprint: appliedMode === 'alter' ? (curPlan.originalFingerprint || originalFingerprint.value) : '',
     targetSnapshot: curPlan.targetSnapshot,
     confirmText: confirmText || undefined,
   }
@@ -1083,7 +1311,7 @@ async function executeApply(confirmText: string) {
       report,
     })
 
-    uiStore.openDdlReportModal({
+    const reportPayload: DDLReportModalState = {
       connectionId: props.tab.connectionId,
       database: props.tab.database,
       schema: props.tab.schema,
@@ -1091,9 +1319,16 @@ async function executeApply(confirmText: string) {
       targetSnapshot: curPlan.targetSnapshot,
       connEpoch: capturedEpoch,
       targetSummary: buildTargetSummary(curPlan),
-    })
+    }
+    lastReportPayload.value = reportPayload
+    uiStore.openDdlReportModal(reportPayload)
 
     if (report.overallStatus === 'succeeded') {
+      // Immediately invalidate consumed plan BEFORE transitioning mode or reloading live table spec.
+      plan.value = null
+      lastPreviewDraftJson.value = ''
+      reloadRequiredAfterApply.value = true
+      baselineJson.value = currentDraftJson.value
       const nextTable = targetTableName
       wsStore.setDesignerTabState(props.tab.id, {
         mode: 'alter',
@@ -1104,10 +1339,21 @@ async function executeApply(confirmText: string) {
       await loadLiveSpec(nextTable)
     } else if (report.overallStatus === 'partial_applied') {
       plan.value = null
+      lastPreviewDraftJson.value = ''
       planInvalidatedPrompt.value = '部分步骤已生效，请重新加载数据库最新表结构以查看当前状态'
     } else if (report.overallStatus === 'outcome_unknown' || report.requireInspectDdl) {
       plan.value = null
-      planInvalidatedPrompt.value = '存在结果未知步骤，请先核实数据库实际表结构并重新加载，切勿直接重试'
+      lastPreviewDraftJson.value = ''
+      unknownOutcomeState.value = {
+        mode: appliedMode,
+        attemptedTable: targetTableName,
+        originalTable,
+        targetSummary: reportPayload.targetSummary,
+        reportPayload,
+        inspected: false,
+        inspectMessage: '',
+        tableMissingConfirmed: false,
+      }
     }
   } catch (err) {
     const appErr = parseAppError(err)
@@ -1176,7 +1422,7 @@ onBeforeUnmount(() => {
           type="text"
           class="input-field input-field-sm w-48 font-mono-tabular font-semibold"
           placeholder="输入表名..."
-          :disabled="applying || loadingSpec"
+          :disabled="editLocked"
         />
 
         <span class="text-xs text-ink-muted truncate">
@@ -1207,10 +1453,22 @@ onBeforeUnmount(() => {
 
       <div class="flex items-center gap-1.5 shrink-0">
         <button
+          v-if="lastReportPayload"
+          type="button"
+          data-testid="designer-reopen-report-btn"
+          class="btn btn-sm"
+          title="重新打开本标签最近一次表结构变更执行报告"
+          @click="reopenLastReport"
+        >
+          <ListChecks class="w-3.5 h-3.5" />
+          查看上次执行报告
+        </button>
+
+        <button
           type="button"
           data-testid="designer-reload-btn"
           class="btn btn-sm"
-          :disabled="loadingSpec || applying"
+          :disabled="editLocked"
           :title="tab.mode === 'create' ? '重置新建表草稿' : '重新从数据库加载最新表结构'"
           @click="handleReloadClick"
         >
@@ -1222,11 +1480,75 @@ onBeforeUnmount(() => {
           type="button"
           data-testid="designer-goto-preview-btn"
           class="btn btn-primary btn-sm"
-          :disabled="loadingSpec || applying"
+          :disabled="editLocked"
           @click="switchSection('sql_preview')"
         >
           <Code2 class="w-3.5 h-3.5" />
           SQL 预览
+        </button>
+      </div>
+    </div>
+
+    <!-- Priority Banner: Persistent Outcome Unknown Recovery Gate -->
+    <div
+      v-if="unknownOutcomeState"
+      data-testid="designer-unknown-outcome-banner"
+      class="px-4 py-3 border-b border-danger bg-danger-soft text-danger flex flex-wrap items-start justify-between gap-3 text-xs shrink-0"
+    >
+      <div class="flex items-start gap-2 min-w-0 flex-1">
+        <AlertOctagon class="w-4 h-4 shrink-0 mt-0.5" />
+        <div class="space-y-1 min-w-0">
+          <div class="font-semibold text-[13px]">
+            上次对「{{ unknownOutcomeState.attemptedTable || unknownOutcomeState.originalTable || tab.table }}」的结构变更结果未知，已锁定再次应用 (切勿直接重试)
+          </div>
+          <p class="m-0 font-mono-tabular text-[11px] opacity-90 break-all">
+            原执行目标：{{ unknownOutcomeState.targetSummary }}
+          </p>
+          <p
+            v-if="unknownOutcomeState.inspectMessage"
+            data-testid="designer-unknown-inspect-msg"
+            class="m-0 font-medium"
+          >
+            {{ unknownOutcomeState.inspectMessage }}
+          </p>
+          <p v-else-if="isConnEpochStale" class="m-0 font-medium">
+            原连接配置或状态已变化，无法自动核实原目标，请手动前往原目标核实表结构现状后再解除锁定。
+          </p>
+          <p v-else class="m-0">
+            请先查看执行报告并点击「核实目标表现状」检查数据库实际结构，确认现状后再显式解除锁定。
+          </p>
+        </div>
+      </div>
+      <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+        <button
+          type="button"
+          data-testid="designer-unknown-view-report-btn"
+          class="btn btn-sm"
+          @click="reopenUnknownReport"
+        >
+          查看执行报告
+        </button>
+        <button
+          v-if="!isConnEpochStale"
+          type="button"
+          data-testid="designer-unknown-verify-btn"
+          class="btn btn-sm"
+          :disabled="verifyingUnknown || applying || loadingSpec"
+          @click="verifyUnknownOutcomeTarget"
+        >
+          <Loader2 v-if="verifyingUnknown" class="w-3.5 h-3.5 animate-spin" />
+          <RefreshCw v-else class="w-3.5 h-3.5" />
+          核实目标表现状
+        </button>
+        <button
+          type="button"
+          data-testid="designer-unknown-ack-btn"
+          class="btn btn-danger btn-sm"
+          :disabled="(!unknownOutcomeState.inspected && !isConnEpochStale) || verifyingUnknown || applying"
+          :title="!unknownOutcomeState.inspected && !isConnEpochStale ? '请先点击「核实目标表现状」后再解除锁定' : '确认已核实数据库现状并解除应用锁定'"
+          @click="acknowledgeUnknownOutcome"
+        >
+          {{ isConnEpochStale ? '我已在原目标核实，解除锁定' : '我已核实，解除锁定' }}
         </button>
       </div>
     </div>
@@ -1252,7 +1574,7 @@ onBeforeUnmount(() => {
         type="button"
         data-testid="designer-reload-live-btn"
         class="btn btn-sm shrink-0"
-        :disabled="loadingSpec || applying"
+        :disabled="editLocked"
         @click="handleReloadFromPrompt"
       >
         <RefreshCw class="w-3.5 h-3.5" :class="loadingSpec ? 'animate-spin' : ''" />
@@ -1343,7 +1665,7 @@ onBeforeUnmount(() => {
               type="button"
               data-testid="designer-add-column-btn"
               class="btn btn-sm btn-primary"
-              :disabled="applying"
+              :disabled="editLocked"
               @click="addColumn"
             >
               <Plus class="w-3.5 h-3.5" />
@@ -1397,7 +1719,7 @@ onBeforeUnmount(() => {
                       type="button"
                       :data-testid="`designer-col-up-${idx}`"
                       class="btn btn-ghost btn-icon-xs"
-                      :disabled="idx === 0 || col.isGenerated || applying"
+                      :disabled="idx === 0 || col.isGenerated || editLocked"
                       title="上移列"
                       @click="moveColumn(idx, -1)"
                     >
@@ -1407,7 +1729,7 @@ onBeforeUnmount(() => {
                       type="button"
                       :data-testid="`designer-col-down-${idx}`"
                       class="btn btn-ghost btn-icon-xs"
-                      :disabled="idx === columns.length - 1 || col.isGenerated || applying"
+                      :disabled="idx === columns.length - 1 || col.isGenerated || editLocked"
                       title="下移列"
                       @click="moveColumn(idx, 1)"
                     >
@@ -1424,7 +1746,7 @@ onBeforeUnmount(() => {
                       type="text"
                       class="input-field input-field-sm w-full font-mono-tabular"
                       placeholder="列名"
-                      :disabled="col.isGenerated || applying"
+                      :disabled="col.isGenerated || editLocked"
                       :title="col.isGenerated ? '生成列为只读，暂不支持编辑' : ''"
                     />
                     <div class="flex flex-wrap items-center gap-1">
@@ -1456,7 +1778,7 @@ onBeforeUnmount(() => {
                       type="text"
                       class="input-field input-field-sm w-full font-mono-tabular"
                       placeholder="如 VARCHAR(255)"
-                      :disabled="col.isGenerated || applying"
+                      :disabled="col.isGenerated || editLocked"
                     />
                     <div
                       v-if="col.isGenerated && col.generatedExpr"
@@ -1473,7 +1795,7 @@ onBeforeUnmount(() => {
                     v-model="col.nullable"
                     :data-testid="`designer-col-nullable-${idx}`"
                     type="checkbox"
-                    :disabled="col.isGenerated || col.primaryKey || applying"
+                    :disabled="col.isGenerated || col.primaryKey || editLocked"
                     :title="col.primaryKey ? '主键列不可为空' : '允许 NULL'"
                   />
                 </td>
@@ -1484,7 +1806,7 @@ onBeforeUnmount(() => {
                       :data-testid="`designer-col-pk-${idx}`"
                       type="checkbox"
                       :checked="col.primaryKey"
-                      :disabled="col.isGenerated || applying"
+                      :disabled="col.isGenerated || editLocked"
                       @change="toggleColumnPrimaryKey(col, ($event.target as HTMLInputElement).checked)"
                     />
                     <span
@@ -1501,7 +1823,7 @@ onBeforeUnmount(() => {
                     :data-testid="`designer-col-auto-${idx}`"
                     :value="getAutoIdentityValue(col)"
                     class="input-field select-sm w-full font-mono-tabular"
-                    :disabled="col.isGenerated || applying"
+                    :disabled="col.isGenerated || editLocked"
                     @change="setAutoIdentityValue(col, ($event.target as HTMLSelectElement).value)"
                   >
                     <option v-for="opt in autoIdentityOptions" :key="opt.value" :value="opt.value">
@@ -1517,7 +1839,7 @@ onBeforeUnmount(() => {
                     class="input-field input-field-sm w-full font-mono-tabular"
                     :value="col.defaultExpr ?? ''"
                     placeholder="无默认 (如 0 / 'ok')"
-                    :disabled="col.isGenerated || applying"
+                    :disabled="col.isGenerated || editLocked"
                     @input="onColumnDefaultInput(col, ($event.target as HTMLInputElement).value)"
                   />
                 </td>
@@ -1529,7 +1851,7 @@ onBeforeUnmount(() => {
                     type="text"
                     class="input-field input-field-sm w-full"
                     :placeholder="isSQLite ? 'SQLite 不支持列注释' : '列注释'"
-                    :disabled="col.isGenerated || isSQLite || applying"
+                    :disabled="col.isGenerated || isSQLite || editLocked"
                     :title="isSQLite ? 'SQLite 不支持列注释' : ''"
                   />
                 </td>
@@ -1539,7 +1861,7 @@ onBeforeUnmount(() => {
                     type="button"
                     :data-testid="`designer-col-remove-${idx}`"
                     class="btn btn-ghost btn-icon-xs text-danger"
-                    :disabled="col.isGenerated || applying"
+                    :disabled="col.isGenerated || editLocked"
                     :title="col.isGenerated ? '生成列暂不支持移除' : '删除该列'"
                     @click="removeColumn(idx)"
                   >
@@ -1560,7 +1882,7 @@ onBeforeUnmount(() => {
               type="button"
               data-testid="designer-add-index-btn"
               class="btn btn-sm btn-primary"
-              :disabled="applying"
+              :disabled="editLocked"
               @click="addIndex"
             >
               <Plus class="w-3.5 h-3.5" />
@@ -1605,7 +1927,7 @@ onBeforeUnmount(() => {
                       type="text"
                       class="input-field input-field-sm w-full font-mono-tabular"
                       placeholder="idx_name"
-                      :disabled="idxObj.isPrimary || idxObj.isExpression || applying"
+                      :disabled="idxObj.isPrimary || idxObj.isExpression || editLocked"
                     />
                     <div class="flex flex-wrap gap-1">
                       <span
@@ -1630,7 +1952,7 @@ onBeforeUnmount(() => {
                     v-model="idxObj.unique"
                     :data-testid="`designer-idx-unique-${i}`"
                     type="checkbox"
-                    :disabled="idxObj.isPrimary || idxObj.isExpression || applying"
+                    :disabled="idxObj.isPrimary || idxObj.isExpression || editLocked"
                   />
                 </td>
 
@@ -1645,7 +1967,9 @@ onBeforeUnmount(() => {
                       <button
                         v-if="!idxObj.isPrimary && !idxObj.isExpression"
                         type="button"
-                        class="border-0 bg-transparent p-0 text-inherit cursor-pointer hover:opacity-75"
+                        :data-testid="`designer-idx-col-remove-${i}-${cIdx}`"
+                        class="border-0 bg-transparent p-0 text-inherit cursor-pointer hover:opacity-75 disabled:opacity-40 disabled:cursor-not-allowed"
+                        :disabled="editLocked"
                         title="移除此列"
                         @click="removeColumnFromIndex(idxObj, cIdx)"
                       >
@@ -1657,7 +1981,7 @@ onBeforeUnmount(() => {
                       v-if="!idxObj.isPrimary && !idxObj.isExpression"
                       :data-testid="`designer-idx-add-col-${i}`"
                       class="input-field select-xs font-mono-tabular min-w-[110px]"
-                      :disabled="applying"
+                      :disabled="editLocked"
                       value=""
                       @change="
                         addColumnToIndex(idxObj, ($event.target as HTMLSelectElement).value);
@@ -1682,7 +2006,7 @@ onBeforeUnmount(() => {
                     v-model="idxObj.method"
                     :data-testid="`designer-idx-method-${i}`"
                     class="input-field select-sm w-full font-mono-tabular"
-                    :disabled="idxObj.isPrimary || idxObj.isExpression || isSQLite || applying"
+                    :disabled="idxObj.isPrimary || idxObj.isExpression || isSQLite || editLocked"
                   >
                     <option v-for="opt in indexMethodOptions" :key="opt.value" :value="opt.value">
                       {{ opt.label }}
@@ -1697,7 +2021,7 @@ onBeforeUnmount(() => {
                     type="text"
                     class="input-field input-field-sm w-full font-mono-tabular"
                     placeholder="如 deleted_at IS NULL"
-                    :disabled="idxObj.isPrimary || idxObj.isExpression || applying"
+                    :disabled="idxObj.isPrimary || idxObj.isExpression || editLocked"
                   />
                 </td>
 
@@ -1706,7 +2030,7 @@ onBeforeUnmount(() => {
                     type="button"
                     :data-testid="`designer-idx-remove-${i}`"
                     class="btn btn-ghost btn-icon-xs text-danger"
-                    :disabled="idxObj.isPrimary || applying"
+                    :disabled="idxObj.isPrimary || editLocked"
                     :title="idxObj.isPrimary ? '主键索引请在「列」页签维护' : '删除索引'"
                     @click="removeIndex(i)"
                   >
@@ -1727,7 +2051,7 @@ onBeforeUnmount(() => {
               type="button"
               data-testid="designer-add-fk-btn"
               class="btn btn-sm btn-primary"
-              :disabled="applying"
+              :disabled="editLocked"
               @click="addForeignKey"
             >
               <Plus class="w-3.5 h-3.5" />
@@ -1754,7 +2078,7 @@ onBeforeUnmount(() => {
                 <th class="px-2.5 py-2 min-w-[180px]">本表列</th>
                 <th v-if="hasSchemas" class="px-2.5 py-2 min-w-[110px]">引用 Schema</th>
                 <th class="px-2.5 py-2 min-w-[140px]">引用父表</th>
-                <th class="px-2.5 py-2 min-w-[140px]">引用父表列 (逗号分隔)</th>
+                <th class="px-2.5 py-2 min-w-[200px]">引用父表列 (按顺序精确添加)</th>
                 <th class="px-2.5 py-2 min-w-[130px]">ON UPDATE</th>
                 <th class="px-2.5 py-2 min-w-[130px]">ON DELETE</th>
                 <th class="px-2.5 py-2 w-12 text-center">操作</th>
@@ -1779,7 +2103,7 @@ onBeforeUnmount(() => {
                     type="text"
                     class="input-field input-field-sm w-full font-mono-tabular"
                     placeholder="fk_name"
-                    :disabled="applying"
+                    :disabled="editLocked"
                   />
                 </td>
 
@@ -1793,7 +2117,9 @@ onBeforeUnmount(() => {
                       <span>{{ colName }}</span>
                       <button
                         type="button"
-                        class="border-0 bg-transparent p-0 text-inherit cursor-pointer"
+                        :data-testid="`designer-fk-local-col-remove-${idx}-${cIdx}`"
+                        class="border-0 bg-transparent p-0 text-inherit cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                        :disabled="editLocked"
                         title="移除本表列"
                         @click="removeLocalColumnFromFk(fk, cIdx)"
                       >
@@ -1803,7 +2129,7 @@ onBeforeUnmount(() => {
                     <select
                       :data-testid="`designer-fk-local-col-select-${idx}`"
                       class="input-field select-xs font-mono-tabular min-w-[100px]"
-                      :disabled="applying"
+                      :disabled="editLocked"
                       value=""
                       @change="
                         addLocalColumnToFk(fk, ($event.target as HTMLSelectElement).value);
@@ -1830,7 +2156,7 @@ onBeforeUnmount(() => {
                     type="text"
                     class="input-field input-field-sm w-full font-mono-tabular"
                     :placeholder="tab.schema || 'schema'"
-                    :disabled="applying"
+                    :disabled="editLocked"
                   />
                 </td>
 
@@ -1842,21 +2168,55 @@ onBeforeUnmount(() => {
                     type="text"
                     class="input-field input-field-sm w-full font-mono-tabular"
                     placeholder="parent_table"
-                    :disabled="applying"
+                    :disabled="editLocked"
                   />
                 </td>
 
                 <td class="px-2.5 py-2">
-                  <input
-                    :data-testid="`designer-fk-ref-cols-${idx}`"
-                    type="text"
-                    class="input-field input-field-sm w-full font-mono-tabular"
-                    :value="getFkRefColsInput(fk)"
-                    placeholder="id"
-                    :disabled="applying"
-                    @input="setFkRefColumns(fk, ($event.target as HTMLInputElement).value)"
-                    @blur="onFkRefColumnsBlur(fk)"
-                  />
+                  <div :data-testid="`designer-fk-ref-cols-${idx}`" class="flex flex-wrap items-center gap-1">
+                    <span
+                      v-for="(refCol, rIdx) in fk.refColumns ?? []"
+                      :key="`${refCol}-${rIdx}`"
+                      :data-testid="`designer-fk-ref-col-chip-${idx}-${rIdx}`"
+                      class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-accent-soft text-accent-text font-mono-tabular text-[11px]"
+                    >
+                      <span>{{ refCol }}</span>
+                      <button
+                        type="button"
+                        :data-testid="`designer-fk-ref-col-remove-${idx}-${rIdx}`"
+                        class="border-0 bg-transparent p-0 text-inherit cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                        :disabled="editLocked"
+                        title="移除父表列"
+                        @click="removeFkRefColumn(fk, rIdx)"
+                      >
+                        <X class="w-3 h-3" />
+                      </button>
+                    </span>
+                    <div class="inline-flex items-center gap-1 min-w-[120px] flex-1">
+                      <input
+                        :data-testid="`designer-fk-ref-col-input-${idx}`"
+                        type="text"
+                        class="input-field input-field-sm h-6 text-xs w-full font-mono-tabular"
+                        :value="getFkRefColDraft(fk)"
+                        placeholder="父表列名 (回车添加)"
+                        :disabled="editLocked"
+                        @input="setFkRefColDraft(fk, ($event.target as HTMLInputElement).value)"
+                        @keydown.enter.prevent="commitFkRefColDraft(fk)"
+                        @blur="commitFkRefColDraft(fk)"
+                      />
+                      <button
+                        type="button"
+                        :data-testid="`designer-fk-ref-col-add-${idx}`"
+                        class="btn btn-ghost btn-icon-xs shrink-0"
+                        :disabled="editLocked || getFkRefColDraft(fk) === ''"
+                        title="按原样添加父表列 (不按逗号拆分)"
+                        @mousedown.prevent
+                        @click="commitFkRefColDraft(fk)"
+                      >
+                        <Plus class="w-3 h-3" />
+                      </button>
+                    </div>
+                  </div>
                 </td>
 
                 <td class="px-2.5 py-2">
@@ -1864,7 +2224,7 @@ onBeforeUnmount(() => {
                     v-model="fk.onUpdate"
                     :data-testid="`designer-fk-on-update-${idx}`"
                     class="input-field select-sm w-full font-mono-tabular"
-                    :disabled="isOracle || applying"
+                    :disabled="isOracle || editLocked"
                     :title="isOracle ? 'Oracle 不支持外键 ON UPDATE' : 'ON UPDATE 级联动作'"
                   >
                     <option v-if="isOracle" value="">Oracle 不支持</option>
@@ -1879,7 +2239,7 @@ onBeforeUnmount(() => {
                     v-model="fk.onDelete"
                     :data-testid="`designer-fk-on-delete-${idx}`"
                     class="input-field select-sm w-full font-mono-tabular"
-                    :disabled="applying"
+                    :disabled="editLocked"
                   >
                     <option v-for="opt in fkActionOptions" :key="opt.value" :value="opt.value">
                       {{ opt.label }}
@@ -1892,7 +2252,7 @@ onBeforeUnmount(() => {
                     type="button"
                     :data-testid="`designer-fk-remove-${idx}`"
                     class="btn btn-ghost btn-icon-xs text-danger"
-                    :disabled="applying"
+                    :disabled="editLocked"
                     title="删除外键"
                     @click="removeForeignKey(idx)"
                   >
@@ -1913,7 +2273,7 @@ onBeforeUnmount(() => {
               type="button"
               data-testid="designer-add-check-btn"
               class="btn btn-sm btn-primary"
-              :disabled="applying"
+              :disabled="editLocked"
               @click="addCheck"
             >
               <Plus class="w-3.5 h-3.5" />
@@ -1953,7 +2313,7 @@ onBeforeUnmount(() => {
                     type="text"
                     class="input-field input-field-sm w-full font-mono-tabular"
                     placeholder="chk_amount_non_negative"
-                    :disabled="applying"
+                    :disabled="editLocked"
                   />
                 </td>
                 <td class="px-2.5 py-2">
@@ -1963,7 +2323,7 @@ onBeforeUnmount(() => {
                     type="text"
                     class="input-field input-field-sm w-full font-mono-tabular"
                     placeholder="amount >= 0"
-                    :disabled="applying"
+                    :disabled="editLocked"
                   />
                 </td>
                 <td class="px-2.5 py-2 text-center">
@@ -1971,7 +2331,7 @@ onBeforeUnmount(() => {
                     type="button"
                     :data-testid="`designer-check-remove-${idx}`"
                     class="btn btn-ghost btn-icon-xs text-danger"
-                    :disabled="applying"
+                    :disabled="editLocked"
                     title="删除检查约束"
                     @click="removeCheck(idx)"
                   >
@@ -2007,7 +2367,7 @@ onBeforeUnmount(() => {
                 type="text"
                 class="input-field input-field-sm w-full font-mono-tabular"
                 placeholder="输入表名..."
-                :disabled="applying"
+                :disabled="editLocked"
               />
             </div>
 
@@ -2021,7 +2381,7 @@ onBeforeUnmount(() => {
                   type="text"
                   class="input-field input-field-sm w-full font-mono-tabular"
                   placeholder="InnoDB"
-                  :disabled="applying"
+                  :disabled="editLocked"
                 />
                 <datalist :id="`designer-mysql-engines-${tab.id}`">
                   <option value="InnoDB" />
@@ -2041,7 +2401,7 @@ onBeforeUnmount(() => {
                   type="text"
                   class="input-field input-field-sm w-full font-mono-tabular"
                   placeholder="utf8mb4"
-                  :disabled="applying"
+                  :disabled="editLocked"
                 />
                 <datalist :id="`designer-mysql-charsets-${tab.id}`">
                   <option value="utf8mb4" />
@@ -2060,7 +2420,7 @@ onBeforeUnmount(() => {
                   type="text"
                   class="input-field input-field-sm w-full font-mono-tabular"
                   placeholder="utf8mb4_0900_ai_ci"
-                  :disabled="applying"
+                  :disabled="editLocked"
                 />
                 <datalist :id="`designer-mysql-collations-${tab.id}`">
                   <option value="utf8mb4_0900_ai_ci" />
@@ -2080,7 +2440,7 @@ onBeforeUnmount(() => {
                       v-model="draft.strict"
                       data-testid="designer-opt-sqlite-strict"
                       type="checkbox"
-                      :disabled="tab.mode === 'alter' || applying"
+                      :disabled="tab.mode === 'alter' || editLocked"
                     />
                     <span class="font-mono-tabular">STRICT</span>
                   </label>
@@ -2089,7 +2449,7 @@ onBeforeUnmount(() => {
                       v-model="draft.withoutRowId"
                       data-testid="designer-opt-sqlite-without-rowid"
                       type="checkbox"
-                      :disabled="tab.mode === 'alter' || applying"
+                      :disabled="tab.mode === 'alter' || editLocked"
                     />
                     <span class="font-mono-tabular">WITHOUT ROWID</span>
                   </label>
@@ -2109,7 +2469,7 @@ onBeforeUnmount(() => {
               rows="2"
               class="input-field w-full py-2 h-auto min-h-[60px]"
               :placeholder="isSQLite ? 'SQLite 不支持表级注释' : '输入表级业务说明...'"
-              :disabled="isSQLite || applying"
+              :disabled="isSQLite || editLocked"
             />
           </div>
         </div>
@@ -2273,7 +2633,7 @@ onBeforeUnmount(() => {
               type="button"
               data-testid="designer-refresh-preview-btn"
               class="btn btn-sm"
-              :disabled="previewLoading || applying"
+              :disabled="previewLoading || editLocked"
               @click="loadPreview"
             >
               <RefreshCw class="w-3.5 h-3.5" :class="previewLoading ? 'animate-spin' : ''" />
@@ -2343,7 +2703,7 @@ onBeforeUnmount(() => {
                   SQLite 安全表重建计划 (RequiresTableRebuild)
                 </div>
                 <p class="m-0 leading-relaxed">
-                  本次变更超出 SQLite 原生 ALTER TABLE 能力，将在单一事务内执行 12 步安全表重建 (建临时表、迁移映射列、替换表名、重建索引/触发器/依赖视图与 INSTEAD OF 触发器、执行 PRAGMA foreign_key_check 后提交；任一步骤失败将整体原子回滚)。
+                  本次变更超出 SQLite 原生 ALTER TABLE 能力，将在单一事务内执行 12 步安全表重建 (建临时表、迁移映射列、替换表名、重建索引/触发器/依赖视图与 INSTEAD OF 触发器、执行 PRAGMA foreign_key_check 后提交；提交前任一步骤失败将尝试事务回滚，仅在回滚确认成功后报告已回滚；若提交确认丢失或回滚未获确认，则报告结果未知并要求核对表结构现状)。
                 </p>
               </div>
             </div>

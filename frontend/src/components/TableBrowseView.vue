@@ -59,6 +59,7 @@ const isDrawerOpen = computed(() => gridEdit.isDrawerOpen(props.tab.id))
 const conn = computed(() => connStore.getConnection(props.tab.connectionId))
 const activeConn = computed(() => connStore.getActive(props.tab.connectionId))
 const isReadOnly = computed(() => Boolean(conn.value?.readOnly))
+const isViewBrowse = computed(() => props.tab.objectKind === 'view' || props.tab.objectKind === 'mview')
 const isRestrictedReadOnly = computed(() => Boolean(activeConn.value?.capabilities.restrictedReadOnlyQuery))
 const dialect = computed<EngineType>(
   () => activeConn.value?.detectedType ?? conn.value?.driver ?? EngineType.EngineMySQL,
@@ -480,6 +481,7 @@ function onGridCopied(notice: GridCopyNotice) {
         </button>
 
         <button
+          v-if="!isViewBrowse"
           type="button"
           data-testid="browse-design-table-btn"
           class="btn"

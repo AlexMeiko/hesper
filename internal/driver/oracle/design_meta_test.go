@@ -156,7 +156,13 @@ func TestExecOracleDesignerDDL_SafetyWireTrackingAndConnExecFailClosed(t *testin
 		}
 
 		// 1. Successful DDL execution (trailing semicolon stripped).
-		writeWire = func() { _, _ = tracked.Write([]byte("ddl1")) }
+		// Verify ResetWireTracker cleared the seeded stale wire bytes BEFORE sending ddl1!
+		writeWire = func() {
+			if c.WriteSent() {
+				t.Errorf("expected ResetWireTracker to clear stale wire state before sending DDL")
+			}
+			_, _ = tracked.Write([]byte("ddl1"))
+		}
 		if err := c.ExecOracleDesignerDDL(ctx, `ALTER TABLE "APP"."ITEMS" ADD ("NOTE" VARCHAR2(64));`); err != nil {
 			t.Fatalf("ExecOracleDesignerDDL failed: %v", err)
 		}
@@ -195,6 +201,12 @@ func TestComputeOracleDesignFingerprint_IncludesObjectIDAndDataObjectID(t *testi
 		Indexes:     []dto.DesignerIndex{},
 		ForeignKeys: []dto.DesignerForeignKey{},
 		Checks:      []dto.DesignerCheck{},
+		Triggers: []dto.DesignerTrigger{
+			{Name: "TRG_ITEMS_BI", Timing: "BEFORE", Event: "INSERT", Status: "ENABLED", Definition: "CREATE OR REPLACE TRIGGER ..."},
+		},
+		DependentViews: []dto.DesignerDependentView{
+			{Name: "V_ITEMS", Definition: "SELECT ID FROM ITEMS"},
+		},
 	}
 
 	fp1 := computeOracleDesignFingerprint(spec, 77801, 77801)
@@ -207,6 +219,22 @@ func TestComputeOracleDesignFingerprint_IncludesObjectIDAndDataObjectID(t *testi
 	}
 	if fpObjChanged := computeOracleDesignFingerprint(spec, 77809, 77809); fpObjChanged == fp1 {
 		t.Fatalf("expected fingerprint to change when OBJECT_ID changes")
+	}
+
+	specTrigDisabled := *spec
+	specTrigDisabled.Triggers = []dto.DesignerTrigger{
+		{Name: "TRG_ITEMS_BI", Timing: "BEFORE", Event: "INSERT", Status: "DISABLED", Definition: "CREATE OR REPLACE TRIGGER ..."},
+	}
+	if fpTrig := computeOracleDesignFingerprint(&specTrigDisabled, 77801, 77801); fpTrig == fp1 {
+		t.Fatalf("expected fingerprint to change when trigger status toggles ENABLED -> DISABLED")
+	}
+
+	specViewEdited := *spec
+	specViewEdited.DependentViews = []dto.DesignerDependentView{
+		{Name: "V_ITEMS", Definition: "SELECT ID, 1 AS FLAG FROM ITEMS"},
+	}
+	if fpView := computeOracleDesignFingerprint(&specViewEdited, 77801, 77801); fpView == fp1 {
+		t.Fatalf("expected fingerprint to change when dependent view definition changes")
 	}
 }
 
