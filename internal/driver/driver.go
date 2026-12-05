@@ -5,11 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"hesper/internal/dto"
+	"hesper/internal/sqlsplit"
 )
 
 // ResolvedConfig carries complete decrypted parameters needed by a driver Opener.
@@ -681,14 +685,14 @@ type ExportSequenceSpec struct {
 // and exportability metadata for one table so streaming SQL export can faithfully
 // round-trip structure and data in 4 deterministic phases.
 type ExportTableSpec struct {
-	Database           string
-	Schema             string
-	Table              string
-	StorageEngine      string               // InnoDB / MyISAM / heap / SQLite
-	IsTransactional    bool                 // Whether table participates in single-connection consistent read snapshot
-	PreTableSequences  []ExportSequenceSpec // Ordinary SERIAL/BIGSERIAL sequences created before table DDL
-	CreateTableSQL     string               // Table DDL with inline constraints (PK, inline UNIQUE, CHECK, FK)
-	PostTableAlterSeqs []string             // ALTER SEQUENCE ... OWNED BY statements emitted after table DDL
+	Database             string
+	Schema               string
+	Table                string
+	StorageEngine        string               // InnoDB / MyISAM / heap / SQLite
+	IsTransactional      bool                 // Whether table participates in single-connection consistent read snapshot
+	PreTableSequences    []ExportSequenceSpec // Ordinary SERIAL/BIGSERIAL sequences created before table DDL
+	CreateTableSQL       string               // Table DDL with inline constraints (PK, inline UNIQUE, CHECK, FK)
+	PostTableAlterSeqs   []string             // ALTER SEQUENCE ... OWNED BY statements emitted after table DDL
 	StandaloneIndexes    []string             // Indexes not already created by CreateTableSQL (excludes PG constraint-backing indexes, MySQL SHOW CREATE TABLE indexes, SQLite autoindexes; retains standalone unique indexes referenced by child FKs)
 	PostDataTriggers     []string             // Table trigger DDL emitted after data load
 	PostDataTriggerModes []string             // Optional per-trigger SQL_MODE parallel to PostDataTriggers (e.g. MySQL/MariaDB)
@@ -821,6 +825,316 @@ const (
 // TxStateInspector inspects the authoritative live transaction state of a physical connection.
 type TxStateInspector interface {
 	InspectTxState(ctx context.Context) (ConnTxState, error)
+}
+
+// QueryExplainer is an optional interface implemented by engines that support safe, plan-only EXPLAIN
+// without executing side effects or mutating database tables (MySQL, MariaDB, PostgreSQL, SQLite).
+// Oracle intentionally does NOT implement QueryExplainer because EXPLAIN PLAN may write to PLAN_TABLE.
+type QueryExplainer interface {
+	ExplainQuery(ctx context.Context, schema string, querySQL string) (*dto.ExplainResult, error)
+}
+
+// ValidateExplainSingleSQL splits rawSQL under dialect and validates that it contains exactly one
+// safe read-only query eligible for plan-only EXPLAIN.
+func ValidateExplainSingleSQL(rawSQL string, dialect sqlsplit.Dialect) (string, *dto.AppError) {
+	stmts := sqlsplit.Split(rawSQL, dialect)
+	if len(stmts) == 0 {
+		return "", dto.NewAppError(dto.ErrInvalidArgument, "SQL 内容不能为空", "")
+	}
+	if len(stmts) > 1 {
+		return "", dto.NewAppError(dto.ErrInvalidArgument, "EXPLAIN 每次仅支持分析单条查询语句", "")
+	}
+	if err := ValidateExplainStatement(stmts[0], dialect); err != nil {
+		return "", err
+	}
+	return stmts[0].Text, nil
+}
+
+// ValidateExplainStatement enforces the strict read-only query whitelist for plan-only EXPLAIN,
+// rejecting non-SELECT/mutating statements, EXPLAIN/ANALYZE wrappers, and INTO clauses (including
+// parenthesized query branches such as "(SELECT * INTO backup FROM users)").
+func ValidateExplainStatement(st sqlsplit.Statement, dialect sqlsplit.Dialect) *dto.AppError {
+	if st.SplitError != "" {
+		return dto.NewAppError(dto.ErrInvalidArgument, st.SplitError, st.Text)
+	}
+	if st.FirstWord == "EXPLAIN" {
+		return dto.NewAppError(
+			dto.ErrInvalidArgument,
+			"请直接输入要分析的 SELECT 查询语句，无需手动添加 EXPLAIN 前缀",
+			st.Text,
+		)
+	}
+	if st.FirstWord == "ANALYZE" {
+		return dto.NewAppError(
+			dto.ErrInvalidArgument,
+			"EXPLAIN 仅支持计划分析，不支持 ANALYZE 语句",
+			st.Text,
+		)
+	}
+	label := st.FirstWord
+	if label == "" {
+		label = string(st.Kind)
+	}
+	if st.MutatesData || st.Kind != sqlsplit.KindQuery {
+		return dto.NewAppError(
+			dto.ErrInvalidArgument,
+			fmt.Sprintf("EXPLAIN 仅支持只读 SELECT/WITH/VALUES 查询语句，已拒绝 %s 语句", label),
+			st.Text,
+		)
+	}
+	switch st.FirstWord {
+	case "SELECT", "WITH", "VALUES", "TABLE":
+	default:
+		return dto.NewAppError(
+			dto.ErrInvalidArgument,
+			fmt.Sprintf("EXPLAIN 仅支持 SELECT/WITH/VALUES/TABLE 查询语句，不支持 %s 语句", label),
+			st.Text,
+		)
+	}
+	if hasExplainIntoKeyword(st.Text, dialect) {
+		return dto.NewAppError(
+			dto.ErrInvalidArgument,
+			"EXPLAIN 不支持包含 INTO 子句的查询语句",
+			st.Text,
+		)
+	}
+	return nil
+}
+
+// hasExplainIntoKeyword scans SQL using dialect-aware lexical rules and returns true if an unquoted
+// standalone INTO keyword appears at any nesting depth (catching both "SELECT * INTO t FROM ..." and
+// parenthesized forms like "(SELECT * INTO t FROM ...)" or MySQL executable comments "/*! INTO ... */"),
+// while ignoring string literals, quoted identifiers, non-executable comments, and qualified ".into" fields.
+func hasExplainIntoKeyword(s string, dialect sqlsplit.Dialect) bool {
+	n := len(s)
+	i := 0
+	inExecComment := false
+	prevDot := false
+
+	for i < n {
+		ch := s[i]
+		if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\f' || ch == '\v' {
+			i++
+			continue
+		}
+		if inExecComment && ch == '*' && i+1 < n && s[i+1] == '/' {
+			inExecComment = false
+			i += 2
+			continue
+		}
+		// Single-line comment --
+		if ch == '-' && i+1 < n && s[i+1] == '-' && (dialect != sqlsplit.DialectMySQL || i+2 == n || s[i+2] == ' ' || s[i+2] == '\t' || s[i+2] == '\r' || s[i+2] == '\n' || s[i+2] == '\f' || s[i+2] == '\v') {
+			i += 2
+			for i < n && s[i] != '\n' && !(dialect == sqlsplit.DialectPostgres && s[i] == '\r') {
+				i++
+			}
+			continue
+		}
+		// MySQL # line comment
+		if dialect == sqlsplit.DialectMySQL && ch == '#' {
+			i++
+			for i < n && s[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		// Block comment /* ... */ (nested in PG; expand MySQL/MariaDB /*! ... */ and /*M! ... */)
+		if ch == '/' && i+1 < n && s[i+1] == '*' {
+			if !inExecComment && dialect == sqlsplit.DialectMySQL {
+				if pLen := explainMySQLExecCommentLen(s, i); pLen > 0 {
+					inExecComment = true
+					i += pLen
+					continue
+				}
+			}
+			cdepth := 1
+			i += 2
+			for i < n && cdepth > 0 {
+				if dialect == sqlsplit.DialectPostgres && s[i] == '/' && i+1 < n && s[i+1] == '*' {
+					cdepth++
+					i += 2
+					continue
+				}
+				if s[i] == '*' && i+1 < n && s[i+1] == '/' {
+					cdepth--
+					i += 2
+					continue
+				}
+				i++
+			}
+			continue
+		}
+		// PostgreSQL E'...' / e'...' escape string literal
+		if dialect == sqlsplit.DialectPostgres && (ch == 'E' || ch == 'e') && i+1 < n && s[i+1] == '\'' {
+			i = skipExplainSingleQuote(s, i+1, true)
+			prevDot = false
+			continue
+		}
+		// Single-quoted string literal
+		if ch == '\'' {
+			i = skipExplainSingleQuote(s, i, dialect == sqlsplit.DialectMySQL)
+			prevDot = false
+			continue
+		}
+		// Double-quoted identifier / string
+		if ch == '"' {
+			i++
+			for i < n {
+				if dialect == sqlsplit.DialectMySQL && s[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if s[i] == '"' {
+					if i+1 < n && s[i+1] == '"' {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			prevDot = false
+			continue
+		}
+		// Backtick identifier (MySQL / SQLite)
+		if ch == '`' && dialect != sqlsplit.DialectPostgres && dialect != sqlsplit.DialectOracle {
+			i++
+			for i < n {
+				if s[i] == '`' {
+					if i+1 < n && s[i+1] == '`' {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			prevDot = false
+			continue
+		}
+		// SQLite [...] identifier
+		if ch == '[' && dialect == sqlsplit.DialectSQLite {
+			i++
+			for i < n && s[i] != ']' {
+				i++
+			}
+			if i < n {
+				i++
+			}
+			prevDot = false
+			continue
+		}
+		// PostgreSQL $tag$...$tag$ dollar-quoted string
+		if ch == '$' && dialect == sqlsplit.DialectPostgres {
+			if tagEnd := explainPGDollarTagEnd(s, i); tagEnd > i {
+				tag := s[i : tagEnd+1]
+				if closeIdx := strings.Index(s[tagEnd+1:], tag); closeIdx >= 0 {
+					i = tagEnd + 1 + closeIdx + len(tag)
+				} else {
+					i = n
+				}
+				prevDot = false
+				continue
+			}
+		}
+		if ch == '.' {
+			prevDot = true
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if unicode.IsLetter(r) || r == '_' {
+			start := i
+			i += size
+			for i < n {
+				nr, nsize := utf8.DecodeRuneInString(s[i:])
+				if unicode.IsLetter(nr) || unicode.IsDigit(nr) || nr == '_' || nr == '$' {
+					i += nsize
+					continue
+				}
+				break
+			}
+			word := strings.ToUpper(s[start:i])
+			if word == "INTO" && !prevDot {
+				return true
+			}
+			prevDot = false
+			continue
+		}
+		prevDot = false
+		i += size
+	}
+	return false
+}
+
+func explainMySQLExecCommentLen(s string, i int) int {
+	if i+2 >= len(s) || s[i] != '/' || s[i+1] != '*' {
+		return 0
+	}
+	var j int
+	if s[i+2] == '!' {
+		j = i + 3
+	} else if s[i+2] == 'M' && i+3 < len(s) && s[i+3] == '!' {
+		j = i + 4
+	} else {
+		return 0
+	}
+	for j < len(s) && s[j] >= '0' && s[j] <= '9' {
+		j++
+	}
+	return j - i
+}
+
+func skipExplainSingleQuote(s string, quotePos int, allowBackslash bool) int {
+	n := len(s)
+	i := quotePos + 1
+	for i < n {
+		if allowBackslash && s[i] == '\\' && i+1 < n {
+			i += 2
+			continue
+		}
+		if s[i] == '\'' {
+			if i+1 < n && s[i+1] == '\'' {
+				i += 2
+				continue
+			}
+			return i + 1
+		}
+		i++
+	}
+	return n
+}
+
+func explainPGDollarTagEnd(s string, start int) int {
+	n := len(s)
+	if start >= n || s[start] != '$' {
+		return -1
+	}
+	j := start + 1
+	if j < n && s[j] == '$' {
+		return j
+	}
+	if j >= n {
+		return -1
+	}
+	r, size := utf8.DecodeRuneInString(s[j:])
+	if !(unicode.IsLetter(r) || r == '_') {
+		return -1
+	}
+	j += size
+	for j < n {
+		if s[j] == '$' {
+			return j
+		}
+		nr, nsize := utf8.DecodeRuneInString(s[j:])
+		if !(unicode.IsLetter(nr) || unicode.IsDigit(nr) || nr == '_') {
+			return -1
+		}
+		j += nsize
+	}
+	return -1
 }
 
 // --- Static Driver Registry ---
