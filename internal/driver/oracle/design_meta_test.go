@@ -252,6 +252,69 @@ func TestNormalizeOracleTriggerTiming(t *testing.T) {
 	}
 }
 
+func TestFormatOracleDeferrable(t *testing.T) {
+	tests := []struct {
+		deferrable string
+		deferred   string
+		want       string
+	}{
+		{"NOT DEFERRABLE", "IMMEDIATE", ""},
+		{"", "", ""},
+		{"DEFERRABLE", "IMMEDIATE", "DEFERRABLE INITIALLY IMMEDIATE"},
+		{"DEFERRABLE", "DEFERRED", "DEFERRABLE INITIALLY DEFERRED"},
+		{"deferrable", "deferred", "DEFERRABLE INITIALLY DEFERRED"},
+	}
+	for _, tc := range tests {
+		if got := formatOracleDeferrable(tc.deferrable, tc.deferred); got != tc.want {
+			t.Errorf("formatOracleDeferrable(%q, %q) = %q, want %q", tc.deferrable, tc.deferred, got, tc.want)
+		}
+	}
+}
+
+func TestFormatOracleDependentViewTextAndUnavailableMarker(t *testing.T) {
+	// 1. Short view stays verbatim.
+	shortSQL := "SELECT ID FROM ITEMS"
+	if got := formatOracleDependentViewText(shortSQL, 128); got != shortSQL {
+		t.Fatalf("expected short view verbatim, got %q", got)
+	}
+
+	// 2. Oversized views of IDENTICAL length with 1-byte tail difference MUST produce distinct digests!
+	prefix := "SELECT " + strings.Repeat("A", 100) + " FROM ITEMS WHERE NOTE = '"
+	v1 := prefix + "X'"
+	v2 := prefix + "Y'"
+	if len(v1) != len(v2) {
+		t.Fatalf("precondition failed: len(v1)=%d len(v2)=%d", len(v1), len(v2))
+	}
+	d1 := formatOracleDependentViewText(v1, 64)
+	d2 := formatOracleDependentViewText(v2, 64)
+	if !strings.Contains(d1, "-- truncated; sha256=") || !strings.Contains(d2, "-- truncated; sha256=") {
+		t.Fatalf("expected truncated sha256 marker, got %q / %q", d1, d2)
+	}
+	if d1 == d2 {
+		t.Fatalf("expected distinct truncated definitions for same-length oversized views differing in tail")
+	}
+
+	// 3. Unreadable / >4MiB view carries revision metadata (or explicit :unverifiable when ALL_OBJECTS unreadable).
+	rev1 := oracleViewRevision{
+		objectID:    sql.NullInt64{Int64: 9001, Valid: true},
+		lastDDLTime: "2026-12-05T10:00:00",
+		specTS:      "2026-12-05:10:00:00",
+		status:      "VALID",
+		readable:    true,
+	}
+	rev2 := rev1
+	rev2.lastDDLTime = "2026-12-05T10:05:00"
+	m1 := formatOracleUnavailableViewMarker("VIEW", "APP", "V_HUGE", sql.NullInt64{Int64: 5000000, Valid: true}, rev1)
+	m2 := formatOracleUnavailableViewMarker("VIEW", "APP", "V_HUGE", sql.NullInt64{Int64: 5000000, Valid: true}, rev2)
+	if m1 == m2 || !strings.Contains(m1, ":obj=9001") || !strings.Contains(m1, ":ddl=2026-12-05T10:00:00") {
+		t.Fatalf("expected revision-sensitive marker, got %q vs %q", m1, m2)
+	}
+	mUnver := formatOracleUnavailableViewMarker("VIEW", "APP", "V_DENIED", sql.NullInt64{}, oracleViewRevision{})
+	if !strings.Contains(mUnver, ":unverifiable") {
+		t.Fatalf("expected explicit :unverifiable marker when revision is unreadable, got %q", mUnver)
+	}
+}
+
 // --- Minimal scripted database/sql driver for ExecOracleDesignerDDL wire-tracking tests ---
 
 const designerDDLTestDriverName = "hesper_oracle_designer_ddl_test"

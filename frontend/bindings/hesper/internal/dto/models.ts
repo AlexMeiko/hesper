@@ -1771,6 +1771,7 @@ export interface DesignerColumn {
     "primaryKey": boolean;
     "primaryKeyOrdinal"?: number;
     "primaryKeyDesc"?: boolean;
+    "primaryKeyTableLevel"?: boolean;
     "autoIncrement": boolean;
     /**
      * "" | "always" | "by_default" | "by_default_on_null"

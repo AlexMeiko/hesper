@@ -426,14 +426,16 @@ func TestRealDBDesigner_SQLiteWritableViewRebuildAndRollback(t *testing.T) {
 		}
 	}
 
-	// 4b. Failing Rebuild #3: Renaming column `price` (which dependent view `v_items` references!) ->
-	//     Post-view-recreate resolution check (`SELECT 1 FROM "main"."v_items" WHERE 0`) catches the broken view
-	//     BEFORE COMMIT and rolls back the entire rebuild atomically!
+	// 4b. Failing Rebuild #3: Renaming column `name` (referenced by dependent view `v_items`,
+	//     and NOT referenced by generated column `doubled` or CHECK `price >= 0`!) ->
+	//     All table rebuild & view recreate steps succeed, then the post-view-recreate resolution
+	//     check (`SELECT 1 FROM "main"."v_items" WHERE 0`) catches the broken view BEFORE COMMIT
+	//     and rolls back the entire rebuild atomically!
 	brokenViewDraft := *specAfter
 	brokenViewDraft.Columns = append([]dto.DesignerColumn(nil), specAfter.Columns...)
 	for i := range brokenViewDraft.Columns {
-		if brokenViewDraft.Columns[i].Name == "price" {
-			brokenViewDraft.Columns[i].Name = "unit_price"
+		if brokenViewDraft.Columns[i].Name == "name" {
+			brokenViewDraft.Columns[i].Name = "item_title"
 			brokenViewDraft.Columns[i].Nullable = true // force 12-step rebuild!
 		}
 	}
@@ -454,6 +456,28 @@ func TestRealDBDesigner_SQLiteWritableViewRebuildAndRollback(t *testing.T) {
 	}
 	if brokenViewRep.OverallStatus != "rolled_back" || brokenViewRep.FailedCount != 1 || brokenViewRep.RequireInspectDDL {
 		t.Fatalf("expected rolled_back when rebuild breaks dependent view v_items, got: %+v", brokenViewRep)
+	}
+	failedViewStepIdx := -1
+	for i, sr := range brokenViewRep.StepResults {
+		if sr.Outcome == dto.StepFailed {
+			failedViewStepIdx = i
+			if sr.SQL != `SELECT 1 FROM "main"."v_items" WHERE 0` {
+				t.Fatalf("expected failing step to be dependent view check for v_items, got step %d SQL=%q err=%q", i, sr.SQL, sr.RawDBError)
+			}
+		}
+	}
+	if failedViewStepIdx < 0 {
+		t.Fatalf("expected one StepFailed for v_items view check, got: %+v", brokenViewRep.StepResults)
+	}
+	for i := 0; i < failedViewStepIdx; i++ {
+		if brokenViewRep.StepResults[i].Outcome != dto.StepRolledBack {
+			t.Errorf("prior step %d must be StepRolledBack, got %s", i, brokenViewRep.StepResults[i].Outcome)
+		}
+	}
+	for i := failedViewStepIdx + 1; i < len(brokenViewRep.StepResults); i++ {
+		if brokenViewRep.StepResults[i].Outcome != dto.StepNotRun {
+			t.Errorf("subsequent step %d must be StepNotRun, got %s", i, brokenViewRep.StepResults[i].Outcome)
+		}
 	}
 
 	// Verify original table data, views, AND INSTEAD OF triggers remain 100% intact & writable after all rollbacks!
@@ -578,6 +602,212 @@ func TestRealDBDesigner_SQLiteWritableViewRebuildAndRollback(t *testing.T) {
 	var catCode string
 	if err := rawDB.QueryRow(`SELECT code FROM categories WHERE id = 1`).Scan(&catCode); err != nil || catCode != "GEN" {
 		t.Fatalf("expected rebuilt parent table `categories` data intact with code='GEN', got %q err=%v", catCode, err)
+	}
+}
+
+func TestRealDBDesigner_SQLiteRound2Regressions(t *testing.T) {
+	ctx := context.Background()
+	st := newRealDesignerStack(t)
+
+	dbPath := filepath.Join(st.tmpDir, "sqlite_r2.db")
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rawDB.Close() })
+
+	seedSQL := `
+		CREATE TABLE pk_inline (
+			id INTEGER PRIMARY KEY DESC,
+			val TEXT
+		);
+		CREATE TABLE pk_table (
+			id INTEGER,
+			val TEXT,
+			PRIMARY KEY (id DESC)
+		);
+		CREATE TABLE idx_src (
+			id INTEGER PRIMARY KEY,
+			code TEXT
+		);
+		CREATE INDEX idx_src_code_ci ON idx_src (code COLLATE NOCASE DESC) WHERE code IS NOT NULL;
+		INSERT INTO idx_src (code) VALUES ('abc');
+
+		CREATE TABLE trg_log (evt TEXT);
+		CREATE TABLE trg_items (
+			id INTEGER PRIMARY KEY,
+			title TEXT,
+			price REAL
+		);
+		CREATE TRIGGER trg_upd_price AFTER UPDATE OF price ON trg_items BEGIN
+			INSERT INTO trg_log (evt) VALUES ('price');
+		END;
+		CREATE TRIGGER trg_upd_title AFTER UPDATE OF title ON trg_items BEGIN
+			INSERT INTO trg_log (evt) VALUES ('title');
+		END;
+		INSERT INTO trg_items (title, price) VALUES ('Pen', 1.5);
+	`
+	if _, err := rawDB.Exec(seedSQL); err != nil {
+		t.Fatalf("seed SQLite R2 fixture: %v", err)
+	}
+
+	connDTO := saveDesignerConn(t, st.connSvc, dto.SaveConnectionRequest{
+		Name:   "sqlite-r2-rw",
+		Driver: dto.EngineSQLite,
+		Params: dto.ConnectionParams{FilePath: dbPath},
+	})
+
+	// 1. Inline vs table-level INTEGER PRIMARY KEY DESC rebuild fidelity + live rowid semantics!
+	inlineSpec, err := st.designerSvc.LoadTableDesign(ctx, connDTO.ID, "main", "", "pk_inline")
+	if err != nil {
+		t.Fatalf("LoadTableDesign(pk_inline): %v", err)
+	}
+	if !inlineSpec.Columns[0].PrimaryKeyDesc || inlineSpec.Columns[0].PrimaryKeyTableLevel {
+		t.Fatalf("pk_inline expected PrimaryKeyDesc=true PrimaryKeyTableLevel=false, got %+v", inlineSpec.Columns[0])
+	}
+	tableSpec, err := st.designerSvc.LoadTableDesign(ctx, connDTO.ID, "main", "", "pk_table")
+	if err != nil {
+		t.Fatalf("LoadTableDesign(pk_table): %v", err)
+	}
+	if !tableSpec.Columns[0].PrimaryKeyDesc || !tableSpec.Columns[0].PrimaryKeyTableLevel {
+		t.Fatalf("pk_table expected PrimaryKeyDesc=true PrimaryKeyTableLevel=true, got %+v", tableSpec.Columns[0])
+	}
+
+	for _, tc := range []struct {
+		name string
+		spec *dto.TableDesignSpec
+	}{
+		{name: "pk_inline", spec: inlineSpec},
+		{name: "pk_table", spec: tableSpec},
+	} {
+		draft := *tc.spec
+		draft.Columns = append([]dto.DesignerColumn(nil), tc.spec.Columns...)
+		draft.Columns[1].Nullable = false
+		draft.Columns[1].DefaultExpr = strP("''")
+		plan, err := st.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+			ConnectionID: connDTO.ID, Database: "main", Mode: dto.TableDesignModeAlter,
+			OriginalTable: tc.name, Draft: draft, OriginalFingerprint: tc.spec.Fingerprint,
+		})
+		if err != nil || !plan.CanApply || !plan.RequiresTableRebuild {
+			t.Fatalf("%s preview rebuild failed: plan=%+v err=%v", tc.name, plan, err)
+		}
+		rep, err := st.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+			ConnectionID: connDTO.ID, Database: "main", Mode: dto.TableDesignModeAlter,
+			OriginalTable: tc.name, Draft: draft,
+			OriginalFingerprint: plan.OriginalFingerprint, TargetSnapshot: plan.TargetSnapshot,
+		})
+		if err != nil || rep.OverallStatus != "succeeded" {
+			t.Fatalf("%s apply rebuild failed: rep=%+v err=%v", tc.name, rep, err)
+		}
+	}
+
+	// Verify live SQLite rowid semantics AFTER rebuild:
+	// - pk_inline (inline INTEGER PRIMARY KEY DESC): NOT a rowid alias -> omitted id stays NULL!
+	// - pk_table (table-level PRIMARY KEY (id DESC)): IS a rowid alias -> omitted id auto-populates == _rowid_!
+	if _, err := rawDB.Exec(`INSERT INTO pk_inline (val) VALUES ('a')`); err != nil {
+		t.Fatalf("insert pk_inline: %v", err)
+	}
+	var inlineID sql.NullInt64
+	var inlineRowID int64
+	if err := rawDB.QueryRow(`SELECT id, _rowid_ FROM pk_inline LIMIT 1`).Scan(&inlineID, &inlineRowID); err != nil {
+		t.Fatalf("query pk_inline: %v", err)
+	}
+	if inlineID.Valid || inlineRowID <= 0 {
+		t.Fatalf("rebuilt pk_inline must NOT be a rowid alias (id should remain NULL), got id=%+v rowid=%d", inlineID, inlineRowID)
+	}
+
+	if _, err := rawDB.Exec(`INSERT INTO pk_table (val) VALUES ('a')`); err != nil {
+		t.Fatalf("insert pk_table: %v", err)
+	}
+	var tableID sql.NullInt64
+	var tableRowID int64
+	if err := rawDB.QueryRow(`SELECT id, _rowid_ FROM pk_table LIMIT 1`).Scan(&tableID, &tableRowID); err != nil {
+		t.Fatalf("query pk_table: %v", err)
+	}
+	if !tableID.Valid || tableID.Int64 != tableRowID || tableRowID <= 0 {
+		t.Fatalf("rebuilt pk_table MUST remain a rowid alias (id == _rowid_), got id=%+v rowid=%d", tableID, tableRowID)
+	}
+
+	// 2. Table rename + rebuild rewrites ON idx_src -> ON "idx_dst" preserving COLLATE NOCASE DESC & WHERE!
+	idxSpec, err := st.designerSvc.LoadTableDesign(ctx, connDTO.ID, "main", "", "idx_src")
+	if err != nil {
+		t.Fatalf("LoadTableDesign(idx_src): %v", err)
+	}
+	idxDraft := *idxSpec
+	idxDraft.Table = "idx_dst"
+	idxDraft.Columns = append([]dto.DesignerColumn(nil), idxSpec.Columns...)
+	idxDraft.Columns[1].Nullable = false
+	idxPlan, err := st.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+		ConnectionID: connDTO.ID, Database: "main", Mode: dto.TableDesignModeAlter,
+		OriginalTable: "idx_src", Draft: idxDraft, OriginalFingerprint: idxSpec.Fingerprint,
+	})
+	if err != nil || !idxPlan.CanApply || !idxPlan.RequiresTableRebuild {
+		t.Fatalf("idx_src rename+rebuild preview failed: plan=%+v err=%v", idxPlan, err)
+	}
+	idxRep, err := st.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+		ConnectionID: connDTO.ID, Database: "main", Mode: dto.TableDesignModeAlter,
+		OriginalTable: "idx_src", Draft: idxDraft,
+		OriginalFingerprint: idxPlan.OriginalFingerprint, TargetSnapshot: idxPlan.TargetSnapshot,
+	})
+	if err != nil || idxRep.OverallStatus != "succeeded" {
+		t.Fatalf("idx_src rename+rebuild apply failed: rep=%+v err=%v", idxRep, err)
+	}
+	var idxTblName, idxSQL string
+	if err := rawDB.QueryRow(`SELECT tbl_name, sql FROM sqlite_master WHERE type='index' AND name='idx_src_code_ci'`).Scan(&idxTblName, &idxSQL); err != nil {
+		t.Fatalf("query rebuilt renamed index: %v", err)
+	}
+	if idxTblName != "idx_dst" || !strings.Contains(strings.ToUpper(idxSQL), "COLLATE NOCASE DESC") || !strings.Contains(strings.ToUpper(idxSQL), "WHERE CODE IS NOT NULL") {
+		t.Fatalf("renamed index lost table binding or COLLATE/DESC/WHERE semantics: tbl=%q sql=%q", idxTblName, idxSQL)
+	}
+
+	// 3. UPDATE OF trigger guard on live SQLite: blocks renaming referenced col, allows safe rebuild!
+	trgSpec, err := st.designerSvc.LoadTableDesign(ctx, connDTO.ID, "main", "", "trg_items")
+	if err != nil {
+		t.Fatalf("LoadTableDesign(trg_items): %v", err)
+	}
+	badTrgDraft := *trgSpec
+	badTrgDraft.Columns = append([]dto.DesignerColumn(nil), trgSpec.Columns...)
+	badTrgDraft.Columns[2].Name = "unit_price"
+	badTrgDraft.Columns[2].Nullable = false
+	badTrgPlan, err := st.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+		ConnectionID: connDTO.ID, Database: "main", Mode: dto.TableDesignModeAlter,
+		OriginalTable: "trg_items", Draft: badTrgDraft, OriginalFingerprint: trgSpec.Fingerprint,
+	})
+	if err != nil || badTrgPlan.CanApply || len(badTrgPlan.UnsupportedReasons) == 0 {
+		t.Fatalf("renaming UPDATE OF trigger column must be blocked: plan=%+v err=%v", badTrgPlan, err)
+	}
+	if !strings.Contains(strings.Join(badTrgPlan.UnsupportedReasons, ";"), "trg_upd_price") {
+		t.Fatalf("expected UnsupportedReasons to identify trg_upd_price, got: %v", badTrgPlan.UnsupportedReasons)
+	}
+
+	safeTrgDraft := *trgSpec
+	safeTrgDraft.Columns = append([]dto.DesignerColumn(nil), trgSpec.Columns...)
+	safeTrgDraft.Columns[2].DataType = "NUMERIC"
+	safeTrgDraft.Columns[2].Nullable = false
+	safeTrgPlan, err := st.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+		ConnectionID: connDTO.ID, Database: "main", Mode: dto.TableDesignModeAlter,
+		OriginalTable: "trg_items", Draft: safeTrgDraft, OriginalFingerprint: trgSpec.Fingerprint,
+	})
+	if err != nil || !safeTrgPlan.CanApply || !safeTrgPlan.RequiresTableRebuild {
+		t.Fatalf("safe rebuild not renaming/dropping UPDATE OF columns must succeed: plan=%+v err=%v", safeTrgPlan, err)
+	}
+	safeTrgRep, err := st.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+		ConnectionID: connDTO.ID, Database: "main", Mode: dto.TableDesignModeAlter,
+		OriginalTable: "trg_items", Draft: safeTrgDraft,
+		OriginalFingerprint: safeTrgPlan.OriginalFingerprint, TargetSnapshot: safeTrgPlan.TargetSnapshot,
+	})
+	if err != nil || safeTrgRep.OverallStatus != "succeeded" {
+		t.Fatalf("safe trigger rebuild apply failed: rep=%+v err=%v", safeTrgRep, err)
+	}
+	if _, err := rawDB.Exec(`UPDATE trg_items SET price = 2.5 WHERE id = 1`); err != nil {
+		t.Fatalf("update price after trigger rebuild: %v", err)
+	}
+	if _, err := rawDB.Exec(`UPDATE trg_items SET title = 'Marker' WHERE id = 1`); err != nil {
+		t.Fatalf("update title after trigger rebuild: %v", err)
+	}
+	var logCount int
+	if err := rawDB.QueryRow(`SELECT COUNT(*) FROM trg_log`).Scan(&logCount); err != nil || logCount != 2 {
+		t.Fatalf("expected both UPDATE OF triggers to fire after rebuild (2 log rows), got %d err=%v", logCount, err)
 	}
 }
 
@@ -785,12 +1015,13 @@ func TestRealDBDesigner_PostgreSQLCreateAlterAndRollback(t *testing.T) {
 		t.Fatalf("PG create apply failed: rep=%+v err=%v", cRep, err)
 	}
 
-	// Seed a non-integer text row so converting `raw_val` TEXT -> INTEGER fails at step 1!
+	// Seed a row violating the CHECK constraint we add in Step 1 below so Step 0 succeeds and Step 1 fails!
 	if _, err := pgConn.Exec(ctx, fmt.Sprintf(`INSERT INTO "public"."%s" ("raw_val") VALUES ('not-an-int')`, tblName)); err != nil {
 		t.Fatalf("seed PG row: %v", err)
 	}
 
-	// 2. Transactional ALTER TABLE rollback: Step 0 adds valid column `good_col`, Step 1 alters `raw_val` to INTEGER (fails!) ->
+	// 2. Transactional ALTER TABLE rollback (preserving original column order with new column appended):
+	//    Step 0 adds valid column `good_col`, Step 1 adds CHECK (`raw_val <> 'not-an-int'`) which fails on existing row ->
 	//    Assert OverallStatus == "rolled_back", Step 0 == StepRolledBack, Step 1 == StepFailed, AND `good_col` NOT present!
 	spec, err := st.designerSvc.LoadTableDesign(ctx, connDTO.ID, "sqlm_demo", "public", tblName)
 	if err != nil {
@@ -798,18 +1029,21 @@ func TestRealDBDesigner_PostgreSQLCreateAlterAndRollback(t *testing.T) {
 	}
 	rbDraft := *spec
 	rbDraft.Columns = append([]dto.DesignerColumn(nil), spec.Columns...)
-	// Put new valid column BEFORE modified column so Step 0 succeeds and Step 1 fails!
+	rbDraft.Checks = append([]dto.DesignerCheck(nil), spec.Checks...)
 	rbDraft.Columns = append(rbDraft.Columns, dto.DesignerColumn{Name: "good_col", DataType: "TEXT", Nullable: true})
-	rbDraft.Columns[1].DataType = "INTEGER" // raw_val -> INTEGER fails on 'not-an-int'!
-	// Put good_col at index 1 so ADD COLUMN runs before ALTER COLUMN raw_val TYPE INTEGER.
-	rbDraft.Columns[1], rbDraft.Columns[2] = rbDraft.Columns[2], rbDraft.Columns[1]
+	rbDraft.Checks = append(rbDraft.Checks, dto.DesignerCheck{
+		Name:       "chk_" + suf + "_raw",
+		Expression: "raw_val <> 'not-an-int'",
+	})
 
 	rbPlan, err := st.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
 		ConnectionID: connDTO.ID, Database: "sqlm_demo", Schema: "public", Mode: dto.TableDesignModeAlter,
 		OriginalTable: tblName, Draft: rbDraft, OriginalFingerprint: spec.Fingerprint,
 	})
-	if err != nil || !rbPlan.CanApply || len(rbPlan.Steps) < 2 {
-		t.Fatalf("PG rollback preview failed: plan=%+v err=%v", rbPlan, err)
+	if err != nil || !rbPlan.CanApply || len(rbPlan.Steps) != 2 ||
+		!strings.Contains(rbPlan.Steps[0].SQL, "ADD COLUMN") ||
+		!strings.Contains(rbPlan.Steps[1].SQL, "ADD CONSTRAINT") {
+		t.Fatalf("PG rollback preview unexpected: plan=%+v err=%v", rbPlan, err)
 	}
 	rbRep, err := st.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
 		ConnectionID: connDTO.ID, Database: "sqlm_demo", Schema: "public", Mode: dto.TableDesignModeAlter,
@@ -823,7 +1057,7 @@ func TestRealDBDesigner_PostgreSQLCreateAlterAndRollback(t *testing.T) {
 		t.Fatalf("expected PG transactional rolled_back (step 0 rolled_back, step 1 failed), got: %+v", rbRep)
 	}
 
-	// Confirm `good_col` was completely rolled back!
+	// Confirm `good_col` and the failed CHECK constraint were completely rolled back!
 	specAfterRB, err := st.designerSvc.LoadTableDesign(ctx, connDTO.ID, "sqlm_demo", "public", tblName)
 	if err != nil {
 		t.Fatal(err)
@@ -831,6 +1065,11 @@ func TestRealDBDesigner_PostgreSQLCreateAlterAndRollback(t *testing.T) {
 	for _, c := range specAfterRB.Columns {
 		if c.Name == "good_col" {
 			t.Fatalf("PG transactional rollback failed: good_col leaked into table!")
+		}
+	}
+	for _, chk := range specAfterRB.Checks {
+		if chk.Name == "chk_"+suf+"_raw" {
+			t.Fatalf("PG transactional rollback failed: check constraint leaked into table!")
 		}
 	}
 

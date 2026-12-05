@@ -12,6 +12,7 @@ import (
 	"net"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"hesper/internal/driver"
 	"hesper/internal/dto"
@@ -341,6 +342,7 @@ func (c *Conn) inspectTableDesignWith(ctx context.Context, q sqlQuerier, owner, 
 				RefColumns:   append([]string(nil), con.RefColumns...),
 				OnUpdate:     "",
 				OnDelete:     con.DeleteRule,
+				Deferrable:   formatOracleDeferrable(con.Deferrable, con.Deferred),
 			})
 		}
 	}
@@ -478,7 +480,28 @@ func normalizeOracleTriggerTiming(rawType string) string {
 	}
 }
 
-const maxOracleDependentViewBytes = 65536
+const (
+	maxOracleDependentViewDisplayBytes = 65536
+	maxOracleDependentViewHashBytes    = 4 << 20
+)
+
+type oracleViewRevision struct {
+	objectID    sql.NullInt64
+	lastDDLTime string
+	specTS      string
+	status      string
+	readable    bool
+}
+
+func formatOracleDeferrable(deferrable, deferred string) string {
+	if !strings.EqualFold(strings.TrimSpace(deferrable), "DEFERRABLE") {
+		return ""
+	}
+	if strings.EqualFold(strings.TrimSpace(deferred), "DEFERRED") {
+		return "DEFERRABLE INITIALLY DEFERRED"
+	}
+	return "DEFERRABLE INITIALLY IMMEDIATE"
+}
 
 func loadOracleDependentViews(ctx context.Context, q sqlQuerier, owner, table string) ([]dto.DesignerDependentView, error) {
 	const depSQL = `SELECT DISTINCT d.owner, d.name, d.type
@@ -540,6 +563,34 @@ func loadOracleDependentViews(ctx context.Context, q sqlQuerier, owner, table st
 	return out, nil
 }
 
+func loadOracleViewRevision(ctx context.Context, q sqlQuerier, vOwner, vName, vType string) (oracleViewRevision, error) {
+	var (
+		objID                sql.NullInt64
+		ddlTime, ts, status  sql.NullString
+	)
+	err := q.QueryRowContext(ctx,
+		`SELECT object_id,
+		        TO_CHAR(last_ddl_time, 'YYYY-MM-DD"T"HH24:MI:SS'),
+		        timestamp,
+		        status
+		 FROM SYS.ALL_OBJECTS
+		 WHERE owner = :1 AND object_name = :2 AND object_type = :3 AND subobject_name IS NULL`,
+		vOwner, vName, vType).Scan(&objID, &ddlTime, &ts, &status)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) || isOracleOptionalDictDenied(err) {
+			return oracleViewRevision{}, nil
+		}
+		return oracleViewRevision{}, err
+	}
+	return oracleViewRevision{
+		objectID:    objID,
+		lastDDLTime: strings.TrimSpace(ddlTime.String),
+		specTS:      strings.TrimSpace(ts.String),
+		status:      strings.ToUpper(strings.TrimSpace(status.String)),
+		readable:    true,
+	}, nil
+}
+
 func loadOracleDependentViewDefinition(ctx context.Context, q sqlQuerier, vOwner, vName, vType string) (string, error) {
 	var textLen sql.NullInt64
 	var rawText sql.NullString
@@ -552,9 +603,8 @@ func loadOracleDependentViewDefinition(ctx context.Context, q sqlQuerier, vOwner
 			 FROM SYS.ALL_VIEWS
 			 WHERE owner = :1 AND view_name = :2
 			   AND text_length IS NOT NULL AND text_length > 0 AND text_length <= :3`,
-			vOwner, vName, maxOracleDependentViewBytes).Scan(&textLen, &rawText)
+			vOwner, vName, maxOracleDependentViewHashBytes).Scan(&textLen, &rawText)
 		if errors.Is(err, sql.ErrNoRows) {
-			// Distinguish oversized/empty view from denied/missing so definition edits invalidate fingerprint.
 			var actualLen sql.NullInt64
 			lenErr := q.QueryRowContext(ctx,
 				`SELECT text_length FROM SYS.ALL_VIEWS WHERE owner = :1 AND view_name = :2`,
@@ -562,10 +612,11 @@ func loadOracleDependentViewDefinition(ctx context.Context, q sqlQuerier, vOwner
 			if lenErr != nil && !errors.Is(lenErr, sql.ErrNoRows) && !isOracleOptionalDictDenied(lenErr) {
 				return "", lenErr
 			}
-			if actualLen.Valid {
-				return fmt.Sprintf("-- unavailable:%s:%s.%s:len=%d", vType, vOwner, vName, actualLen.Int64), nil
+			rev, revErr := loadOracleViewRevision(ctx, q, vOwner, vName, vType)
+			if revErr != nil {
+				return "", revErr
 			}
-			return fmt.Sprintf("-- unavailable:%s:%s.%s", vType, vOwner, vName), nil
+			return formatOracleUnavailableViewMarker(vType, vOwner, vName, actualLen, rev), nil
 		}
 	case "MATERIALIZED VIEW":
 		err = q.QueryRowContext(ctx,
@@ -573,7 +624,7 @@ func loadOracleDependentViewDefinition(ctx context.Context, q sqlQuerier, vOwner
 			 FROM SYS.ALL_MVIEWS
 			 WHERE owner = :1 AND mview_name = :2
 			   AND query_len IS NOT NULL AND query_len > 0 AND query_len <= :3`,
-			vOwner, vName, maxOracleDependentViewBytes).Scan(&textLen, &rawText)
+			vOwner, vName, maxOracleDependentViewHashBytes).Scan(&textLen, &rawText)
 		if errors.Is(err, sql.ErrNoRows) {
 			var actualLen sql.NullInt64
 			lenErr := q.QueryRowContext(ctx,
@@ -582,29 +633,79 @@ func loadOracleDependentViewDefinition(ctx context.Context, q sqlQuerier, vOwner
 			if lenErr != nil && !errors.Is(lenErr, sql.ErrNoRows) && !isOracleOptionalDictDenied(lenErr) {
 				return "", lenErr
 			}
-			if actualLen.Valid {
-				return fmt.Sprintf("-- unavailable:%s:%s.%s:len=%d", vType, vOwner, vName, actualLen.Int64), nil
+			rev, revErr := loadOracleViewRevision(ctx, q, vOwner, vName, vType)
+			if revErr != nil {
+				return "", revErr
 			}
-			return fmt.Sprintf("-- unavailable:%s:%s.%s", vType, vOwner, vName), nil
+			return formatOracleUnavailableViewMarker(vType, vOwner, vName, actualLen, rev), nil
 		}
 	default:
-		return fmt.Sprintf("-- unavailable:%s:%s.%s", vType, vOwner, vName), nil
+		rev, revErr := loadOracleViewRevision(ctx, q, vOwner, vName, vType)
+		if revErr != nil {
+			return "", revErr
+		}
+		return formatOracleUnavailableViewMarker(vType, vOwner, vName, sql.NullInt64{}, rev), nil
 	}
 
 	if err != nil {
 		if isOracleOptionalDictDenied(err) {
-			return fmt.Sprintf("-- unavailable:%s:%s.%s", vType, vOwner, vName), nil
+			rev, revErr := loadOracleViewRevision(ctx, q, vOwner, vName, vType)
+			if revErr != nil {
+				return "", revErr
+			}
+			return formatOracleUnavailableViewMarker(vType, vOwner, vName, sql.NullInt64{}, rev), nil
 		}
 		return "", err
 	}
 	trimmed := strings.TrimSpace(rawText.String)
 	if !rawText.Valid || trimmed == "" {
-		if textLen.Valid {
-			return fmt.Sprintf("-- unavailable:%s:%s.%s:len=%d", vType, vOwner, vName, textLen.Int64), nil
+		rev, revErr := loadOracleViewRevision(ctx, q, vOwner, vName, vType)
+		if revErr != nil {
+			return "", revErr
 		}
-		return fmt.Sprintf("-- unavailable:%s:%s.%s", vType, vOwner, vName), nil
+		return formatOracleUnavailableViewMarker(vType, vOwner, vName, textLen, rev), nil
 	}
-	return trimmed, nil
+	return formatOracleDependentViewText(trimmed, maxOracleDependentViewDisplayBytes), nil
+}
+
+// formatOracleDependentViewText keeps short view SQL verbatim and, for oversized views,
+// truncates display text to maxDisplayBytes on a valid UTF-8 rune boundary while appending
+// the SHA-256 digest of the COMPLETE view text so any edit invalidates the fingerprint.
+func formatOracleDependentViewText(trimmed string, maxDisplayBytes int) string {
+	if maxDisplayBytes <= 0 || len(trimmed) <= maxDisplayBytes {
+		return trimmed
+	}
+	sum := sha256.Sum256([]byte(trimmed))
+	cut := maxDisplayBytes
+	for cut > 0 && !utf8.RuneStart(trimmed[cut]) {
+		cut--
+	}
+	return trimmed[:cut] + "\n-- truncated; sha256=" + hex.EncodeToString(sum[:])
+}
+
+func formatOracleUnavailableViewMarker(vType, vOwner, vName string, textLen sql.NullInt64, rev oracleViewRevision) string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "-- unavailable:%s:%s.%s", vType, vOwner, vName)
+	if textLen.Valid {
+		fmt.Fprintf(&sb, ":len=%d", textLen.Int64)
+	}
+	if rev.readable {
+		if rev.objectID.Valid {
+			fmt.Fprintf(&sb, ":obj=%d", rev.objectID.Int64)
+		}
+		if rev.lastDDLTime != "" {
+			fmt.Fprintf(&sb, ":ddl=%s", rev.lastDDLTime)
+		}
+		if rev.specTS != "" {
+			fmt.Fprintf(&sb, ":ts=%s", rev.specTS)
+		}
+		if rev.status != "" {
+			fmt.Fprintf(&sb, ":status=%s", rev.status)
+		}
+	} else {
+		sb.WriteString(":unverifiable")
+	}
+	return sb.String()
 }
 
 // ExecOracleDesignerDDL implements driver.OracleDesignerExecutor strictly for OperationLease

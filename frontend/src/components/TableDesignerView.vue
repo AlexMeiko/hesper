@@ -40,6 +40,7 @@ import {
   type DesignerIndex,
   type DesignerTrigger,
   type MigrationReport,
+  type OperationTargetSnapshot,
   type TableDesignMode,
   type TableDesignPlan,
   type TableDesignPlanRequest,
@@ -103,11 +104,25 @@ const planInvalidatedPrompt = ref('')
 const reloadRequiredAfterApply = ref(false)
 const lastReportPayload = ref<DDLReportModalState | null>(null)
 
+interface CapturedExecutionTarget {
+  connEpoch: number
+  targetSnapshot: OperationTargetSnapshot
+  driver: EngineType
+  host: string
+  port: number
+  filePath: string
+  database: string
+  schema: string
+  readOnly: boolean
+  updatedAt: number
+}
+
 interface UnknownOutcomeState {
   mode: TableDesignMode
   attemptedTable: string
   originalTable: string
   targetSummary: string
+  capturedTarget: CapturedExecutionTarget
   reportPayload: DDLReportModalState
   inspected: boolean
   inspectMessage: string
@@ -245,6 +260,7 @@ function normalizeSpec(spec: TableDesignSpec, preserveOriginalNames: boolean): T
     primaryKey: Boolean(c.primaryKey),
     primaryKeyOrdinal: c.primaryKeyOrdinal ?? 0,
     ...(c.primaryKeyDesc ? { primaryKeyDesc: true } : {}),
+    ...(c.primaryKeyTableLevel ? { primaryKeyTableLevel: true } : {}),
     autoIncrement: Boolean(c.autoIncrement),
     identityKind: c.identityKind ?? '',
     isGenerated: Boolean(c.isGenerated),
@@ -362,6 +378,69 @@ watch(
 const isConnEpochStale = computed(
   () => connStore.getConnectionEpoch(props.tab.connectionId) !== props.tab.loadedConnEpoch,
 )
+
+function captureExecutionTarget(curPlan: TableDesignPlan, connEpoch: number): CapturedExecutionTarget {
+  const curConn = connStore.getConnection(props.tab.connectionId)
+  const snap = curPlan.targetSnapshot
+  return {
+    connEpoch,
+    targetSnapshot: { ...snap },
+    driver: curConn?.driver ?? dialect.value,
+    host: curConn?.params.host ?? snap.host ?? '',
+    port: curConn?.params.port ?? snap.port ?? 0,
+    filePath: curConn?.params.filePath ?? snap.filePath ?? '',
+    database: props.tab.database,
+    schema: props.tab.schema ?? '',
+    readOnly: Boolean(curConn?.readOnly ?? snap.readOnly),
+    updatedAt: curConn?.updatedAt ?? 0,
+  }
+}
+
+function matchesTargetSnapshot(a: OperationTargetSnapshot, b: OperationTargetSnapshot): boolean {
+  return (
+    a.connectionId === b.connectionId &&
+    a.configVersion === b.configVersion &&
+    a.lifecycleEpoch === b.lifecycleEpoch &&
+    a.engine === b.engine &&
+    (a.host ?? '') === (b.host ?? '') &&
+    (a.port ?? 0) === (b.port ?? 0) &&
+    (a.filePath ?? '') === (b.filePath ?? '') &&
+    a.database === b.database &&
+    (a.schema ?? '') === (b.schema ?? '') &&
+    Boolean(a.readOnly) === Boolean(b.readOnly)
+  )
+}
+
+function matchesExecutionTarget(captured: CapturedExecutionTarget): boolean {
+  if (connStore.isSavingConnection(props.tab.connectionId)) return false
+  if (connStore.getConnectionEpoch(props.tab.connectionId) !== captured.connEpoch) return false
+  const curConn = connStore.getConnection(props.tab.connectionId)
+  if (!curConn) return false
+  const snap = captured.targetSnapshot
+  if (snap.connectionId && curConn.id !== snap.connectionId) return false
+  if (curConn.driver !== captured.driver) return false
+  if (snap.engine && curConn.driver !== snap.engine) return false
+  if ((curConn.params.host ?? '') !== captured.host) return false
+  if ((curConn.params.port ?? 0) !== captured.port) return false
+  if ((curConn.params.filePath ?? '') !== captured.filePath) return false
+  if (Boolean(curConn.readOnly) !== captured.readOnly) return false
+  if (Boolean(curConn.readOnly) !== Boolean(snap.readOnly)) return false
+  if (curConn.updatedAt !== captured.updatedAt) return false
+  if (props.tab.database !== captured.database) return false
+  if ((props.tab.schema ?? '') !== captured.schema) return false
+  if (snap.database && props.tab.database !== snap.database) return false
+  if (snap.schema !== undefined && (props.tab.schema ?? '') !== snap.schema) return false
+  if (plan.value?.targetSnapshot && !matchesTargetSnapshot(plan.value.targetSnapshot, snap)) {
+    return false
+  }
+  return true
+}
+
+const isUnknownTargetMatching = computed(() => {
+  const cur = unknownOutcomeState.value
+  if (!cur) return false
+  return matchesExecutionTarget(cur.capturedTarget)
+})
 
 const isReadOnly = computed(() =>
   Boolean(conn.value?.readOnly || originalSpec.value?.readOnly || plan.value?.targetSnapshot?.readOnly),
@@ -539,7 +618,7 @@ const applyDisabledReason = computed(() => {
   if (applying.value) return '正在执行表结构变更...'
   if (previewLoading.value) return '正在生成 SQL 预览...'
   if (loadingSpec.value || verifyingUnknown.value) return '正在加载表结构...'
-  if (props.tab.mode === 'alter' && (!originalSpec.value || reloadRequiredAfterApply.value)) {
+  if (reloadRequiredAfterApply.value || (props.tab.mode === 'alter' && !originalSpec.value)) {
     return '请先重新加载最新表结构后再预览并应用'
   }
   if (schemaChangedPrompt.value) return '表结构已被其他会话修改，请先重新加载最新表结构'
@@ -586,7 +665,7 @@ const designerTabs = computed<Array<{ id: DesignerSection; label: string; badge?
 function switchSection(section: DesignerSection) {
   wsStore.setDesignerTabState(props.tab.id, { activeSection: section })
   if (section === 'sql_preview') {
-    const needsReloadFirst = props.tab.mode === 'alter' && (!originalSpec.value || reloadRequiredAfterApply.value)
+    const needsReloadFirst = reloadRequiredAfterApply.value || (props.tab.mode === 'alter' && !originalSpec.value)
     if (
       !previewLoading.value &&
       !loadingSpec.value &&
@@ -672,6 +751,8 @@ function toggleColumnPrimaryKey(col: DesignerColumn, checked: boolean) {
     col.primaryKeyOrdinal = maxOrd + 1
   } else {
     col.primaryKeyOrdinal = 0
+    delete col.primaryKeyDesc
+    delete col.primaryKeyTableLevel
   }
   renumberPrimaryKeys()
 }
@@ -732,12 +813,27 @@ function addColumnToIndex(idxObj: DesignerIndex, colName: string) {
   if (!idxObj.columns) idxObj.columns = []
   if (!idxObj.columns.includes(colName)) {
     idxObj.columns.push(colName)
+    if (idxObj.prefixLengths && idxObj.prefixLengths.length > 0) {
+      while (idxObj.prefixLengths.length < idxObj.columns.length - 1) {
+        idxObj.prefixLengths.push(0)
+      }
+      idxObj.prefixLengths.push(0)
+    }
   }
 }
 
 function removeColumnFromIndex(idxObj: DesignerIndex, colIdx: number) {
   if (editLocked.value || !idxObj.columns || idxObj.isPrimary || idxObj.isExpression) return
+  if (colIdx < 0 || colIdx >= idxObj.columns.length) return
   idxObj.columns.splice(colIdx, 1)
+  if (idxObj.prefixLengths && idxObj.prefixLengths.length > 0) {
+    if (colIdx < idxObj.prefixLengths.length) {
+      idxObj.prefixLengths.splice(colIdx, 1)
+    }
+    if (idxObj.prefixLengths.length === 0) {
+      delete idxObj.prefixLengths
+    }
+  }
 }
 
 // --- Foreign Key Operations ---
@@ -984,15 +1080,23 @@ function reopenUnknownReport() {
 
 async function verifyUnknownOutcomeTarget() {
   const curUnknown = unknownOutcomeState.value
-  if (!curUnknown || verifyingUnknown.value || applying.value || loadingSpec.value || isConnEpochStale.value) return
+  if (
+    !curUnknown ||
+    verifyingUnknown.value ||
+    applying.value ||
+    loadingSpec.value ||
+    !matchesExecutionTarget(curUnknown.capturedTarget)
+  ) {
+    return
+  }
   verifyingUnknown.value = true
   previewSeq++
   previewLoading.value = false
-  const startEpoch = connStore.getConnectionEpoch(props.tab.connectionId)
+  const startEpoch = curUnknown.capturedTarget.connEpoch
   const isStillValid = () =>
     unknownOutcomeState.value === curUnknown &&
     Boolean(wsStore.findDesignerTab(props.tab.id)) &&
-    connStore.getConnectionEpoch(props.tab.connectionId) === startEpoch
+    matchesExecutionTarget(curUnknown.capturedTarget)
 
   const inspectOne = (targetTable: string) =>
     runWithSSHChallenges<TableDesignSpec & SaveFeedbackPayload>({
@@ -1018,10 +1122,11 @@ async function verifyUnknownOutcomeTarget() {
   try {
     const primaryTarget = curUnknown.attemptedTable || curUnknown.originalTable
     if (primaryTarget.trim() === '') {
-      curUnknown.inspected = true
-      curUnknown.inspectMessage = '缺少目标表名，请手动核实数据库现状后解除锁定。'
+      curUnknown.inspected = false
+      curUnknown.inspectMessage = '缺少目标表名，无法自动核实数据库现状，恢复锁仍保持生效。'
       return
     }
+    let inspectedTarget = primaryTarget
     let outcome = await inspectOne(primaryTarget)
     if (!isStillValid()) return
 
@@ -1037,12 +1142,28 @@ async function verifyUnknownOutcomeTarget() {
       if (!isStillValid()) return
       if (fallback.ok) {
         outcome = fallback
+        inspectedTarget = curUnknown.originalTable
+      } else if (fallback.canceled || fallback.aborted) {
+        curUnknown.inspected = false
+        curUnknown.tableMissingConfirmed = false
+        curUnknown.inspectMessage = `已取消原表「${curUnknown.originalTable}」回退核实，恢复锁仍保持生效，请重试核实后再解除锁定。`
+        return
+      } else if (fallback.error?.code === ErrorCode.ErrNotFound) {
+        curUnknown.inspected = true
+        curUnknown.tableMissingConfirmed = true
+        curUnknown.inspectMessage = `核实结果：数据库中未找到目标表「${primaryTarget}」及原表「${curUnknown.originalTable}」，请手动核实对象状态后再决定下一步操作。`
+        return
+      } else {
+        curUnknown.inspected = false
+        curUnknown.tableMissingConfirmed = false
+        curUnknown.inspectMessage = `未找到目标表「${primaryTarget}」，回退核实原表「${curUnknown.originalTable}」失败：${fallback.error?.message || '未知错误'}。恢复锁仍保持生效，请修复后重试核实。`
+        return
       }
     }
 
     if (outcome.ok) {
       const spec = normalizeSpec(outcome.value, true)
-      const resolvedTable = spec.table || primaryTarget
+      const resolvedTable = spec.table || inspectedTarget
       originalSpec.value = normalizeSpec(outcome.value, true)
       originalFingerprint.value = spec.fingerprint ?? ''
       draft.value = spec
@@ -1081,16 +1202,18 @@ async function verifyUnknownOutcomeTarget() {
       return
     }
 
-    curUnknown.inspected = true
-    curUnknown.inspectMessage = `核实失败：${outcome.error?.message || '未知错误'}。请手动核实数据库现状后再解除锁定。`
+    curUnknown.inspected = false
+    curUnknown.tableMissingConfirmed = false
+    curUnknown.inspectMessage = `核实失败：${outcome.error?.message || '未知错误'}。恢复锁仍保持生效，请修复后重试核实。`
   } finally {
     verifyingUnknown.value = false
   }
 }
 
 function acknowledgeUnknownOutcome() {
-  if (!unknownOutcomeState.value) return
-  if (!unknownOutcomeState.value.inspected && !isConnEpochStale.value) return
+  const cur = unknownOutcomeState.value
+  if (!cur) return
+  if (!cur.inspected || !matchesExecutionTarget(cur.capturedTarget)) return
   unknownOutcomeState.value = null
 }
 
@@ -1110,7 +1233,7 @@ function buildPlanDraftPayload(): TableDesignSpec {
 
 async function loadPreview() {
   if (applying.value || loadingSpec.value || verifyingUnknown.value) return
-  if (props.tab.mode === 'alter' && (!originalSpec.value || reloadRequiredAfterApply.value)) {
+  if (reloadRequiredAfterApply.value || (props.tab.mode === 'alter' && !originalSpec.value)) {
     planInvalidatedPrompt.value = '请先重新加载最新表结构后再刷新 SQL 预览'
     return
   }
@@ -1255,6 +1378,8 @@ async function executeApply(confirmText: string) {
   const originalTable = appliedMode === 'alter' ? props.tab.table : ''
   const targetTableName = draft.value.table.trim() === '' ? originalTable : draft.value.table
   const capturedEpoch = connStore.getConnectionEpoch(props.tab.connectionId)
+  const capturedTarget = captureExecutionTarget(curPlan, capturedEpoch)
+  const appliedTargetSummary = buildTargetSummary(curPlan)
   const req: ApplyTableDesignRequest = {
     connectionId: props.tab.connectionId,
     database: props.tab.database,
@@ -1305,11 +1430,14 @@ async function executeApply(confirmText: string) {
     }
 
     const report = outcome.value
-    void wsStore.applyTableDesignResult(props.tab.connectionId, props.tab.database, props.tab.schema, {
-      originalTable,
-      newTable: targetTableName,
-      report,
-    })
+    const targetStillMatches = matchesExecutionTarget(capturedTarget)
+    if (targetStillMatches) {
+      void wsStore.applyTableDesignResult(props.tab.connectionId, props.tab.database, props.tab.schema, {
+        originalTable,
+        newTable: targetTableName,
+        report,
+      })
+    }
 
     const reportPayload: DDLReportModalState = {
       connectionId: props.tab.connectionId,
@@ -1318,7 +1446,7 @@ async function executeApply(confirmText: string) {
       report,
       targetSnapshot: curPlan.targetSnapshot,
       connEpoch: capturedEpoch,
-      targetSummary: buildTargetSummary(curPlan),
+      targetSummary: appliedTargetSummary,
     }
     lastReportPayload.value = reportPayload
     uiStore.openDdlReportModal(reportPayload)
@@ -1328,15 +1456,23 @@ async function executeApply(confirmText: string) {
       plan.value = null
       lastPreviewDraftJson.value = ''
       reloadRequiredAfterApply.value = true
-      baselineJson.value = currentDraftJson.value
-      const nextTable = targetTableName
-      wsStore.setDesignerTabState(props.tab.id, {
-        mode: 'alter',
-        table: nextTable,
-        title: `设计表: ${nextTable}`,
-        dirty: false,
-      })
-      await loadLiveSpec(nextTable)
+      if (!targetStillMatches) {
+        // Execution target changed while Apply was in flight (e.g. Host A -> Host B):
+        // retain the original target's report, skip auto-reloading from the new target and skip
+        // overwriting baselineJson, and keep the explicit reload gate active.
+        planInvalidatedPrompt.value =
+          '变更已在原执行目标应用成功，但执行期间连接目标已变化，已跳过自动重载；请核对目标后显式重新加载最新表结构。'
+      } else {
+        baselineJson.value = currentDraftJson.value
+        const nextTable = targetTableName
+        wsStore.setDesignerTabState(props.tab.id, {
+          mode: 'alter',
+          table: nextTable,
+          title: `设计表: ${nextTable}`,
+          dirty: false,
+        })
+        await loadLiveSpec(nextTable)
+      }
     } else if (report.overallStatus === 'partial_applied') {
       plan.value = null
       lastPreviewDraftJson.value = ''
@@ -1349,6 +1485,7 @@ async function executeApply(confirmText: string) {
         attemptedTable: targetTableName,
         originalTable,
         targetSummary: reportPayload.targetSummary,
+        capturedTarget,
         reportPayload,
         inspected: false,
         inspectMessage: '',
@@ -1504,15 +1641,15 @@ onBeforeUnmount(() => {
           <p class="m-0 font-mono-tabular text-[11px] opacity-90 break-all">
             原执行目标：{{ unknownOutcomeState.targetSummary }}
           </p>
+          <p v-if="!isUnknownTargetMatching" data-testid="designer-unknown-target-mismatch-msg" class="m-0 font-medium">
+            当前连接或目标快照已与原执行目标不一致，禁止自动核实或解除原目标锁定；请核实原目标后关闭并重新打开设计器。
+          </p>
           <p
-            v-if="unknownOutcomeState.inspectMessage"
+            v-else-if="unknownOutcomeState.inspectMessage"
             data-testid="designer-unknown-inspect-msg"
             class="m-0 font-medium"
           >
             {{ unknownOutcomeState.inspectMessage }}
-          </p>
-          <p v-else-if="isConnEpochStale" class="m-0 font-medium">
-            原连接配置或状态已变化，无法自动核实原目标，请手动前往原目标核实表结构现状后再解除锁定。
           </p>
           <p v-else class="m-0">
             请先查看执行报告并点击「核实目标表现状」检查数据库实际结构，确认现状后再显式解除锁定。
@@ -1529,7 +1666,7 @@ onBeforeUnmount(() => {
           查看执行报告
         </button>
         <button
-          v-if="!isConnEpochStale"
+          v-if="isUnknownTargetMatching"
           type="button"
           data-testid="designer-unknown-verify-btn"
           class="btn btn-sm"
@@ -1544,11 +1681,17 @@ onBeforeUnmount(() => {
           type="button"
           data-testid="designer-unknown-ack-btn"
           class="btn btn-danger btn-sm"
-          :disabled="(!unknownOutcomeState.inspected && !isConnEpochStale) || verifyingUnknown || applying"
-          :title="!unknownOutcomeState.inspected && !isConnEpochStale ? '请先点击「核实目标表现状」后再解除锁定' : '确认已核实数据库现状并解除应用锁定'"
+          :disabled="!unknownOutcomeState.inspected || !isUnknownTargetMatching || verifyingUnknown || applying"
+          :title="
+            !isUnknownTargetMatching
+              ? '当前连接或目标已与原执行目标不一致，禁止解除原目标锁定'
+              : !unknownOutcomeState.inspected
+                ? '请先点击「核实目标表现状」后再解除锁定'
+                : '确认已核实数据库现状并解除应用锁定'
+          "
           @click="acknowledgeUnknownOutcome"
         >
-          {{ isConnEpochStale ? '我已在原目标核实，解除锁定' : '我已核实，解除锁定' }}
+          我已核实，解除锁定
         </button>
       </div>
     </div>
@@ -1591,7 +1734,13 @@ onBeforeUnmount(() => {
         <AlertOctagon class="w-4 h-4 shrink-0" />
         <span>加载表结构失败：{{ loadError.message }}</span>
       </div>
-      <button type="button" class="btn btn-sm shrink-0" :disabled="loadingSpec" @click="loadLiveSpec()">
+      <button
+        type="button"
+        data-testid="designer-load-error-retry-btn"
+        class="btn btn-sm shrink-0"
+        :disabled="editLocked"
+        @click="handleReloadClick"
+      >
         <RefreshCw class="w-3.5 h-3.5" />
         重试
       </button>

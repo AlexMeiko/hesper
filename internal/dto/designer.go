@@ -13,9 +13,10 @@ type DesignerColumn struct {
 	DataType          string  `json:"dataType"`
 	Nullable          bool    `json:"nullable"`
 	DefaultExpr       *string `json:"defaultExpr,omitempty"`
-	PrimaryKey        bool    `json:"primaryKey"`
-	PrimaryKeyOrdinal int     `json:"primaryKeyOrdinal,omitempty"`
-	PrimaryKeyDesc    bool    `json:"primaryKeyDesc,omitempty"`
+	PrimaryKey           bool    `json:"primaryKey"`
+	PrimaryKeyOrdinal    int     `json:"primaryKeyOrdinal,omitempty"`
+	PrimaryKeyDesc       bool    `json:"primaryKeyDesc,omitempty"`
+	PrimaryKeyTableLevel bool    `json:"primaryKeyTableLevel,omitempty"`
 	AutoIncrement     bool    `json:"autoIncrement"`
 	IdentityKind      string  `json:"identityKind,omitempty"` // "" | "always" | "by_default" | "by_default_on_null"
 	IsGenerated       bool    `json:"isGenerated"`

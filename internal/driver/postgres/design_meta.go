@@ -274,6 +274,8 @@ func (c *Conn) inspectTableDesignInScope(ctx context.Context, db, schema, table 
 		       COALESCE(rc.relname, ''),
 		       COALESCE(con.confupdtype::text, ''),
 		       COALESCE(con.confdeltype::text, ''),
+		       con.condeferrable,
+		       con.condeferred,
 		       CASE
 		           WHEN con.contype = 'f' AND con.confrelid <> 0 THEN
 		               ARRAY(
@@ -307,11 +309,13 @@ func (c *Conn) inspectTableDesignInScope(ctx context.Context, db, schema, table 
 			conKey                       []int16
 			refSchema, refTable          string
 			confUpdType, confDelType     string
+			conDeferrable, conDeferred   bool
 			refCols                      []string
 		)
 		if scanErr := conRows.Scan(
 			&conName, &conType, &conKey, &conDef,
-			&refSchema, &refTable, &confUpdType, &confDelType, &refCols,
+			&refSchema, &refTable, &confUpdType, &confDelType,
+			&conDeferrable, &conDeferred, &refCols,
 		); scanErr != nil {
 			conRows.Close()
 			return nil, c.classifyError(scanErr)
@@ -351,6 +355,7 @@ func (c *Conn) inspectTableDesignInScope(ctx context.Context, db, schema, table 
 				RefColumns:   refCols,
 				OnUpdate:     decodePGFKAction(confUpdType),
 				OnDelete:     decodePGFKAction(confDelType),
+				Deferrable:   formatPGDeferrable(conDeferrable, conDeferred),
 			})
 		case "x":
 			spec.UnsupportedReasons = append(spec.UnsupportedReasons, fmt.Sprintf("表包含 PostgreSQL 排他约束 (EXCLUDE): %s", conName))
@@ -552,6 +557,16 @@ func decodePGFKAction(code string) string {
 	default:
 		return "NO ACTION"
 	}
+}
+
+func formatPGDeferrable(deferrable, deferred bool) string {
+	if !deferrable {
+		return ""
+	}
+	if deferred {
+		return "DEFERRABLE INITIALLY DEFERRED"
+	}
+	return "DEFERRABLE INITIALLY IMMEDIATE"
 }
 
 func decodePGTriggerType(tgType int16) (timing, event string) {

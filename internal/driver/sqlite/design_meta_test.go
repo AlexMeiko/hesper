@@ -386,8 +386,8 @@ func TestSQLiteInspectTableDesign_ScopedCTEPrimaryKeyDescAndDeferrableFK(t *test
 	for _, col := range spec.Columns {
 		colByName[col.Name] = col
 	}
-	if !colByName["id"].PrimaryKey || !colByName["id"].PrimaryKeyDesc || colByName["id"].AutoIncrement {
-		t.Fatalf("expected INTEGER PRIMARY KEY DESC to have PrimaryKey=true, PrimaryKeyDesc=true, AutoIncrement=false; got %+v", colByName["id"])
+	if !colByName["id"].PrimaryKey || !colByName["id"].PrimaryKeyDesc || colByName["id"].PrimaryKeyTableLevel || colByName["id"].AutoIncrement {
+		t.Fatalf("expected inline INTEGER PRIMARY KEY DESC to have PrimaryKey=true, PrimaryKeyDesc=true, PrimaryKeyTableLevel=false, AutoIncrement=false; got %+v", colByName["id"])
 	}
 
 	fkByCol := make(map[string]dto.DesignerForeignKey)
@@ -408,12 +408,101 @@ func TestSQLiteInspectTableDesign_ScopedCTEPrimaryKeyDescAndDeferrableFK(t *test
 		t.Fatalf("expected exactly [v_outer_with_inner_cte], got %+v", spec.DependentViews)
 	}
 
-	// Verify table-level PRIMARY KEY (id DESC) as well.
+	// Verify table-level PRIMARY KEY (id DESC) sets PrimaryKeyDesc=true AND PrimaryKeyTableLevel=true!
 	specTbl, err := c.InspectTableDesign(ctx, "main", "", "desc_pk_tbl")
 	if err != nil {
 		t.Fatalf("InspectTableDesign(desc_pk_tbl) failed: %v", err)
 	}
-	if !specTbl.Columns[0].PrimaryKey || !specTbl.Columns[0].PrimaryKeyDesc || specTbl.Columns[0].AutoIncrement {
-		t.Fatalf("expected table-level PRIMARY KEY (id DESC) to set PrimaryKeyDesc=true AutoIncrement=false, got %+v", specTbl.Columns[0])
+	if !specTbl.Columns[0].PrimaryKey || !specTbl.Columns[0].PrimaryKeyDesc || !specTbl.Columns[0].PrimaryKeyTableLevel || specTbl.Columns[0].AutoIncrement {
+		t.Fatalf("expected table-level PRIMARY KEY (id DESC) to set PrimaryKeyDesc=true PrimaryKeyTableLevel=true AutoIncrement=false, got %+v", specTbl.Columns[0])
+	}
+}
+
+func TestSQLiteInspectTableDesign_Round2FKOrderingSetDefaultASCIIAndSelfRefCTE(t *testing.T) {
+	c := openTestSQLiteConn(t, ":memory:", false)
+	ctx := context.Background()
+
+	setup := []string{
+		`CREATE TABLE parents (
+			id INTEGER PRIMARY KEY
+		)`,
+		// 1. Duplicate-column FKs + ON DELETE SET DEFAULT before DEFERRABLE + standalone column DEFAULT boundary.
+		`CREATE TABLE child_fk_edge (
+			id INTEGER PRIMARY KEY,
+			a INTEGER DEFAULT 0 REFERENCES parents(id) ON DELETE SET DEFAULT DEFERRABLE INITIALLY DEFERRED CHECK (a >= 0),
+			b INTEGER REFERENCES parents(id) ON UPDATE CASCADE DEFAULT 1,
+			p_id INTEGER,
+			CONSTRAINT fk_dup_first FOREIGN KEY (p_id) REFERENCES parents(id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+			CONSTRAINT fk_dup_second FOREIGN KEY (p_id) REFERENCES parents(id) ON DELETE CASCADE
+		)`,
+		// 2. Non-ASCII distinct identifiers: "ä" != "Ä" in SQLite NOCASE / identifier rules.
+		`CREATE TABLE "ä" (id INTEGER PRIMARY KEY)`,
+		`CREATE VIEW v_nonascii_cte AS
+			WITH "Ä" AS (SELECT 1 AS id)
+			SELECT id FROM "ä"`,
+		// 3. Self-referencing CTE without RECURSIVE keyword + schema-qualified base table inside CTE.
+		`CREATE TABLE items_cte (id INTEGER PRIMARY KEY)`,
+		`CREATE VIEW v_selfref_cte_no_recursive AS
+			WITH items_cte(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM items_cte WHERE n < 2)
+			SELECT n FROM items_cte`,
+		`CREATE VIEW v_cte_schema_qual AS
+			WITH items_cte AS (SELECT id FROM main.items_cte)
+			SELECT id FROM items_cte`,
+	}
+	for _, stmt := range setup {
+		if _, err := c.Exec(ctx, driver.BoundStatement{SQL: stmt}); err != nil {
+			t.Fatalf("exec %q failed: %v", stmt, err)
+		}
+	}
+
+	// Verify FK parsing & reverse PRAGMA foreign_key_list order matching.
+	specFK, err := c.InspectTableDesign(ctx, "main", "", "child_fk_edge")
+	if err != nil {
+		t.Fatalf("InspectTableDesign(child_fk_edge) failed: %v", err)
+	}
+	if len(specFK.Checks) != 1 || specFK.Checks[0].Expression != "a >= 0" {
+		t.Fatalf("expected inline CHECK (a >= 0) after FK clause, got %+v", specFK.Checks)
+	}
+	fkByName := make(map[string]dto.DesignerForeignKey)
+	var fkA, fkB *dto.DesignerForeignKey
+	for i := range specFK.ForeignKeys {
+		fk := &specFK.ForeignKeys[i]
+		fkByName[fk.Name] = *fk
+		if len(fk.Columns) == 1 && fk.Columns[0] == "a" {
+			fkA = fk
+		}
+		if len(fk.Columns) == 1 && fk.Columns[0] == "b" {
+			fkB = fk
+		}
+	}
+	if fkA == nil || fkA.OnDelete != "SET DEFAULT" || fkA.Deferrable != "DEFERRABLE INITIALLY DEFERRED" {
+		t.Fatalf("expected FK on column a to preserve ON DELETE SET DEFAULT + DEFERRABLE INITIALLY DEFERRED, got %+v", fkA)
+	}
+	if fkB == nil || fkB.OnUpdate != "CASCADE" || fkB.Deferrable != "" {
+		t.Fatalf("expected FK on column b to stop at standalone DEFAULT with empty Deferrable, got %+v", fkB)
+	}
+	if fkFirst, ok := fkByName["fk_dup_first"]; !ok || fkFirst.Deferrable != "DEFERRABLE INITIALLY DEFERRED" {
+		t.Fatalf("expected fk_dup_first to keep DEFERRABLE INITIALLY DEFERRED, got %+v (all=%+v)", fkFirst, specFK.ForeignKeys)
+	}
+	if fkSecond, ok := fkByName["fk_dup_second"]; !ok || fkSecond.Deferrable != "" {
+		t.Fatalf("expected fk_dup_second to keep empty Deferrable, got %+v (all=%+v)", fkSecond, specFK.ForeignKeys)
+	}
+
+	// Verify ASCII-only folding: CTE "Ä" MUST NOT shadow base table "ä"!
+	specNonASCII, err := c.InspectTableDesign(ctx, "main", "", "ä")
+	if err != nil {
+		t.Fatalf("InspectTableDesign(ä) failed: %v", err)
+	}
+	if len(specNonASCII.DependentViews) != 1 || specNonASCII.DependentViews[0].Name != "v_nonascii_cte" {
+		t.Fatalf("expected v_nonascii_cte to depend on table 'ä' (CTE 'Ä' must not shadow it), got %+v", specNonASCII.DependentViews)
+	}
+
+	// Verify non-RECURSIVE self-ref CTE is NOT falsely flagged as dependent, while schema-qualified main.items_cte IS!
+	specCTE, err := c.InspectTableDesign(ctx, "main", "", "items_cte")
+	if err != nil {
+		t.Fatalf("InspectTableDesign(items_cte) failed: %v", err)
+	}
+	if len(specCTE.DependentViews) != 1 || specCTE.DependentViews[0].Name != "v_cte_schema_qual" {
+		t.Fatalf("expected only [v_cte_schema_qual] (self-ref CTE without RECURSIVE must not depend on base table), got %+v", specCTE.DependentViews)
 	}
 }

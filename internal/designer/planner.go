@@ -719,6 +719,9 @@ func validateAndMatchDraft(
 			addReason(fmt.Sprintf("外键 %s 的延迟约束属性无效: %s", fkLabel(*fk, i), fk.Deferrable))
 		}
 		if dialect == dto.EngineMySQL || dialect == dto.EngineMariaDB {
+			if fk.Deferrable != "" {
+				addReason(fmt.Sprintf("%s 外键 %s 不支持延迟约束属性 (%s)", dialectDisplayName(dialect), fkLabel(*fk, i), fk.Deferrable))
+			}
 			if fk.OnDelete == "SET DEFAULT" {
 				addReason(fmt.Sprintf("%s InnoDB 外键 %s 不支持 ON DELETE SET DEFAULT", dialectDisplayName(dialect), fkLabel(*fk, i)))
 			}
@@ -1307,11 +1310,22 @@ func planCreateTable(dialect dto.EngineType, db, schema string, draft dto.TableD
 		for _, fk := range draft.ForeignKeys {
 			defs = append(defs, "  "+buildForeignKeyClause(dto.EnginePostgres, schema, fk))
 		}
+		var deferredChecks []dto.DesignerCheck
 		for _, chk := range draft.Checks {
+			if strings.Contains(normalizeCheckModifier(chk.Modifier), "NOT VALID") {
+				deferredChecks = append(deferredChecks, chk)
+				continue
+			}
 			defs = append(defs, "  "+buildCheckClause(dto.EnginePostgres, chk))
 		}
 		createSQL := fmt.Sprintf("CREATE TABLE %s (\n%s\n)", qualifyTable(dto.EnginePostgres, db, schema, draft.Table), strings.Join(defs, ",\n"))
 		addStep(fmt.Sprintf("创建表 %s", draft.Table), createSQL)
+		for i, chk := range deferredChecks {
+			addStep(
+				fmt.Sprintf("添加延迟校验检查约束 %s", chkLabel(chk, i)),
+				fmt.Sprintf("ALTER TABLE %s ADD %s", qualifyTable(dto.EnginePostgres, db, schema, draft.Table), buildCheckClause(dto.EnginePostgres, chk)),
+			)
+		}
 		for _, idx := range draft.Indexes {
 			if idx.IsPrimary {
 				continue
@@ -1347,9 +1361,16 @@ func hasAnyColumnComment(cols []dto.DesignerColumn) bool {
 
 // --- Shared Diff Helpers for ALTER TABLE ---
 
+type constraintRename struct {
+	oldName string
+	newName string
+}
+
 type indexDiff struct {
-	drop   []dto.DesignerIndex
-	create []dto.DesignerIndex
+	drop               []dto.DesignerIndex
+	create             []dto.DesignerIndex
+	renameConstraints  []constraintRename
+	unsupportedReasons []string
 }
 
 type fkDiff struct {
@@ -1425,12 +1446,28 @@ func diffIndexes(dialect dto.EngineType, origIdxs, draftIdxs []dto.DesignerIndex
 		}
 		matchedOrig[lookupKey] = true
 		origColsAfterRename := remapNames(dialect, oi.Columns, renameMap)
-		same := identEqual(dialect, oi.Name, di.Name) &&
-			oi.Unique == di.Unique &&
+		structSame := oi.Unique == di.Unique &&
 			normalizeIndexMethod(dialect, oi.Method) == normalizeIndexMethod(dialect, di.Method) &&
 			strings.TrimSpace(oi.WhereClause) == strings.TrimSpace(di.WhereClause) &&
 			oi.IsExpression == di.IsExpression &&
 			(oi.IsExpression || (stringSliceEqual(dialect, origColsAfterRename, di.Columns) && prefixLengthsEqual(oi.PrefixLengths, di.PrefixLengths, len(di.Columns))))
+		if dialect == dto.EnginePostgres && strings.TrimSpace(oi.ConstraintName) != "" {
+			if structSame && di.Unique {
+				if !identEqual(dialect, oi.ConstraintName, di.Name) {
+					res.renameConstraints = append(res.renameConstraints, constraintRename{
+						oldName: strings.TrimSpace(oi.ConstraintName),
+						newName: di.Name,
+					})
+				}
+			} else {
+				res.unsupportedReasons = append(
+					res.unsupportedReasons,
+					fmt.Sprintf("PostgreSQL 唯一约束 %s 不支持直接修改列或属性 (重建为普通唯一索引会丢失约束与延迟校验语义)；请先删除该唯一约束，再新建索引或约束", oi.ConstraintName),
+				)
+			}
+			continue
+		}
+		same := identEqual(dialect, oi.Name, di.Name) && structSame
 		if !same {
 			res.drop = append(res.drop, oi)
 			res.create = append(res.create, di)
@@ -1846,6 +1883,11 @@ func planPostgresAlterTable(schema, origTable string, orig *dto.TableDesignSpec,
 	cDiff := diffChecks(dto.EnginePostgres, orig.Checks, draft.Checks)
 	droppedCols := droppedOriginalColumns(orig, matches)
 
+	if len(iDiff.unsupportedReasons) > 0 {
+		built.Plan.UnsupportedReasons = append(built.Plan.UnsupportedReasons, iDiff.unsupportedReasons...)
+		return
+	}
+
 	orderedRenames, renameCycleErr := scheduleColumnRenames(dto.EnginePostgres, matches)
 	if renameCycleErr != "" {
 		built.Plan.UnsupportedReasons = append(built.Plan.UnsupportedReasons, renameCycleErr)
@@ -1887,6 +1929,12 @@ func planPostgresAlterTable(schema, origTable string, orig *dto.TableDesignSpec,
 		} else {
 			addStep(fmt.Sprintf("删除索引 %s", idx.Name), fmt.Sprintf("DROP INDEX %s", qualifyIndex(dto.EnginePostgres, "", schema, idx.Name)))
 		}
+	}
+	for _, cr := range iDiff.renameConstraints {
+		addStep(
+			fmt.Sprintf("重命名唯一约束 %s -> %s", cr.oldName, cr.newName),
+			fmt.Sprintf("ALTER TABLE %s RENAME CONSTRAINT %s TO %s", qTbl(), quoteIdent(dto.EnginePostgres, cr.oldName), quoteIdent(dto.EnginePostgres, cr.newName)),
+		)
 	}
 	if pkChanged && hadOrigPK {
 		pkName := findOrigPrimaryIndexName(orig)

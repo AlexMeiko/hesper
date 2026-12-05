@@ -250,14 +250,26 @@ func executeSQLitePlan(
 		}
 		if restoreErr != nil {
 			// Discard the dirty physical connection so foreign_keys=OFF can never leak to reuse,
-			// while preserving the confirmed DDL outcome on report and attaching a clear diagnostic!
+			// while preserving the confirmed DDL outcome on report (or attaching to retErr when report==nil)!
 			_ = conn.Close()
+			diag := fmt.Sprintf("SQLite 重建结束后恢复 PRAGMA foreign_keys = ON 失败，已主动关闭该物理连接 (%v)", restoreErr)
 			if report != nil {
-				diag := fmt.Sprintf("SQLite 重建结束后恢复 PRAGMA foreign_keys = ON 失败，已主动关闭该物理连接 (%v)", restoreErr)
-				if report.SaveWarning != "" {
-					report.SaveWarning += "; " + diag
+				appendReportSaveWarning(report, diag)
+			} else if retErr != nil {
+				var ae *dto.AppError
+				if errors.As(retErr, &ae) && ae != nil {
+					if ae.Detail != "" {
+						ae.Detail += "; " + diag
+					} else {
+						ae.Detail = diag
+					}
+					if ae.SaveWarning != "" {
+						ae.SaveWarning += "; " + diag
+					} else {
+						ae.SaveWarning = diag
+					}
 				} else {
-					report.SaveWarning = diag
+					retErr = fmt.Errorf("%w; %s", retErr, diag)
 				}
 			}
 		}
@@ -289,28 +301,43 @@ func executeSQLitePlan(
 	if guard != nil && guard.inspector != nil {
 		liveSpec, ierr := guard.inspector.InspectTableDesign(ctx, guard.database, guard.schema, guard.table)
 		if ierr != nil {
-			if rbErr := rollbackSQLiteTx(); rbErr != nil {
+			rbErr := rollbackSQLiteTx()
+			if rbErr != nil {
 				_ = conn.Close()
 			}
 			classified := conn.ClassifyError(ierr, true)
+			var appErr *dto.AppError
 			if classified != nil && classified.Code != "" {
-				return nil, classified
+				appErr = classified
+			} else {
+				appErr = dto.NewAppError(dto.ErrInternal, "事务加锁后核对 SQLite 表结构失败", ierr.Error()).WithCause(ierr)
 			}
-			return nil, dto.NewAppError(dto.ErrInternal, "事务加锁后核对 SQLite 表结构失败", ierr.Error()).WithCause(ierr)
+			if rbErr != nil {
+				appErr.Message += fmt.Sprintf("；回滚清理失败，已关闭连接 (%v)", rbErr)
+				if appErr.Detail != "" {
+					appErr.Detail += fmt.Sprintf("; rollback_err=%v", rbErr)
+				} else {
+					appErr.Detail = fmt.Sprintf("rollback_err=%v", rbErr)
+				}
+			}
+			return nil, appErr
 		}
 		if liveSpec == nil || liveSpec.Fingerprint != guard.expectedFingerprint {
-			if rbErr := rollbackSQLiteTx(); rbErr != nil {
+			rbErr := rollbackSQLiteTx()
+			if rbErr != nil {
 				_ = conn.Close()
 			}
 			liveFP := ""
 			if liveSpec != nil {
 				liveFP = liveSpec.Fingerprint
 			}
-			return nil, dto.NewAppError(
-				dto.ErrSchemaChanged,
-				"获取 SQLite 写锁后检测到目标表结构已发生变更 (指纹不匹配)，已回滚事务，请重新加载表结构并预览",
-				fmt.Sprintf("expected=%s live=%s", guard.expectedFingerprint, liveFP),
-			)
+			msg := "获取 SQLite 写锁后检测到目标表结构已发生变更 (指纹不匹配)，已确认回滚事务，请重新加载表结构并预览"
+			detail := fmt.Sprintf("expected=%s live=%s", guard.expectedFingerprint, liveFP)
+			if rbErr != nil {
+				msg = "获取 SQLite 写锁后检测到目标表结构已发生变更 (指纹不匹配)，但回滚清理失败，已关闭连接，请重新加载表结构并预览"
+				detail += fmt.Sprintf("; rollback_err=%v", rbErr)
+			}
+			return nil, dto.NewAppError(dto.ErrSchemaChanged, msg, detail)
 		}
 	}
 
@@ -321,7 +348,7 @@ func executeSQLitePlan(
 		seq, ok, seqErr := querySQLiteSequenceValue(ctx, qExec, built.SQLiteOrigTable)
 		if seqErr != nil {
 			rbErr := rollbackSQLiteTx()
-			finalizeSQLiteTxFailure(conn, report, 0, seqErr, rbErr, false)
+			finalizeSQLitePreStepSequenceFailure(conn, report, seqErr, rbErr)
 			return report, nil
 		}
 		origAutoIncSeq = seq
@@ -360,7 +387,7 @@ func executeSQLitePlan(
 	if built.SQLiteRebuild && built.SQLitePreserveAutoInc && hasOrigAutoIncSeq && origAutoIncSeq > 0 && built.SQLiteNewTable != "" {
 		if seqErr := ensureSQLiteSequenceHighWater(ctx, qExec, ctxExec, built.SQLiteNewTable, origAutoIncSeq); seqErr != nil {
 			rbErr := rollbackSQLiteTx()
-			finalizeSQLiteTxFailure(conn, report, n-1, seqErr, rbErr, false)
+			finalizeSQLitePostStepSequenceFailure(conn, report, seqErr, rbErr)
 			return report, nil
 		}
 	}
@@ -536,6 +563,53 @@ func ensureSQLiteSequenceHighWater(
 	return err
 }
 
+func appendReportSaveWarning(report *dto.MigrationReport, msg string) {
+	if report == nil || msg == "" {
+		return
+	}
+	if report.SaveWarning != "" {
+		report.SaveWarning += "; " + msg
+	} else {
+		report.SaveWarning = msg
+	}
+}
+
+func finalizeSQLitePreStepSequenceFailure(conn driver.Conn, report *dto.MigrationReport, seqErr, rbErr error) {
+	markAllNotRun(report)
+	_, rawMsg := formatStepError(conn, seqErr, rbErr)
+	if rbErr != nil {
+		_ = conn.Close()
+		report.RequireInspectDDL = true
+		report.OverallStatus = "outcome_unknown"
+		appendReportSaveWarning(report, fmt.Sprintf("读取 SQLite AUTOINCREMENT 序列高水位 (sqlite_sequence) 失败且回滚清理未确认，未调度任何 DDL 步骤 (%s)", rawMsg))
+		return
+	}
+	report.OverallStatus = "failed"
+	appendReportSaveWarning(report, fmt.Sprintf("读取 SQLite AUTOINCREMENT 序列高水位 (sqlite_sequence) 失败，已确认回滚事务且未调度任何 DDL 步骤 (%s)", rawMsg))
+}
+
+func finalizeSQLitePostStepSequenceFailure(conn driver.Conn, report *dto.MigrationReport, seqErr, rbErr error) {
+	n := len(report.StepResults)
+	_, rawMsg := formatStepError(conn, seqErr, rbErr)
+	if rbErr != nil {
+		_ = conn.Close()
+		report.RequireInspectDDL = true
+		for j := 0; j < n; j++ {
+			report.StepResults[j].Outcome = dto.StepOutcomeUnknown
+			report.StepResults[j].RecoveryFact = recoveryFactVerifyTableDDL
+			report.UnknownCount++
+		}
+		report.OverallStatus = "outcome_unknown"
+		appendReportSaveWarning(report, fmt.Sprintf("恢复 SQLite AUTOINCREMENT 序列高水位 (sqlite_sequence) 失败且回滚清理未确认 (%s)", rawMsg))
+		return
+	}
+	for j := 0; j < n; j++ {
+		report.StepResults[j].Outcome = dto.StepRolledBack
+	}
+	report.OverallStatus = "rolled_back"
+	appendReportSaveWarning(report, fmt.Sprintf("恢复 SQLite AUTOINCREMENT 序列高水位 (sqlite_sequence) 失败，已确认回滚全部已执行步骤 (%s)", rawMsg))
+}
+
 func cellTextAt(row []dto.CellValue, idx int) string {
 	if idx < 0 || idx >= len(row) {
 		return ""
@@ -685,51 +759,68 @@ func executeTransactionalPlan(
 	// and re-verify OriginalFingerprint inside the transaction (using a SAVEPOINT in InspectTableDesign)
 	// before dispatching step 0 so concurrent table replacement or DDL fails closed!
 	if dialect == dto.EnginePostgres && guard != nil && guard.inspector != nil {
+		attachRollbackFailure := func(appErr *dto.AppError, rbErr error) *dto.AppError {
+			if rbErr == nil || appErr == nil {
+				return appErr
+			}
+			appErr.Message += fmt.Sprintf("；回滚清理失败，已关闭连接 (%v)", rbErr)
+			if appErr.Detail != "" {
+				appErr.Detail += fmt.Sprintf("; rollback_err=%v", rbErr)
+			} else {
+				appErr.Detail = fmt.Sprintf("rollback_err=%v", rbErr)
+			}
+			return appErr
+		}
 		lockSQL := fmt.Sprintf(
 			"LOCK TABLE %s IN ACCESS EXCLUSIVE MODE NOWAIT",
 			qualifyTable(dto.EnginePostgres, guard.database, guard.schema, guard.table),
 		)
 		if _, lockErr := runExecStmt(ctx, qExec, ctxExec, lockSQL); lockErr != nil {
-			if rbErr := execBestEffortRollback(qExec, ctxExec); rbErr != nil {
+			rbErr := execBestEffortRollback(qExec, ctxExec)
+			if rbErr != nil {
 				_ = conn.Close()
 			}
 			classified := conn.ClassifyError(lockErr, true)
 			if classified != nil && classified.SQLState == "42P01" {
-				return nil, dto.NewAppError(dto.ErrSchemaChanged, "目标表已被删除或重命名，请刷新表列表后重试", formatRawError(lockErr, classified))
+				return nil, attachRollbackFailure(dto.NewAppError(dto.ErrSchemaChanged, "目标表已被删除或重命名，请刷新表列表后重试", formatRawError(lockErr, classified)), rbErr)
 			}
 			if classified != nil && classified.SQLState == "55P03" {
-				return nil, dto.NewAppError(dto.ErrConcurrencyConflict, "目标表当前被其他会话锁定，无法获取排他锁，请稍后重试", formatRawError(lockErr, classified))
+				return nil, attachRollbackFailure(dto.NewAppError(dto.ErrConcurrencyConflict, "目标表当前被其他会话锁定，无法获取排他锁，请稍后重试", formatRawError(lockErr, classified)), rbErr)
 			}
 			if classified != nil && classified.Code != "" {
-				return nil, classified
+				return nil, attachRollbackFailure(classified, rbErr)
 			}
-			return nil, dto.NewAppError(dto.ErrInternal, "事务内锁定目标表失败", lockErr.Error()).WithCause(lockErr)
+			return nil, attachRollbackFailure(dto.NewAppError(dto.ErrInternal, "事务内锁定目标表失败", lockErr.Error()).WithCause(lockErr), rbErr)
 		}
 
 		liveSpec, ierr := guard.inspector.InspectTableDesign(ctx, guard.database, guard.schema, guard.table)
 		if ierr != nil {
-			if rbErr := execBestEffortRollback(qExec, ctxExec); rbErr != nil {
+			rbErr := execBestEffortRollback(qExec, ctxExec)
+			if rbErr != nil {
 				_ = conn.Close()
 			}
 			classified := conn.ClassifyError(ierr, true)
 			if classified != nil && classified.Code != "" {
-				return nil, classified
+				return nil, attachRollbackFailure(classified, rbErr)
 			}
-			return nil, dto.NewAppError(dto.ErrInternal, "锁表后核对 PostgreSQL 表结构失败", ierr.Error()).WithCause(ierr)
+			return nil, attachRollbackFailure(dto.NewAppError(dto.ErrInternal, "锁表后核对 PostgreSQL 表结构失败", ierr.Error()).WithCause(ierr), rbErr)
 		}
 		if liveSpec == nil || liveSpec.Fingerprint != guard.expectedFingerprint {
-			if rbErr := execBestEffortRollback(qExec, ctxExec); rbErr != nil {
+			rbErr := execBestEffortRollback(qExec, ctxExec)
+			if rbErr != nil {
 				_ = conn.Close()
 			}
 			liveFP := ""
 			if liveSpec != nil {
 				liveFP = liveSpec.Fingerprint
 			}
-			return nil, dto.NewAppError(
-				dto.ErrSchemaChanged,
-				"获取表锁后检测到目标表结构已发生变更 (指纹不匹配)，已回滚事务，请重新加载表结构并预览",
-				fmt.Sprintf("expected=%s live=%s", guard.expectedFingerprint, liveFP),
-			)
+			msg := "获取表锁后检测到目标表结构已发生变更 (指纹不匹配)，已确认回滚事务，请重新加载表结构并预览"
+			detail := fmt.Sprintf("expected=%s live=%s", guard.expectedFingerprint, liveFP)
+			if rbErr != nil {
+				msg = "获取表锁后检测到目标表结构已发生变更 (指纹不匹配)，但回滚清理失败，已关闭连接，请重新加载表结构并预览"
+				detail += fmt.Sprintf("; rollback_err=%v", rbErr)
+			}
+			return nil, dto.NewAppError(dto.ErrSchemaChanged, msg, detail)
 		}
 	}
 

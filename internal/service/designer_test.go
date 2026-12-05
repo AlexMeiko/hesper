@@ -486,4 +486,214 @@ func TestDesignerService_SnapshotInvalidation_ReadOnly_ProdConfirm_SchemaChanged
 			t.Fatalf("expected ErrConcurrencyConflict for overlapping ApplyTableDesign, got %v", err2)
 		}
 	})
+
+	t.Run("OutcomeUnknownLock_GenerationAndTargetIdentityIsolation", func(t *testing.T) {
+		inspectEntered := make(chan struct{})
+		releaseInspect := make(chan struct{})
+		var releaseInspectOnce sync.Once
+		unblockInspect := func() {
+			releaseInspectOnce.Do(func() { close(releaseInspect) })
+		}
+		t.Cleanup(unblockInspect)
+
+		fakeSt := newDesignerTestStack(t, fake.FaultBehavior{
+			DetectedType:             dto.EngineMySQL,
+			DropAfterPartialResponse: true,
+			DropAtStep:               1,
+			OnInspectDesign: func(_ context.Context, _, _, table string) (*dto.TableDesignSpec, error) {
+				close(inspectEntered)
+				<-releaseInspect
+				return nil, dto.NewAppError(dto.ErrNotFound, "table not found", table)
+			},
+		})
+		fc, err := fakeSt.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+			Name:   "fake-host-a",
+			Driver: dto.EngineFake,
+			Params: dto.ConnectionParams{Host: "host-a.local", Port: 3306, DefaultDatabase: "app"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		draft := dto.TableDesignSpec{
+			Table:   "t_gen",
+			Columns: []dto.DesignerColumn{{Name: "id", DataType: "BIGINT", PrimaryKey: true}},
+		}
+		planA, err := fakeSt.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+			ConnectionID: fc.ID, Database: "app", Mode: dto.TableDesignModeCreate, Draft: draft,
+		})
+		if err != nil || !planA.CanApply {
+			t.Fatalf("preview Host A failed: plan=%+v err=%v", planA, err)
+		}
+
+		// 1. Start a concurrent LoadTableDesign BEFORE ApplyTableDesign hits outcome_unknown,
+		//    and hold it inside OnInspectDesign until AFTER outcome_unknown is recorded!
+		staleLoadDone := make(chan error, 1)
+		go func() {
+			_, lerr := fakeSt.designerSvc.LoadTableDesign(ctx, fc.ID, "app", "", "t_gen")
+			staleLoadDone <- lerr
+		}()
+		select {
+		case <-inspectEntered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for stale LoadTableDesign to enter InspectTableDesign")
+		}
+
+		rep, err := fakeSt.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+			ConnectionID: fc.ID, Database: "app", Mode: dto.TableDesignModeCreate,
+			Draft: draft, TargetSnapshot: planA.TargetSnapshot,
+		})
+		if err != nil || rep.OverallStatus != "outcome_unknown" {
+			t.Fatalf("expected outcome_unknown on Host A, got rep=%+v err=%v", rep, err)
+		}
+
+		// Release the stale LoadTableDesign (started before gen=1); its ErrNotFound MUST NOT clear the lock!
+		unblockInspect()
+		select {
+		case lerr := <-staleLoadDone:
+			var lae *dto.AppError
+			if !errors.As(lerr, &lae) || lae.Code != dto.ErrNotFound {
+				t.Fatalf("expected ErrNotFound from stale LoadTableDesign, got %v", lerr)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for stale LoadTableDesign to complete")
+		}
+
+		_, retryErr := fakeSt.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+			ConnectionID: fc.ID, Database: "app", Mode: dto.TableDesignModeCreate,
+			Draft: draft, TargetSnapshot: planA.TargetSnapshot,
+		})
+		var ae *dto.AppError
+		if !errors.As(retryErr, &ae) || ae.Code != dto.ErrCommitOutcomeUnknown {
+			t.Fatalf("stale concurrent LoadTableDesign must NOT clear newer outcome_unknown lock; got %v", retryErr)
+		}
+
+		// 2. Edit the connection profile to Host B, run LoadTableDesign on Host B, then edit back to Host A.
+		//    Loading Host B MUST NOT clear Host A's outcome_unknown lock!
+		if _, err := fakeSt.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+			ID:     fc.ID,
+			Name:   "fake-host-b",
+			Driver: dto.EngineFake,
+			Params: dto.ConnectionParams{Host: "host-b.local", Port: 3306, DefaultDatabase: "app"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		fakeSt.fakeOpener.SetBehavior(fake.FaultBehavior{
+			DetectedType: dto.EngineMySQL,
+			DesignSpecs: map[string]*dto.TableDesignSpec{
+				"t_gen": {Table: "t_gen", Fingerprint: "fp-b", Columns: draft.Columns},
+			},
+		})
+		if specB, err := fakeSt.designerSvc.LoadTableDesign(ctx, fc.ID, "app", "", "t_gen"); err != nil || specB.Fingerprint != "fp-b" {
+			t.Fatalf("LoadTableDesign on Host B failed: spec=%+v err=%v", specB, err)
+		}
+
+		// Switch connection back to Host A and preview cleanly -> Apply MUST STILL be blocked by Host A's lock!
+		if _, err := fakeSt.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+			ID:     fc.ID,
+			Name:   "fake-host-a",
+			Driver: dto.EngineFake,
+			Params: dto.ConnectionParams{Host: "host-a.local", Port: 3306, DefaultDatabase: "app"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		planA2, err := fakeSt.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+			ConnectionID: fc.ID, Database: "app", Mode: dto.TableDesignModeCreate, Draft: draft,
+		})
+		if err != nil || !planA2.CanApply {
+			t.Fatalf("re-preview on Host A failed: plan=%+v err=%v", planA2, err)
+		}
+		_, errBackA := fakeSt.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+			ConnectionID: fc.ID, Database: "app", Mode: dto.TableDesignModeCreate,
+			Draft: draft, TargetSnapshot: planA2.TargetSnapshot,
+		})
+		if !errors.As(errBackA, &ae) || ae.Code != dto.ErrCommitOutcomeUnknown {
+			t.Fatalf("Host B LoadTableDesign must NOT clear Host A lock; got %v", errBackA)
+		}
+
+		// 3. Reconciling Host A directly clears Host A's lock and allows Apply to succeed!
+		fakeSt.fakeOpener.SetBehavior(fake.FaultBehavior{
+			DetectedType:     dto.EngineMySQL,
+			DesignInspectErr: dto.NewAppError(dto.ErrNotFound, "table not found", "t_gen"),
+		})
+		_, _ = fakeSt.designerSvc.LoadTableDesign(ctx, fc.ID, "app", "", "t_gen")
+		fakeSt.fakeOpener.SetBehavior(fake.FaultBehavior{DetectedType: dto.EngineMySQL})
+		repOK, errOK := fakeSt.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+			ConnectionID: fc.ID, Database: "app", Mode: dto.TableDesignModeCreate,
+			Draft: draft, TargetSnapshot: planA2.TargetSnapshot,
+		})
+		if errOK != nil || repOK.OverallStatus != "succeeded" {
+			t.Fatalf("expected Apply on Host A to succeed after Host A LoadTableDesign reconciliation: rep=%+v err=%v", repOK, errOK)
+		}
+	})
+
+	t.Run("ConcurrentDualApply_OutcomeUnknownBlocksPenetrationUnderScope", func(t *testing.T) {
+		fakeSt := newDesignerTestStack(t, fake.FaultBehavior{
+			DetectedType:             dto.EngineMySQL,
+			DropAfterPartialResponse: true,
+			DropAtStep:               1,
+		})
+		fc, err := fakeSt.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+			Name:   "fake-dual-apply",
+			Driver: dto.EngineFake,
+			Params: dto.ConnectionParams{Host: "127.0.0.1", Port: 3306, DefaultDatabase: "app"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		draft := dto.TableDesignSpec{
+			Table:   "t_dual",
+			Columns: []dto.DesignerColumn{{Name: "id", DataType: "BIGINT", PrimaryKey: true}},
+		}
+		plan, err := fakeSt.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+			ConnectionID: fc.ID, Database: "app", Mode: dto.TableDesignModeCreate, Draft: draft,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := dto.ApplyTableDesignRequest{
+			ConnectionID: fc.ID, Database: "app", Mode: dto.TableDesignModeCreate,
+			Draft: draft, TargetSnapshot: plan.TargetSnapshot,
+		}
+
+		// Launch 6 concurrent Apply goroutines simultaneously on the same target:
+		// EXACTLY 1 executes (and hits outcome_unknown); EVERY other goroutine MUST fail closed with
+		// ErrConcurrencyConflict or ErrCommitOutcomeUnknown without ever executing a second statement!
+		const workers = 6
+		startGate := make(chan struct{})
+		type applyRes struct {
+			rep *dto.MigrationReport
+			err error
+		}
+		results := make(chan applyRes, workers)
+		for i := 0; i < workers; i++ {
+			go func() {
+				<-startGate
+				r, e := fakeSt.designerSvc.ApplyTableDesign(ctx, req)
+				results <- applyRes{rep: r, err: e}
+			}()
+		}
+		close(startGate)
+
+		unknownReports := 0
+		blockedCount := 0
+		for i := 0; i < workers; i++ {
+			res := <-results
+			if res.err == nil && res.rep != nil && res.rep.OverallStatus == "outcome_unknown" {
+				unknownReports++
+				continue
+			}
+			var ae *dto.AppError
+			if errors.As(res.err, &ae) && (ae.Code == dto.ErrConcurrencyConflict || ae.Code == dto.ErrCommitOutcomeUnknown) {
+				blockedCount++
+				continue
+			}
+			t.Fatalf("unexpected concurrent apply result: rep=%+v err=%v", res.rep, res.err)
+		}
+		if unknownReports != 1 || blockedCount != workers-1 {
+			t.Fatalf("expected 1 outcome_unknown + %d blocked, got unknown=%d blocked=%d", workers-1, unknownReports, blockedCount)
+		}
+		if execCount := len(fakeSt.fakeOpener.ExecutedStatements()); execCount != 1 {
+			t.Fatalf("second concurrent Apply penetrated to execution: executed %d statements, want 1", execCount)
+		}
+	})
 }

@@ -23,6 +23,7 @@ import TableBrowseView from '@/components/TableBrowseView.vue'
 import TableDesignerView from '@/components/TableDesignerView.vue'
 import { useConnectionsStore } from '@/stores/connections'
 import { useSchemaStore } from '@/stores/schema'
+import { useTransferStore } from '@/stores/transfer'
 import { useUiStore } from '@/stores/ui'
 import { useWorkspaceStore, type BrowseTab, type OverviewTab } from '@/stores/workspace'
 import * as clipboard from '@/utils/clipboard'
@@ -1474,14 +1475,32 @@ describe('Phase 4 Transparent Table Designer UI (Gate 4)', () => {
     expect(connStore.activeMap['pg-edge']).toBeDefined()
     expect(schemaStore.databasesMap['pg-edge']).toHaveLength(2)
 
-    // Direct connStore.disconnect with beforeClose returning false keeps activeMap & schema cache intact
+    // Direct connStore.disconnect with beforeClose returning false keeps activeMap, schema cache, and epoch intact!
+    wsStore.setDesignerTabState(spacedTab!.id, { applying: false })
+    const epochBeforeVeto = connStore.getConnectionEpoch('pg-edge')
+    const vetoBeforeClose = vi.fn().mockResolvedValue(false)
     const directRes = await connStore.disconnect('pg-edge', {
-      beforeClose: () => wsStore.closeTabsByConnection('pg-edge'),
+      beforeClose: vetoBeforeClose,
     })
     expect(directRes).toBe(false)
+    expect(vetoBeforeClose).toHaveBeenCalledTimes(1)
     expect(discSpy).not.toHaveBeenCalled()
     expect(connStore.activeMap['pg-edge']).toBeDefined()
     expect(schemaStore.databasesMap['pg-edge']).toHaveLength(2)
+    expect(connStore.getConnectionEpoch('pg-edge')).toBe(epochBeforeVeto)
+
+    // Direct connStore.deleteConnection with beforeDelete returning false also preserves activeMap, cache, and epoch
+    const delSpy = vi.spyOn(api, 'deleteConnection').mockResolvedValue()
+    const vetoBeforeDelete = vi.fn().mockResolvedValue(false)
+    const directDelRes = await connStore.deleteConnection('pg-edge', {
+      beforeDelete: vetoBeforeDelete,
+    })
+    expect(directDelRes).toBe(false)
+    expect(vetoBeforeDelete).toHaveBeenCalledTimes(1)
+    expect(delSpy).not.toHaveBeenCalled()
+    expect(connStore.activeMap['pg-edge']).toBeDefined()
+    expect(schemaStore.databasesMap['pg-edge']).toHaveLength(2)
+    expect(connStore.getConnectionEpoch('pg-edge')).toBe(epochBeforeVeto)
 
     // 4. Browsing a view / materialized view hides [设计表] in TableBrowseView while keeping 结构 / DDL
     const viewBrowseTab = makeBrowseTab({
@@ -1494,5 +1513,579 @@ describe('Phase 4 Transparent Table Designer UI (Gate 4)', () => {
     await flushPromises()
     expect(viewBrowseWrapper.find('[data-testid="browse-design-table-btn"]').exists()).toBe(false)
     expect(viewBrowseWrapper.text()).toContain('结构 / DDL')
+  })
+
+  it('preserves primaryKeyTableLevel and keeps index prefixLengths 1:1 aligned when removing and adding index columns', async () => {
+    const connStore = useConnectionsStore()
+    const wsStore = useWorkspaceStore()
+
+    const conn = makeConn({ id: 'mysql-pfx', name: 'dev-mysql', driver: EngineType.EngineMySQL, envColor: 'green' })
+    connStore.connections = [conn]
+    connStore.activeMap['mysql-pfx'] = makeConnectResult({
+      connectionId: 'mysql-pfx',
+      detectedType: EngineType.EngineMySQL,
+      currentDb: 'shop',
+      capabilities: {
+        ...makeConnectResult().capabilities,
+        hasSchemas: false,
+        supportsSequences: false,
+      },
+    })
+
+    const spec: TableDesignSpec = {
+      database: 'shop',
+      schema: '',
+      table: 'articles',
+      dialect: EngineType.EngineMySQL,
+      engine: 'InnoDB',
+      charset: 'utf8mb4',
+      collation: 'utf8mb4_0900_ai_ci',
+      columns: [
+        {
+          originalName: 'id',
+          name: 'id',
+          dataType: 'BIGINT',
+          nullable: false,
+          primaryKey: true,
+          primaryKeyOrdinal: 1,
+          primaryKeyDesc: true,
+          primaryKeyTableLevel: true,
+          autoIncrement: false,
+          isGenerated: false,
+          generatedStored: false,
+        },
+        {
+          originalName: 'title',
+          name: 'title',
+          dataType: 'VARCHAR(255)',
+          nullable: false,
+          primaryKey: false,
+          autoIncrement: false,
+          isGenerated: false,
+          generatedStored: false,
+        },
+        {
+          originalName: 'body',
+          name: 'body',
+          dataType: 'TEXT',
+          nullable: true,
+          primaryKey: false,
+          autoIncrement: false,
+          isGenerated: false,
+          generatedStored: false,
+        },
+        {
+          originalName: 'slug',
+          name: 'slug',
+          dataType: 'VARCHAR(64)',
+          nullable: true,
+          primaryKey: false,
+          autoIncrement: false,
+          isGenerated: false,
+          generatedStored: false,
+        },
+      ],
+      indexes: [
+        {
+          originalName: 'idx_title_body',
+          name: 'idx_title_body',
+          unique: false,
+          method: 'BTREE',
+          columns: ['title', 'body'],
+          prefixLengths: [16, 32],
+          isPrimary: false,
+          isExpression: false,
+        },
+      ],
+      foreignKeys: [],
+      checks: [],
+      fingerprint: 'fp-articles-v1',
+      readOnly: false,
+    }
+
+    vi.spyOn(api, 'loadTableDesign').mockResolvedValue(spec)
+    const previewSpy = vi.spyOn(api, 'previewTableDesign').mockResolvedValue({
+      mode: 'alter',
+      engine: EngineType.EngineMySQL,
+      targetSnapshot: makeSnapshot({
+        connectionId: 'mysql-pfx',
+        engine: EngineType.EngineMySQL,
+        database: 'shop',
+        schema: '',
+      }),
+      planAtomicity: DDLAtomicity.AtomicitySingleStmt,
+      requiresTableRebuild: false,
+      steps: [{ index: 0, title: '重建索引', sql: 'ALTER TABLE `articles` DROP INDEX `idx_title_body`' }],
+      canApply: true,
+      confirmTarget: 'dev-mysql/shop/articles',
+      originalFingerprint: 'fp-articles-v1',
+    })
+
+    const tab = await wsStore.openTableDesigner('mysql-pfx', 'shop', '', 'articles')
+    const wrapper = mount(TableDesignerView, { props: { tab: tab!, active: true } })
+    await flushPromises()
+
+    // Remove first column ("title", idx 0) -> prefixLengths splices 16, leaving [32] aligned with ["body"]
+    await wrapper.find('[data-testid="designer-tab-indexes"]').trigger('click')
+    await wrapper.find('[data-testid="designer-idx-col-remove-0-0"]').trigger('click')
+    await nextTick()
+
+    // Add "slug" -> prefixLengths appends 0 so ["body", "slug"] stays 1:1 aligned with [32, 0]
+    await wrapper.find('[data-testid="designer-idx-add-col-0"]').setValue('slug')
+    await nextTick()
+
+    await wrapper.find('[data-testid="designer-tab-sql_preview"]').trigger('click')
+    await flushPromises()
+
+    expect(previewSpy).toHaveBeenCalledTimes(1)
+    const sentDraft = previewSpy.mock.calls[0][0].draft
+    expect(sentDraft.columns?.[0]?.primaryKeyDesc).toBe(true)
+    expect(sentDraft.columns?.[0]?.primaryKeyTableLevel).toBe(true)
+    expect(sentDraft.indexes?.[0]?.columns).toEqual(['body', 'slug'])
+    expect(sentDraft.indexes?.[0]?.prefixLengths).toEqual([32, 0])
+  })
+
+  it('blocks unknown-outcome auto-verify and ack after target switch even if preview refreshes epoch, and preserves lock on rename fallback cancel or error', async () => {
+    const connStore = useConnectionsStore()
+    const wsStore = useWorkspaceStore()
+    const uiStore = useUiStore()
+    const schemaStore = useSchemaStore()
+
+    vi.spyOn(schemaStore, 'refreshSchemaAfterDDL').mockResolvedValue({
+      objects: 'refreshed',
+      catalog: 'refreshed',
+      current: () => ({ objects: 'refreshed', catalog: 'refreshed' }),
+    })
+
+    // Part A: Host A -> outcome_unknown -> edit connection to Host B -> refresh preview (updates loadedConnEpoch)
+    const connA = makeConn({
+      id: 'pg-unk-target',
+      name: 'dev-pg',
+      driver: EngineType.EnginePostgres,
+      envColor: 'green',
+      params: {
+        host: 'db-a.internal',
+        port: 5432,
+        username: 'postgres',
+        defaultDatabase: 'app_db',
+        tls: { mode: 'disable' },
+      },
+      updatedAt: 100,
+    })
+    const connB = makeConn({
+      ...connA,
+      params: { ...connA.params, host: 'db-b.internal' },
+      updatedAt: 200,
+    })
+    connStore.connections = [connA]
+    connStore.activeMap['pg-unk-target'] = makeConnectResult({
+      connectionId: 'pg-unk-target',
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'app_db',
+      currentSchema: 'public',
+    })
+
+    vi.spyOn(api, 'previewTableDesign')
+      .mockResolvedValueOnce({
+        mode: 'create',
+        engine: EngineType.EnginePostgres,
+        targetSnapshot: makeSnapshot({
+          connectionId: 'pg-unk-target',
+          configVersion: 1,
+          host: 'db-a.internal',
+          port: 5432,
+        }),
+        planAtomicity: DDLAtomicity.AtomicityTransactional,
+        requiresTableRebuild: false,
+        steps: [{ index: 0, title: '建表', sql: 'CREATE TABLE "public"."orders_a" ("id" BIGINT PRIMARY KEY)' }],
+        canApply: true,
+        confirmTarget: 'dev-pg/app_db/public/orders_a',
+      })
+      .mockResolvedValueOnce({
+        mode: 'create',
+        engine: EngineType.EnginePostgres,
+        targetSnapshot: makeSnapshot({
+          connectionId: 'pg-unk-target',
+          configVersion: 2,
+          host: 'db-b.internal',
+          port: 5432,
+        }),
+        planAtomicity: DDLAtomicity.AtomicityTransactional,
+        requiresTableRebuild: false,
+        steps: [{ index: 0, title: '建表', sql: 'CREATE TABLE "public"."orders_a" ("id" BIGINT PRIMARY KEY)' }],
+        canApply: true,
+        confirmTarget: 'dev-pg/app_db/public/orders_a',
+      })
+    vi.spyOn(api, 'applyTableDesign').mockResolvedValueOnce({
+      planAtomicity: DDLAtomicity.AtomicityTransactional,
+      overallStatus: 'outcome_unknown',
+      stepResults: [
+        {
+          index: 0,
+          targets: ['orders_a'],
+          title: '建表',
+          sql: 'CREATE TABLE "public"."orders_a" ("id" BIGINT PRIMARY KEY)',
+          outcome: StepOutcome.StepOutcomeUnknown,
+          recoveryFact: 'verify_table_ddl',
+        },
+      ],
+      requireInspectDdl: true,
+      succeededCount: 0,
+      failedCount: 0,
+      unknownCount: 1,
+    })
+    const loadSpyA = vi.spyOn(api, 'loadTableDesign')
+
+    const tabA = await wsStore.openTableDesigner('pg-unk-target', 'app_db', 'public', '')
+    const wrapperA = mount(TableDesignerView, { props: { tab: tabA!, active: true } })
+    await flushPromises()
+    await wrapperA.find('[data-testid="designer-table-name-input"]').setValue('orders_a')
+    await wrapperA.find('[data-testid="designer-tab-sql_preview"]').trigger('click')
+    await flushPromises()
+    await wrapperA.find('[data-testid="designer-apply-btn"]').trigger('click')
+    await flushPromises()
+
+    // Switch connection to Host B and refresh preview (which updates tabA.loadedConnEpoch to the new epoch!)
+    vi.spyOn(api, 'saveConnection').mockResolvedValueOnce(connB)
+    vi.spyOn(api, 'listConnections').mockResolvedValueOnce([connB])
+    await connStore.saveConnection({
+      id: connB.id,
+      name: connB.name,
+      driver: connB.driver,
+      envColor: connB.envColor,
+      readOnly: connB.readOnly,
+      params: connB.params,
+      updatePassword: false,
+    })
+    await wrapperA.find('[data-testid="designer-refresh-preview-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(tabA!.loadedConnEpoch).toBe(connStore.getConnectionEpoch('pg-unk-target'))
+    // Even though loadedConnEpoch was refreshed by Host B preview, Host A unknown gate MUST block verify & ack!
+    expect(wrapperA.find('[data-testid="designer-unknown-verify-btn"]').exists()).toBe(false)
+    expect(wrapperA.find('[data-testid="designer-unknown-target-mismatch-msg"]').exists()).toBe(true)
+    expect((wrapperA.find('[data-testid="designer-unknown-ack-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+    expect((wrapperA.find('[data-testid="designer-apply-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+    expect(loadSpyA).not.toHaveBeenCalled()
+
+    // Original Host A report stays accessible
+    uiStore.closeDdlReportModal()
+    await wrapperA.find('[data-testid="designer-unknown-view-report-btn"]').trigger('click')
+    expect(uiStore.ddlReportModal?.targetSnapshot?.host).toBe('db-a.internal')
+
+    // Part B: Rename recovery fallback canceled (SSH cancel) or errored retains recovery lock until fallback succeeds
+    const connRen = makeConn({ id: 'pg-ren', name: 'dev-pg', driver: EngineType.EnginePostgres, envColor: 'green' })
+    connStore.connections.push(connRen)
+    connStore.activeMap['pg-ren'] = makeConnectResult({
+      connectionId: 'pg-ren',
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'app_db',
+      currentSchema: 'public',
+    })
+
+    loadSpyA.mockReset()
+    loadSpyA
+      .mockResolvedValueOnce(makeAlterSpec({ table: 'items' }))
+      // Attempt 1: renamed table missing -> fallback original table hits SSH auth prompt -> user cancels!
+      .mockRejectedValueOnce({ code: ErrorCode.ErrNotFound, message: 'items_v2 not found', retrySafe: true })
+      .mockRejectedValueOnce({
+        code: ErrorCode.ErrAuthFailed,
+        message: 'SSH password required',
+        retrySafe: true,
+        sshAuthPrompt: { hostPort: 'bastion:22', username: 'ops', authMethod: 'password' },
+      })
+      // Attempt 2: renamed table missing -> fallback original table hits permission error!
+      .mockRejectedValueOnce({ code: ErrorCode.ErrNotFound, message: 'items_v2 not found', retrySafe: true })
+      .mockRejectedValueOnce({ code: ErrorCode.ErrAuthFailed, message: 'permission denied for items', retrySafe: false })
+      // Attempt 3: renamed table missing -> fallback original table succeeds!
+      .mockRejectedValueOnce({ code: ErrorCode.ErrNotFound, message: 'items_v2 not found', retrySafe: true })
+      .mockResolvedValueOnce(makeAlterSpec({ table: 'items', fingerprint: 'fp-items-reloaded' }))
+
+    vi.spyOn(uiStore, 'requestSSHSecret').mockResolvedValueOnce(null)
+    vi.spyOn(api, 'previewTableDesign').mockResolvedValueOnce({
+      mode: 'alter',
+      engine: EngineType.EnginePostgres,
+      targetSnapshot: makeSnapshot({ connectionId: 'pg-ren' }),
+      planAtomicity: DDLAtomicity.AtomicityTransactional,
+      requiresTableRebuild: false,
+      steps: [{ index: 0, title: '重命名表', sql: 'ALTER TABLE "public"."items" RENAME TO "items_v2"' }],
+      canApply: true,
+      confirmTarget: 'dev-pg/app_db/public/items_v2',
+      originalFingerprint: 'fp-items-v1',
+    })
+    vi.spyOn(api, 'applyTableDesign').mockResolvedValueOnce({
+      planAtomicity: DDLAtomicity.AtomicityTransactional,
+      overallStatus: 'outcome_unknown',
+      stepResults: [
+        {
+          index: 0,
+          targets: ['items_v2'],
+          title: '重命名表',
+          sql: 'ALTER TABLE "public"."items" RENAME TO "items_v2"',
+          outcome: StepOutcome.StepOutcomeUnknown,
+          recoveryFact: 'verify_table_ddl',
+        },
+      ],
+      requireInspectDdl: true,
+      succeededCount: 0,
+      failedCount: 0,
+      unknownCount: 1,
+    })
+
+    const tabRen = await wsStore.openTableDesigner('pg-ren', 'app_db', 'public', 'items')
+    const wrapperRen = mount(TableDesignerView, { props: { tab: tabRen!, active: true } })
+    await flushPromises()
+    await wrapperRen.find('[data-testid="designer-table-name-input"]').setValue('items_v2')
+    await wrapperRen.find('[data-testid="designer-tab-sql_preview"]').trigger('click')
+    await flushPromises()
+    await wrapperRen.find('[data-testid="designer-apply-btn"]').trigger('click')
+    await flushPromises()
+
+    // Attempt 1 (fallback canceled): recovery lock stays active and ack remains disabled!
+    await wrapperRen.find('[data-testid="designer-unknown-verify-btn"]').trigger('click')
+    await flushPromises()
+    expect((wrapperRen.find('[data-testid="designer-unknown-ack-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+    expect(wrapperRen.find('[data-testid="designer-unknown-inspect-msg"]').text()).toContain('已取消')
+
+    // Attempt 2 (fallback permission error): recovery lock stays active and ack remains disabled!
+    await wrapperRen.find('[data-testid="designer-unknown-verify-btn"]').trigger('click')
+    await flushPromises()
+    expect((wrapperRen.find('[data-testid="designer-unknown-ack-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+    expect(wrapperRen.find('[data-testid="designer-unknown-inspect-msg"]').text()).toContain('permission denied')
+
+    // Attempt 3 (fallback succeeds): loads original table "items" and unlocks ack!
+    await wrapperRen.find('[data-testid="designer-unknown-verify-btn"]').trigger('click')
+    await flushPromises()
+    expect(tabRen!.table).toBe('items')
+    expect((wrapperRen.find('[data-testid="designer-unknown-ack-btn"]').element as HTMLButtonElement).disabled).toBe(false)
+  })
+
+  it('skips auto-reload on mid-Apply target switch, guards error-banner Retry on dirty drafts, and checks applying tabs before canceling active transfers', async () => {
+    const connStore = useConnectionsStore()
+    const wsStore = useWorkspaceStore()
+    const uiStore = useUiStore()
+    const transferStore = useTransferStore()
+
+    // Part A: Target changes Host A -> Host B while Apply is in flight
+    const connA = makeConn({
+      id: 'pg-switch',
+      name: 'switch-pg',
+      driver: EngineType.EnginePostgres,
+      envColor: 'green',
+      params: {
+        host: 'host-a.local',
+        port: 5432,
+        username: 'postgres',
+        defaultDatabase: 'app_db',
+        tls: { mode: 'disable' },
+      },
+      updatedAt: 10,
+    })
+    const connB = makeConn({
+      ...connA,
+      params: { ...connA.params, host: 'host-b.local' },
+      updatedAt: 20,
+    })
+    connStore.connections = [connA]
+    connStore.activeMap['pg-switch'] = makeConnectResult({
+      connectionId: 'pg-switch',
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'app_db',
+      currentSchema: 'public',
+    })
+
+    const loadSpy = vi.spyOn(api, 'loadTableDesign').mockResolvedValueOnce(makeAlterSpec())
+    vi.spyOn(api, 'previewTableDesign').mockResolvedValueOnce({
+      mode: 'alter',
+      engine: EngineType.EnginePostgres,
+      targetSnapshot: makeSnapshot({
+        connectionId: 'pg-switch',
+        configVersion: 1,
+        host: 'host-a.local',
+      }),
+      planAtomicity: DDLAtomicity.AtomicityTransactional,
+      requiresTableRebuild: false,
+      steps: [{ index: 0, title: '重命名列', sql: 'ALTER TABLE "public"."items" RENAME COLUMN "price" TO "unit_price"' }],
+      canApply: true,
+      confirmTarget: 'switch-pg/app_db/public/items',
+      originalFingerprint: 'fp-items-v1',
+    })
+    let resolveApply!: (r: MigrationReport) => void
+    vi.spyOn(api, 'applyTableDesign').mockImplementationOnce(
+      () =>
+        new Promise<MigrationReport>((resolve) => {
+          resolveApply = resolve
+        }),
+    )
+
+    const tabA = await wsStore.openTableDesigner('pg-switch', 'app_db', 'public', 'items')
+    const wrapperA = mount(TableDesignerView, { props: { tab: tabA!, active: true } })
+    await flushPromises()
+    expect(loadSpy).toHaveBeenCalledTimes(1)
+
+    await wrapperA.find('[data-testid="designer-col-name-1"]').setValue('unit_price')
+    await wrapperA.find('[data-testid="designer-tab-sql_preview"]').trigger('click')
+    await flushPromises()
+    const applyClick = wrapperA.find('[data-testid="designer-apply-btn"]').trigger('click')
+    await nextTick()
+
+    // While Apply is in flight, switch connection from Host A to Host B
+    vi.spyOn(api, 'saveConnection').mockResolvedValueOnce(connB)
+    vi.spyOn(api, 'listConnections').mockResolvedValueOnce([connB])
+    await connStore.saveConnection({
+      id: connB.id,
+      name: connB.name,
+      driver: connB.driver,
+      envColor: connB.envColor,
+      readOnly: connB.readOnly,
+      params: connB.params,
+      updatePassword: false,
+    })
+
+    // Resolve Host A Apply as succeeded
+    resolveApply({
+      planAtomicity: DDLAtomicity.AtomicityTransactional,
+      overallStatus: 'succeeded',
+      stepResults: [
+        {
+          index: 0,
+          targets: ['items'],
+          title: '重命名列',
+          sql: 'ALTER TABLE "public"."items" RENAME COLUMN "price" TO "unit_price"',
+          outcome: StepOutcome.StepApplied,
+        },
+      ],
+      requireInspectDdl: false,
+      succeededCount: 1,
+      failedCount: 0,
+      unknownCount: 0,
+    })
+    await applyClick
+    await flushPromises()
+
+    // Original Host A report preserved, auto-reload skipped (still 1 load call), baselineJson untouched (dirty stays true)
+    expect(uiStore.ddlReportModal?.targetSnapshot?.host).toBe('host-a.local')
+    expect(uiStore.ddlReportModal?.targetSummary).toContain('host-a.local')
+    expect(loadSpy).toHaveBeenCalledTimes(1)
+    expect(tabA!.dirty).toBe(true)
+    expect(wrapperA.find('[data-testid="designer-schema-changed-banner"]').text()).toContain('连接目标已变化')
+    expect((wrapperA.find('[data-testid="designer-apply-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    // Part B: Error-banner Retry button guards dirty draft via confirmDiscardDirtyForReload and reloads clean directly
+    const connRetry = makeConn({ id: 'pg-retry', name: 'retry-pg', driver: EngineType.EnginePostgres, envColor: 'green' })
+    connStore.connections.push(connRetry)
+    connStore.activeMap['pg-retry'] = makeConnectResult({
+      connectionId: 'pg-retry',
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'app_db',
+      currentSchema: 'public',
+    })
+
+    loadSpy.mockReset()
+    loadSpy
+      .mockResolvedValueOnce(makeAlterSpec())
+      .mockRejectedValueOnce({ code: ErrorCode.ErrInternal, message: 'temporary timeout', retrySafe: true })
+      .mockResolvedValueOnce(makeAlterSpec({ fingerprint: 'fp-items-v2' }))
+
+    const tabRetry = await wsStore.openTableDesigner('pg-retry', 'app_db', 'public', 'items')
+    const wrapperRetry = mount(TableDesignerView, { props: { tab: tabRetry!, active: true } })
+    await flushPromises()
+
+    // Dirty the draft, trigger toolbar reload (user confirms -> load fails -> loadError banner appears, draft stays dirty)
+    await wrapperRetry.find('[data-testid="designer-col-name-1"]').setValue('dirty_price')
+    const confirmSpy = vi
+      .spyOn(uiStore, 'requestConfirm')
+      .mockResolvedValueOnce(true) // toolbar reload -> triggers failing load
+      .mockResolvedValueOnce(false) // error-banner Retry #1 -> cancel preserves dirty draft!
+      .mockResolvedValueOnce(true) // error-banner Retry #2 -> confirm succeeds!
+
+    await wrapperRetry.find('[data-testid="designer-reload-btn"]').trigger('click')
+    await flushPromises()
+    expect(wrapperRetry.find('[data-testid="designer-load-error"]').exists()).toBe(true)
+    expect(loadSpy).toHaveBeenCalledTimes(2)
+
+    // Click Retry on load-error banner -> cancel MUST NOT reload and MUST keep dirty draft
+    await wrapperRetry.find('[data-testid="designer-load-error-retry-btn"]').trigger('click')
+    await flushPromises()
+    expect(confirmSpy).toHaveBeenCalledTimes(2)
+    expect(loadSpy).toHaveBeenCalledTimes(2)
+    expect((wrapperRetry.find('[data-testid="designer-col-name-1"]').element as HTMLInputElement).value).toBe('dirty_price')
+
+    // Click Retry again -> confirm reloads live spec and clears error banner
+    await wrapperRetry.find('[data-testid="designer-load-error-retry-btn"]').trigger('click')
+    await flushPromises()
+    expect(confirmSpy).toHaveBeenCalledTimes(3)
+    expect(loadSpy).toHaveBeenCalledTimes(3)
+    expect(wrapperRetry.find('[data-testid="designer-load-error"]').exists()).toBe(false)
+
+    // Clean initial load error -> Retry reloads directly WITHOUT popping a confirm dialog
+    loadSpy.mockReset()
+    loadSpy
+      .mockRejectedValueOnce({ code: ErrorCode.ErrInternal, message: 'initial fail', retrySafe: true })
+      .mockResolvedValueOnce(makeAlterSpec())
+    confirmSpy.mockClear()
+    const cleanTab = await wsStore.openTableDesigner('pg-retry', 'app_db', 'public', 'orders')
+    const cleanWrapper = mount(TableDesignerView, { props: { tab: cleanTab!, active: true } })
+    await flushPromises()
+    expect(cleanWrapper.find('[data-testid="designer-load-error"]').exists()).toBe(true)
+    await cleanWrapper.find('[data-testid="designer-load-error-retry-btn"]').trigger('click')
+    await flushPromises()
+    expect(confirmSpy).not.toHaveBeenCalled()
+    expect(loadSpy).toHaveBeenCalledTimes(2)
+
+    // Part C: ExplorerSidebar disconnect & delete check applying designer tabs BEFORE canceling active transfers
+    const connXfer = makeConn({ id: 'pg-xfer', name: 'xfer-pg', driver: EngineType.EnginePostgres, envColor: 'green' })
+    connStore.connections = [connXfer]
+    connStore.activeMap['pg-xfer'] = makeConnectResult({
+      connectionId: 'pg-xfer',
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'app_db',
+      currentSchema: 'public',
+    })
+    const xferTab = await wsStore.openTableDesigner('pg-xfer', 'app_db', 'public', '')
+    vi.spyOn(transferStore, 'hasActiveTransfers').mockReturnValue(true)
+    const cancelTransfersSpy = vi.spyOn(transferStore, 'cancelActiveTransfers').mockResolvedValue()
+    const discRpcSpy = vi.spyOn(api, 'disconnect').mockResolvedValue()
+    const delRpcSpy = vi.spyOn(api, 'deleteConnection').mockResolvedValue()
+
+    const expWrapper = mount(ExplorerSidebar)
+    await flushPromises()
+
+    // Disconnect: active transfer present -> confirm opens -> Apply starts during confirm -> confirm accepted -> NO cancelActiveTransfers!
+    let resolveDiscConfirm!: (ok: boolean) => void
+    vi.spyOn(uiStore, 'requestConfirm').mockImplementationOnce(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveDiscConfirm = resolve
+        }),
+    )
+    const discClick = expWrapper.find('[title="断开连接"]').trigger('click')
+    await nextTick()
+    wsStore.setDesignerTabState(xferTab!.id, { applying: true })
+    resolveDiscConfirm(true)
+    await discClick
+    await flushPromises()
+    expect(cancelTransfersSpy).not.toHaveBeenCalled()
+    expect(discRpcSpy).not.toHaveBeenCalled()
+
+    // Delete (offline node): active transfer present -> confirm opens -> Apply starts during confirm -> NO cancelActiveTransfers!
+    wsStore.setDesignerTabState(xferTab!.id, { applying: false })
+    delete connStore.activeMap['pg-xfer']
+    await nextTick()
+    let resolveDelConfirm!: (ok: boolean) => void
+    vi.spyOn(uiStore, 'requestConfirm').mockImplementationOnce(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveDelConfirm = resolve
+        }),
+    )
+    const delClick = expWrapper.find('[title="删除连接"]').trigger('click')
+    await nextTick()
+    wsStore.setDesignerTabState(xferTab!.id, { applying: true })
+    resolveDelConfirm(true)
+    await delClick
+    await flushPromises()
+    expect(cancelTransfersSpy).not.toHaveBeenCalled()
+    expect(delRpcSpy).not.toHaveBeenCalled()
   })
 })

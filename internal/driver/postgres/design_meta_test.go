@@ -22,6 +22,21 @@ func TestDecodePGFKAction(t *testing.T) {
 	}
 }
 
+func TestFormatPGDeferrable(t *testing.T) {
+	if got := formatPGDeferrable(false, false); got != "" {
+		t.Errorf("formatPGDeferrable(false, false) = %q, want empty", got)
+	}
+	if got := formatPGDeferrable(false, true); got != "" {
+		t.Errorf("formatPGDeferrable(false, true) = %q, want empty", got)
+	}
+	if got := formatPGDeferrable(true, false); got != "DEFERRABLE INITIALLY IMMEDIATE" {
+		t.Errorf("formatPGDeferrable(true, false) = %q, want DEFERRABLE INITIALLY IMMEDIATE", got)
+	}
+	if got := formatPGDeferrable(true, true); got != "DEFERRABLE INITIALLY DEFERRED" {
+		t.Errorf("formatPGDeferrable(true, true) = %q, want DEFERRABLE INITIALLY DEFERRED", got)
+	}
+}
+
 func TestDecodePGTriggerType(t *testing.T) {
 	tests := []struct {
 		tgType     int16

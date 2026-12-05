@@ -623,6 +623,10 @@ async function onDisconnect(connId: string) {
       cancelLabel: '保留连接',
     })
     if (!confirmed) return
+    if (wsStore.hasSubmittingTabs(connId)) {
+      uiStore.notify('warning', '该连接有变更正在提交中', '请等待当前提交结果返回后再断开连接')
+      return
+    }
     if (hasActiveTransfer) {
       await transferStore.cancelActiveTransfers(connId)
     }
@@ -666,6 +670,10 @@ async function onDelete(conn: ConnectionDTO) {
     cancelLabel: '取消',
   })
   if (!confirmed) return
+  if (wsStore.hasSubmittingTabs(conn.id)) {
+    uiStore.notify('warning', '该连接有变更正在提交中', '请等待当前提交结果返回后再删除连接')
+    return
+  }
   if (hasActiveTransfer) {
     await transferStore.cancelActiveTransfers(conn.id)
   }

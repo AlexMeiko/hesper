@@ -29,6 +29,12 @@ export const useConnectionsStore = defineStore('connections', () => {
   // and existing-connection config update so stale browse tabs, previews, and async callbacks
   // immediately detect connection state transitions.
   const connEpochs = reactive<Record<string, number>>({})
+  // Per-connection pending teardown guard active while beforeClose / beforeDelete callbacks run.
+  // Blocks concurrent openQueryTab / connect completions WITHOUT prematurely bumping connEpochs
+  // so vetoed teardowns never falsely mark in-flight previews or browse tabs stale.
+  const pendingTeardownMap = reactive<Record<string, number>>({})
+  let teardownGenCounter = 0
+  const latestTeardownGen: Record<string, number> = {}
   // Per-connection serialization chain so backend connect / disconnect / delete RPCs for the
   // same connId never overlap or reorder (a late disconnect can never tear down a newer connect).
   const lifecycleChains = new Map<string, Promise<void>>()
@@ -43,8 +49,32 @@ export const useConnectionsStore = defineStore('connections', () => {
     return next
   }
 
+  function isPendingTeardown(connId: string): boolean {
+    return (pendingTeardownMap[connId] ?? 0) > 0
+  }
+
   function isConnectionCurrent(connId: string, epoch: number): boolean {
-    return getConnectionEpoch(connId) === epoch && Boolean(activeMap.value[connId])
+    return !isPendingTeardown(connId) && getConnectionEpoch(connId) === epoch && Boolean(activeMap.value[connId])
+  }
+
+  function beginPendingTeardown(connId: string): { prevActive: ConnectResult | undefined; startEpoch: number } {
+    const prevActive = activeMap.value[connId]
+    const startEpoch = getConnectionEpoch(connId)
+    pendingTeardownMap[connId] = (pendingTeardownMap[connId] ?? 0) + 1
+    latestTeardownGen[connId] = ++teardownGenCounter
+    delete activeMap.value[connId]
+    connectingMap.value[connId] = false
+    inflightConnects.delete(connId)
+    return { prevActive, startEpoch }
+  }
+
+  function endPendingTeardown(connId: string) {
+    const cur = pendingTeardownMap[connId] ?? 0
+    if (cur <= 1) {
+      delete pendingTeardownMap[connId]
+    } else {
+      pendingTeardownMap[connId] = cur - 1
+    }
   }
 
   function isSavingConnection(connId: string): boolean {
@@ -153,26 +183,38 @@ export const useConnectionsStore = defineStore('connections', () => {
       uiStore.notify('warning', '该连接有变更正在提交中', '请等待当前提交结果返回后再删除连接')
       return false
     }
-    const prevActive = activeMap.value[id]
-    // Immediately invalidate epoch, active state, and connecting spinner BEFORE closing tabs
-    // or calling backend RPC so in-flight connect/openQueryTab cannot resurrect tabs or stay spinning.
-    // Defer clearing schema cache until beforeDelete confirms teardown can proceed.
-    const delEpoch = invalidateConnection(id, false)
+    const { prevActive, startEpoch } = beginPendingTeardown(id)
+    let delEpoch = -1
+    let abortedByBeforeDelete = false
+    let teardownEnded = false
+    const releaseTeardown = () => {
+      if (!teardownEnded) {
+        teardownEnded = true
+        endPendingTeardown(id)
+      }
+    }
     try {
-      let abortedByBeforeDelete = false
       await enqueueLifecycle(id, async () => {
-        if (opts?.beforeDelete) {
-          const ok = await opts.beforeDelete()
-          if (ok === false) {
-            abortedByBeforeDelete = true
-            return
+        try {
+          if (opts?.beforeDelete) {
+            const ok = await opts.beforeDelete()
+            if (ok === false) {
+              abortedByBeforeDelete = true
+              return
+            }
           }
+          if (getConnectionEpoch(id) === startEpoch) {
+            delEpoch = invalidateConnection(id, true)
+          } else {
+            useSchemaStore().clearConnectionCache(id)
+          }
+          await api.deleteConnection(id)
+        } finally {
+          releaseTeardown()
         }
-        useSchemaStore().clearConnectionCache(id)
-        await api.deleteConnection(id)
       })
       if (abortedByBeforeDelete) {
-        if (getConnectionEpoch(id) === delEpoch && prevActive) {
+        if (getConnectionEpoch(id) === startEpoch && !isPendingTeardown(id) && prevActive) {
           activeMap.value[id] = prevActive
         }
         return false
@@ -181,12 +223,14 @@ export const useConnectionsStore = defineStore('connections', () => {
       uiStore.notify('info', '已删除连接配置')
       return true
     } catch (err) {
-      if (getConnectionEpoch(id) === delEpoch) {
+      if (delEpoch >= 0 && getConnectionEpoch(id) === delEpoch) {
         useSchemaStore().clearConnectionCache(id)
       }
       const e = parseAppError(err)
       uiStore.notify('error', '删除连接失败', e.message)
       return false
+    } finally {
+      releaseTeardown()
     }
   }
 
@@ -198,6 +242,9 @@ export const useConnectionsStore = defineStore('connections', () => {
     const uiStore = useUiStore()
     const schemaStore = useSchemaStore()
     const epoch = bumpConnectionEpoch(connId)
+    const connectTeardownGen = latestTeardownGen[connId] ?? 0
+    const isConnectStillCurrent = () =>
+      getConnectionEpoch(connId) === epoch && (latestTeardownGen[connId] ?? 0) === connectTeardownGen
     connectingMap.value[connId] = true
 
     let promise!: Promise<ConnectResult | null>
@@ -206,17 +253,17 @@ export const useConnectionsStore = defineStore('connections', () => {
         const outcome = await runWithSSHChallenges<ConnectResult>({
           run: (secret) =>
             enqueueLifecycle(connId, async () => {
-              if (getConnectionEpoch(connId) !== epoch) {
+              if (!isConnectStillCurrent()) {
                 return null
               }
               return secret
                 ? api.connectWithSSHSecret(connId, secret.secret, secret.saveSecret)
                 : api.connect(connId)
             }),
-          isStillCurrent: () => getConnectionEpoch(connId) === epoch,
+          isStillCurrent: isConnectStillCurrent,
           onTrustHostKey: (hostPort, algorithm, fingerprint) =>
             enqueueLifecycle(connId, async () => {
-              if (getConnectionEpoch(connId) !== epoch) return
+              if (!isConnectStillCurrent()) return
               await api.trustSSHHostKey(hostPort, algorithm, fingerprint)
             }),
           onCredentialSaved: () => {
@@ -225,7 +272,7 @@ export const useConnectionsStore = defineStore('connections', () => {
         })
 
         if (!outcome.ok) {
-          if (outcome.aborted || outcome.canceled || getConnectionEpoch(connId) !== epoch) {
+          if (outcome.aborted || outcome.canceled || !isConnectStillCurrent()) {
             return null
           }
           if (outcome.error) {
@@ -236,7 +283,7 @@ export const useConnectionsStore = defineStore('connections', () => {
         }
 
         const res = outcome.value
-        if (getConnectionEpoch(connId) !== epoch) {
+        if (!isConnectStillCurrent()) {
           return null
         }
         activeMap.value[connId] = res
@@ -246,12 +293,12 @@ export const useConnectionsStore = defineStore('connections', () => {
           schemaStore.setDatabases(connId, [])
           await schemaStore.loadObjects(connId, res.currentDb, '')
         }
-        if (!isConnectionCurrent(connId, epoch)) {
+        if (!isConnectStillCurrent() || !isConnectionCurrent(connId, epoch)) {
           return null
         }
         return res
       } catch (err) {
-        if (getConnectionEpoch(connId) !== epoch) {
+        if (!isConnectStillCurrent()) {
           return null
         }
         const e = parseAppError(err)
@@ -291,34 +338,51 @@ export const useConnectionsStore = defineStore('connections', () => {
         cancelLabel: '保留连接',
       })
       if (!confirmed) return false
+      if (wsStore.hasSubmittingTabs(connId) || (opts?.canProceed && !opts.canProceed())) {
+        uiStore.notify('warning', '该连接有变更正在提交中', '请等待当前提交结果返回后再断开连接')
+        return false
+      }
       await transferStore.cancelActiveTransfers(connId)
     }
     if (wsStore.hasSubmittingTabs(connId) || (opts?.canProceed && !opts.canProceed())) {
       uiStore.notify('warning', '该连接有变更正在提交中', '请等待当前提交结果返回后再断开连接')
       return false
     }
-    const prevActive = activeMap.value[connId]
-    // Invalidate epoch & active state immediately BEFORE closing tabs so concurrent openQueryTab/connect
-    // aborts cleanly, while deferring schema cache wipe until beforeClose confirms teardown can proceed.
-    const discEpoch = invalidateConnection(connId, false)
+    const { prevActive, startEpoch } = beginPendingTeardown(connId)
+    let discEpoch = -1
     let abortedByBeforeClose = false
+    let teardownEnded = false
+    const releaseTeardown = () => {
+      if (!teardownEnded) {
+        teardownEnded = true
+        endPendingTeardown(connId)
+      }
+    }
     try {
       await enqueueLifecycle(connId, async () => {
-        if (opts?.beforeClose) {
-          const ok = await opts.beforeClose()
-          if (ok === false) {
-            abortedByBeforeClose = true
-            return
+        try {
+          if (opts?.beforeClose) {
+            const ok = await opts.beforeClose()
+            if (ok === false) {
+              abortedByBeforeClose = true
+              return
+            }
           }
+          if (getConnectionEpoch(connId) === startEpoch) {
+            discEpoch = invalidateConnection(connId, false)
+          }
+          await api.disconnect(connId)
+        } finally {
+          releaseTeardown()
         }
-        await api.disconnect(connId)
       })
     } finally {
+      releaseTeardown()
       if (abortedByBeforeClose) {
-        if (getConnectionEpoch(connId) === discEpoch && prevActive) {
+        if (getConnectionEpoch(connId) === startEpoch && !isPendingTeardown(connId) && prevActive) {
           activeMap.value[connId] = prevActive
         }
-      } else if (getConnectionEpoch(connId) === discEpoch) {
+      } else if (discEpoch >= 0 && getConnectionEpoch(connId) === discEpoch) {
         // Never wipe state/caches belonging to a newer reconnect that started after this disconnect!
         delete activeMap.value[connId]
         schemaStore.clearConnectionCache(connId)
@@ -342,6 +406,7 @@ export const useConnectionsStore = defineStore('connections', () => {
     connectingMap,
     savingConnectionMap,
     getConnectionEpoch,
+    isPendingTeardown,
     isConnectionCurrent,
     isSavingConnection,
     loadConnections,

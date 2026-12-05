@@ -3,6 +3,7 @@ package designer
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -727,11 +728,19 @@ func TestMigrationExecutor_SafetyGatesAndOracleRouting(t *testing.T) {
 		}
 
 		pragmaQueries := 0
+		var opOrder []string
 		conn := &mockDesignerConn{
 			dialect: dto.EngineSQLite,
+			execHook: func(_ int, sql string) (driver.ExecFact, bool, bool, error) {
+				if sql == "COMMIT" || sql == "PRAGMA foreign_keys = ON" || sql == "PRAGMA foreign_keys = OFF" {
+					opOrder = append(opOrder, "EXEC:"+sql)
+				}
+				return driver.ExecFact{}, true, true, nil
+			},
 			queryHook: func(sql string) ([][]dto.CellValue, error) {
 				if sql == "PRAGMA foreign_keys" {
 					pragmaQueries++
+					opOrder = append(opOrder, fmt.Sprintf("QUERY:%s#%d", sql, pragmaQueries))
 					if pragmaQueries == 1 {
 						return [][]dto.CellValue{{{Text: "1"}}}, nil // initially ON
 					}
@@ -752,6 +761,251 @@ func TestMigrationExecutor_SafetyGatesAndOracleRouting(t *testing.T) {
 		}
 		if !conn.closed {
 			t.Fatalf("dirty connection with foreign_keys=OFF MUST be closed and discarded")
+		}
+		// Verify exact ordering: initial QUERY -> PRAGMA OFF -> COMMIT -> PRAGMA ON -> verification QUERY#2!
+		wantOrder := []string{
+			"QUERY:PRAGMA foreign_keys#1",
+			"EXEC:PRAGMA foreign_keys = OFF",
+			"EXEC:COMMIT",
+			"EXEC:PRAGMA foreign_keys = ON",
+			"QUERY:PRAGMA foreign_keys#2",
+		}
+		if strings.Join(opOrder, " | ") != strings.Join(wantOrder, " | ") {
+			t.Fatalf("PRAGMA restore ordering mismatch:\ngot:  %v\nwant: %v", opOrder, wantOrder)
+		}
+	})
+
+	t.Run("SQLitePostBeginDriftWithRestoreForeignKeysFailure_AttachesDiagToAppError", func(t *testing.T) {
+		origSpec := &dto.TableDesignSpec{
+			Table:       "items",
+			Fingerprint: "fp-sq-drift-1",
+			Columns: []dto.DesignerColumn{
+				{OriginalName: "id", Name: "id", DataType: "INTEGER", PrimaryKey: true},
+				{OriginalName: "title", Name: "title", DataType: "TEXT", Nullable: true},
+			},
+		}
+		driftedSpec := &dto.TableDesignSpec{
+			Table:       "items",
+			Fingerprint: "fp-sq-drift-2",
+			Columns:     origSpec.Columns,
+		}
+		pragmaQueries := 0
+		conn := &mockDesignerConn{
+			dialect: dto.EngineSQLite,
+			inspectHook: func(call int) (*dto.TableDesignSpec, error) {
+				if call == 0 {
+					return origSpec, nil
+				}
+				return driftedSpec, nil
+			},
+			queryHook: func(sql string) ([][]dto.CellValue, error) {
+				if sql == "PRAGMA foreign_keys" {
+					pragmaQueries++
+					if pragmaQueries == 1 {
+						return [][]dto.CellValue{{{Text: "1"}}}, nil
+					}
+					return [][]dto.CellValue{{{Text: "0"}}}, nil // restore failed!
+				}
+				return nil, nil
+			},
+		}
+		_, err := exec.Execute(ctx, conn, ExecuteInput{
+			PlanInput: PlanInput{
+				Dialect:       dto.EngineSQLite,
+				Database:      "main",
+				Mode:          dto.TableDesignModeAlter,
+				OriginalTable: "items",
+				Draft: dto.TableDesignSpec{
+					Table: "items",
+					Columns: []dto.DesignerColumn{
+						{OriginalName: "id", Name: "id", DataType: "INTEGER", PrimaryKey: true},
+						{OriginalName: "title", Name: "title", DataType: "TEXT", Nullable: false},
+					},
+				},
+			},
+			OriginalFingerprint: "fp-sq-drift-1",
+		})
+		var ae *dto.AppError
+		if !errors.As(err, &ae) || ae.Code != dto.ErrSchemaChanged {
+			t.Fatalf("expected ErrSchemaChanged, got %v", err)
+		}
+		if !conn.closed {
+			t.Fatalf("expected dirty SQLite conn to be closed when PRAGMA restore fails on error return")
+		}
+		if !strings.Contains(ae.Detail, "PRAGMA foreign_keys = ON") || !strings.Contains(ae.SaveWarning, "PRAGMA foreign_keys = ON") {
+			t.Fatalf("expected PRAGMA restore failure diagnostic attached to AppError Detail & SaveWarning, got detail=%q saveWarning=%q", ae.Detail, ae.SaveWarning)
+		}
+	})
+
+	t.Run("InTxFingerprintDrift_DistinguishesRollbackConfirmedVsRollbackFailed", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			dialect dto.EngineType
+		}{
+			{name: "SQLite", dialect: dto.EngineSQLite},
+			{name: "Postgres", dialect: dto.EnginePostgres},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				origSpec := &dto.TableDesignSpec{
+					Table:       "items",
+					Schema:      "public",
+					Fingerprint: "fp-v1",
+					Columns: []dto.DesignerColumn{
+						{OriginalName: "id", Name: "id", DataType: "INTEGER", PrimaryKey: true},
+						{OriginalName: "title", Name: "title", DataType: "TEXT", Nullable: true},
+					},
+				}
+				driftedSpec := &dto.TableDesignSpec{
+					Table:       "items",
+					Schema:      "public",
+					Fingerprint: "fp-v2",
+					Columns:     origSpec.Columns,
+				}
+				conn := &mockDesignerConn{
+					dialect: tc.dialect,
+					inspectHook: func(call int) (*dto.TableDesignSpec, error) {
+						if call == 0 {
+							return origSpec, nil
+						}
+						return driftedSpec, nil
+					},
+					execHook: func(_ int, sql string) (driver.ExecFact, bool, bool, error) {
+						if sql == "ROLLBACK" {
+							return driver.ExecFact{}, true, false, errors.New("rollback timeout")
+						}
+						return driver.ExecFact{}, true, true, nil
+					},
+					queryHook: func(sql string) ([][]dto.CellValue, error) {
+						if sql == "PRAGMA foreign_keys" {
+							return [][]dto.CellValue{{{Text: "1"}}}, nil
+						}
+						return nil, nil
+					},
+				}
+				_, err := exec.Execute(ctx, conn, ExecuteInput{
+					PlanInput: PlanInput{
+						Dialect:       tc.dialect,
+						Database:      "main",
+						Schema:        "public",
+						Mode:          dto.TableDesignModeAlter,
+						OriginalTable: "items",
+						Draft: dto.TableDesignSpec{
+							Table: "items",
+							Columns: []dto.DesignerColumn{
+								{OriginalName: "id", Name: "id", DataType: "INTEGER", PrimaryKey: true},
+								{OriginalName: "title", Name: "title", DataType: "TEXT", Nullable: false},
+							},
+						},
+					},
+					OriginalFingerprint: "fp-v1",
+				})
+				var ae *dto.AppError
+				if !errors.As(err, &ae) || ae.Code != dto.ErrSchemaChanged {
+					t.Fatalf("%s expected ErrSchemaChanged, got %v", tc.name, err)
+				}
+				if !conn.closed {
+					t.Fatalf("%s expected dirty conn closed when drift ROLLBACK fails", tc.name)
+				}
+				if !strings.Contains(ae.Message, "回滚清理失败") || strings.Contains(ae.Message, "已确认回滚") {
+					t.Fatalf("%s message must distinguish rollback failure from confirmed rollback: %q", tc.name, ae.Message)
+				}
+				if !strings.Contains(ae.Detail, "rollback_err=rollback timeout") {
+					t.Fatalf("%s detail must include rollback diagnostic: %q", tc.name, ae.Detail)
+				}
+			})
+		}
+	})
+
+	t.Run("SQLiteSequenceReadAndRestoreFailures_ReportIndependentlyWithoutBlamingSteps", func(t *testing.T) {
+		orig := &dto.TableDesignSpec{
+			Table:       "items",
+			Fingerprint: "fp-sq-seq",
+			Columns: []dto.DesignerColumn{
+				{OriginalName: "id", Name: "id", DataType: "INTEGER", PrimaryKey: true, AutoIncrement: true},
+				{OriginalName: "title", Name: "title", DataType: "TEXT", Nullable: true},
+			},
+		}
+		draft := cloneTableDesignSpec(*orig)
+		draft.Columns[1].Nullable = false
+		built, err := BuildPlan(PlanInput{
+			Dialect: dto.EngineSQLite, Database: "main", Mode: dto.TableDesignModeAlter,
+			OriginalTable: "items", Original: orig, Draft: draft,
+		})
+		if err != nil || !built.SQLiteRebuild || !built.SQLitePreserveAutoInc {
+			t.Fatalf("expected SQLite rebuild preserving AutoInc: err=%v built=%+v", err, built)
+		}
+
+		// Case 1: Pre-step sqlite_sequence read failure keeps ALL steps StepNotRun (never blames Step 0!).
+		connReadFail := &mockDesignerConn{
+			dialect: dto.EngineSQLite,
+			queryHook: func(sql string) ([][]dto.CellValue, error) {
+				if sql == "PRAGMA foreign_keys" {
+					return [][]dto.CellValue{{{Text: "1"}}}, nil
+				}
+				if strings.Contains(sql, "sqlite_sequence") {
+					return nil, errors.New("sqlite_sequence read locked")
+				}
+				return nil, nil
+			},
+		}
+		repRead, err := exec.ExecuteBuiltPlan(ctx, connReadFail, built)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if repRead.OverallStatus != "failed" || repRead.FailedCount != 0 || repRead.RequireInspectDDL {
+			t.Fatalf("pre-step sqlite_sequence read failure unexpected report: %+v", repRead)
+		}
+		for i, sr := range repRead.StepResults {
+			if sr.Outcome != dto.StepNotRun || sr.RawDBError != "" {
+				t.Errorf("undispatched step %d must remain StepNotRun without error attribution: %+v", i, sr)
+			}
+		}
+		if !strings.Contains(repRead.SaveWarning, "sqlite_sequence") {
+			t.Fatalf("expected SaveWarning to report sqlite_sequence read failure, got %q", repRead.SaveWarning)
+		}
+
+		// Case 2: Post-step sqlite_sequence restore failure rolls back ALL executed steps cleanly
+		//         without blaming the passed final PRAGMA foreign_key_check step!
+		seqSelectCalls := 0
+		connWriteFail := &mockDesignerConn{
+			dialect: dto.EngineSQLite,
+			queryHook: func(sql string) ([][]dto.CellValue, error) {
+				if sql == "PRAGMA foreign_keys" {
+					return [][]dto.CellValue{{{Text: "1"}}}, nil
+				}
+				if strings.Contains(sql, "sqlite_master") && strings.Contains(sql, "sqlite_sequence") {
+					return [][]dto.CellValue{{{Text: "1"}}}, nil
+				}
+				if strings.Contains(sql, "SELECT seq FROM") {
+					seqSelectCalls++
+					if seqSelectCalls == 1 {
+						return [][]dto.CellValue{{{Text: "42"}}}, nil // origSeq = 42
+					}
+					return [][]dto.CellValue{{{Text: "10"}}}, nil // rebuilt curSeq = 10 < 42 -> triggers UPDATE
+				}
+				return nil, nil
+			},
+			execHook: func(_ int, sql string) (driver.ExecFact, bool, bool, error) {
+				if strings.Contains(sql, "sqlite_sequence") {
+					return driver.ExecFact{}, true, true, errors.New("sqlite_sequence update failed")
+				}
+				return driver.ExecFact{}, true, true, nil
+			},
+		}
+		repWrite, err := exec.ExecuteBuiltPlan(ctx, connWriteFail, built)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if repWrite.OverallStatus != "rolled_back" || repWrite.FailedCount != 0 || repWrite.RequireInspectDDL {
+			t.Fatalf("post-step sqlite_sequence restore failure unexpected report: %+v", repWrite)
+		}
+		for i, sr := range repWrite.StepResults {
+			if sr.Outcome != dto.StepRolledBack || sr.RawDBError != "" || sr.ErrorCode != "" {
+				t.Errorf("executed step %d must be cleanly StepRolledBack without false error attribution: %+v", i, sr)
+			}
+		}
+		if !strings.Contains(repWrite.SaveWarning, "sqlite_sequence") {
+			t.Fatalf("expected SaveWarning to report sqlite_sequence restore failure, got %q", repWrite.SaveWarning)
 		}
 	})
 }

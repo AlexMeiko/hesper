@@ -27,8 +27,12 @@ func buildSQLiteCreateTableSQL(tableName string, draft dto.TableDesignSpec) stri
 	if len(pkCols) == 1 && !draft.WithoutRowID {
 		if c, ok := colByKey[identKey(dto.EngineSQLite, pkCols[0])]; ok {
 			if strings.EqualFold(strings.TrimSpace(c.DataType), "INTEGER") {
-				inlinePKCol = c.Name
-				inlinePKDesc = c.PrimaryKeyDesc
+				// Table-level PRIMARY KEY ("col" DESC) is a SQLite rowid alias, whereas
+				// inline "col" INTEGER PRIMARY KEY DESC is NOT a rowid alias. Preserve exact form.
+				if !(c.PrimaryKeyDesc && c.PrimaryKeyTableLevel) {
+					inlinePKCol = c.Name
+					inlinePKDesc = c.PrimaryKeyDesc
+				}
 			}
 		}
 	}
@@ -66,8 +70,11 @@ func buildSQLiteCreateTableSQL(tableName string, draft dto.TableDesignSpec) stri
 					sb.WriteString(" AUTOINCREMENT")
 				}
 			}
+			isRowIDAliasTablePK := len(pkCols) == 1 && !draft.WithoutRowID &&
+				strings.EqualFold(strings.TrimSpace(col.DataType), "INTEGER") &&
+				col.PrimaryKey && col.PrimaryKeyDesc && col.PrimaryKeyTableLevel
 			// Preserve NOT NULL when explicitly non-null, or for non-rowid-alias PK columns (composite / WITHOUT ROWID).
-			if !col.Nullable || (col.PrimaryKey && inlinePKCol == "") {
+			if !col.Nullable || (col.PrimaryKey && inlinePKCol == "" && !isRowIDAliasTablePK) {
 				sb.WriteString(" NOT NULL")
 			}
 			if def, ok := hasDefaultExpr(col); ok {
@@ -222,6 +229,7 @@ func sqliteNeedsTableRebuild(
 			!defaultExprEqual(o.DefaultExpr, d.DefaultExpr) ||
 			o.AutoIncrement != d.AutoIncrement ||
 			o.PrimaryKeyDesc != d.PrimaryKeyDesc ||
+			o.PrimaryKeyTableLevel != d.PrimaryKeyTableLevel ||
 			!strings.EqualFold(o.Collation, d.Collation) {
 			return true
 		}
@@ -410,14 +418,109 @@ func planSQLiteTwelveStepRebuild(
 		}
 	}
 
-	// Warn if columns are renamed or dropped while dependent views or triggers exist.
-	hasColRenameOrDrop := len(droppedOriginalColumns(orig, matches)) > 0
+	// Check table triggers for UPDATE OF <cols> references to dropped or renamed columns so
+	// verbatim trigger recreation cannot silently fail or invalidate triggers on rebuild.
+	droppedCols := droppedOriginalColumns(orig, matches)
+	droppedColKeys := make(map[string]bool, len(droppedCols))
+	for _, oc := range droppedCols {
+		droppedColKeys[asciiFoldSQLite(oc.Name)] = true
+	}
+	renamedColMap := make(map[string]string)
 	for _, cm := range matches {
 		if cm.orig != nil && !identEqual(dto.EngineSQLite, cm.orig.Name, cm.draft.Name) {
-			hasColRenameOrDrop = true
-			break
+			renamedColMap[asciiFoldSQLite(cm.orig.Name)] = cm.draft.Name
 		}
 	}
+	for _, trg := range orig.Triggers {
+		updateOfCols, ok := extractSQLiteTriggerUpdateOfColumns(trg.Definition)
+		if !ok {
+			if len(droppedColKeys) > 0 || len(renamedColMap) > 0 {
+				built.Plan.UnsupportedReasons = append(
+					built.Plan.UnsupportedReasons,
+					fmt.Sprintf("无法解析表触发器 %s 的定义头部，无法确认其是否引用已变更列；请先检查或移除该触发器后再重建表", trg.Name),
+				)
+				return
+			}
+			continue
+		}
+		for _, refCol := range updateOfCols {
+			rk := asciiFoldSQLite(refCol)
+			if droppedColKeys[rk] {
+				built.Plan.UnsupportedReasons = append(
+					built.Plan.UnsupportedReasons,
+					fmt.Sprintf("表触发器 %s 的 UPDATE OF 子句引用了已删除列 %s，按原定义重建将导致触发器失效；请先修改或删除该触发器", trg.Name, refCol),
+				)
+				return
+			}
+			if newCol, renamed := renamedColMap[rk]; renamed {
+				built.Plan.UnsupportedReasons = append(
+					built.Plan.UnsupportedReasons,
+					fmt.Sprintf("表触发器 %s 的 UPDATE OF 子句引用了已重命名列 %s -> %s，按原定义重建将导致触发器失效；请先更新或删除该触发器", trg.Name, refCol, newCol),
+				)
+				return
+			}
+		}
+	}
+
+	// Precompute standalone index recreation SQL BEFORE emitting steps so any unchanged index
+	// whose RawCreateSQL cannot be safely table-name rewritten during a rename fails closed cleanly.
+	origStandaloneByKey := make(map[string]dto.DesignerIndex)
+	for _, oi := range orig.Indexes {
+		if !oi.IsPrimary && !isSQLiteAutoIndex(oi) {
+			origStandaloneByKey[identKey(dto.EngineSQLite, oi.Name)] = oi
+		}
+	}
+	type plannedSQLiteIndex struct {
+		name string
+		sql  string
+	}
+	var plannedIndexes []plannedSQLiteIndex
+	for _, idx := range draft.Indexes {
+		if idx.IsPrimary || isSQLiteAutoIndex(idx) {
+			continue
+		}
+		createIdxSQL := buildCreateIndexSQL(dto.EngineSQLite, "", "", newTable, idx)
+		if !idx.IsExpression {
+			origKey := identKey(dto.EngineSQLite, idx.OriginalName)
+			if origKey == "" {
+				origKey = identKey(dto.EngineSQLite, idx.Name)
+			}
+			if oi, ok := origStandaloneByKey[origKey]; ok && strings.TrimSpace(oi.RawCreateSQL) != "" {
+				colRenamed := false
+				for _, col := range oi.Columns {
+					if _, renamed := renameMap[identKey(dto.EngineSQLite, col)]; renamed {
+						colRenamed = true
+						break
+					}
+				}
+				same := !colRenamed &&
+					identEqual(dto.EngineSQLite, oi.Name, idx.Name) &&
+					oi.Unique == idx.Unique &&
+					normalizeIndexMethod(dto.EngineSQLite, oi.Method) == normalizeIndexMethod(dto.EngineSQLite, idx.Method) &&
+					strings.TrimSpace(oi.WhereClause) == strings.TrimSpace(idx.WhereClause) &&
+					stringSliceEqual(dto.EngineSQLite, oi.Columns, idx.Columns)
+				if same {
+					if !tableRenamed {
+						createIdxSQL = strings.TrimRight(strings.TrimSpace(oi.RawCreateSQL), ";")
+					} else {
+						rewritten, rwOK := rewriteSQLiteIndexTableName(oi.RawCreateSQL, origTable, newTable)
+						if !rwOK {
+							built.Plan.UnsupportedReasons = append(
+								built.Plan.UnsupportedReasons,
+								fmt.Sprintf("重命名表 %s -> %s 时无法安全重写索引 %s 的原始定义以保留排序规则与排序方向，请先单独重命名表再修改结构", origTable, newTable, oi.Name),
+							)
+							return
+						}
+						createIdxSQL = rewritten
+					}
+				}
+			}
+		}
+		plannedIndexes = append(plannedIndexes, plannedSQLiteIndex{name: idx.Name, sql: createIdxSQL})
+	}
+
+	// Warn if columns are renamed or dropped while dependent views or triggers exist.
+	hasColRenameOrDrop := len(droppedCols) > 0 || len(renamedColMap) > 0
 	if hasColRenameOrDrop && (len(orig.DependentViews) > 0 || len(orig.Triggers) > 0) {
 		built.Plan.Warnings = append(built.Plan.Warnings, "检测到重命名或删除列操作；重建后将按原定义恢复依赖视图与触发器，请确认其中未引用已变更的旧列名")
 	}
@@ -510,46 +613,12 @@ func planSQLiteTwelveStepRebuild(
 	)
 
 	// Step F: Recreate all non-primary standalone indexes (autoindex UNIQUE constraints are inline in CREATE TABLE).
-	// When the table was not renamed and an unchanged standalone index has verbatim RawCreateSQL whose columns
-	// were not renamed, replay RawCreateSQL verbatim so column collations (COLLATE NOCASE) and DESC sort orders survive!
-	origStandaloneByKey := make(map[string]dto.DesignerIndex)
-	for _, oi := range orig.Indexes {
-		if !oi.IsPrimary && !isSQLiteAutoIndex(oi) {
-			origStandaloneByKey[identKey(dto.EngineSQLite, oi.Name)] = oi
-		}
-	}
-	for _, idx := range draft.Indexes {
-		if idx.IsPrimary || isSQLiteAutoIndex(idx) {
-			continue
-		}
-		createIdxSQL := buildCreateIndexSQL(dto.EngineSQLite, "", "", newTable, idx)
-		if !tableRenamed && !idx.IsExpression {
-			origKey := identKey(dto.EngineSQLite, idx.OriginalName)
-			if origKey == "" {
-				origKey = identKey(dto.EngineSQLite, idx.Name)
-			}
-			if oi, ok := origStandaloneByKey[origKey]; ok && strings.TrimSpace(oi.RawCreateSQL) != "" {
-				colRenamed := false
-				for _, col := range oi.Columns {
-					if _, renamed := renameMap[identKey(dto.EngineSQLite, col)]; renamed {
-						colRenamed = true
-						break
-					}
-				}
-				same := !colRenamed &&
-					identEqual(dto.EngineSQLite, oi.Name, idx.Name) &&
-					oi.Unique == idx.Unique &&
-					normalizeIndexMethod(dto.EngineSQLite, oi.Method) == normalizeIndexMethod(dto.EngineSQLite, idx.Method) &&
-					strings.TrimSpace(oi.WhereClause) == strings.TrimSpace(idx.WhereClause) &&
-					stringSliceEqual(dto.EngineSQLite, oi.Columns, idx.Columns)
-				if same {
-					createIdxSQL = strings.TrimRight(strings.TrimSpace(oi.RawCreateSQL), ";")
-				}
-			}
-		}
+	// Unchanged standalone indexes preserve verbatim RawCreateSQL (with ON <old> rewritten to ON <new> on rename)
+	// so column collations (COLLATE NOCASE) and DESC sort orders survive intact.
+	for _, pi := range plannedIndexes {
 		addStep(
-			fmt.Sprintf("重建索引 %s", idx.Name),
-			createIdxSQL,
+			fmt.Sprintf("重建索引 %s", pi.name),
+			pi.sql,
 		)
 	}
 
@@ -646,4 +715,271 @@ func chooseDeterministicTempTableName(origTable, newTable string, orig *dto.Tabl
 			return cand
 		}
 	}
+}
+
+type sqliteTokKind int
+
+const (
+	sqTokWord sqliteTokKind = iota
+	sqTokIdent
+	sqTokString
+	sqTokSymbol
+)
+
+type sqliteToken struct {
+	kind  sqliteTokKind
+	raw   string
+	val   string
+	start int
+	end   int
+}
+
+func asciiFoldSQLite(s string) string {
+	var sb strings.Builder
+	sb.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if ch >= 'A' && ch <= 'Z' {
+			sb.WriteByte(ch + ('a' - 'A'))
+		} else {
+			sb.WriteByte(ch)
+		}
+	}
+	return sb.String()
+}
+
+func sqliteIdentEqualASCII(a, b string) bool {
+	return asciiFoldSQLite(a) == asciiFoldSQLite(b)
+}
+
+func isSQLiteWordStart(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$' || b >= 0x80
+}
+
+func isSQLiteWordPart(b byte) bool {
+	return isSQLiteWordStart(b) || (b >= '0' && b <= '9')
+}
+
+func tokenizeSQLiteSQL(sql string) ([]sqliteToken, bool) {
+	var toks []sqliteToken
+	n := len(sql)
+	i := 0
+	for i < n {
+		ch := sql[i]
+		if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\f' || ch == '\v' {
+			i++
+			continue
+		}
+		if ch == '-' && i+1 < n && sql[i+1] == '-' {
+			i += 2
+			for i < n && sql[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if ch == '/' && i+1 < n && sql[i+1] == '*' {
+			i += 2
+			closed := false
+			for i+1 < n {
+				if sql[i] == '*' && sql[i+1] == '/' {
+					i += 2
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return nil, false
+			}
+			continue
+		}
+		if ch == '"' || ch == '`' || ch == '\'' {
+			q := ch
+			start := i
+			i++
+			var sb strings.Builder
+			closed := false
+			for i < n {
+				if sql[i] == q {
+					if i+1 < n && sql[i+1] == q {
+						sb.WriteByte(q)
+						i += 2
+						continue
+					}
+					i++
+					closed = true
+					break
+				}
+				sb.WriteByte(sql[i])
+				i++
+			}
+			if !closed {
+				return nil, false
+			}
+			kind := sqTokIdent
+			if q == '\'' {
+				kind = sqTokString
+			}
+			toks = append(toks, sqliteToken{kind: kind, raw: sql[start:i], val: sb.String(), start: start, end: i})
+			continue
+		}
+		if ch == '[' {
+			start := i
+			i++
+			endIdx := strings.IndexByte(sql[i:], ']')
+			if endIdx < 0 {
+				return nil, false
+			}
+			val := sql[i : i+endIdx]
+			i = i + endIdx + 1
+			toks = append(toks, sqliteToken{kind: sqTokIdent, raw: sql[start:i], val: val, start: start, end: i})
+			continue
+		}
+		if isSQLiteWordStart(ch) {
+			start := i
+			i++
+			for i < n && isSQLiteWordPart(sql[i]) {
+				i++
+			}
+			raw := sql[start:i]
+			toks = append(toks, sqliteToken{kind: sqTokWord, raw: raw, val: raw, start: start, end: i})
+			continue
+		}
+		toks = append(toks, sqliteToken{kind: sqTokSymbol, raw: sql[i : i+1], val: sql[i : i+1], start: i, end: i + 1})
+		i++
+	}
+	return toks, true
+}
+
+func isSQLiteKeyword(tok sqliteToken, kw string) bool {
+	return tok.kind == sqTokWord && strings.EqualFold(tok.val, kw)
+}
+
+func isSQLiteIdentTok(tok sqliteToken) bool {
+	return tok.kind == sqTokWord || tok.kind == sqTokIdent
+}
+
+// rewriteSQLiteIndexTableName rewrites ONLY the target table identifier in a SQLite
+// CREATE [UNIQUE] INDEX [IF NOT EXISTS] [schema.]<idx> ON <origTable> (...) statement,
+// preserving collations (COLLATE NOCASE), sort orders (DESC), and WHERE clauses verbatim.
+func rewriteSQLiteIndexTableName(rawSQL, origTable, newTable string) (string, bool) {
+	trimmed := strings.TrimRight(strings.TrimSpace(rawSQL), ";")
+	toks, ok := tokenizeSQLiteSQL(trimmed)
+	if !ok || len(toks) < 6 {
+		return "", false
+	}
+	i := 0
+	if !isSQLiteKeyword(toks[i], "CREATE") {
+		return "", false
+	}
+	i++
+	if i < len(toks) && isSQLiteKeyword(toks[i], "UNIQUE") {
+		i++
+	}
+	if i >= len(toks) || !isSQLiteKeyword(toks[i], "INDEX") {
+		return "", false
+	}
+	i++
+	if i+2 < len(toks) && isSQLiteKeyword(toks[i], "IF") && isSQLiteKeyword(toks[i+1], "NOT") && isSQLiteKeyword(toks[i+2], "EXISTS") {
+		i += 3
+	}
+	if i >= len(toks) || !isSQLiteIdentTok(toks[i]) {
+		return "", false
+	}
+	i++
+	if i+1 < len(toks) && toks[i].kind == sqTokSymbol && toks[i].raw == "." {
+		i++
+		if i >= len(toks) || !isSQLiteIdentTok(toks[i]) {
+			return "", false
+		}
+		i++
+	}
+	if i >= len(toks) || !isSQLiteKeyword(toks[i], "ON") {
+		return "", false
+	}
+	i++
+	if i+1 >= len(toks) || !isSQLiteIdentTok(toks[i]) {
+		return "", false
+	}
+	tblTok := toks[i]
+	if toks[i+1].kind != sqTokSymbol || toks[i+1].raw != "(" {
+		return "", false
+	}
+	if !sqliteIdentEqualASCII(tblTok.val, origTable) {
+		return "", false
+	}
+	return trimmed[:tblTok.start] + quoteIdent(dto.EngineSQLite, newTable) + trimmed[tblTok.end:], true
+}
+
+// extractSQLiteTriggerUpdateOfColumns parses a SQLite CREATE TRIGGER header and returns
+// every column listed in `UPDATE OF col1, col2, ...` (or nil if the trigger is INSERT,
+// DELETE, or unconditional UPDATE). Returns ok=false if the header cannot be recognized.
+func extractSQLiteTriggerUpdateOfColumns(def string) ([]string, bool) {
+	toks, ok := tokenizeSQLiteSQL(def)
+	if !ok || len(toks) < 6 {
+		return nil, false
+	}
+	i := 0
+	if !isSQLiteKeyword(toks[i], "CREATE") {
+		return nil, false
+	}
+	i++
+	if i < len(toks) && (isSQLiteKeyword(toks[i], "TEMP") || isSQLiteKeyword(toks[i], "TEMPORARY")) {
+		i++
+	}
+	if i >= len(toks) || !isSQLiteKeyword(toks[i], "TRIGGER") {
+		return nil, false
+	}
+	i++
+	if i+2 < len(toks) && isSQLiteKeyword(toks[i], "IF") && isSQLiteKeyword(toks[i+1], "NOT") && isSQLiteKeyword(toks[i+2], "EXISTS") {
+		i += 3
+	}
+	if i >= len(toks) || !isSQLiteIdentTok(toks[i]) {
+		return nil, false
+	}
+	i++
+	if i+1 < len(toks) && toks[i].kind == sqTokSymbol && toks[i].raw == "." {
+		i++
+		if i >= len(toks) || !isSQLiteIdentTok(toks[i]) {
+			return nil, false
+		}
+		i++
+	}
+	// Optional timing: BEFORE | AFTER | INSTEAD OF
+	if i < len(toks) && (isSQLiteKeyword(toks[i], "BEFORE") || isSQLiteKeyword(toks[i], "AFTER")) {
+		i++
+	} else if i+1 < len(toks) && isSQLiteKeyword(toks[i], "INSTEAD") && isSQLiteKeyword(toks[i+1], "OF") {
+		i += 2
+	}
+	if i >= len(toks) {
+		return nil, false
+	}
+	var cols []string
+	switch {
+	case isSQLiteKeyword(toks[i], "INSERT"), isSQLiteKeyword(toks[i], "DELETE"):
+		i++
+	case isSQLiteKeyword(toks[i], "UPDATE"):
+		i++
+		if i < len(toks) && isSQLiteKeyword(toks[i], "OF") {
+			i++
+			for {
+				if i >= len(toks) || !isSQLiteIdentTok(toks[i]) {
+					return nil, false
+				}
+				cols = append(cols, toks[i].val)
+				i++
+				if i < len(toks) && toks[i].kind == sqTokSymbol && toks[i].raw == "," {
+					i++
+					continue
+				}
+				break
+			}
+		}
+	default:
+		return nil, false
+	}
+	if i+1 >= len(toks) || !isSQLiteKeyword(toks[i], "ON") || !isSQLiteIdentTok(toks[i+1]) {
+		return nil, false
+	}
+	return cols, true
 }
