@@ -62,9 +62,10 @@
 | `useSchemaStore` | 左侧虚拟树已加载库/Schema/表对象与补全字典缓存，含在途请求去重及按连接代次/请求序号防乱序覆写 |
 | `useWorkspaceStore` | 打开的 Tab (`BrowseTab` / `QueryTab` / `OverviewTab` / `DesignerTab` / `SchemaDiffTab` / `ERTab`)、统一 Tab 修改 Actions、未保存草稿关闭门禁、当前在途 `execID`、EXPLAIN 执行计划态、只读快照行 (`markRaw`)、以及**后端权威回报的 `SessionState`** (前端严禁自行推断事务是否已结束) |
 | `useUiStore` | 全局 Toast 通知与全部浮窗状态（连接/设置/DDL/值预览/快速跳转/二次确认框），统一管理 `Esc` 关闭层级栈 |
-| `useSettingsStore` | 外观主题 (跟随系统/亮色/暗色)、字号缩放与统一行高指标 (`densityMetrics`)、侧栏宽度、默认页大小、不可见空白符显示开关、单元格编辑方式 (`gridEditSurface`: 默认贴附气泡 / 可切右侧常驻可关闭面板) 及面板宽度、草稿新增行位置 (`draftInsertPosition`: 默认置顶 / 可切置底) |
+| `useSettingsStore` | 外观主题 (跟随系统/亮色/暗色)、字号缩放与统一行高指标 (`densityMetrics`)、侧栏宽度、默认页大小、不可见空白符显示开关、单元格编辑方式 (`gridEditSurface`: 默认贴附气泡 / 可切右侧常驻可关闭面板) 及面板宽度、草稿新增行位置 (`draftInsertPosition`: 默认置顶 / 可切置底)、以及启动自动检查更新 (`autoCheckUpdates`, 默认开启) 与已忽略更新版本 (`ignoredUpdateVersion`) |
 | `useGridEditStore` | 按 `tabId` 绑定读取页连接代次的未提交草稿 (增/改/删单元格)、Undo/Redo 栈、单飞行提交门禁、`unknown` 冻结摘要与原目标核对状态、分标签右侧编辑面板开关状态、以及气泡 / 右侧面板 / `ValueInspector` 三端共享编辑缓冲 |
 | `useTransferStore` | 订阅 `transfer:progress` 后台进度事件、跟踪在途 SQL 与 CSV/JSON 导出/导入任务与取消请求，并在断开连接、删除连接或关闭库总览标签页时提供活跃传输二次确认门禁 |
+| `useUpdaterStore` | 缓存当前运行版本元数据 (`appInfo`)、静默/手动 GitHub Releases 检查结果与错误、订阅 `updater:progress` 实时下载与校验进度、管理下载取消及已忽略版本可见性 (`hasVisibleUpdate`) |
 
 > `frontend/bindings/` 由 `wails3 generate bindings` 自动生成，禁止手改；`frontend/src/api/types.ts` 仅导出纯 DTO 类型/枚举与无状态 URL 工具，与 `frontend/src/api/client.ts`（懒加载 Wails RPC 绑定与统一 `AppError` 归一化）解耦。
 
@@ -148,7 +149,11 @@
 ### 4.8 五引擎可视化 ER 关系图 (`ERDiagramView`)
 - **多入口直达与只读工作区 (`ERTab`)**：在库管理总览顶部提供 `[ER 图]`、对象浏览器库/Schema/SQLite 节点右键菜单提供 `查看 ER 图`、`Ctrl+K` 命令面板提供 `查看 ER 图 (ER Diagram)`，按 `(connectionId, database, schema)` 自动复用已有 `kind: 'er'` 标签页并遵循 `isPendingTeardown` 拆连接门禁 (五引擎只读与可写连接均开放)。
 - **纯 TypeScript 布局与导出引擎 (`utils/erLayout.ts`，零新增第三方依赖)**：采用确定性拓扑层级算法将外键父表置于子表上游 (支持循环引用确定性回退，并将孤立表排布于下方无重叠网格)，根据卡片实时相对 X 坐标动态选择左/右列锚点生成平滑三次贝塞尔连线与自引用弧线；支持一键导出自包含且严格 XML 转义的独立 `.svg` 矢量图，以及合法转义的 Mermaid `erDiagram` 代码 (`||--||` 表示 `1:1`，`}o--||` 表示 `1:N`，跨 Schema / 外部目标以清晰注释记录)。
-- **交互画布、详情检视与诚实状态横幅**：顶部工具栏提供 PG/Oracle Schema 切换器、搜索框 (淡化非匹配卡片并高亮匹配表与相连外键)、`显示类型` / `仅显示键列` 开关、`自动布局`、缩放 `-`/`+`/`适配画布` (`25%-200%` 滚轮缩放)、`复制 Mermaid`、`导出 SVG` / 复制源码与刷新；画布支持拖拽背景平移、拖拽表卡片实时重算 SVG 路径，点击表或外键连线高亮一跳邻域并在底部详情栏展示约束名、列映射 (`src -> tgt`)、`1:1`/`1:N`、`ON UPDATE`/`ON DELETE` 及 `跨 Schema` / `外部目标` 徽标；表卡片头部内置 `[浏览]` (`openTableBrowse`) 与 `[设计]` (`openTableDesigner`) 快捷跳转，顶部对 `truncated` 表数截断、后端 `warnings`、跨 Schema / 外部目标外键及空库/错误状态给出清晰诚实提示。
+- **交互画布、详情检视与诚实状态横幅**：顶部工具栏提供 PG/Oracle Schema 切换器、搜索框 (淡化非匹配卡片并高亮匹配表与相连外键)、`显示类型` / `仅显示键列` 开关、`自动布局`、缩放 `-`/`+`/`适配画布` (`25%-200%` 滚轮缩放)、`复制 Mermaid`、`导出 SVG` / 复制源码与刷新；画布支持拖拽背景平移、拖拽表卡片实时重算 SVG 路径，点击表或外键连线高亮一跳邻域并在底部详情栏展示约束名、列映射 (`src -> tgt`)、`1:1`/`1:N`、`ON UPDATE`/`ON DELETE` 及 `跨 Schema` / 外部目标徽标；表卡片头部内置 `[浏览]` (`openTableBrowse`) 与 `[设计]` (`openTableDesigner`) 快捷跳转，顶部对 `truncated` 表数截断、后端 `warnings`、跨 Schema / 外部目标外键及空库/错误状态给出清晰诚实提示。
+
+### 4.9 应用版本与安全更新检查 (`TopBar` / `SettingsModal`)
+- **启动静默检查与顶部轻量提醒**：`App.vue` 挂载后在 Wails 运行时下异步拉取 `appInfo` 并订阅 `updater:progress` 事件 (卸载时严格取消订阅)，当 `settings.autoCheckUpdates === true` 时静默执行一次 `checkForUpdates({ silent: true })`，离线或网络超时绝不弹出错误框或 Toast。检测到未忽略的新版本时，`TopBar` 在偏好设置图标左侧展示可点击胶囊徽标 (`更新 vX.Y.Z`)，点击直接打开 `SettingsModal`。
+- **偏好设置「应用版本与更新」面板 (`SettingsModal.vue`)**：展示当前版本、短 Commit、构建时间与运行平台 (`OS/Arch`)，提供「启动时自动检查更新」开关与 `[检查更新]` 按钮，覆盖五类明确状态：已是最新 (`当前已是最新版本`)、仓库尚无正式发布 (`暂未发布正式版本`)、发现新版本 (纯文本可折叠滚动更新说明、平台匹配安装包与大小、`SHA-256` 校验徽标、`[下载并校验安装包]`、`[打开发布页]` 与 `[忽略此版本]`/`[取消忽略]`)、下载与校验进度条 (已下载/总字节、百分比、`正在校验 SHA-256` 提示与 `[取消下载]`)、以及校验通过后的本地保存路径展示与 `[复制路径]` (明确提示 Hesper 绝不自动执行下载文件)。发布页链接统一交由后端 `OpenReleaseURL` 校验并打开。
 
 ---
 

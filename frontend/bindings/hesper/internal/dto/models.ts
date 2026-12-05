@@ -2228,3 +2228,87 @@ export interface ERGraphResult {
     "totalTables": number;
     "durationMs": number;
 }
+
+/**
+ * AppInfo describes the running Hesper binary build metadata and runtime platform.
+ */
+export interface AppInfo {
+    "version": string;
+    "commit"?: string;
+    "buildDate"?: string;
+    "os": string;
+    "arch": string;
+    "repoUrl": string;
+}
+
+/**
+ * UpdateCheckResult describes the outcome of checking GitHub Releases for a newer Hesper version.
+ */
+export interface UpdateCheckResult {
+    "currentVersion": string;
+    "latestVersion"?: string;
+    "tagName"?: string;
+    "hasUpdate": boolean;
+    "noReleaseYet"?: boolean;
+    "releaseName"?: string;
+    "releaseNotes"?: string;
+    "releaseNotesTruncated"?: boolean;
+    "releaseUrl"?: string;
+    "publishedAt"?: string;
+    "assetName"?: string;
+    "assetUrl"?: string;
+    "assetSize"?: number;
+    "expectedSha256"?: string;
+    "supportedAutoDownload": boolean;
+    "checkedAt": string;
+}
+
+/**
+ * UpdateDownloadRequest specifies a SHA-256 verified release asset download target.
+ */
+export interface UpdateDownloadRequest {
+    "taskId"?: string;
+    "assetUrl": string;
+    "assetName"?: string;
+    "expectedSha256": string;
+    "expectedSize"?: number;
+    "destPath": string;
+}
+
+/**
+ * UpdateDownloadStatus reports the lifecycle state of a release download task.
+ */
+export enum UpdateDownloadStatus {
+    /**
+     * The Go zero value for the underlying type of the enum.
+     */
+    $zero = "",
+
+    UpdateDownloadRunning = "running",
+    UpdateDownloadVerifying = "verifying",
+    UpdateDownloadSucceeded = "succeeded",
+    UpdateDownloadFailed = "failed",
+    UpdateDownloadCanceled = "canceled",
+};
+
+/**
+ * UpdateDownloadProgress is emitted at throttled intervals (~100ms) over Wails event "updater:progress".
+ */
+export interface UpdateDownloadProgress {
+    "taskId": string;
+    "status": UpdateDownloadStatus;
+    "bytesDownloaded": number;
+    "totalBytes": number;
+    "percent": number;
+}
+
+/**
+ * UpdateDownloadResult is returned after a release download completes SHA-256 verification
+ * and atomic file placement.
+ */
+export interface UpdateDownloadResult {
+    "taskId": string;
+    "savedPath": string;
+    "bytesWritten": number;
+    "verifiedSha256": string;
+}

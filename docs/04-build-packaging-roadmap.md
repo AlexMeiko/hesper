@@ -1,6 +1,6 @@
 # 04. 跨平台构建、打包与平台兼容
 
-本文档定义 **Windows 与 Linux (Ubuntu 24.04+、Debian 13+、CachyOS) 构建打包规范、Linux 图形兼容防护，以及项目支持的数据库版本与已知限制**。行为规则的权威定义统一见 [02-database-engine-design.md](./02-database-engine-design.md)。
+本文档定义 **Windows 与 Linux (Ubuntu 24.04+、Debian 13+、CachyOS) 构建打包规范、Linux 图形兼容防护、应用内更新校验机制，以及项目支持的数据库版本与已知限制**。行为规则的权威定义统一见 [02-database-engine-design.md](./02-database-engine-design.md)。
 
 ---
 
@@ -14,12 +14,20 @@
 
 ### 1.2 分发产物
 
-GitHub Actions 工作流 `Build Desktop Clients` (`.github/workflows/go.yml`) 构建以下产物，推送 `v*` 标签时发布到 GitHub Release：
+GitHub Actions 工作流 `Build Desktop Clients` (`.github/workflows/go.yml`) 在 Linux 与 Windows 构建任务中通过 `-ldflags` 注入 `hesper/internal/version.Version`、`Commit` 与 `BuildDate`，构建以下产物并在推送 `v*` 标签时发布到 GitHub Release：
 
 | 平台 | 产物 | 构建方式 |
 | :--- | :--- | :--- |
 | **Windows (`amd64`)** | `Hesper-<ver>-windows-x86_64.zip` 与 `SHA256SUMS-windows.txt` | 以 `CGO_ENABLED=0` 构建 `hesper.exe` 后打成 ZIP，包内只有 `hesper.exe`；在它的同级目录新建 `portable.flag` 即切换为便携模式 |
 | **Linux (`x86_64`)** | `Hesper-<ver>-x86_64.AppImage` 与 `SHA256SUMS` | `scripts/package-appimage.sh` (`task package:appimage`) 用 `appimagetool` 打成 Type 2 AppImage，内含二进制、`.desktop` 文件、图标与 AppStream 元数据，运行时使用系统的 GTK4 与 WebKitGTK 6.0；`AppRun` 启动前用 `ldd -r` 检查缺失的库、过低的 GLIBC 与不匹配的符号，有问题时用 zenity、kdialog 或 xmessage 弹出错误窗口 (都没有时用 notify-send) 并退出 |
+
+### 1.3 应用内更新检查与 SHA-256 校验下载
+
+应用内置 `internal/updater` 与 `UpdaterBinding` / `useUpdaterStore`，提供基于 GitHub Releases 的版本检查与校验下载能力：
+
+1. **版本比对与静默检查**：启动时默认依据本地偏好 `autoCheckUpdates` 静默查询 `https://api.github.com/repos/AlexMeiko/hesper/releases/latest`，按 SemVer 2.0.0 规则比对预发布与正式版本；仓库尚无 Release (`404`) 或离线断网时不弹窗打扰。
+2. **严格主机白名单与重定向校验**：API 元数据拉取 (`<= 2 MiB`)、校验清单拉取 (`<= 256 KiB`)、安装包流式下载 (`<= 512 MiB`) 及所有 HTTP 重定向 (`CheckRedirect`) 均强制校验 HTTPS 与官方 GitHub 域名白名单；浏览器打开外部发布页 (`OpenReleaseURL`) 仅允许 `https://github.com/AlexMeiko/hesper/...`。
+3. **强制 SHA-256 校验与原子落盘**：仅当当前平台资产在发布页 `SHA256SUMS` / `SHA256SUMS-windows.txt` 中匹配到合法 64 位 SHA-256 摘要时才开放直连下载；下载流先写入目标目录唯一临时文件并实时计算摘要，核对一致且 `Sync` 后原子替换目标路径，若校验失败、取消或发生 I/O 错误则立即删除临时文件且不覆写已有文件。Hesper **绝不自动执行**下载的安装包，由用户按平台手动解压或替换运行；Linux 下载的 `.AppImage` 默认不附加可执行权限，启动前需按实际保存路径手动赋予执行权限，例如 `chmod u+x -- "Hesper-0.6.0-x86_64.AppImage"`。
 
 ---
 

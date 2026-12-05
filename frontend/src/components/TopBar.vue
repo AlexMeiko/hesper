@@ -1,15 +1,17 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { Database, FilePlus2, Plus, Search, Settings, Shield } from 'lucide-vue-next'
+import { ArrowUpCircle, Database, FilePlus2, Plus, Search, Settings, Shield } from 'lucide-vue-next'
 import { api } from '@/api/client'
 import { useConnectionsStore } from '@/stores/connections'
 import { useUiStore } from '@/stores/ui'
+import { useUpdaterStore } from '@/stores/updater'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { envColorHex } from '@/utils/format'
 
 const connStore = useConnectionsStore()
 const wsStore = useWorkspaceStore()
 const uiStore = useUiStore()
+const updaterStore = useUpdaterStore()
 
 const showWindowControls = computed(() => api.hasDesktopWindowControls())
 const isMaximised = ref(false)
@@ -139,6 +141,18 @@ const activeContext = computed(() => {
           <kbd class="ml-1 px-1 py-0 rounded border border-border-strong font-mono-tabular text-[11px]">
             Ctrl+K
           </kbd>
+        </button>
+
+        <button
+          v-if="updaterStore.hasVisibleUpdate"
+          type="button"
+          data-testid="topbar-update-badge"
+          class="titlebar-no-drag h-7 px-2.5 rounded-full border border-accent/40 bg-accent-soft text-accent-text hover:bg-accent hover:text-white hover:border-accent flex items-center gap-1 text-xs font-medium cursor-pointer transition-colors"
+          :title="`发现新版本 ${updaterStore.latestVersionLabel}，点击打开偏好设置查看更新`"
+          @click="uiStore.openSettingsModal()"
+        >
+          <ArrowUpCircle class="w-3.5 h-3.5 shrink-0" />
+          <span class="font-mono-tabular">更新 {{ updaterStore.latestVersionLabel }}</span>
         </button>
 
         <button

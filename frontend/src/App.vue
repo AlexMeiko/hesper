@@ -8,6 +8,7 @@ import { useConnectionsStore } from '@/stores/connections'
 import { useSettingsStore } from '@/stores/settings'
 import { useTransferStore } from '@/stores/transfer'
 import { useUiStore } from '@/stores/ui'
+import { useUpdaterStore } from '@/stores/updater'
 import { useWorkspaceStore, type WorkspaceTab } from '@/stores/workspace'
 import { envColorHex } from '@/utils/format'
 import { formatTablePath } from '@/utils/tableMeta'
@@ -40,6 +41,7 @@ const wsStore = useWorkspaceStore()
 const settings = useSettingsStore()
 const transferStore = useTransferStore()
 const uiStore = useUiStore()
+const updaterStore = useUpdaterStore()
 const firstQueryConnection = computed(() =>
   connStore.connections.find((conn) => !connStore.getActive(conn.id)?.capabilities.viewDefinitionsOnly),
 )
@@ -93,6 +95,7 @@ function tabTooltip(tab: WorkspaceTab): string {
 
 let unsubSessionState: (() => void) | null = null
 let unsubTransferProgress: (() => void) | null = null
+let unsubUpdateProgress: (() => void) | null = null
 
 onMounted(() => {
   void connStore.loadConnections()
@@ -102,6 +105,12 @@ onMounted(() => {
   unsubTransferProgress = api.onTransferProgress((evt) => {
     transferStore.applyProgressEvent(evt)
   })
+  unsubUpdateProgress = api.onUpdateDownloadProgress((evt) => {
+    updaterStore.applyDownloadProgress(evt)
+  })
+  if (api.isWailsRuntime()) {
+    void updaterStore.initStartupCheck()
+  }
 })
 
 onUnmounted(() => {
@@ -109,6 +118,8 @@ onUnmounted(() => {
   unsubSessionState = null
   unsubTransferProgress?.()
   unsubTransferProgress = null
+  unsubUpdateProgress?.()
+  unsubUpdateProgress = null
 })
 </script>
 

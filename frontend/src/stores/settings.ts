@@ -54,6 +54,11 @@ export const useSettingsStore = defineStore('settings', () => {
   const sidebarWidth = ref<number>(Number(localStorage.getItem('sqlm:sidebarWidth')) || 288)
   const defaultPageSize = ref<number>(Number(localStorage.getItem('sqlm:pageSize')) || 200)
   const showWhitespace = ref<boolean>(localStorage.getItem('sqlm:showWhitespace') === 'true')
+  const storedAutoCheckUpdates = localStorage.getItem('sqlm:autoCheckUpdates')
+  const autoCheckUpdates = ref<boolean>(
+    storedAutoCheckUpdates === null ? true : storedAutoCheckUpdates !== 'false',
+  )
+  const ignoredUpdateVersion = ref<string>((localStorage.getItem('sqlm:ignoredUpdateVersion') ?? '').trim())
 
   // Listen to OS color-scheme changes while in 'system' mode
   if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
@@ -132,6 +137,25 @@ export const useSettingsStore = defineStore('settings', () => {
     localStorage.setItem('sqlm:sidebarWidth', String(clamped))
   }
 
+  function setAutoCheckUpdates(enabled: boolean) {
+    autoCheckUpdates.value = Boolean(enabled)
+    localStorage.setItem('sqlm:autoCheckUpdates', String(autoCheckUpdates.value))
+  }
+
+  function setIgnoredUpdateVersion(version: string) {
+    const normalized = version.trim()
+    ignoredUpdateVersion.value = normalized
+    if (normalized) {
+      localStorage.setItem('sqlm:ignoredUpdateVersion', normalized)
+    } else {
+      localStorage.removeItem('sqlm:ignoredUpdateVersion')
+    }
+  }
+
+  function clearIgnoredUpdateVersion() {
+    setIgnoredUpdateVersion('')
+  }
+
   watch(
     themePreference,
     (val) => {
@@ -177,6 +201,19 @@ export const useSettingsStore = defineStore('settings', () => {
     localStorage.setItem('sqlm:showWhitespace', String(val))
   })
 
+  watch(autoCheckUpdates, (val) => {
+    localStorage.setItem('sqlm:autoCheckUpdates', String(val))
+  })
+
+  watch(ignoredUpdateVersion, (val) => {
+    const normalized = val.trim()
+    if (normalized) {
+      localStorage.setItem('sqlm:ignoredUpdateVersion', normalized)
+    } else {
+      localStorage.removeItem('sqlm:ignoredUpdateVersion')
+    }
+  })
+
   return {
     theme,
     themePreference,
@@ -189,6 +226,8 @@ export const useSettingsStore = defineStore('settings', () => {
     sidebarWidth,
     defaultPageSize,
     showWhitespace,
+    autoCheckUpdates,
+    ignoredUpdateVersion,
     setThemePreference,
     toggleTheme,
     setFontScale,
@@ -197,5 +236,8 @@ export const useSettingsStore = defineStore('settings', () => {
     setCellDrawerWidth,
     toggleWhitespace,
     setSidebarWidth,
+    setAutoCheckUpdates,
+    setIgnoredUpdateVersion,
+    clearIgnoredUpdateVersion,
   }
 })

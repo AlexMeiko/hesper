@@ -9,6 +9,7 @@ import * as QueryBinding from "./querybinding.js";
 import * as SchemaBinding from "./schemabinding.js";
 import * as SchemaDiffBinding from "./schemadiffbinding.js";
 import * as TransferBinding from "./transferbinding.js";
+import * as UpdaterBinding from "./updaterbinding.js";
 export {
     ChangeBinding,
     ConnectionBinding,
@@ -17,5 +18,6 @@ export {
     QueryBinding,
     SchemaBinding,
     SchemaDiffBinding,
-    TransferBinding
+    TransferBinding,
+    UpdaterBinding
 };
