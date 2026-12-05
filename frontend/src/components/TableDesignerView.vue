@@ -53,6 +53,7 @@ import { engineLabel, envColorHex } from '@/utils/format'
 import { runWithSSHChallenges, type SaveFeedbackPayload } from '@/utils/sshChallenge'
 import { formatTablePath } from '@/utils/tableMeta'
 import BaseModal from './BaseModal.vue'
+import ComboInput from './ComboInput.vue'
 import PendingChangesBar from './PendingChangesBar.vue'
 import TableDesignPlanModal from './TableDesignPlanModal.vue'
 
@@ -607,6 +608,15 @@ const typePresets = computed<string[]>(() => {
       ]
   }
 })
+
+const mysqlEnginePresets = ['InnoDB', 'MyISAM', 'MEMORY', 'ARCHIVE', 'Aria'] as const
+const mysqlCharsetPresets = ['utf8mb4', 'utf8mb3', 'latin1', 'ascii'] as const
+const mysqlCollationPresets = [
+  'utf8mb4_0900_ai_ci',
+  'utf8mb4_unicode_ci',
+  'utf8mb4_general_ci',
+  'utf8mb4_bin',
+] as const
 
 const autoIdentityOptions = computed<Array<{ value: string; label: string }>>(() => {
   if (isPostgres.value) {
@@ -2141,10 +2151,6 @@ onBeforeUnmount(() => {
           </span>
         </div>
 
-        <datalist :id="`designer-type-presets-${tab.id}`">
-          <option v-for="preset in typePresets" :key="preset" :value="preset" />
-        </datalist>
-
         <div class="rounded-lg border border-border overflow-x-auto bg-surface/40">
           <table class="w-full border-collapse text-xs">
             <thead>
@@ -2232,11 +2238,10 @@ onBeforeUnmount(() => {
 
                 <td class="px-2 py-1.5">
                   <div class="space-y-1">
-                    <input
+                    <ComboInput
                       v-model="col.dataType"
+                      :options="typePresets"
                       :data-testid="`designer-col-type-${idx}`"
-                      :list="`designer-type-presets-${tab.id}`"
-                      type="text"
                       class="input-field input-field-sm w-full font-mono-tabular"
                       :placeholder="t('tools.designer.colTypePlaceholder')"
                       :disabled="col.isGenerated || editLocked"
@@ -2527,10 +2532,6 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <datalist :id="`designer-ref-tables-${tab.id}`">
-          <option v-for="tbl in knownTables" :key="tbl" :value="tbl" />
-        </datalist>
-
         <div class="rounded-lg border border-border overflow-x-auto bg-surface/40">
           <table class="w-full border-collapse text-xs">
             <thead>
@@ -2622,11 +2623,10 @@ onBeforeUnmount(() => {
                 </td>
 
                 <td class="px-2.5 py-2">
-                  <input
+                  <ComboInput
                     v-model="fk.refTable"
+                    :options="knownTables"
                     :data-testid="`designer-fk-ref-table-${idx}`"
-                    :list="`designer-ref-tables-${tab.id}`"
-                    type="text"
                     class="input-field input-field-sm w-full font-mono-tabular"
                     placeholder="parent_table"
                     :disabled="editLocked"
@@ -2835,60 +2835,38 @@ onBeforeUnmount(() => {
             <template v-if="isMySqlLike">
               <div class="space-y-1">
                 <label class="block text-ink-secondary font-medium">{{ t('tools.designer.storageEngineLabel') }}</label>
-                <input
+                <ComboInput
                   v-model="draft.engine"
+                  :options="mysqlEnginePresets"
                   data-testid="designer-opt-engine"
-                  :list="`designer-mysql-engines-${tab.id}`"
-                  type="text"
                   class="input-field input-field-sm w-full font-mono-tabular"
                   placeholder="InnoDB"
                   :disabled="editLocked"
                 />
-                <datalist :id="`designer-mysql-engines-${tab.id}`">
-                  <option value="InnoDB" />
-                  <option value="MyISAM" />
-                  <option value="MEMORY" />
-                  <option value="ARCHIVE" />
-                  <option value="Aria" />
-                </datalist>
               </div>
 
               <div class="space-y-1">
                 <label class="block text-ink-secondary font-medium">{{ t('tools.designer.charsetLabel') }}</label>
-                <input
+                <ComboInput
                   v-model="draft.charset"
+                  :options="mysqlCharsetPresets"
                   data-testid="designer-opt-charset"
-                  :list="`designer-mysql-charsets-${tab.id}`"
-                  type="text"
                   class="input-field input-field-sm w-full font-mono-tabular"
                   placeholder="utf8mb4"
                   :disabled="editLocked"
                 />
-                <datalist :id="`designer-mysql-charsets-${tab.id}`">
-                  <option value="utf8mb4" />
-                  <option value="utf8mb3" />
-                  <option value="latin1" />
-                  <option value="ascii" />
-                </datalist>
               </div>
 
               <div class="space-y-1">
                 <label class="block text-ink-secondary font-medium">{{ t('tools.designer.collationLabel') }}</label>
-                <input
+                <ComboInput
                   v-model="draft.collation"
+                  :options="mysqlCollationPresets"
                   data-testid="designer-opt-collation"
-                  :list="`designer-mysql-collations-${tab.id}`"
-                  type="text"
                   class="input-field input-field-sm w-full font-mono-tabular"
                   placeholder="utf8mb4_0900_ai_ci"
                   :disabled="editLocked"
                 />
-                <datalist :id="`designer-mysql-collations-${tab.id}`">
-                  <option value="utf8mb4_0900_ai_ci" />
-                  <option value="utf8mb4_unicode_ci" />
-                  <option value="utf8mb4_general_ci" />
-                  <option value="utf8mb4_bin" />
-                </datalist>
               </div>
             </template>
 
