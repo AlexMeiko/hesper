@@ -14,6 +14,7 @@ import {
 import { useConnectionsStore } from './connections'
 import { useUiStore } from './ui'
 import { useWorkspaceStore } from './workspace'
+import { t } from '@/i18n'
 
 export interface CleanupTargetRef {
   kind: ObjectKind
@@ -305,7 +306,7 @@ export const useSchemaStore = defineStore('schema', () => {
     const conn = connStore.getConnection(params.connectionId)
     const active = connStore.getActive(params.connectionId)
     if (!active) {
-      return { status: 'invalidated', reason: '连接已断开，请重新连接并刷新对象列表后再选择。' }
+      return { status: 'invalidated', reason: t('wb.schema.connDisconnected') }
     }
     const effectiveDb = resolveEffectiveDatabase(params.connectionId, params.database)
     const hasSchemas = Boolean(active.capabilities.hasSchemas)
@@ -320,7 +321,7 @@ export const useSchemaStore = defineStore('schema', () => {
     ) {
       return {
         status: 'invalidated',
-        reason: `数据库「${effectiveDb}」缓存已失效或库已被重建，当前清理确认已失效，请关闭后从最新对象列表重新选择。`,
+        reason: t('wb.schema.dbCacheInvalidated', { db: effectiveDb }),
       }
     }
 
@@ -332,7 +333,7 @@ export const useSchemaStore = defineStore('schema', () => {
       ) {
         return {
           status: 'invalidated',
-          reason: `Schema「${params.schema}」已从目录中消失或已被重建，当前清理确认已失效，请关闭后从最新对象列表重新选择。`,
+          reason: t('wb.schema.schemaDisappeared', { schema: params.schema }),
         }
       }
       if (
@@ -341,7 +342,7 @@ export const useSchemaStore = defineStore('schema', () => {
       ) {
         return {
           status: 'invalidated',
-          reason: `Schema「${params.schema}」物理 OID 已变化或已被重建，当前清理确认已失效，请关闭后从最新对象列表重新选择。`,
+          reason: t('wb.schema.schemaOidChanged', { schema: params.schema }),
         }
       }
     }
@@ -352,7 +353,7 @@ export const useSchemaStore = defineStore('schema', () => {
     ) {
       return {
         status: 'refreshing',
-        reason: '对象或 Schema 目录正在刷新中，请等待刷新完成后再执行清理操作。',
+        reason: t('wb.schema.catalogRefreshing'),
       }
     }
 
@@ -362,18 +363,18 @@ export const useSchemaStore = defineStore('schema', () => {
         if (!fresh.includes(params.schema)) {
           return {
             status: 'invalidated',
-            reason: `Schema「${params.schema}」已不存在于最新目录中，当前清理确认已失效，请关闭后从最新对象列表重新选择。`,
+            reason: t('wb.schema.schemaNotInLatest', { schema: params.schema }),
           }
         }
       } else if (hasCurrentSchemaFailure(params.connectionId, effectiveDb)) {
         return {
           status: 'failed',
-          reason: 'Schema 列表最近一次刷新失败，无法确认目标对象仍有效，请重新加载目录后再选择。',
+          reason: t('wb.schema.schemaRefreshFailed'),
         }
       } else {
         return {
           status: 'invalidated',
-          reason: 'Schema 列表尚未确认或已失效，请关闭后刷新目录重新选择。',
+          reason: t('wb.schema.schemaUnconfirmed'),
         }
       }
     }
@@ -381,13 +382,13 @@ export const useSchemaStore = defineStore('schema', () => {
     if (objEntry?.error) {
       return {
         status: 'failed',
-        reason: `对象列表刷新失败 (${objEntry.error})，无法确认目标对象仍有效，请重新加载对象列表后再选择。`,
+        reason: t('wb.schema.objectsRefreshFailed', { error: objEntry.error }),
       }
     }
     if (!objEntry || !objEntry.loaded) {
       return {
         status: 'invalidated',
-        reason: '当前范围的对象列表尚未加载或已失效，请先刷新对象列表后重新选择。',
+        reason: t('wb.schema.objectsNotLoaded'),
       }
     }
 
@@ -397,14 +398,14 @@ export const useSchemaStore = defineStore('schema', () => {
       if (!found.exists) {
         return {
           status: 'invalidated',
-          reason: `目标对象「${target.name}」已从最新目录中移除或对象种类已变化，当前清理确认已失效，请关闭后重新选择。`,
+          reason: t('wb.schema.targetRemovedOrKindChanged', { name: target.name }),
         }
       }
       if (isPostgres) {
         if (!found.oid || !target.initialOid || found.oid !== target.initialOid) {
           return {
             status: 'invalidated',
-            reason: `无法确认 PostgreSQL 对象「${target.name}」仍是选择时的原对象 (物理 OID 缺失或已变更)，请关闭后从最新对象列表重新选择。`,
+            reason: t('wb.schema.pgOidMismatch', { name: target.name }),
           }
         }
       }
@@ -473,8 +474,8 @@ export const useSchemaStore = defineStore('schema', () => {
     }
     useUiStore().notify(
       'error',
-      '加载 Schema 列表失败',
-      `${describeScope(connId, db, '')}：${parseAppError(err).message}`,
+      t('wb.schema.loadSchemasFailedTitle'),
+      t('wb.schema.scopeErrorDetail', { scope: describeScope(connId, db, ''), message: parseAppError(err).message }),
     )
     return true
   }
@@ -622,13 +623,13 @@ export const useSchemaStore = defineStore('schema', () => {
     const connStore = useConnectionsStore()
     const conn = connStore.getConnection(connId)
     const caps = connStore.getActive(connId)?.capabilities
-    const parts = [`连接 ${conn?.name || connId}`]
+    const parts = [t('wb.schema.scopeConnection', { name: conn?.name || connId })]
     if (caps?.hasDatabases === false) {
-      if (conn?.params.filePath) parts.push(`文件 ${conn.params.filePath}`)
+      if (conn?.params.filePath) parts.push(t('wb.schema.scopeFile', { path: conn.params.filePath }))
     } else if (db) {
-      parts.push(`库 ${db}`)
+      parts.push(t('wb.schema.scopeDatabase', { db }))
     }
-    if (caps?.hasSchemas && schema) parts.push(`Schema ${schema}`)
+    if (caps?.hasSchemas && schema) parts.push(t('wb.schema.scopeSchema', { schema }))
     return parts.join(' · ')
   }
 
@@ -782,7 +783,7 @@ export const useSchemaStore = defineStore('schema', () => {
               connId,
               db,
               disappeared,
-              '目录已确认所属 Schema 不再存在，原页数据与未提交草稿需重新核对后读取',
+              t('wb.schema.schemaRemovedStale'),
             )
           }
           if (oidReplaced.size > 0) {
@@ -790,7 +791,7 @@ export const useSchemaStore = defineStore('schema', () => {
               connId,
               db,
               oidReplaced,
-              '目录检测到同名 Schema 已被重建，原页数据与未提交草稿已锁定，请重新读取表数据',
+              t('wb.schema.schemaRecreatedStale'),
             )
           }
           useWorkspaceStore().reconcileOverviewTabsForSchemas(connId, db, list)
@@ -868,10 +869,14 @@ export const useSchemaStore = defineStore('schema', () => {
             sequences: [],
             loaded: false,
             loading: false,
-            error: e.message || '加载对象列表失败',
+            error: e.message || t('wb.schema.loadObjectsFailedTitle'),
           }
           // The one notice for a real failure of this shared tree, whoever started the load.
-          uiStore.notify('error', '加载对象列表失败', `${describeScope(connId, effectiveDb, schema)}：${e.message}`)
+          uiStore.notify(
+            'error',
+            t('wb.schema.loadObjectsFailedTitle'),
+            t('wb.schema.scopeErrorDetail', { scope: describeScope(connId, effectiveDb, schema), message: e.message }),
+          )
           throw e
         }
       },
@@ -1225,8 +1230,8 @@ export const useSchemaStore = defineStore('schema', () => {
           if (res.current().catalog === 'failed') {
             useUiStore().notify(
               'warning',
-              'SQL 补全目录未能自动刷新',
-              `${describeScope(connId, effectiveDb, effectiveSchema)} 的补全目录会在下次使用时重新加载`,
+              t('wb.cleanup.catalogAutoRefreshFailed'),
+              t('wb.cleanup.catalogReloadNextUse', { target: describeScope(connId, effectiveDb, effectiveSchema) }),
             )
           }
         }),
@@ -1295,8 +1300,8 @@ export const useSchemaStore = defineStore('schema', () => {
                 if (o === 'failed') {
                   useUiStore().notify(
                     'warning',
-                    'SQL 补全目录未能自动刷新',
-                    `${describeScope(connId, effectiveDb, sch)} 的补全目录会在下次使用时重新加载`,
+                    t('wb.cleanup.catalogAutoRefreshFailed'),
+                    t('wb.cleanup.catalogReloadNextUse', { target: describeScope(connId, effectiveDb, sch) }),
                   )
                 }
               }),

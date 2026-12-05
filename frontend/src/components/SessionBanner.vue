@@ -2,6 +2,9 @@
 import { computed } from 'vue'
 import { AlertOctagon, AlertTriangle, Ban, Info, RefreshCw, RotateCcw, ShieldAlert } from 'lucide-vue-next'
 import { ErrorCode, SessionState, type AppError } from '@/api/types'
+import { useI18n } from '@/i18n'
+
+const { t } = useI18n()
 
 const props = defineProps<{
   error?: AppError | null
@@ -48,12 +51,9 @@ const isReadOnlyDenied = computed(() => props.error?.code === ErrorCode.ErrReadO
       <div class="flex items-start gap-2.5 min-w-0">
         <AlertOctagon class="w-4 h-4 shrink-0 mt-0.5" />
         <div class="space-y-0.5 min-w-0">
-          <div class="font-semibold text-[13px]">写入或提交结果未知 (请勿自动重试)</div>
+          <div class="font-semibold text-[13px]">{{ t('wb.sessionBanner.commitUnknownTitle') }}</div>
           <p class="m-0 leading-relaxed opacity-95">
-            {{
-              error?.message ||
-              '请求发出后连接中断，无法确认数据库是否已完成提交。请先核对目标表数据状态，切勿盲目重复执行写入。'
-            }}
+            {{ error?.message || t('wb.sessionBanner.commitUnknownDefault') }}
           </p>
           <p v-if="error?.detail" class="m-0 font-mono-tabular text-[11px] opacity-80 break-all">
             {{ error.detail }}
@@ -68,7 +68,7 @@ const isReadOnlyDenied = computed(() => props.error?.code === ErrorCode.ErrReadO
           @click="emit('reconnect')"
         >
           <RefreshCw class="w-3.5 h-3.5" />
-          我已核对，建立新会话
+          {{ t('wb.sessionBanner.commitUnknownReconnect') }}
         </button>
       </div>
     </div>
@@ -82,9 +82,9 @@ const isReadOnlyDenied = computed(() => props.error?.code === ErrorCode.ErrReadO
       <div class="flex items-start gap-2.5 min-w-0">
         <AlertTriangle class="w-4 h-4 shrink-0 mt-0.5" />
         <div class="space-y-0.5 min-w-0">
-          <div class="font-semibold">原会话已结束</div>
+          <div class="font-semibold">{{ t('wb.sessionBanner.sessionLostTitle') }}</div>
           <p class="m-0 opacity-95">
-            {{ error?.message || '物理连接已断开，原会话的临时表、会话变量与未提交事务均已失效。' }}
+            {{ error?.message || t('wb.sessionBanner.sessionLostDefault') }}
           </p>
           <p v-if="error?.detail" class="m-0 font-mono-tabular text-[11px] opacity-80 break-all">
             {{ error.detail }}
@@ -93,7 +93,7 @@ const isReadOnlyDenied = computed(() => props.error?.code === ErrorCode.ErrReadO
       </div>
       <button type="button" class="btn shrink-0" @click="emit('reconnect')">
         <RefreshCw class="w-3.5 h-3.5" />
-        在新会话中重连
+        {{ t('wb.sessionBanner.reconnectInNewSession') }}
       </button>
     </div>
 
@@ -105,11 +105,11 @@ const isReadOnlyDenied = computed(() => props.error?.code === ErrorCode.ErrReadO
     >
       <div class="flex items-center gap-2 min-w-0">
         <AlertTriangle class="w-4 h-4 shrink-0" />
-        <span>当前事务处于中止状态，后续语句将被数据库拒绝，需先执行 ROLLBACK 恢复会话。</span>
+        <span>{{ t('wb.sessionBanner.failedTxMessage') }}</span>
       </div>
       <button type="button" class="btn shrink-0" @click="emit('rollback')">
         <RotateCcw class="w-3.5 h-3.5" />
-        执行 ROLLBACK
+        {{ t('wb.sessionBanner.runRollback') }}
       </button>
     </div>
 
@@ -121,8 +121,8 @@ const isReadOnlyDenied = computed(() => props.error?.code === ErrorCode.ErrReadO
     >
       <Ban class="w-4 h-4 shrink-0 mt-0.5" />
       <div class="min-w-0">
-        <span class="font-semibold">语句已取消：</span>
-        <span>{{ error?.message || '当前语句已停止，当前标签页会话连接保留。' }}</span>
+        <span class="font-semibold">{{ t('wb.sessionBanner.canceledPrefix') }}</span>
+        <span>{{ error?.message || t('wb.sessionBanner.canceledDefault') }}</span>
         <span v-if="error?.detail" class="ml-1.5 font-mono-tabular opacity-80">({{ error.detail }})</span>
       </div>
     </div>
@@ -135,7 +135,7 @@ const isReadOnlyDenied = computed(() => props.error?.code === ErrorCode.ErrReadO
     >
       <ShieldAlert class="w-4 h-4 shrink-0 mt-0.5" />
       <div class="min-w-0 space-y-0.5">
-        <div class="font-semibold">只读保护或数据库权限拒绝写入</div>
+        <div class="font-semibold">{{ t('wb.sessionBanner.readOnlyDeniedTitle') }}</div>
         <p class="m-0">{{ error?.message }}</p>
         <p v-if="error?.detail" class="m-0 font-mono-tabular text-[11px] opacity-85 break-all">{{ error.detail }}</p>
       </div>
@@ -155,7 +155,7 @@ const isReadOnlyDenied = computed(() => props.error?.code === ErrorCode.ErrReadO
             SQLSTATE {{ error.sqlState }}
           </span>
           <span v-if="error.line" class="ml-1.5 font-mono-tabular text-[11px] opacity-80">
-            第 {{ error.line }} 行
+            {{ t('wb.sessionBanner.errorLine', { line: error.line }) }}
           </span>
         </div>
         <p v-if="error.detail" class="m-0 font-mono-tabular text-[11px] opacity-90 break-all">{{ error.detail }}</p>
@@ -171,12 +171,12 @@ const isReadOnlyDenied = computed(() => props.error?.code === ErrorCode.ErrReadO
       <div class="flex items-center gap-2 min-w-0">
         <Info class="w-4 h-4 shrink-0" />
         <span>
-          {{ expiredMessage || '该次查询快照已过期 (翻页不会自动重跑原 SQL，以避免重复产生副作用)。' }}
+          {{ expiredMessage || t('wb.sessionBanner.snapshotExpiredDefault') }}
         </span>
       </div>
       <button type="button" class="btn shrink-0" @click="emit('rerun-expired')">
         <RefreshCw class="w-3.5 h-3.5" />
-        重新执行 SQL
+        {{ t('wb.sessionBanner.rerunSql') }}
       </button>
     </div>
 

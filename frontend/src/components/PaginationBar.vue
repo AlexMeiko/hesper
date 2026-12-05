@@ -1,5 +1,8 @@
 <script setup lang="ts">
 import { ChevronLeft, ChevronRight } from 'lucide-vue-next'
+import { useI18n } from '@/i18n'
+
+const { t } = useI18n()
 
 withDefaults(
   defineProps<{
@@ -39,10 +42,10 @@ function onPageSizeChange(ev: Event) {
       @click="emit('update:page', page - 1)"
     >
       <ChevronLeft class="w-3.5 h-3.5" />
-      上一页
+      {{ t('wb.pagination.prev') }}
     </button>
 
-    <span class="font-mono-tabular text-[13px] px-1">第 {{ page }} 页</span>
+    <span class="font-mono-tabular text-[13px] px-1">{{ t('wb.pagination.pageOf', { page }) }}</span>
 
     <button
       type="button"
@@ -50,7 +53,7 @@ function onPageSizeChange(ev: Event) {
       :disabled="!hasMore || loading"
       @click="emit('update:page', page + 1)"
     >
-      下一页
+      {{ t('wb.pagination.next') }}
       <ChevronRight class="w-3.5 h-3.5" />
     </button>
 
@@ -61,7 +64,7 @@ function onPageSizeChange(ev: Event) {
       @change="onPageSizeChange"
     >
       <option v-for="size in pageSizeOptions" :key="size" :value="size">
-        {{ size }} 行/页
+        {{ t('wb.pagination.rowsPerPage', { size }) }}
       </option>
     </select>
 

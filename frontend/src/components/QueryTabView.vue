@@ -19,6 +19,7 @@ import {
 } from 'lucide-vue-next'
 import { EngineType, SessionState } from '@/api/types'
 import { useDragResize } from '@/composables/useDragResize'
+import { useI18n } from '@/i18n'
 import { useConnectionsStore } from '@/stores/connections'
 import { useSchemaStore } from '@/stores/schema'
 import { useSettingsStore } from '@/stores/settings'
@@ -46,6 +47,7 @@ const schemaStore = useSchemaStore()
 const wsStore = useWorkspaceStore()
 const uiStore = useUiStore()
 const settings = useSettingsStore()
+const { t } = useI18n()
 
 const editorRef = ref<InstanceType<typeof SqlEditor> | null>(null)
 const containerRef = ref<HTMLElement | null>(null)
@@ -91,12 +93,12 @@ const supportsExplain = computed(() => {
 })
 const explainDisabledTitle = computed(() => {
   if (!supportsExplain.value) {
-    return 'Oracle EXPLAIN PLAN 可能写入 PLAN_TABLE，受限查询模式已禁用'
+    return t('wb.common.oracleExplainDisabled')
   }
   if (!props.tab.sql.trim()) {
-    return '请输入单条 SELECT 查询语句以分析执行计划'
+    return t('wb.query.explainEmptySqlTitle')
   }
-  return '分析当前语句或选中片段的执行计划 (仅估算计划，不实际执行写入)'
+  return t('wb.query.explainReadyTitle')
 })
 const hasExplainPane = computed(
   () => Boolean(props.tab.explainLoading || props.tab.explainResult || props.tab.explainError),
@@ -108,9 +110,7 @@ const dialect = computed<EngineType>(
   () => activeConn.value?.detectedType ?? conn.value?.driver ?? EngineType.EngineMySQL,
 )
 const editorPlaceholder = computed(() =>
-  isRestrictedReadOnly.value
-    ? '-- Oracle 受限只读查询: 单条 SELECT (支持 JOIN / CTE / 聚合 / GROUP BY / OFFSET FETCH)，按 Ctrl+Enter 运行当前语句或选区...'
-    : '-- 输入 SQL，按 Ctrl+Enter 运行光标所在语句或选中片段，Ctrl+Shift+Enter 运行全部...',
+  isRestrictedReadOnly.value ? t('wb.query.restrictedPlaceholder') : t('wb.sqlEditor.defaultPlaceholder'),
 )
 
 const databases = computed(() => schemaStore.databasesMap[props.tab.connectionId] ?? [])
@@ -143,17 +143,17 @@ const activeStatement = computed(() => {
 const sessionPill = computed(() => {
   switch (props.tab.sessionState) {
     case SessionState.SessionAliveIdle:
-      return { label: '会话空闲', dotClass: 'bg-success', pillClass: 'bg-subtle text-ink-secondary' }
+      return { label: t('wb.query.sessionIdle'), dotClass: 'bg-success', pillClass: 'bg-subtle text-ink-secondary' }
     case SessionState.SessionAliveInTx:
-      return { label: '事务进行中', dotClass: 'bg-warning', pillClass: 'bg-warning-soft text-warning' }
+      return { label: t('wb.query.sessionInTx'), dotClass: 'bg-warning', pillClass: 'bg-warning-soft text-warning' }
     case SessionState.SessionAliveFailedTx:
-      return { label: '事务已中止', dotClass: 'bg-danger', pillClass: 'bg-danger-soft text-danger' }
+      return { label: t('wb.query.sessionFailedTx'), dotClass: 'bg-danger', pillClass: 'bg-danger-soft text-danger' }
     case SessionState.SessionLost:
-      return { label: '原会话已结束', dotClass: 'bg-warning', pillClass: 'bg-warning-soft text-warning' }
+      return { label: t('wb.query.sessionLost'), dotClass: 'bg-warning', pillClass: 'bg-warning-soft text-warning' }
     case SessionState.SessionCommitUnknown:
-      return { label: '提交结果未知', dotClass: 'bg-danger', pillClass: 'bg-danger-soft text-danger' }
+      return { label: t('wb.query.sessionCommitUnknown'), dotClass: 'bg-danger', pillClass: 'bg-danger-soft text-danger' }
     default:
-      return { label: '未知', dotClass: 'bg-ink-faint', pillClass: 'bg-subtle text-ink-muted' }
+      return { label: t('wb.query.sessionUnknown'), dotClass: 'bg-ink-faint', pillClass: 'bg-subtle text-ink-muted' }
   }
 })
 
@@ -245,11 +245,11 @@ function onGridCopied(notice: GridCopyNotice) {
           data-testid="query-run-btn"
           class="btn btn-primary"
           :disabled="!queryReady || !tab.sql.trim()"
-          title="执行当前光标所在语句或选中片段 (Ctrl+Enter)"
+          :title="t('wb.query.runCurrentTitle')"
           @click="runCurrentFromButton"
         >
           <Play class="w-3.5 h-3.5 fill-current" />
-          运行
+          {{ t('wb.query.run') }}
         </button>
 
         <button
@@ -258,11 +258,11 @@ function onGridCopied(notice: GridCopyNotice) {
           data-testid="query-run-all-btn"
           class="btn"
           :disabled="!queryReady || !tab.sql.trim()"
-          title="顺序执行编辑器中的全部语句 (Ctrl+Shift+Enter)"
+          :title="t('wb.query.runAllTitle')"
           @click="runAll"
         >
           <PlayCircle class="w-3.5 h-3.5" />
-          全部运行
+          {{ t('wb.query.runAll') }}
         </button>
 
         <button
@@ -277,7 +277,7 @@ function onGridCopied(notice: GridCopyNotice) {
         >
           <Loader2 v-if="tab.explainLoading" class="w-3.5 h-3.5 animate-spin" />
           <ListTree v-else class="w-3.5 h-3.5" />
-          执行计划 (EXPLAIN)
+          {{ t('wb.query.explainBtn') }}
         </button>
 
         <template v-else>
@@ -286,11 +286,11 @@ function onGridCopied(notice: GridCopyNotice) {
             type="button"
             class="btn btn-danger"
             :disabled="tab.cancelPending"
-            title="通过旁路通道停止当前正在执行的语句 (Esc / Ctrl+.)"
+            :title="t('wb.query.stopTitle')"
             @click="wsStore.cancelQuery(tab.id)"
           >
             <Square class="w-3 h-3 fill-current" />
-            {{ tab.cancelPending ? '正在取消...' : '停止 (Esc)' }}
+            {{ tab.cancelPending ? t('wb.query.canceling') : t('wb.query.stopEsc') }}
           </button>
 
           <button
@@ -299,11 +299,11 @@ function onGridCopied(notice: GridCopyNotice) {
             data-testid="query-interrupt-disconnect-btn"
             class="btn btn-danger"
             :disabled="tab.cancelPending"
-            title="Oracle 当前版本不支持保留连接的优雅取消；点击将立即中断正在执行的查询并断开本标签页物理会话 (Esc / Ctrl+.)"
+            :title="t('wb.query.interruptDisconnectTitle')"
             @click="wsStore.cancelQuery(tab.id)"
           >
             <ZapOff class="w-3.5 h-3.5" />
-            {{ tab.cancelPending ? '正在中断并断开...' : '中断并断开该标签 (Esc)' }}
+            {{ tab.cancelPending ? t('wb.query.interrupting') : t('wb.query.interruptDisconnectEsc') }}
           </button>
 
           <button
@@ -311,11 +311,11 @@ function onGridCopied(notice: GridCopyNotice) {
             type="button"
             data-testid="query-force-abort-btn"
             class="btn border-danger text-danger"
-            title="强制关闭当前标签页物理连接 (原事务与临时表将失效)"
+            :title="t('wb.query.forceAbortTitle')"
             @click="wsStore.forceAbortQuery(tab.id)"
           >
             <ZapOff class="w-3.5 h-3.5" />
-            强制中断会话
+            {{ t('wb.query.forceAbort') }}
           </button>
 
           <span class="inline-flex items-center gap-1 text-xs font-mono-tabular px-2 text-accent-text">
@@ -334,11 +334,11 @@ function onGridCopied(notice: GridCopyNotice) {
           data-testid="query-fixed-db-badge"
           class="flex items-center gap-1.5 text-xs px-2 py-0.5 rounded-md border border-border bg-canvas text-ink-secondary"
           :title="[
-            `固定 Oracle Service: ${tab.database || conn?.params.defaultDatabase || ''}`,
+            t('wb.query.fixedOracleService', { db: tab.database || conn?.params.defaultDatabase || '' }),
             serverPdb ? `PDB: ${serverPdb}` : '',
-            serverService ? `服务端 Service: ${serverService}` : '',
-            transportMode ? `传输: ${transportMode}` : '',
-            '不可在当前连接内切换 service',
+            serverService ? t('wb.query.serverService', { service: serverService }) : '',
+            transportMode ? t('wb.common.transportLabel', { mode: transportMode }) : '',
+            t('wb.query.fixedServiceNoSwitch'),
           ].filter(Boolean).join(' · ')"
         >
           <Database class="w-3.5 h-3.5 shrink-0 text-accent" />
@@ -354,12 +354,12 @@ function onGridCopied(notice: GridCopyNotice) {
             :disabled="!queryReady"
             :title="
               capabilities?.switchDbReconnects
-                ? '切换 PostgreSQL 数据库将重建当前标签页物理连接'
-                : '切换当前标签页会话的默认数据库 (USE)'
+                ? t('wb.query.switchDbReconnectTitle')
+                : t('wb.query.switchDbUseTitle')
             "
             @change="wsStore.switchQueryDatabase(tab.id, ($event.target as HTMLSelectElement).value)"
           >
-            <option v-if="!tab.database" value="">选择数据库...</option>
+            <option v-if="!tab.database" value="">{{ t('wb.query.selectDbPlaceholder') }}</option>
             <option v-for="db in databases" :key="db.name" :value="db.name">
               {{ db.name }}
             </option>
@@ -384,8 +384,8 @@ function onGridCopied(notice: GridCopyNotice) {
             :disabled="!queryReady"
             :title="
               dialect === EngineType.EngineOracle
-                ? '切换当前会话的默认 Owner (ALTER SESSION SET CURRENT_SCHEMA)'
-                : '切换当前会话的 Schema (search_path)'
+                ? t('wb.query.switchOwnerTitle')
+                : t('wb.query.switchSchemaTitle')
             "
             @change="wsStore.switchQuerySchema(tab.id, ($event.target as HTMLSelectElement).value)"
           >
@@ -395,7 +395,7 @@ function onGridCopied(notice: GridCopyNotice) {
               disabled
               selected
             >
-              (Schema 未知)
+              {{ t('wb.query.unknownSchemaOption') }}
             </option>
             <option
               v-if="tab.schemaKnown && !tab.schema"
@@ -403,7 +403,7 @@ function onGridCopied(notice: GridCopyNotice) {
               disabled
               selected
             >
-              (无当前 Schema)
+              {{ t('wb.query.noCurrentSchemaOption') }}
             </option>
             <option v-for="sch in schemas" :key="sch" :value="sch" :selected="tab.schemaKnown && sch === tab.schema">
               {{ sch }}
@@ -417,9 +417,9 @@ function onGridCopied(notice: GridCopyNotice) {
         <span
           v-if="conn?.envColor === 'red'"
           class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-danger-soft text-danger"
-          title="生产环境连接：执行 DROP / TRUNCATE 或无 WHERE 的 UPDATE / DELETE 前将弹出二次确认"
+          :title="t('wb.query.prodGuardTitle')"
         >
-          生产保护
+          {{ t('wb.query.prodGuard') }}
         </span>
 
         <span
@@ -429,8 +429,8 @@ function onGridCopied(notice: GridCopyNotice) {
           :title="[
             serverPdb ? `PDB: ${serverPdb}` : '',
             serverService ? `Service: ${serverService}` : '',
-            activeConn?.serverVersion ? `版本: ${activeConn.serverVersion}` : '',
-            transportMode ? `传输: ${transportMode}` : '',
+            activeConn?.serverVersion ? t('wb.common.versionLabel', { version: activeConn.serverVersion }) : '',
+            transportMode ? t('wb.common.transportLabel', { mode: transportMode }) : '',
           ].filter(Boolean).join(' · ')"
         >
           {{ [serverPdb ? `PDB ${serverPdb}` : '', transportMode].filter(Boolean).join(' · ') }}
@@ -442,12 +442,12 @@ function onGridCopied(notice: GridCopyNotice) {
           class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-warning-soft text-warning"
           :title="
             conn?.readOnly
-              ? '受限查询，数据库权限由账号决定 (支持单条受限 SELECT / JOIN / CTE / 聚合，禁止写入/DDL/PLSQL)'
-              : '自由 SQL 编辑器仍保持受限只读查询 (仅支持单条受限 SELECT / JOIN / CTE / 聚合)；数据增删改请使用表浏览事务网格，对象清理请使用库总览'
+              ? t('wb.query.restrictedRoConnTitle')
+              : t('wb.query.restrictedWritableConnTitle')
           "
         >
           <Shield class="w-3 h-3" />
-          受限只读查询
+          {{ t('wb.query.restrictedRoBadge') }}
         </span>
 
         <span
@@ -455,18 +455,18 @@ function onGridCopied(notice: GridCopyNotice) {
           class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-warning-soft text-warning"
           :title="
             capabilities?.hasDatabases === false
-              ? 'SQLite 引擎级只读打开 (mode=ro + query_only=ON)'
-              : '此连接启用了客户端只读保护 (生产强只读仍以数据库账号权限为准)'
+              ? t('wb.query.roSqliteTitle')
+              : t('wb.query.roClientTitle')
           "
         >
           <Shield class="w-3 h-3" />
-          {{ capabilities?.hasDatabases === false ? '只读文件' : '只读保护' }}
+          {{ capabilities?.hasDatabases === false ? t('wb.query.roFileBadge') : t('wb.query.roBadge') }}
         </span>
 
         <span
           class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-medium"
           :class="sessionPill.pillClass"
-          :title="tab.serverConnId ? `独立物理连接 ID: #${tab.serverConnId}` : '后端确认的会话状态'"
+          :title="tab.serverConnId ? t('wb.query.serverConnIdTitle', { id: tab.serverConnId }) : t('wb.query.sessionStateTitle')"
         >
           <span class="w-2 h-2 rounded-full shrink-0" :class="sessionPill.dotClass" />
           {{ sessionPill.label }}
@@ -481,18 +481,18 @@ function onGridCopied(notice: GridCopyNotice) {
           @click="wsStore.reconnectQueryTab(tab.id)"
         >
           <RefreshCw class="w-3.5 h-3.5" />
-          重连
+          {{ t('wb.query.reconnect') }}
         </button>
 
         <button
           type="button"
           class="btn btn-sm"
           :class="tab.historyOpen ? 'btn-active' : ''"
-          title="查看当前连接的查询历史"
+          :title="t('wb.query.historyTitle')"
           @click="wsStore.setQueryHistoryOpen(tab.id, !tab.historyOpen)"
         >
           <History class="w-3.5 h-3.5" />
-          历史
+          {{ t('wb.query.history') }}
         </button>
       </div>
     </div>
@@ -519,7 +519,7 @@ function onGridCopied(notice: GridCopyNotice) {
       <div
         class="splitter-h"
         :class="draggingSplit ? 'dragging' : ''"
-        title="拖动调整编辑器与结果区高度"
+        :title="t('wb.query.splitResizeTitle')"
         @mousedown="startSplitDrag"
       />
 
@@ -566,7 +566,7 @@ function onGridCopied(notice: GridCopyNotice) {
             >
               <AlertTriangle v-if="st.error" class="w-3 h-3 text-danger" />
               <CheckCircle2 v-else class="w-3 h-3 text-success" />
-              {{ st.isResultSet ? `结果 ${idx + 1}` : `语句 ${idx + 1}` }}
+              {{ st.isResultSet ? t('wb.query.resultTab', { index: idx + 1 }) : t('wb.query.statementTab', { index: idx + 1 }) }}
             </button>
 
             <button
@@ -576,7 +576,7 @@ function onGridCopied(notice: GridCopyNotice) {
               :class="tab.activeResultIdx === -1 ? 'btn-active' : 'btn-ghost'"
               @click="wsStore.setQueryActiveResult(tab.id, -1)"
             >
-              执行明细 ({{ tab.statements.length }})
+              {{ t('wb.query.messagesTab', { count: tab.statements.length }) }}
             </button>
 
             <button
@@ -590,7 +590,7 @@ function onGridCopied(notice: GridCopyNotice) {
               <Loader2 v-if="tab.explainLoading" class="w-3 h-3 animate-spin text-accent" />
               <AlertTriangle v-else-if="tab.explainError" class="w-3 h-3 text-danger" />
               <ListTree v-else class="w-3 h-3 text-accent" />
-              <span>执行计划</span>
+              <span>{{ t('wb.query.explainTab') }}</span>
               <span
                 v-if="tab.explainResult?.warnings && tab.explainResult.warnings.length > 0"
                 class="px-1 rounded-full text-[10px] bg-warning-soft text-warning font-mono-tabular"
@@ -613,14 +613,14 @@ function onGridCopied(notice: GridCopyNotice) {
             <template #prefix>
               <span
                 class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-accent-soft text-accent-text"
-                title="编辑器 SQL 仅执行一次；翻页只读取本次结果快照，绝不重跑 SQL"
+                :title="t('wb.query.snapshotBadgeTitle')"
               >
-                一次性快照
+                {{ t('wb.query.snapshotBadge') }}
               </span>
             </template>
             <template #summary>
               <span class="font-mono-tabular text-[11px] text-ink-muted">
-                已缓冲 {{ activeStatement.totalBuffered ?? 0 }} 行 · {{ formatDuration(activeStatement.durationMs) }}
+                {{ t('wb.query.bufferedSummary', { count: activeStatement.totalBuffered ?? 0, duration: formatDuration(activeStatement.durationMs) }) }}
               </span>
             </template>
           </PaginationBar>
@@ -635,8 +635,8 @@ function onGridCopied(notice: GridCopyNotice) {
           <span>{{
             activeStatement.limitReason ||
             (dialect === EngineType.EngineOracle
-              ? '结果已达到单次快照缓存上限并截断，建议加上 FETCH FIRST 或缩小筛选范围。'
-              : '结果已达到单次快照缓存上限并截断，建议加上 LIMIT 或导出。')
+              ? t('wb.query.limitWarningOracle')
+              : t('wb.query.limitWarningDefault'))
           }}</span>
         </div>
 
@@ -644,7 +644,7 @@ function onGridCopied(notice: GridCopyNotice) {
         <template v-if="tab.activeResultIdx === -2 && hasExplainPane">
           <div v-if="tab.explainLoading" class="flex-1 flex items-center justify-center gap-2 text-xs text-ink-muted">
             <Loader2 class="w-4 h-4 animate-spin text-accent" />
-            <span>正在生成执行计划 (仅估算计划，不执行查询)...</span>
+            <span>{{ t('wb.query.explainLoading') }}</span>
           </div>
           <div
             v-else-if="tab.explainError"
@@ -654,7 +654,7 @@ function onGridCopied(notice: GridCopyNotice) {
             <div class="rounded-lg border border-danger bg-danger-soft text-danger p-3 text-xs space-y-1">
               <div class="font-semibold flex items-center gap-1.5">
                 <AlertTriangle class="w-4 h-4 shrink-0" />
-                <span>获取执行计划失败 ({{ tab.explainError.code }})</span>
+                <span>{{ t('wb.query.explainErrorTitle', { code: tab.explainError.code }) }}</span>
               </div>
               <div>{{ tab.explainError.message }}</div>
               <div v-if="tab.explainError.detail" class="font-mono-tabular opacity-85">{{ tab.explainError.detail }}</div>
@@ -671,14 +671,14 @@ function onGridCopied(notice: GridCopyNotice) {
               class="rounded-lg border border-border bg-surface p-2.5 text-xs space-y-1"
             >
               <div class="flex items-center justify-between gap-2">
-                <span class="font-semibold text-ink">语句 #{{ st.index + 1 }} (第 {{ st.startLine }} 行)</span>
+                <span class="font-semibold text-ink">{{ t('wb.query.stmtLogHeader', { index: st.index + 1, line: st.startLine }) }}</span>
                 <span class="font-mono-tabular text-[11px] text-ink-muted">
                   {{
                     st.error
-                      ? `失败 (${st.error.code})`
+                      ? t('wb.query.stmtLogFailed', { code: st.error.code })
                       : st.isResultSet
-                        ? `返回 ${st.totalBuffered ?? 0} 行`
-                        : `影响 ${st.affectedRows} 行`
+                        ? t('wb.query.stmtLogReturned', { count: st.totalBuffered ?? 0 })
+                        : t('wb.query.stmtLogAffected', { count: st.affectedRows })
                   }}
                   · {{ formatDuration(st.durationMs) }}
                 </span>
@@ -710,10 +710,10 @@ function onGridCopied(notice: GridCopyNotice) {
           <div class="flex-1 flex flex-col items-center justify-center gap-2 p-6 text-center">
             <CheckCircle2 class="w-7 h-7 text-success" />
             <div class="text-sm font-medium text-ink">
-              执行成功 · 影响 {{ activeStatement.affectedRows }} 行
+              {{ t('wb.query.execSuccessAffected', { count: activeStatement.affectedRows }) }}
             </div>
             <div class="text-xs font-mono-tabular text-ink-muted">
-              耗时 {{ formatDuration(activeStatement.durationMs) }} · 会话状态：{{ sessionPill.label }}
+              {{ t('wb.query.execSuccessMeta', { duration: formatDuration(activeStatement.durationMs), state: sessionPill.label }) }}
             </div>
           </div>
         </template>
@@ -724,22 +724,22 @@ function onGridCopied(notice: GridCopyNotice) {
               <RefreshCw class="w-4 h-4 animate-spin text-accent" />
               <span>{{
                 supportsGracefulCancel
-                  ? '正在独立物理会话中执行 SQL，按 Esc 可随时取消...'
-                  : '正在独立物理会话中执行受限只读 SQL，按 Esc 可中断并断开该标签...'
+                  ? t('wb.query.runningGracefulHint')
+                  : t('wb.query.runningInterruptHint')
               }}</span>
             </div>
             <template v-else>
               <div v-if="isRestrictedReadOnly" data-testid="query-restricted-notice">
                 <template v-if="conn?.readOnly">
-                  受限查询，数据库权限由账号决定 · 每个查询标签页独占一条只读物理连接
+                  {{ t('wb.query.readyRestrictedRo') }}
                 </template>
                 <template v-else>
-                  受限查询，数据库权限由账号决定 · 自由编辑器 SQL 保持只读，数据写入请使用表浏览事务网格
+                  {{ t('wb.query.readyRestrictedWritable') }}
                 </template>
               </div>
-              <div v-else>准备就绪 · 每个查询标签页独占一条物理连接</div>
+              <div v-else>{{ t('wb.query.readyDefault') }}</div>
               <div class="opacity-80">
-                按 <kbd class="px-1.5 py-0.5 rounded border border-border-strong text-[11px]">Ctrl+Enter</kbd> 运行当前语句，翻页只读快照绝不重跑 SQL
+                {{ t('wb.query.shortcutPrefix') }}<kbd class="px-1.5 py-0.5 rounded border border-border-strong text-[11px]">Ctrl+Enter</kbd>{{ t('wb.query.shortcutSuffix') }}
               </div>
             </template>
           </div>
@@ -753,7 +753,7 @@ function onGridCopied(notice: GridCopyNotice) {
       class="absolute top-0 right-0 bottom-0 w-96 max-w-full border-l border-border-strong bg-elevated shadow-xl z-20 flex flex-col"
     >
       <div class="h-10 px-3 border-b border-border flex items-center justify-between shrink-0">
-        <span class="font-semibold text-xs text-ink">最近查询历史 (点击填入编辑器)</span>
+        <span class="font-semibold text-xs text-ink">{{ t('wb.query.historyDrawerTitle') }}</span>
         <button
           type="button"
           class="btn btn-ghost btn-icon-sm"
@@ -765,7 +765,7 @@ function onGridCopied(notice: GridCopyNotice) {
 
       <div class="flex-1 overflow-auto p-2 space-y-1.5">
         <div v-if="tab.history.length === 0" class="py-10 text-center text-xs text-ink-muted">
-          暂无执行历史记录
+          {{ t('wb.query.historyEmpty') }}
         </div>
         <button
           v-for="item in tab.history"
