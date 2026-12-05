@@ -1532,3 +1532,195 @@ func TestCompare_SQLiteCyclicModifiedFKMovesSkippedCleanly(t *testing.T) {
 		t.Fatalf("expected top-level cyclic warning, got: %v", res.Warnings)
 	}
 }
+
+func TestCompare_TransitiveSkippedCreateAndModifiedParentPropagation(t *testing.T) {
+	t.Run("SQLite_CyclicModifiedParentsSkipChildAndGrandchildCreates", func(t *testing.T) {
+		// Cyclic modified parents: p <-> q
+		// Deferred source-only child: c -> p(new_key)
+		// Deferred source-only grandchild: g -> c(id)
+		// Independent source-only table: indep (must still generate CREATE TABLE!)
+		srcP := &dto.TableDesignSpec{
+			Database: "main", Table: "p", Dialect: dto.EngineSQLite,
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "INTEGER", PrimaryKey: true},
+				{Name: "new_key", DataType: "TEXT", Nullable: false},
+				{Name: "q_key", DataType: "TEXT"},
+			},
+			Indexes:     []dto.DesignerIndex{{Name: "uq_p_new", Unique: true, Columns: []string{"new_key"}}},
+			ForeignKeys: []dto.DesignerForeignKey{{Columns: []string{"q_key"}, RefTable: "q", RefColumns: []string{"new_key"}}},
+		}
+		dstP := &dto.TableDesignSpec{
+			Database: "main", Table: "p", Dialect: dto.EngineSQLite,
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "INTEGER", PrimaryKey: true},
+				{Name: "new_key", DataType: "TEXT", Nullable: false},
+				{Name: "q_key", DataType: "TEXT"},
+			},
+		}
+		srcQ := &dto.TableDesignSpec{
+			Database: "main", Table: "q", Dialect: dto.EngineSQLite,
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "INTEGER", PrimaryKey: true},
+				{Name: "new_key", DataType: "TEXT", Nullable: false},
+				{Name: "p_key", DataType: "TEXT"},
+			},
+			Indexes:     []dto.DesignerIndex{{Name: "uq_q_new", Unique: true, Columns: []string{"new_key"}}},
+			ForeignKeys: []dto.DesignerForeignKey{{Columns: []string{"p_key"}, RefTable: "p", RefColumns: []string{"new_key"}}},
+		}
+		dstQ := &dto.TableDesignSpec{
+			Database: "main", Table: "q", Dialect: dto.EngineSQLite,
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "INTEGER", PrimaryKey: true},
+				{Name: "new_key", DataType: "TEXT", Nullable: false},
+				{Name: "p_key", DataType: "TEXT"},
+			},
+		}
+		srcC := &dto.TableDesignSpec{
+			Database: "main", Table: "c", Dialect: dto.EngineSQLite,
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "INTEGER", PrimaryKey: true},
+				{Name: "p_key", DataType: "TEXT", Nullable: false},
+			},
+			ForeignKeys: []dto.DesignerForeignKey{{Columns: []string{"p_key"}, RefTable: "p", RefColumns: []string{"new_key"}}},
+		}
+		srcG := &dto.TableDesignSpec{
+			Database: "main", Table: "g", Dialect: dto.EngineSQLite,
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "INTEGER", PrimaryKey: true},
+				{Name: "c_id", DataType: "INTEGER", Nullable: false},
+			},
+			ForeignKeys: []dto.DesignerForeignKey{{Columns: []string{"c_id"}, RefTable: "c", RefColumns: []string{"id"}}},
+		}
+		srcIndep := &dto.TableDesignSpec{
+			Database: "main", Table: "indep", Dialect: dto.EngineSQLite,
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "INTEGER", PrimaryKey: true},
+				{Name: "note", DataType: "TEXT"},
+			},
+		}
+
+		res := schemadiff.Compare(schemadiff.CompareInput{
+			SourceEngine: dto.EngineSQLite, TargetEngine: dto.EngineSQLite,
+			SourceDatabase: "main", TargetDatabase: "main",
+			SourceTables: []*dto.TableDesignSpec{srcG, srcC, srcP, srcQ, srcIndep},
+			TargetTables: []*dto.TableDesignSpec{dstP, dstQ},
+		})
+
+		for _, skippedName := range []string{"p", "q", "c", "g"} {
+			item := findTable(t, res, skippedName)
+			if len(item.UnsupportedReasons) == 0 {
+				t.Fatalf("expected UnsupportedReasons on skipped table %s, got: %+v", skippedName, item)
+			}
+			if stmts := sqlsplit.Split(item.SyncSQL, sqlsplit.DialectSQLite); len(stmts) != 0 {
+				t.Fatalf("skipped table %s must emit 0 executable statements, got:\n%s", skippedName, item.SyncSQL)
+			}
+		}
+		for _, createdName := range []string{"c", "g"} {
+			item := findTable(t, res, createdName)
+			if !strings.HasPrefix(item.SyncSQL, "-- [跳过创建表 "+createdName+"]") {
+				t.Fatalf("expected skip-create comment for %s, got:\n%s", createdName, item.SyncSQL)
+			}
+		}
+		if strings.Contains(res.SyncSQL, `CREATE TABLE "main"."c"`) || strings.Contains(res.SyncSQL, `CREATE TABLE "main"."g"`) {
+			t.Fatalf("SyncSQL must NOT create c or g when parent p/q cycle was skipped:\n%s", res.SyncSQL)
+		}
+		indepItem := findTable(t, res, "indep")
+		if !strings.Contains(indepItem.SyncSQL, `CREATE TABLE "main"."indep"`) {
+			t.Fatalf("independent new table indep must still generate CREATE TABLE, got:\n%s", indepItem.SyncSQL)
+		}
+	})
+
+	t.Run("SQLite_UnsupportedSourceOnlyParentSkipsDependentChildCreate", func(t *testing.T) {
+		srcUnsupParent := &dto.TableDesignSpec{
+			Database: "main", Table: "unsup_parent", Dialect: dto.EngineSQLite,
+			Columns:            []dto.DesignerColumn{{Name: "id", DataType: "INTEGER", PrimaryKey: true}},
+			UnsupportedReasons: []string{"virtual table unsupported"},
+		}
+		srcChild := &dto.TableDesignSpec{
+			Database: "main", Table: "child_of_unsup", Dialect: dto.EngineSQLite,
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "INTEGER", PrimaryKey: true},
+				{Name: "parent_id", DataType: "INTEGER", Nullable: false},
+			},
+			ForeignKeys: []dto.DesignerForeignKey{{Columns: []string{"parent_id"}, RefTable: "unsup_parent", RefColumns: []string{"id"}}},
+		}
+		res := schemadiff.Compare(schemadiff.CompareInput{
+			SourceEngine: dto.EngineSQLite, TargetEngine: dto.EngineSQLite,
+			SourceDatabase: "main", TargetDatabase: "main",
+			SourceTables: []*dto.TableDesignSpec{srcChild, srcUnsupParent},
+		})
+		childItem := findTable(t, res, "child_of_unsup")
+		if len(childItem.UnsupportedReasons) == 0 || !strings.HasPrefix(childItem.SyncSQL, "-- [跳过创建表 child_of_unsup]") {
+			t.Fatalf("expected child_of_unsup to be skipped cleanly when parent is unsupported, got: %+v", childItem)
+		}
+		if stmts := sqlsplit.Split(childItem.SyncSQL, sqlsplit.DialectSQLite); len(stmts) != 0 {
+			t.Fatalf("child_of_unsup must emit 0 executable statements, got:\n%s", childItem.SyncSQL)
+		}
+	})
+
+	t.Run("Postgres_SkippedStage1ParentSkipsChildCreateAndDependentModifiedTable", func(t *testing.T) {
+		// bad_parent has an expression index (fails Create planning) -> skipped in Stage 1.
+		// child_of_bad (only_in_source) and mod_refs_bad (modified) both reference bad_parent -> both skipped!
+		// good_table (only_in_source) still creates cleanly!
+		srcBadParent := &dto.TableDesignSpec{
+			Database: "app", Schema: "public", Table: "bad_parent", Dialect: dto.EnginePostgres,
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "BIGINT", PrimaryKey: true},
+				{Name: "code", DataType: "TEXT"},
+			},
+			Indexes: []dto.DesignerIndex{
+				{Name: "idx_bad_expr", IsExpression: true, RawCreateSQL: `CREATE INDEX idx_bad_expr ON bad_parent (lower(code))`},
+			},
+		}
+		srcChild := &dto.TableDesignSpec{
+			Database: "app", Schema: "public", Table: "child_of_bad", Dialect: dto.EnginePostgres,
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "BIGINT", PrimaryKey: true},
+				{Name: "bad_id", DataType: "BIGINT", Nullable: false},
+			},
+			ForeignKeys: []dto.DesignerForeignKey{
+				{Name: "fk_c_bad", Columns: []string{"bad_id"}, RefSchema: "public", RefTable: "bad_parent", RefColumns: []string{"id"}},
+			},
+		}
+		srcMod := &dto.TableDesignSpec{
+			Database: "app", Schema: "public", Table: "mod_refs_bad", Dialect: dto.EnginePostgres,
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "BIGINT", PrimaryKey: true},
+				{Name: "bad_id", DataType: "BIGINT"},
+			},
+			ForeignKeys: []dto.DesignerForeignKey{
+				{Name: "fk_m_bad", Columns: []string{"bad_id"}, RefSchema: "public", RefTable: "bad_parent", RefColumns: []string{"id"}},
+			},
+		}
+		dstMod := &dto.TableDesignSpec{
+			Database: "app", Schema: "public", Table: "mod_refs_bad", Dialect: dto.EnginePostgres,
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "BIGINT", PrimaryKey: true},
+				{Name: "bad_id", DataType: "BIGINT"},
+			},
+		}
+		srcGood := &dto.TableDesignSpec{
+			Database: "app", Schema: "public", Table: "good_table", Dialect: dto.EnginePostgres,
+			Columns: []dto.DesignerColumn{{Name: "id", DataType: "BIGINT", PrimaryKey: true}},
+		}
+
+		res := schemadiff.Compare(schemadiff.CompareInput{
+			SourceEngine: dto.EnginePostgres, TargetEngine: dto.EnginePostgres,
+			SourceDatabase: "app", SourceSchema: "public", TargetDatabase: "app", TargetSchema: "public",
+			SourceTables: []*dto.TableDesignSpec{srcChild, srcBadParent, srcMod, srcGood},
+			TargetTables: []*dto.TableDesignSpec{dstMod},
+		})
+		for _, skippedName := range []string{"bad_parent", "child_of_bad", "mod_refs_bad"} {
+			item := findTable(t, res, skippedName)
+			if len(item.UnsupportedReasons) == 0 {
+				t.Fatalf("expected UnsupportedReasons on %s, got: %+v", skippedName, item)
+			}
+			if stmts := sqlsplit.Split(item.SyncSQL, sqlsplit.DialectPostgres); len(stmts) != 0 {
+				t.Fatalf("skipped table %s must emit 0 executable statements, got:\n%s", skippedName, item.SyncSQL)
+			}
+		}
+		if !strings.Contains(findTable(t, res, "good_table").SyncSQL, `CREATE TABLE "public"."good_table"`) {
+			t.Fatalf("independent good_table must still generate CREATE TABLE:\n%s", res.SyncSQL)
+		}
+	})
+}

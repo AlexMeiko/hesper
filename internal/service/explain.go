@@ -102,7 +102,7 @@ func (s *QueryService) ExplainSQL(ctx context.Context, req dto.ExplainSQLRequest
 						if !info.CurrentSchemaKnown || info.SessionState == dto.SessionAliveFailedTx || (hasSP && pathSig == "") {
 							return dto.NewAppError(
 								dto.ErrSchemaChanged,
-								"当前标签页的 PostgreSQL search_path 状态未知或处于中止事务中，无法在独立分析连接上可靠复现，请使用 schema.table 限定表名或恢复会话后重试",
+								"当前标签页的 PostgreSQL search_path 状态未知或处于中止事务中，无法在独立分析连接上可靠复现，请显式选择 Schema 或恢复/重连会话后重试",
 								fmt.Sprintf("tabId=%s sessionState=%s schemaKnown=%v hasPathSig=%v", tabID, info.SessionState, info.CurrentSchemaKnown, pathSig != ""),
 							)
 						}
@@ -111,14 +111,14 @@ func (s *QueryService) ExplainSQL(ctx context.Context, req dto.ExplainSQLRequest
 							if rawSchemas == nil {
 								return dto.NewAppError(
 									dto.ErrSchemaChanged,
-									"无法解析当前标签页的 PostgreSQL search_path，请使用 schema.table 限定表名或重连会话后重试",
+									"无法解析当前标签页的 PostgreSQL search_path，请显式选择 Schema 或重连会话后重试",
 									fmt.Sprintf("tabId=%s pathSig=%q", tabID, pathSig),
 								)
 							}
 							if hasPGTempSchema(rawSchemas) {
 								return dto.NewAppError(
 									dto.ErrSchemaChanged,
-									"当前标签页会话包含临时表 Schema (pg_temp)，独立的只读分析连接无法复现临时表遮蔽关系，请使用 schema.table 限定表名或显式选择 Schema 后重试",
+									"当前标签页会话包含临时表 Schema (pg_temp)，独立的只读分析连接无法复现临时表遮蔽关系，请显式选择 Schema 后重试",
 									fmt.Sprintf("tabId=%s schemas=%v", tabID, rawSchemas),
 								)
 							}

@@ -187,10 +187,11 @@ type matchedTableEntry struct {
 }
 
 type deferredFKJob struct {
-	entryIdx  int
-	tableName string
-	sqlText   string
-	warnings  []string
+	entryIdx    int
+	tableName   string
+	sqlText     string
+	warnings    []string
+	deferredFKs []dto.DesignerForeignKey
 }
 
 func compareSchemaTables(in CompareInput, res *dto.SchemaDiffResult) {
@@ -259,6 +260,16 @@ func compareSchemaTables(in CompareInput, res *dto.SchemaDiffResult) {
 		}
 	}
 
+	skippedCreatedSpecs := make([]*dto.TableDesignSpec, 0)
+	skippedModifiedParents := make([]*dto.TableDesignSpec, 0)
+	for _, ue := range unsupportedEntries {
+		if ue.src != nil && ue.dst == nil {
+			skippedCreatedSpecs = append(skippedCreatedSpecs, ue.src)
+		} else if ue.src != nil && ue.dst != nil {
+			skippedModifiedParents = append(skippedModifiedParents, ue.dst)
+		}
+	}
+
 	// 1. CREATE TABLE for immediate only_in_source tables in FK dependency order.
 	if len(immediateCreates) > 0 {
 		orderedCreates, cyclic := topoSortCreateEntries(in.SourceEngine, in.TargetEngine, srcScope, immediateCreates)
@@ -268,6 +279,27 @@ func compareSchemaTables(in CompareInput, res *dto.SchemaDiffResult) {
 		}
 		var createBlocks []string
 		for _, e := range orderedCreates {
+			if blockedParent, blocked := findSkippedCreatedParent(in, srcScope, e.src.Table, e.src.ForeignKeys, skippedCreatedSpecs); blocked {
+				reason := fmt.Sprintf("表 %s 的外键依赖新增父表 %s，但父表已跳过创建，已跳过建表", e.src.Table, blockedParent)
+				skipSQL := fmt.Sprintf("-- [跳过创建表 %s] %s", sanitizeCommentInline(e.src.Table), sanitizeCommentInline(reason))
+				res.Tables[e.itemIdx].SyncSQL = skipSQL
+				res.Tables[e.itemIdx].UnsupportedReasons = appendUniqueStrings(res.Tables[e.itemIdx].UnsupportedReasons, reason)
+				res.Warnings = appendUniqueStrings(res.Warnings, reason)
+				skippedCreatedSpecs = append(skippedCreatedSpecs, e.src)
+				createBlocks = append(createBlocks, skipSQL)
+				continue
+			}
+			if blockedParent, blocked := findSkippedModifiedParent(in, srcScope, e.src.ForeignKeys, skippedModifiedParents); blocked {
+				reason := fmt.Sprintf("表 %s 的外键依赖父表 %s 的新增约束，但父表因不支持变更已被跳过，已跳过建表", e.src.Table, blockedParent)
+				skipSQL := fmt.Sprintf("-- [跳过创建表 %s] %s", sanitizeCommentInline(e.src.Table), sanitizeCommentInline(reason))
+				res.Tables[e.itemIdx].SyncSQL = skipSQL
+				res.Tables[e.itemIdx].UnsupportedReasons = appendUniqueStrings(res.Tables[e.itemIdx].UnsupportedReasons, reason)
+				res.Warnings = appendUniqueStrings(res.Warnings, reason)
+				skippedCreatedSpecs = append(skippedCreatedSpecs, e.src)
+				createBlocks = append(createBlocks, skipSQL)
+				continue
+			}
+
 			specForCreate := e.src
 			var deferredFKs []dto.DesignerForeignKey
 			if in.TargetEngine != dto.EngineSQLite && len(modifiedDstSpecs) > 0 && len(e.src.ForeignKeys) > 0 {
@@ -297,6 +329,7 @@ func compareSchemaTables(in CompareInput, res *dto.SchemaDiffResult) {
 					res.Tables[e.itemIdx].SyncWarnings = appendUniqueStrings(res.Tables[e.itemIdx].SyncWarnings, fkWarns...)
 					res.Tables[e.itemIdx].UnsupportedReasons = appendUniqueStrings(res.Tables[e.itemIdx].UnsupportedReasons, fkUnsup...)
 					res.Warnings = appendUniqueStrings(res.Warnings, fmt.Sprintf("表 %s 的延迟外键无法自动生成同步语句，已跳过建表以避免产生不完整约束: %s", e.src.Table, strings.Join(fkUnsup, "; ")))
+					skippedCreatedSpecs = append(skippedCreatedSpecs, e.src)
 					createBlocks = append(createBlocks, skipSQL)
 					continue
 				}
@@ -310,12 +343,14 @@ func compareSchemaTables(in CompareInput, res *dto.SchemaDiffResult) {
 			if len(unsup) > 0 {
 				res.Tables[e.itemIdx].UnsupportedReasons = appendUniqueStrings(res.Tables[e.itemIdx].UnsupportedReasons, unsup...)
 				res.Warnings = appendUniqueStrings(res.Warnings, fmt.Sprintf("表 %s 无法自动生成 CREATE 同步语句: %s", e.src.Table, strings.Join(unsup, "; ")))
+				skippedCreatedSpecs = append(skippedCreatedSpecs, e.src)
 			} else if len(deferredFKs) > 0 {
 				deferredFKJobs = append(deferredFKJobs, deferredFKJob{
-					entryIdx:  e.itemIdx,
-					tableName: e.src.Table,
-					sqlText:   prePlannedFKSQL,
-					warnings:  prePlannedFKWarns,
+					entryIdx:    e.itemIdx,
+					tableName:   e.src.Table,
+					sqlText:     prePlannedFKSQL,
+					warnings:    prePlannedFKWarns,
+					deferredFKs: deferredFKs,
 				})
 			}
 			if sqlText != "" {
@@ -328,7 +363,6 @@ func compareSchemaTables(in CompareInput, res *dto.SchemaDiffResult) {
 	}
 
 	// 2. ALTER TABLE / SQLite safe rebuild for modified tables.
-	skippedModifiedParents := make([]*dto.TableDesignSpec, 0)
 	if len(modifiedEntries) > 0 {
 		dstScope := effectiveOwnerScope(in.TargetEngine, in.TargetDatabase, in.TargetSchema)
 		orderedModified := modifiedEntries
@@ -355,6 +389,44 @@ func compareSchemaTables(in CompareInput, res *dto.SchemaDiffResult) {
 				alterBlocks = append(alterBlocks, skipSQL)
 				skippedModifiedParents = append(skippedModifiedParents, e.dst)
 				continue
+			}
+
+			// Do not emit an ALTER/rebuild referencing a source-only parent table skipped in Stage 1,
+			// or (on SQLite) a modified parent/child table whose prerequisite constraint update was skipped earlier in Stage 2.
+			if blockedParent, blocked := findSkippedCreatedParent(in, srcScope, e.src.Table, e.src.ForeignKeys, skippedCreatedSpecs); blocked {
+				reason := fmt.Sprintf("表 %s 的外键依赖新增父表 %s，但父表已跳过创建，已跳过表修改", e.dst.Table, blockedParent)
+				skipSQL := fmt.Sprintf("-- [跳过修改表 %s] %s", sanitizeCommentInline(e.dst.Table), sanitizeCommentInline(reason))
+				res.Tables[e.itemIdx].SyncSQL = skipSQL
+				res.Tables[e.itemIdx].RequiresRebuild = false
+				res.Tables[e.itemIdx].UnsupportedReasons = appendUniqueStrings(res.Tables[e.itemIdx].UnsupportedReasons, reason)
+				res.Warnings = appendUniqueStrings(res.Warnings, reason)
+				alterBlocks = append(alterBlocks, skipSQL)
+				skippedModifiedParents = append(skippedModifiedParents, e.dst)
+				continue
+			}
+			if in.TargetEngine == dto.EngineSQLite && len(skippedModifiedParents) > 0 {
+				if blockedParent, blocked := findSkippedModifiedParent(in, srcScope, e.src.ForeignKeys, skippedModifiedParents); blocked {
+					reason := fmt.Sprintf("表 %s 的外键依赖父表 %s 的新增约束，但父表因循环依赖或不支持变更已被跳过，已跳过表修改", e.dst.Table, blockedParent)
+					skipSQL := fmt.Sprintf("-- [跳过修改表 %s] %s", sanitizeCommentInline(e.dst.Table), sanitizeCommentInline(reason))
+					res.Tables[e.itemIdx].SyncSQL = skipSQL
+					res.Tables[e.itemIdx].RequiresRebuild = false
+					res.Tables[e.itemIdx].UnsupportedReasons = appendUniqueStrings(res.Tables[e.itemIdx].UnsupportedReasons, reason)
+					res.Warnings = appendUniqueStrings(res.Warnings, reason)
+					alterBlocks = append(alterBlocks, skipSQL)
+					skippedModifiedParents = append(skippedModifiedParents, e.dst)
+					continue
+				}
+				if blockedChild, blocked := findSkippedModifiedChildHoldingDroppedKey(in, dstScope, e.src, e.dst, skippedModifiedParents); blocked {
+					reason := fmt.Sprintf("子表 %s 当前外键仍依赖表 %s 待移除的约束，但子表修改已被跳过，已跳过表修改", blockedChild, e.dst.Table)
+					skipSQL := fmt.Sprintf("-- [跳过修改表 %s] %s", sanitizeCommentInline(e.dst.Table), sanitizeCommentInline(reason))
+					res.Tables[e.itemIdx].SyncSQL = skipSQL
+					res.Tables[e.itemIdx].RequiresRebuild = false
+					res.Tables[e.itemIdx].UnsupportedReasons = appendUniqueStrings(res.Tables[e.itemIdx].UnsupportedReasons, reason)
+					res.Warnings = appendUniqueStrings(res.Warnings, reason)
+					alterBlocks = append(alterBlocks, skipSQL)
+					skippedModifiedParents = append(skippedModifiedParents, e.dst)
+					continue
+				}
 			}
 
 			srcForAlter := e.src
@@ -433,10 +505,11 @@ func compareSchemaTables(in CompareInput, res *dto.SchemaDiffResult) {
 				skippedModifiedParents = append(skippedModifiedParents, e.dst)
 			} else if len(deferredFKs) > 0 {
 				deferredFKJobs = append(deferredFKJobs, deferredFKJob{
-					entryIdx:  e.itemIdx,
-					tableName: e.dst.Table,
-					sqlText:   prePlannedFKSQL,
-					warnings:  prePlannedFKWarns,
+					entryIdx:    e.itemIdx,
+					tableName:   e.dst.Table,
+					sqlText:     prePlannedFKSQL,
+					warnings:    prePlannedFKWarns,
+					deferredFKs: deferredFKs,
 				})
 			}
 			if sqlText != "" {
@@ -455,33 +528,58 @@ func compareSchemaTables(in CompareInput, res *dto.SchemaDiffResult) {
 			warn := fmt.Sprintf("检测到延迟新增表之间存在循环外键依赖 (%s)，建表顺序已按名称排序；执行前可能需要分步添加外键", strings.Join(cyclic, ", "))
 			res.Warnings = appendUniqueStrings(res.Warnings, warn)
 		}
-		var deferredBlocks []string
-		for _, e := range orderedDeferred {
-			blockedBySkippedParent := false
-			if len(skippedModifiedParents) > 0 {
-				for _, fk := range e.src.ForeignKeys {
-					if fkDependsOnModifiedParentConstraint(in, srcScope, fk, skippedModifiedParents) {
-						reason := fmt.Sprintf("表 %s 的外键依赖父表 %s 的新增约束，但父表因循环依赖或不支持变更已被跳过，已跳过建表", e.src.Table, fk.RefTable)
-						skipSQL := fmt.Sprintf("-- [跳过创建表 %s] %s", sanitizeCommentInline(e.src.Table), sanitizeCommentInline(reason))
-						res.Tables[e.itemIdx].SyncSQL = skipSQL
-						res.Tables[e.itemIdx].UnsupportedReasons = appendUniqueStrings(res.Tables[e.itemIdx].UnsupportedReasons, reason)
-						res.Warnings = appendUniqueStrings(res.Warnings, reason)
-						deferredBlocks = append(deferredBlocks, skipSQL)
-						blockedBySkippedParent = true
-						break
-					}
+
+		// Fixed-point transitive propagation: mark every deferred table blocked directly by a skipped
+		// modified/created parent OR transitively by another skipped deferred table (e.g. p -> c -> g).
+		deferredBlockedReason := make(map[*matchedTableEntry]string)
+		propagated := true
+		for propagated {
+			propagated = false
+			for _, e := range orderedDeferred {
+				if _, already := deferredBlockedReason[e]; already {
+					continue
+				}
+				if blockedParent, hit := findSkippedCreatedParent(in, srcScope, e.src.Table, e.src.ForeignKeys, skippedCreatedSpecs); hit {
+					deferredBlockedReason[e] = fmt.Sprintf("表 %s 的外键依赖新增父表 %s，但父表已被跳过创建，已跳过建表", e.src.Table, blockedParent)
+					skippedCreatedSpecs = append(skippedCreatedSpecs, e.src)
+					propagated = true
+					continue
+				}
+				if blockedParent, hit := findSkippedModifiedParent(in, srcScope, e.src.ForeignKeys, skippedModifiedParents); hit {
+					deferredBlockedReason[e] = fmt.Sprintf("表 %s 的外键依赖父表 %s 的新增约束，但父表因循环依赖或不支持变更已被跳过，已跳过建表", e.src.Table, blockedParent)
+					skippedCreatedSpecs = append(skippedCreatedSpecs, e.src)
+					propagated = true
 				}
 			}
-			if blockedBySkippedParent {
+		}
+
+		var deferredBlocks []string
+		for _, e := range orderedDeferred {
+			reason := deferredBlockedReason[e]
+			if reason == "" {
+				if blockedParent, hit := findSkippedCreatedParent(in, srcScope, e.src.Table, e.src.ForeignKeys, skippedCreatedSpecs); hit {
+					reason = fmt.Sprintf("表 %s 的外键依赖新增父表 %s，但父表已被跳过创建，已跳过建表", e.src.Table, blockedParent)
+					skippedCreatedSpecs = append(skippedCreatedSpecs, e.src)
+				}
+			}
+			if reason != "" {
+				skipSQL := fmt.Sprintf("-- [跳过创建表 %s] %s", sanitizeCommentInline(e.src.Table), sanitizeCommentInline(reason))
+				res.Tables[e.itemIdx].SyncSQL = skipSQL
+				res.Tables[e.itemIdx].UnsupportedReasons = appendUniqueStrings(res.Tables[e.itemIdx].UnsupportedReasons, reason)
+				res.Warnings = appendUniqueStrings(res.Warnings, reason)
+				deferredBlocks = append(deferredBlocks, skipSQL)
 				continue
 			}
+
 			sqlText, warns, unsup := buildCreateSyncSQL(in, e.src)
 			res.Tables[e.itemIdx].SyncSQL = sqlText
 			res.Tables[e.itemIdx].SyncWarnings = appendUniqueStrings(res.Tables[e.itemIdx].SyncWarnings, warns...)
-			res.Tables[e.itemIdx].SyncWarnings = appendUniqueStrings(res.Tables[e.itemIdx].SyncWarnings, "该表外键依赖已修改父表的新增约束，已延后至父表重建完成后创建")
 			if len(unsup) > 0 {
 				res.Tables[e.itemIdx].UnsupportedReasons = appendUniqueStrings(res.Tables[e.itemIdx].UnsupportedReasons, unsup...)
 				res.Warnings = appendUniqueStrings(res.Warnings, fmt.Sprintf("表 %s 无法自动生成 CREATE 同步语句: %s", e.src.Table, strings.Join(unsup, "; ")))
+				skippedCreatedSpecs = append(skippedCreatedSpecs, e.src)
+			} else {
+				res.Tables[e.itemIdx].SyncWarnings = appendUniqueStrings(res.Tables[e.itemIdx].SyncWarnings, "该表外键依赖已修改父表的新增约束，已延后至父表重建完成后创建")
 			}
 			if sqlText != "" {
 				deferredBlocks = append(deferredBlocks, sqlText)
@@ -496,6 +594,19 @@ func compareSchemaTables(in CompareInput, res *dto.SchemaDiffResult) {
 	if len(deferredFKJobs) > 0 {
 		var fkBlocks []string
 		for _, job := range deferredFKJobs {
+			if blockedParent, hit := findSkippedModifiedParent(in, srcScope, job.deferredFKs, skippedModifiedParents); hit {
+				reason := fmt.Sprintf("表 %s 的延迟外键依赖父表 %s 的新增约束，但父表修改已被跳过，已跳过延迟外键语句", job.tableName, blockedParent)
+				skipSQL := fmt.Sprintf("-- [跳过延迟外键 %s] %s", sanitizeCommentInline(job.tableName), sanitizeCommentInline(reason))
+				res.Tables[job.entryIdx].UnsupportedReasons = appendUniqueStrings(res.Tables[job.entryIdx].UnsupportedReasons, reason)
+				res.Warnings = appendUniqueStrings(res.Warnings, reason)
+				if res.Tables[job.entryIdx].SyncSQL != "" {
+					res.Tables[job.entryIdx].SyncSQL += "\n\n" + skipSQL
+				} else {
+					res.Tables[job.entryIdx].SyncSQL = skipSQL
+				}
+				fkBlocks = append(fkBlocks, skipSQL)
+				continue
+			}
 			res.Tables[job.entryIdx].SyncWarnings = appendUniqueStrings(res.Tables[job.entryIdx].SyncWarnings, job.warnings...)
 			res.Tables[job.entryIdx].SyncWarnings = appendUniqueStrings(res.Tables[job.entryIdx].SyncWarnings, "部分外键依赖已修改父表的新增主键或唯一约束，已延后至父表变更后添加")
 			if job.sqlText != "" {
@@ -1924,6 +2035,73 @@ func fkDependsOnModifiedParentConstraint(
 		return false
 	}
 	return !tableSupportsFKTarget(in.TargetEngine, dstParent, fk.RefColumns)
+}
+
+func findSkippedCreatedParent(
+	in CompareInput,
+	srcScope string,
+	selfTable string,
+	fks []dto.DesignerForeignKey,
+	skippedCreated []*dto.TableDesignSpec,
+) (string, bool) {
+	if len(fks) == 0 || len(skippedCreated) == 0 {
+		return "", false
+	}
+	for _, fk := range fks {
+		if fk.RefTable == "" || fk.RefTable == selfTable || !effectiveRefSchemaKey(in.SourceEngine, in.TargetEngine, srcScope, fk.RefSchema).local {
+			continue
+		}
+		if sp := findSpecByRefTable(in.SourceEngine, in.TargetEngine, skippedCreated, fk.RefTable); sp != nil {
+			return sp.Table, true
+		}
+	}
+	return "", false
+}
+
+func findSkippedModifiedParent(
+	in CompareInput,
+	srcScope string,
+	fks []dto.DesignerForeignKey,
+	skippedModified []*dto.TableDesignSpec,
+) (string, bool) {
+	if len(fks) == 0 || len(skippedModified) == 0 {
+		return "", false
+	}
+	for _, fk := range fks {
+		if fkDependsOnModifiedParentConstraint(in, srcScope, fk, skippedModified) {
+			return fk.RefTable, true
+		}
+	}
+	return "", false
+}
+
+func findSkippedModifiedChildHoldingDroppedKey(
+	in CompareInput,
+	dstScope string,
+	parentSrc, parentDst *dto.TableDesignSpec,
+	skippedModified []*dto.TableDesignSpec,
+) (string, bool) {
+	if parentSrc == nil || parentDst == nil || len(skippedModified) == 0 {
+		return "", false
+	}
+	parentSlice := []*dto.TableDesignSpec{parentDst}
+	for _, skippedChildDst := range skippedModified {
+		if skippedChildDst == nil || skippedChildDst.Table == parentDst.Table {
+			continue
+		}
+		for _, fk := range skippedChildDst.ForeignKeys {
+			if fk.RefTable == "" || !effectiveRefSchemaKey(in.TargetEngine, in.TargetEngine, dstScope, fk.RefSchema).local {
+				continue
+			}
+			if findSpecByRefTable(in.TargetEngine, in.TargetEngine, parentSlice, fk.RefTable) == nil {
+				continue
+			}
+			if !tableSupportsFKTarget(in.TargetEngine, parentSrc, fk.RefColumns) {
+				return skippedChildDst.Table, true
+			}
+		}
+	}
+	return "", false
 }
 
 func partitionSQLiteDeferredCreates(

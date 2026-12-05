@@ -109,7 +109,7 @@ func (c *Conn) explainQueryInternal(ctx context.Context, schema string, useExpli
 			return nil, c.classifyError(err)
 		}
 		var actualJSON string
-		if err := c.conn.QueryRow(ctx, "SELECT COALESCE(pg_catalog.array_to_json(pg_catalog.current_schemas(true))::text, '[]')").Scan(&actualJSON); err != nil {
+		if err := c.conn.QueryRow(ctx, "SELECT COALESCE(pg_catalog.array_to_json(pg_catalog.current_schemas(true))::pg_catalog.text, '[]')").Scan(&actualJSON); err != nil {
 			return nil, c.classifyError(err)
 		}
 		var actualRaw []string
@@ -120,7 +120,7 @@ func (c *Conn) explainQueryInternal(ctx context.Context, schema string, useExpli
 		if !slices.Equal(actual, expectedEffective) {
 			return nil, dto.NewAppError(
 				dto.ErrSchemaChanged,
-				fmt.Sprintf("无法在分析连接上复现会话 search_path (%s): 实际解析为 (%s)，请使用 schema.table 限定表名或重新选择 Schema",
+				fmt.Sprintf("无法在分析连接上复现会话 search_path (%s): 实际解析为 (%s)，请显式选择 Schema 或重新连接会话后重试",
 					formatPGSearchPathList(expectedEffective), formatPGSearchPathList(actual)),
 				fmt.Sprintf("expected=%v actual=%v", expectedEffective, actual),
 			)
