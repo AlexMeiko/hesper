@@ -67,18 +67,24 @@ jobs:
         id: meta
         shell: bash
         run: |
+          commit="${GITHUB_SHA::7}"
+          build_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
           else
-            echo "version=0.1.0-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+            echo "version=0.5.0-dev.g${commit}" >> "$GITHUB_OUTPUT"
           fi
+          echo "commit=${commit}" >> "$GITHUB_OUTPUT"
+          echo "build_date=${build_date}" >> "$GITHUB_OUTPUT"
 
       - name: Build Linux binary & package AppImage
         env:
           VERSION: ${{ steps.meta.outputs.version }}
+          COMMIT: ${{ steps.meta.outputs.commit }}
+          BUILD_DATE: ${{ steps.meta.outputs.build_date }}
         run: |
           mkdir -p bin
-          go build -tags production -trimpath -ldflags="-s -w" -o bin/hesper .
+          go build -tags production -trimpath -ldflags="-s -w -X hesper/internal/version.Version=${VERSION} -X hesper/internal/version.Commit=${COMMIT} -X hesper/internal/version.BuildDate=${BUILD_DATE}" -o bin/hesper .
           bash scripts/package-appimage.sh
 
       - name: Upload Linux AppImage artifact
@@ -131,12 +137,16 @@ jobs:
         id: meta
         shell: pwsh
         run: |
+          $commit = $env:GITHUB_SHA.Substring(0, 7)
+          $buildDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
           if ($env:GITHUB_REF_TYPE -eq "tag") {
             $ver = $env:GITHUB_REF_NAME -replace '^v', ''
           } else {
-            $ver = "0.1.0-" + $env:GITHUB_SHA.Substring(0, 7)
+            $ver = "0.5.0-dev.g$commit"
           }
           Add-Content -Path $env:GITHUB_OUTPUT -Value "version=$ver"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "commit=$commit"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "build_date=$buildDate"
 
       - name: Build Windows x86_64 binary & package Zip
         shell: pwsh
@@ -145,9 +155,12 @@ jobs:
           GOOS: windows
           GOARCH: amd64
           VERSION: ${{ steps.meta.outputs.version }}
+          COMMIT: ${{ steps.meta.outputs.commit }}
+          BUILD_DATE: ${{ steps.meta.outputs.build_date }}
         run: |
           New-Item -ItemType Directory -Force -Path "dist\stage" | Out-Null
-          go build -tags production -trimpath -ldflags="-s -w -H=windowsgui" -o "dist\stage\hesper.exe" .
+          $ldflags = "-s -w -H=windowsgui -X hesper/internal/version.Version=$env:VERSION -X hesper/internal/version.Commit=$env:COMMIT -X hesper/internal/version.BuildDate=$env:BUILD_DATE"
+          go build -tags production -trimpath "-ldflags=$ldflags" -o "dist\stage\hesper.exe" .
           # 如需默认绿色便携模式 (数据写入同目录 data/ 而非 %APPDATA%)，取消下一行注释：
           # New-Item -ItemType File -Force -Path "dist\stage\portable.flag" | Out-Null
           $zipName = "Hesper-$env:VERSION-windows-x86_64.zip"

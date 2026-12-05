@@ -33,6 +33,7 @@ import (
 func init() {
 	application.RegisterEvent[dto.SessionStateEvent]("session:state_changed")
 	application.RegisterEvent[dto.TransferProgressEvent]("transfer:progress")
+	application.RegisterEvent[dto.UpdateDownloadProgress]("updater:progress")
 }
 
 // Run is the application Composition Root.
@@ -92,6 +93,7 @@ func Run(paths config.Paths, assets fs.FS) error {
 	erSvc := service.NewERService(sessMgr)
 	erSvc.SetTargetSnapshotInspector(connSvc.InspectTargetSnapshot)
 	erSvc.SetSSHSecretPreparer(connSvc.PrepareRuntimeSSHCredential)
+	updaterSvc := service.NewUpdaterService(service.UpdaterServiceOptions{})
 
 	// 6. Thin Wails v3 boundary adapters.
 	connBinding := binding.NewConnectionBinding(connSvc)
@@ -102,6 +104,7 @@ func Run(paths config.Paths, assets fs.FS) error {
 	designerBinding := binding.NewDesignerBinding(designerSvc)
 	schemaDiffBinding := binding.NewSchemaDiffBinding(schemaDiffSvc)
 	erBinding := binding.NewERBinding(erSvc)
+	updaterBinding := binding.NewUpdaterBinding(updaterSvc)
 	streamBinding := binding.NewStreamBinding(querySvc)
 
 	// Optional port override for headless `-tags server` mode.
@@ -126,6 +129,7 @@ func Run(paths config.Paths, assets fs.FS) error {
 			application.NewService(designerBinding),
 			application.NewService(schemaDiffBinding),
 			application.NewService(erBinding),
+			application.NewService(updaterBinding),
 			application.NewServiceWithOptions(streamBinding, application.ServiceOptions{
 				Route: "/stream",
 			}),
@@ -142,6 +146,7 @@ func Run(paths config.Paths, assets fs.FS) error {
 			IdleTimeout:  10 * time.Minute,
 		},
 		OnShutdown: func() {
+			updaterSvc.CancelAll()
 			transferSvc.CancelAll()
 			sessMgr.CloseAll()
 			tunnelMgr.CloseAll()
@@ -155,6 +160,12 @@ func Run(paths config.Paths, assets fs.FS) error {
 	})
 	transferSvc.SetOnProgress(func(evt dto.TransferProgressEvent) {
 		app.Event.Emit("transfer:progress", evt)
+	})
+	updaterSvc.SetOnProgress(func(evt dto.UpdateDownloadProgress) {
+		app.Event.Emit("updater:progress", evt)
+	})
+	updaterSvc.SetURLOpener(func(rawURL string) error {
+		return app.Browser.OpenURL(rawURL)
 	})
 
 	mainWin := app.Window.NewWithOptions(application.WebviewWindowOptions{
@@ -248,6 +259,18 @@ func Run(paths config.Paths, assets fs.FS) error {
 			AddFilter("JSON / NDJSON 文件 (*.json, *.ndjson, *.jsonl)", "*.json;*.ndjson;*.jsonl").
 			AddFilter("所有文件 (*.*)", "*").
 			PromptForSingleSelection()
+	})
+
+	binding.AttachUpdateSavePathPicker(updaterBinding, func(defaultName string) (string, error) {
+		dlg := app.Dialog.SaveFile().
+			AttachToWindow(mainWin).
+			SetMessage("选择更新安装包保存位置").
+			AddFilter("安装包文件 (*.zip, *.AppImage, *.dmg)", "*.zip;*.AppImage;*.dmg").
+			AddFilter("所有文件 (*.*)", "*")
+		if strings.TrimSpace(defaultName) != "" {
+			dlg.SetFilename(defaultName)
+		}
+		return dlg.PromptForSingleSelection()
 	})
 
 	return app.Run()

@@ -1,0 +1,317 @@
+package updater
+
+import (
+	"bufio"
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+
+	"hesper/internal/dto"
+	"hesper/internal/version"
+)
+
+const defaultProgressInterval = 100 * time.Millisecond
+
+// DownloaderConfig configures the SHA-256 verified release asset downloader.
+type DownloaderConfig struct {
+	RepoOwner            string
+	RepoName             string
+	CurrentVersion       string
+	AllowedDownloadHosts []string
+	HTTPClient           *http.Client
+	MaxDownloadBytes     int64
+	ProgressInterval     time.Duration
+}
+
+// Downloader streams GitHub release assets to a unique temporary file, verifies SHA-256
+// before atomic replacement, and cleans up temporary files on any failure or cancellation.
+type Downloader struct {
+	repoOwner            string
+	repoName             string
+	currentVersion       string
+	allowedDownloadHosts []string
+	client               *http.Client
+	maxDownloadBytes     int64
+	progressInterval     time.Duration
+}
+
+// NewDownloader creates a hardened release asset downloader.
+func NewDownloader(cfg DownloaderConfig) *Downloader {
+	owner := strings.TrimSpace(cfg.RepoOwner)
+	if owner == "" {
+		owner = version.RepoOwner
+	}
+	repo := strings.TrimSpace(cfg.RepoName)
+	if repo == "" {
+		repo = version.RepoName
+	}
+	curVer := strings.TrimSpace(cfg.CurrentVersion)
+	if curVer == "" {
+		curVer = version.Version
+	}
+	maxBytes := cfg.MaxDownloadBytes
+	if maxBytes <= 0 {
+		maxBytes = MaxDownloadBytes
+	}
+	interval := cfg.ProgressInterval
+	if interval <= 0 {
+		interval = defaultProgressInterval
+	}
+	dlHosts := normalizeAllowedHosts(cfg.AllowedDownloadHosts, DefaultDownloadHosts)
+
+	return &Downloader{
+		repoOwner:            owner,
+		repoName:             repo,
+		currentVersion:       curVer,
+		allowedDownloadHosts: dlHosts,
+		client: newPinnedHTTPClient(cfg.HTTPClient, 0, dlHosts, 10, false, func(raw string) error {
+			_, err := ValidateDownloadURL(raw, dlHosts, owner, repo)
+			return err
+		}),
+		maxDownloadBytes: maxBytes,
+		progressInterval: interval,
+	}
+}
+
+// DownloadAndVerify downloads req.AssetURL over HTTPS from an allowed GitHub host,
+// computes SHA-256 while streaming (bounded by MaxDownloadBytes), verifies against
+// req.ExpectedSHA256, and atomically replaces req.DestPath on match.
+// Downloaded binaries are never executed.
+func (d *Downloader) DownloadAndVerify(
+	ctx context.Context,
+	req dto.UpdateDownloadRequest,
+	onProgress func(dto.UpdateDownloadProgress),
+) (*dto.UpdateDownloadResult, error) {
+	validURL, err := ValidateDownloadURL(req.AssetURL, d.allowedDownloadHosts, d.repoOwner, d.repoName)
+	if err != nil {
+		return nil, err
+	}
+
+	expectedSHA, ok := IsValidSHA256Hex(req.ExpectedSHA256)
+	if !ok {
+		return nil, dto.NewAppError(dto.ErrInvalidArgument, "缺少有效的 64 位 SHA-256 校验摘要，拒绝下载未校验安装包", "")
+	}
+
+	destPath := strings.TrimSpace(req.DestPath)
+	if destPath == "" || strings.ContainsRune(destPath, '\x00') {
+		return nil, dto.NewAppError(dto.ErrInvalidArgument, "保存路径无效", "")
+	}
+	destPath = filepath.Clean(destPath)
+
+	if st, statErr := os.Stat(destPath); statErr == nil && st.IsDir() {
+		return nil, dto.NewAppError(dto.ErrInvalidArgument, "保存路径不能是目录", destPath)
+	}
+	parentDir := filepath.Dir(destPath)
+	parentInfo, err := os.Stat(parentDir)
+	if err != nil || !parentInfo.IsDir() {
+		return nil, dto.NewAppError(dto.ErrInvalidArgument, "目标保存目录不存在", parentDir)
+	}
+
+	taskID := strings.TrimSpace(req.TaskID)
+	if taskID == "" {
+		taskID = uuid.NewString()
+	}
+
+	emit := func(status dto.UpdateDownloadStatus, downloaded, total int64) {
+		if onProgress == nil {
+			return
+		}
+		percent := calcPercent(downloaded, total)
+		if status == dto.UpdateDownloadSucceeded {
+			percent = 100
+		}
+		onProgress(dto.UpdateDownloadProgress{
+			TaskID:          taskID,
+			Status:          status,
+			BytesDownloaded: downloaded,
+			TotalBytes:      total,
+			Percent:         percent,
+		})
+	}
+
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, validURL.String(), nil)
+	if err != nil {
+		return nil, dto.NewAppError(dto.ErrInvalidArgument, "构造下载请求失败", err.Error())
+	}
+	httpReq.Header.Set("User-Agent", buildUserAgent(d.currentVersion))
+
+	resp, err := d.client.Do(httpReq)
+	if err != nil {
+		mapped := mapNetworkError(ctx, ctx, err, "下载更新安装包失败，请检查网络连接")
+		if errors.Is(ctx.Err(), context.Canceled) {
+			emit(dto.UpdateDownloadCanceled, 0, req.ExpectedSize)
+		} else {
+			emit(dto.UpdateDownloadFailed, 0, req.ExpectedSize)
+		}
+		return nil, mapped
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		emit(dto.UpdateDownloadFailed, 0, req.ExpectedSize)
+		appErr := dto.NewAppError(
+			dto.ErrConnectionFailed,
+			fmt.Sprintf("下载更新安装包失败 (HTTP %d)", resp.StatusCode),
+			"",
+		)
+		appErr.RetrySafe = resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests
+		return nil, appErr
+	}
+
+	if resp.ContentLength > d.maxDownloadBytes {
+		emit(dto.UpdateDownloadFailed, 0, resp.ContentLength)
+		return nil, dto.NewAppError(dto.ErrInternal, "安装包体积超过安全上限 (512 MiB)，已中止下载", fmt.Sprintf("contentLength=%d", resp.ContentLength))
+	}
+
+	totalBytes := resp.ContentLength
+	if totalBytes <= 0 && req.ExpectedSize > 0 {
+		totalBytes = req.ExpectedSize
+	}
+	if totalBytes < 0 {
+		totalBytes = 0
+	}
+
+	tmpFile, err := os.CreateTemp(parentDir, ".hesper-update-*.tmp")
+	if err != nil {
+		emit(dto.UpdateDownloadFailed, 0, totalBytes)
+		return nil, dto.NewAppError(dto.ErrInternal, "创建临时下载文件失败", err.Error())
+	}
+	tmpPath := tmpFile.Name()
+	tmpClosed := false
+	committed := false
+	defer func() {
+		if !tmpClosed {
+			_ = tmpFile.Close()
+		}
+		if !committed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	emit(dto.UpdateDownloadRunning, 0, totalBytes)
+
+	bw := bufio.NewWriterSize(tmpFile, 64*1024)
+	hasher := sha256.New()
+	limitedReader := io.LimitReader(resp.Body, d.maxDownloadBytes+1)
+	buf := make([]byte, 32*1024)
+
+	var downloaded int64
+	lastEmit := time.Now()
+
+	for {
+		if err := ctx.Err(); err != nil {
+			emit(dto.UpdateDownloadCanceled, downloaded, totalBytes)
+			canceled := dto.NewAppError(dto.ErrStatementCanceled, "更新下载已取消", err.Error())
+			canceled.RetrySafe = true
+			return nil, canceled
+		}
+
+		n, readErr := limitedReader.Read(buf)
+		if n > 0 {
+			downloaded += int64(n)
+			if downloaded > d.maxDownloadBytes {
+				emit(dto.UpdateDownloadFailed, downloaded, totalBytes)
+				return nil, dto.NewAppError(dto.ErrInternal, "安装包体积超过安全上限 (512 MiB)，已中止下载", "")
+			}
+
+			chunk := buf[:n]
+			if _, wErr := bw.Write(chunk); wErr != nil {
+				emit(dto.UpdateDownloadFailed, downloaded, totalBytes)
+				return nil, dto.NewAppError(dto.ErrInternal, "写入临时安装包文件失败", wErr.Error())
+			}
+			_, _ = hasher.Write(chunk)
+
+			if time.Since(lastEmit) >= d.progressInterval {
+				emit(dto.UpdateDownloadRunning, downloaded, totalBytes)
+				lastEmit = time.Now()
+			}
+		}
+
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			if errors.Is(ctx.Err(), context.Canceled) || errors.Is(readErr, context.Canceled) {
+				emit(dto.UpdateDownloadCanceled, downloaded, totalBytes)
+				canceled := dto.NewAppError(dto.ErrStatementCanceled, "更新下载已取消", readErr.Error())
+				canceled.RetrySafe = true
+				return nil, canceled
+			}
+			emit(dto.UpdateDownloadFailed, downloaded, totalBytes)
+			return nil, mapNetworkError(ctx, ctx, readErr, "下载更新安装包中断，请重试")
+		}
+	}
+
+	effectiveTotal := totalBytes
+	if effectiveTotal <= 0 {
+		effectiveTotal = downloaded
+	}
+	emit(dto.UpdateDownloadVerifying, downloaded, effectiveTotal)
+
+	actualSHA := hex.EncodeToString(hasher.Sum(nil))
+	if subtle.ConstantTimeCompare([]byte(actualSHA), []byte(expectedSHA)) != 1 {
+		emit(dto.UpdateDownloadFailed, downloaded, effectiveTotal)
+		mismatchErr := dto.NewAppError(
+			dto.ErrInternal,
+			"安装包 SHA-256 校验失败，已自动清理临时文件",
+			fmt.Sprintf("expected=%s actual=%s", expectedSHA, actualSHA),
+		)
+		mismatchErr.RetrySafe = true
+		return nil, mismatchErr
+	}
+
+	if err := bw.Flush(); err != nil {
+		emit(dto.UpdateDownloadFailed, downloaded, effectiveTotal)
+		return nil, dto.NewAppError(dto.ErrInternal, "刷新临时安装包缓冲失败", err.Error())
+	}
+	if err := tmpFile.Sync(); err != nil {
+		emit(dto.UpdateDownloadFailed, downloaded, effectiveTotal)
+		return nil, dto.NewAppError(dto.ErrInternal, "同步临时安装包到磁盘失败", err.Error())
+	}
+	if err := tmpFile.Close(); err != nil {
+		tmpClosed = true
+		emit(dto.UpdateDownloadFailed, downloaded, effectiveTotal)
+		return nil, dto.NewAppError(dto.ErrInternal, "关闭临时安装包文件失败", err.Error())
+	}
+	tmpClosed = true
+
+	if err := replaceFileAtomic(tmpPath, destPath); err != nil {
+		emit(dto.UpdateDownloadFailed, downloaded, effectiveTotal)
+		return nil, dto.NewAppError(dto.ErrInternal, "写入目标安装包文件失败", err.Error())
+	}
+	committed = true
+
+	emit(dto.UpdateDownloadSucceeded, downloaded, downloaded)
+	return &dto.UpdateDownloadResult{
+		TaskID:         taskID,
+		SavedPath:      destPath,
+		BytesWritten:   downloaded,
+		VerifiedSHA256: actualSHA,
+	}, nil
+}
+
+func calcPercent(downloaded, total int64) float64 {
+	if total <= 0 {
+		return 0
+	}
+	p := (float64(downloaded) / float64(total)) * 100.0
+	if p < 0 {
+		return 0
+	}
+	if p > 100 {
+		return 100
+	}
+	return math.Round(p*10) / 10
+}
