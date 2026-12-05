@@ -310,6 +310,11 @@ func (c *Conn) inspectTableDesignWith(ctx context.Context, q sqlQuerier, owner, 
 	}
 	spec.UnsupportedReasons = append(spec.UnsupportedReasons, conUnsupported...)
 
+	fkModifiers, err := loadOracleFKModifiers(ctx, q, owner, table, cons)
+	if err != nil {
+		return nil, err
+	}
+
 	pkIndexOwner := ""
 	pkIndexName := ""
 	for _, con := range cons {
@@ -343,6 +348,7 @@ func (c *Conn) inspectTableDesignWith(ctx context.Context, q sqlQuerier, owner, 
 				OnUpdate:     "",
 				OnDelete:     con.DeleteRule,
 				Deferrable:   formatOracleDeferrable(con.Deferrable, con.Deferred),
+				Modifier:     fkModifiers[con.Name],
 			})
 		}
 	}
@@ -503,6 +509,69 @@ func formatOracleDeferrable(deferrable, deferred string) string {
 	return "DEFERRABLE INITIALLY IMMEDIATE"
 }
 
+func formatOracleFKModifier(status, validated string) string {
+	st := strings.ToUpper(strings.TrimSpace(status))
+	val := strings.ToUpper(strings.TrimSpace(validated))
+	switch st {
+	case "DISABLED":
+		if val == "VALIDATED" {
+			return "DISABLE VALIDATE"
+		}
+		if val == "NOT VALIDATED" {
+			return "DISABLE NOVALIDATE"
+		}
+		return "DISABLE"
+	case "ENABLED", "":
+		if val == "NOT VALIDATED" {
+			return "ENABLE NOVALIDATE"
+		}
+		return ""
+	default:
+		return ""
+	}
+}
+
+func loadOracleFKModifiers(ctx context.Context, q sqlQuerier, owner, table string, cons []oracleExportConstraint) (map[string]string, error) {
+	hasFK := false
+	for _, con := range cons {
+		if con.Type == "R" {
+			hasFK = true
+			break
+		}
+	}
+	out := make(map[string]string)
+	if !hasFK {
+		return out, nil
+	}
+	rows, err := q.QueryContext(ctx,
+		`SELECT constraint_name, status, validated
+		 FROM SYS.ALL_CONSTRAINTS
+		 WHERE owner = :1 AND table_name = :2 AND constraint_type = 'R'`,
+		owner, table)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var name string
+		var status, validated sql.NullString
+		if scanErr := rows.Scan(&name, &status, &validated); scanErr != nil {
+			_ = rows.Close()
+			return nil, scanErr
+		}
+		if mod := formatOracleFKModifier(status.String, validated.String); mod != "" {
+			out[name] = mod
+		}
+	}
+	if rErr := rows.Err(); rErr != nil {
+		_ = rows.Close()
+		return nil, rErr
+	}
+	if cErr := rows.Close(); cErr != nil {
+		return nil, cErr
+	}
+	return out, nil
+}
+
 func loadOracleDependentViews(ctx context.Context, q sqlQuerier, owner, table string) ([]dto.DesignerDependentView, error) {
 	const depSQL = `SELECT DISTINCT d.owner, d.name, d.type
 		FROM SYS.ALL_DEPENDENCIES d
@@ -551,13 +620,14 @@ func loadOracleDependentViews(ctx context.Context, q sqlQuerier, owner, table st
 		if it.owner != "" && it.owner != owner {
 			displayName = it.owner + "." + it.name
 		}
-		def, dErr := loadOracleDependentViewDefinition(ctx, q, it.owner, it.name, it.objType)
+		def, bequeath, dErr := loadOracleDependentViewDefinition(ctx, q, it.owner, it.name, it.objType)
 		if dErr != nil {
 			return nil, dErr
 		}
 		out = append(out, dto.DesignerDependentView{
 			Name:       displayName,
 			Definition: def,
+			Bequeath:   bequeath,
 		})
 	}
 	return out, nil
@@ -591,32 +661,34 @@ func loadOracleViewRevision(ctx context.Context, q sqlQuerier, vOwner, vName, vT
 	}, nil
 }
 
-func loadOracleDependentViewDefinition(ctx context.Context, q sqlQuerier, vOwner, vName, vType string) (string, error) {
+func loadOracleDependentViewDefinition(ctx context.Context, q sqlQuerier, vOwner, vName, vType string) (string, string, error) {
 	var textLen sql.NullInt64
-	var rawText sql.NullString
+	var rawText, bequeathCol sql.NullString
 	var err error
 
 	switch vType {
 	case "VIEW":
 		err = q.QueryRowContext(ctx,
-			`SELECT text_length, text
+			`SELECT text_length, text, bequeath
 			 FROM SYS.ALL_VIEWS
 			 WHERE owner = :1 AND view_name = :2
 			   AND text_length IS NOT NULL AND text_length > 0 AND text_length <= :3`,
-			vOwner, vName, maxOracleDependentViewHashBytes).Scan(&textLen, &rawText)
+			vOwner, vName, maxOracleDependentViewHashBytes).Scan(&textLen, &rawText, &bequeathCol)
 		if errors.Is(err, sql.ErrNoRows) {
 			var actualLen sql.NullInt64
+			var actualBequeath sql.NullString
 			lenErr := q.QueryRowContext(ctx,
-				`SELECT text_length FROM SYS.ALL_VIEWS WHERE owner = :1 AND view_name = :2`,
-				vOwner, vName).Scan(&actualLen)
+				`SELECT text_length, bequeath FROM SYS.ALL_VIEWS WHERE owner = :1 AND view_name = :2`,
+				vOwner, vName).Scan(&actualLen, &actualBequeath)
 			if lenErr != nil && !errors.Is(lenErr, sql.ErrNoRows) && !isOracleOptionalDictDenied(lenErr) {
-				return "", lenErr
+				return "", "", lenErr
 			}
 			rev, revErr := loadOracleViewRevision(ctx, q, vOwner, vName, vType)
 			if revErr != nil {
-				return "", revErr
+				return "", "", revErr
 			}
-			return formatOracleUnavailableViewMarker(vType, vOwner, vName, actualLen, rev), nil
+			return formatOracleUnavailableViewMarker(vType, vOwner, vName, actualLen, rev),
+				strings.ToUpper(strings.TrimSpace(actualBequeath.String)), nil
 		}
 	case "MATERIALIZED VIEW":
 		err = q.QueryRowContext(ctx,
@@ -631,41 +703,42 @@ func loadOracleDependentViewDefinition(ctx context.Context, q sqlQuerier, vOwner
 				`SELECT query_len FROM SYS.ALL_MVIEWS WHERE owner = :1 AND mview_name = :2`,
 				vOwner, vName).Scan(&actualLen)
 			if lenErr != nil && !errors.Is(lenErr, sql.ErrNoRows) && !isOracleOptionalDictDenied(lenErr) {
-				return "", lenErr
+				return "", "", lenErr
 			}
 			rev, revErr := loadOracleViewRevision(ctx, q, vOwner, vName, vType)
 			if revErr != nil {
-				return "", revErr
+				return "", "", revErr
 			}
-			return formatOracleUnavailableViewMarker(vType, vOwner, vName, actualLen, rev), nil
+			return formatOracleUnavailableViewMarker(vType, vOwner, vName, actualLen, rev), "", nil
 		}
 	default:
 		rev, revErr := loadOracleViewRevision(ctx, q, vOwner, vName, vType)
 		if revErr != nil {
-			return "", revErr
+			return "", "", revErr
 		}
-		return formatOracleUnavailableViewMarker(vType, vOwner, vName, sql.NullInt64{}, rev), nil
+		return formatOracleUnavailableViewMarker(vType, vOwner, vName, sql.NullInt64{}, rev), "", nil
 	}
 
 	if err != nil {
 		if isOracleOptionalDictDenied(err) {
 			rev, revErr := loadOracleViewRevision(ctx, q, vOwner, vName, vType)
 			if revErr != nil {
-				return "", revErr
+				return "", "", revErr
 			}
-			return formatOracleUnavailableViewMarker(vType, vOwner, vName, sql.NullInt64{}, rev), nil
+			return formatOracleUnavailableViewMarker(vType, vOwner, vName, sql.NullInt64{}, rev), "", nil
 		}
-		return "", err
+		return "", "", err
 	}
+	bequeath := strings.ToUpper(strings.TrimSpace(bequeathCol.String))
 	trimmed := strings.TrimSpace(rawText.String)
 	if !rawText.Valid || trimmed == "" {
 		rev, revErr := loadOracleViewRevision(ctx, q, vOwner, vName, vType)
 		if revErr != nil {
-			return "", revErr
+			return "", "", revErr
 		}
-		return formatOracleUnavailableViewMarker(vType, vOwner, vName, textLen, rev), nil
+		return formatOracleUnavailableViewMarker(vType, vOwner, vName, textLen, rev), bequeath, nil
 	}
-	return formatOracleDependentViewText(trimmed, maxOracleDependentViewDisplayBytes), nil
+	return formatOracleDependentViewText(trimmed, maxOracleDependentViewDisplayBytes), bequeath, nil
 }
 
 // formatOracleDependentViewText keeps short view SQL verbatim and, for oversized views,

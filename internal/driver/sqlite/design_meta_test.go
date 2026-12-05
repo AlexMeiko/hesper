@@ -463,6 +463,21 @@ func TestSQLiteInspectTableDesign_Round2FKOrderingSetDefaultASCIIAndSelfRefCTE(t
 	if len(specFK.Checks) != 1 || specFK.Checks[0].Expression != "a >= 0" {
 		t.Fatalf("expected inline CHECK (a >= 0) after FK clause, got %+v", specFK.Checks)
 	}
+	// Assert returned FK slice order BEFORE building maps: SQLite PRAGMA foreign_key_list assigns
+	// id=0 to the last declared FK (fk_dup_second), so fk_dup_second must precede fk_dup_first.
+	idxDupFirst, idxDupSecond := -1, -1
+	for i, fk := range specFK.ForeignKeys {
+		switch fk.Name {
+		case "fk_dup_first":
+			idxDupFirst = i
+		case "fk_dup_second":
+			idxDupSecond = i
+		}
+	}
+	if idxDupSecond < 0 || idxDupFirst < 0 || idxDupSecond >= idxDupFirst {
+		t.Fatalf("expected fk_dup_second before fk_dup_first in PRAGMA order, got idxSecond=%d idxFirst=%d fks=%+v",
+			idxDupSecond, idxDupFirst, specFK.ForeignKeys)
+	}
 	fkByName := make(map[string]dto.DesignerForeignKey)
 	var fkA, fkB *dto.DesignerForeignKey
 	for i := range specFK.ForeignKeys {
@@ -504,5 +519,75 @@ func TestSQLiteInspectTableDesign_Round2FKOrderingSetDefaultASCIIAndSelfRefCTE(t
 	}
 	if len(specCTE.DependentViews) != 1 || specCTE.DependentViews[0].Name != "v_cte_schema_qual" {
 		t.Fatalf("expected only [v_cte_schema_qual] (self-ref CTE without RECURSIVE must not depend on base table), got %+v", specCTE.DependentViews)
+	}
+}
+
+func TestSQLiteInspectTableDesign_Round3TablePKDescAutoIncDiffRefColsAndTrailingDeferrable(t *testing.T) {
+	c := openTestSQLiteConn(t, ":memory:", false)
+	ctx := context.Background()
+
+	setup := []string{
+		`CREATE TABLE parents2 (
+			id INTEGER PRIMARY KEY,
+			alt_id INTEGER NOT NULL UNIQUE
+		)`,
+		// 1. Table-level PRIMARY KEY (id DESC AUTOINCREMENT) -> rowid alias WITH AutoIncrement=true!
+		`CREATE TABLE desc_pk_tbl_autoinc (
+			id INTEGER,
+			label TEXT,
+			PRIMARY KEY (id DESC AUTOINCREMENT)
+		)`,
+		// 2. Two FKs on the same local column pointing to DIFFERENT parent columns on the same parent table!
+		`CREATE TABLE child_diff_refcols (
+			id INTEGER PRIMARY KEY,
+			p_ref INTEGER,
+			CONSTRAINT fk_to_id FOREIGN KEY (p_ref) REFERENCES parents2(id) DEFERRABLE INITIALLY DEFERRED,
+			CONSTRAINT fk_to_alt FOREIGN KEY (p_ref) REFERENCES parents2(alt_id) NOT DEFERRABLE INITIALLY IMMEDIATE
+		)`,
+	}
+	for _, stmt := range setup {
+		if _, err := c.Exec(ctx, driver.BoundStatement{SQL: stmt}); err != nil {
+			t.Fatalf("exec %q failed: %v", stmt, err)
+		}
+	}
+
+	specAutoInc, err := c.InspectTableDesign(ctx, "main", "", "desc_pk_tbl_autoinc")
+	if err != nil {
+		t.Fatalf("InspectTableDesign(desc_pk_tbl_autoinc) failed: %v", err)
+	}
+	if !specAutoInc.Columns[0].PrimaryKey || !specAutoInc.Columns[0].PrimaryKeyDesc || !specAutoInc.Columns[0].PrimaryKeyTableLevel || !specAutoInc.Columns[0].AutoIncrement {
+		t.Fatalf("expected table-level PRIMARY KEY (id DESC AUTOINCREMENT) to set PrimaryKey=true PrimaryKeyDesc=true PrimaryKeyTableLevel=true AutoIncrement=true; got %+v", specAutoInc.Columns[0])
+	}
+
+	specDiff, err := c.InspectTableDesign(ctx, "main", "", "child_diff_refcols")
+	if err != nil {
+		t.Fatalf("InspectTableDesign(child_diff_refcols) failed: %v", err)
+	}
+	if len(specDiff.ForeignKeys) != 2 {
+		t.Fatalf("expected 2 FKs, got %+v", specDiff.ForeignKeys)
+	}
+	fkByName := make(map[string]dto.DesignerForeignKey, len(specDiff.ForeignKeys))
+	for _, fk := range specDiff.ForeignKeys {
+		fkByName[fk.Name] = fk
+	}
+	fkID := fkByName["fk_to_id"]
+	if len(fkID.RefColumns) != 1 || fkID.RefColumns[0] != "id" || fkID.Deferrable != "DEFERRABLE INITIALLY DEFERRED" {
+		t.Fatalf("unexpected fk_to_id: %+v", fkID)
+	}
+	fkAlt := fkByName["fk_to_alt"]
+	if len(fkAlt.RefColumns) != 1 || fkAlt.RefColumns[0] != "alt_id" || fkAlt.Deferrable != "NOT DEFERRABLE INITIALLY IMMEDIATE" {
+		t.Fatalf("unexpected fk_to_alt: %+v", fkAlt)
+	}
+
+	// 3. Inline REFERENCES followed by CHECK then trailing DEFERRABLE INITIALLY DEFERRED:
+	//    CHECK must remain parsed as a CHECK constraint AND trailing DEFERRABLE must bind to the inline FK!
+	parsed := parseSQLiteCreateTableDDL(`CREATE TABLE t_trailing (
+		pid INTEGER REFERENCES parents2(id) CHECK (pid > 0) DEFERRABLE INITIALLY DEFERRED
+	)`)
+	if len(parsed.checks) != 1 || parsed.checks[0].expression != "pid > 0" {
+		t.Fatalf("expected CHECK (pid > 0) preserved, got %+v", parsed.checks)
+	}
+	if len(parsed.fkMetas) != 1 || parsed.fkMetas[0].deferrable != "DEFERRABLE INITIALLY DEFERRED" {
+		t.Fatalf("expected trailing DEFERRABLE INITIALLY DEFERRED attached to inline FK, got %+v", parsed.fkMetas)
 	}
 }

@@ -236,6 +236,19 @@ func TestComputeOracleDesignFingerprint_IncludesObjectIDAndDataObjectID(t *testi
 	if fpView := computeOracleDesignFingerprint(&specViewEdited, 77801, 77801); fpView == fp1 {
 		t.Fatalf("expected fingerprint to change when dependent view definition changes")
 	}
+
+	// Switching BEQUEATH between DEFINER and CURRENT_USER MUST change fingerprint even when query text is identical!
+	specBequeathDefiner := *spec
+	specBequeathDefiner.DependentViews = []dto.DesignerDependentView{
+		{Name: "V_ITEMS", Definition: "SELECT ID FROM ITEMS", Bequeath: "DEFINER"},
+	}
+	specBequeathCurrentUser := *spec
+	specBequeathCurrentUser.DependentViews = []dto.DesignerDependentView{
+		{Name: "V_ITEMS", Definition: "SELECT ID FROM ITEMS", Bequeath: "CURRENT_USER"},
+	}
+	if computeOracleDesignFingerprint(&specBequeathDefiner, 77801, 77801) == computeOracleDesignFingerprint(&specBequeathCurrentUser, 77801, 77801) {
+		t.Fatalf("expected fingerprint to change when dependent view BEQUEATH switches DEFINER <-> CURRENT_USER")
+	}
 }
 
 func TestNormalizeOracleTriggerTiming(t *testing.T) {
@@ -267,6 +280,26 @@ func TestFormatOracleDeferrable(t *testing.T) {
 	for _, tc := range tests {
 		if got := formatOracleDeferrable(tc.deferrable, tc.deferred); got != tc.want {
 			t.Errorf("formatOracleDeferrable(%q, %q) = %q, want %q", tc.deferrable, tc.deferred, got, tc.want)
+		}
+	}
+}
+
+func TestFormatOracleFKModifier(t *testing.T) {
+	tests := []struct {
+		status    string
+		validated string
+		want      string
+	}{
+		{"ENABLED", "VALIDATED", ""},
+		{"ENABLED", "NOT VALIDATED", "ENABLE NOVALIDATE"},
+		{"DISABLED", "NOT VALIDATED", "DISABLE NOVALIDATE"},
+		{"DISABLED", "VALIDATED", "DISABLE VALIDATE"},
+		{"DISABLED", "", "DISABLE"},
+		{"", "", ""},
+	}
+	for _, tc := range tests {
+		if got := formatOracleFKModifier(tc.status, tc.validated); got != tc.want {
+			t.Errorf("formatOracleFKModifier(%q, %q) = %q, want %q", tc.status, tc.validated, got, tc.want)
 		}
 	}
 }

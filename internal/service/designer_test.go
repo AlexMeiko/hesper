@@ -696,4 +696,248 @@ func TestDesignerService_SnapshotInvalidation_ReadOnly_ProdConfirm_SchemaChanged
 			t.Fatalf("second concurrent Apply penetrated to execution: executed %d statements, want 1", execCount)
 		}
 	})
+
+	t.Run("SQLiteCaseInsensitiveNormalization_And_AllowNotFoundClearPolicy", func(t *testing.T) {
+		// 1. SQLite db ("", "MAIN", "main") and ASCII table case ("Items", "ITEMS", "items")
+		//    must map to the exact same concurrency scope & unresolvedUnknown lock key!
+		fakeSt := newDesignerTestStack(t, fake.FaultBehavior{
+			DetectedType:             dto.EngineSQLite,
+			DropAfterPartialResponse: true,
+			DropAtStep:               1,
+		})
+		fc, err := fakeSt.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+			Name:   "fake-sqlite-norm",
+			Driver: dto.EngineFake,
+			Params: dto.ConnectionParams{FilePath: filepath.Join(fakeSt.tmpDir, "norm.db")},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fakeSt.connSvc.Connect(ctx, fc.ID); err != nil {
+			t.Fatalf("connect fake SQLite conn so InspectTargetSnapshot detects SQLite dialect: %v", err)
+		}
+		origSpec := &dto.TableDesignSpec{
+			Table:       "Items",
+			Fingerprint: "fp-items-1",
+			Columns: []dto.DesignerColumn{
+				{OriginalName: "id", Name: "id", DataType: "INTEGER", PrimaryKey: true},
+				{OriginalName: "title", Name: "title", DataType: "TEXT", Nullable: true},
+			},
+		}
+		fakeSt.fakeOpener.SetBehavior(fake.FaultBehavior{
+			DetectedType:             dto.EngineSQLite,
+			DropAfterPartialResponse: true,
+			DropAtStep:               3, // 1=BEGIN IMMEDIATE, 2=CREATE TABLE, 3=COMMIT -> drop on COMMIT!
+			ExecErrAtStep:            map[int]error{4: errors.New("session lost during rollback")},
+			DesignSpecs:              map[string]*dto.TableDesignSpec{"Items": origSpec},
+		})
+		draftCreate := dto.TableDesignSpec{
+			Table:   "Items",
+			Columns: []dto.DesignerColumn{{Name: "id", DataType: "INTEGER", PrimaryKey: true}},
+		}
+		planC, err := fakeSt.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+			ConnectionID: fc.ID, Database: "", Mode: dto.TableDesignModeCreate, Draft: draftCreate,
+		})
+		if err != nil || !planC.CanApply {
+			t.Fatalf("SQLite create preview failed: plan=%+v err=%v", planC, err)
+		}
+		repC, err := fakeSt.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+			ConnectionID: fc.ID, Database: "", Mode: dto.TableDesignModeCreate,
+			Draft: draftCreate, TargetSnapshot: planC.TargetSnapshot,
+		})
+		if err != nil || repC.OverallStatus != "outcome_unknown" {
+			t.Fatalf("expected outcome_unknown, got rep=%+v err=%v", repC, err)
+		}
+
+		// Retrying with Database="MAIN" and Table="ITEMS" MUST hit the exact same lock!
+		draftUpper := dto.TableDesignSpec{
+			Table:   "ITEMS",
+			Columns: []dto.DesignerColumn{{Name: "id", DataType: "INTEGER", PrimaryKey: true}},
+		}
+		planUpper, err := fakeSt.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+			ConnectionID: fc.ID, Database: "MAIN", Mode: dto.TableDesignModeCreate, Draft: draftUpper,
+		})
+		if err != nil || !planUpper.CanApply {
+			t.Fatalf("SQLite MAIN preview failed: plan=%+v err=%v", planUpper, err)
+		}
+		_, errUpper := fakeSt.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+			ConnectionID: fc.ID, Database: "MAIN", Mode: dto.TableDesignModeCreate,
+			Draft: draftUpper, TargetSnapshot: planUpper.TargetSnapshot,
+		})
+		var ae *dto.AppError
+		if !errors.As(errUpper, &ae) || ae.Code != dto.ErrCommitOutcomeUnknown {
+			t.Fatalf("SQLite MAIN/ITEMS must not bypass empty-db/Items outcome_unknown lock; got %v", errUpper)
+		}
+
+		// Reconciling via LoadTableDesign(db="main", table="items") with ErrNotFound clears CREATE lock!
+		fakeSt.fakeOpener.SetBehavior(fake.FaultBehavior{
+			DetectedType:     dto.EngineSQLite,
+			DesignInspectErr: dto.NewAppError(dto.ErrNotFound, "not found", "items"),
+		})
+		_, _ = fakeSt.designerSvc.LoadTableDesign(ctx, fc.ID, "main", "", "items")
+		fakeSt.fakeOpener.SetBehavior(fake.FaultBehavior{DetectedType: dto.EngineSQLite})
+		repOK, errOK := fakeSt.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+			ConnectionID: fc.ID, Database: "", Mode: dto.TableDesignModeCreate,
+			Draft: draftCreate, TargetSnapshot: planC.TargetSnapshot,
+		})
+		if errOK != nil || repOK.OverallStatus != "succeeded" {
+			t.Fatalf("expected CREATE lock cleared after main/items LoadTableDesign ErrNotFound: rep=%+v err=%v", repOK, errOK)
+		}
+
+		// 2. In-place ALTER outcome_unknown: allowNotFoundClear=false -> ErrNotFound MUST NOT unlock!
+		alterSt := newDesignerTestStack(t, fake.FaultBehavior{
+			DetectedType:             dto.EngineMySQL,
+			DropAfterPartialResponse: true,
+			DropAtStep:               1,
+			DesignSpecs: map[string]*dto.TableDesignSpec{
+				"orders": {
+					Table:       "orders",
+					Fingerprint: "fp-ord-1",
+					Columns: []dto.DesignerColumn{
+						{OriginalName: "id", Name: "id", DataType: "BIGINT", PrimaryKey: true},
+					},
+				},
+			},
+		})
+		mc, err := alterSt.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+			Name:   "fake-my-alter",
+			Driver: dto.EngineFake,
+			Params: dto.ConnectionParams{Host: "127.0.0.1", Port: 3306, DefaultDatabase: "app"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		alterDraft := dto.TableDesignSpec{
+			Table: "orders",
+			Columns: []dto.DesignerColumn{
+				{OriginalName: "id", Name: "id", DataType: "BIGINT", PrimaryKey: true},
+				{Name: "note", DataType: "VARCHAR(64)", Nullable: true},
+			},
+		}
+		planA, err := alterSt.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+			ConnectionID: mc.ID, Database: "app", Mode: dto.TableDesignModeAlter,
+			OriginalTable: "orders", Draft: alterDraft, OriginalFingerprint: "fp-ord-1",
+		})
+		if err != nil || !planA.CanApply {
+			t.Fatalf("alter preview failed: plan=%+v err=%v", planA, err)
+		}
+		repA, err := alterSt.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+			ConnectionID: mc.ID, Database: "app", Mode: dto.TableDesignModeAlter,
+			OriginalTable: "orders", Draft: alterDraft,
+			OriginalFingerprint: "fp-ord-1", TargetSnapshot: planA.TargetSnapshot,
+		})
+		if err != nil || repA.OverallStatus != "outcome_unknown" {
+			t.Fatalf("expected alter outcome_unknown: rep=%+v err=%v", repA, err)
+		}
+
+		// ErrNotFound during LoadTableDesign on an in-place ALTER target MUST NOT clear the lock!
+		alterSt.fakeOpener.SetBehavior(fake.FaultBehavior{
+			DetectedType:     dto.EngineMySQL,
+			DesignInspectErr: dto.NewAppError(dto.ErrNotFound, "not visible", "orders"),
+		})
+		_, _ = alterSt.designerSvc.LoadTableDesign(ctx, mc.ID, "app", "", "orders")
+		_, errStillLocked := alterSt.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+			ConnectionID: mc.ID, Database: "app", Mode: dto.TableDesignModeAlter,
+			OriginalTable: "orders", Draft: alterDraft,
+			OriginalFingerprint: "fp-ord-1", TargetSnapshot: planA.TargetSnapshot,
+		})
+		if !errors.As(errStillLocked, &ae) || ae.Code != dto.ErrCommitOutcomeUnknown {
+			t.Fatalf("ErrNotFound must NOT clear in-place ALTER outcome_unknown lock; got %v", errStillLocked)
+		}
+
+		// Live LoadTableDesign SUCCESS DOES clear the in-place ALTER lock!
+		alterSt.fakeOpener.SetBehavior(fake.FaultBehavior{
+			DetectedType: dto.EngineMySQL,
+			DesignSpecs: map[string]*dto.TableDesignSpec{
+				"orders": {
+					Table:       "orders",
+					Fingerprint: "fp-ord-1",
+					Columns: []dto.DesignerColumn{
+						{OriginalName: "id", Name: "id", DataType: "BIGINT", PrimaryKey: true},
+					},
+				},
+			},
+		})
+		if _, err := alterSt.designerSvc.LoadTableDesign(ctx, mc.ID, "app", "", "orders"); err != nil {
+			t.Fatalf("live LoadTableDesign reconciliation failed: %v", err)
+		}
+		repAfter, errAfter := alterSt.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+			ConnectionID: mc.ID, Database: "app", Mode: dto.TableDesignModeAlter,
+			OriginalTable: "orders", Draft: alterDraft,
+			OriginalFingerprint: "fp-ord-1", TargetSnapshot: planA.TargetSnapshot,
+		})
+		if errAfter != nil || repAfter.OverallStatus != "succeeded" {
+			t.Fatalf("expected in-place ALTER to succeed after live LoadTableDesign reconciliation: rep=%+v err=%v", repAfter, errAfter)
+		}
+
+		// 3. ALTER rename (`orders` -> `orders_v2`) outcome_unknown:
+		//    - `orders_v2` has allowNotFoundClear=true (ErrNotFound clears new table's lock)
+		//    - `orders` has allowNotFoundClear=false (ErrNotFound must NOT clear original table's lock!)
+		alterSt.fakeOpener.SetBehavior(fake.FaultBehavior{
+			DetectedType:             dto.EngineMySQL,
+			DropAfterPartialResponse: true,
+			DropAtStep:               1,
+			DesignSpecs: map[string]*dto.TableDesignSpec{
+				"orders": {
+					Table:       "orders",
+					Fingerprint: "fp-ord-2",
+					Columns: []dto.DesignerColumn{
+						{OriginalName: "id", Name: "id", DataType: "BIGINT", PrimaryKey: true},
+					},
+				},
+			},
+		})
+		renameDraft := dto.TableDesignSpec{
+			Table: "orders_v2",
+			Columns: []dto.DesignerColumn{
+				{OriginalName: "id", Name: "id", DataType: "BIGINT", PrimaryKey: true},
+			},
+		}
+		planRen, err := alterSt.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+			ConnectionID: mc.ID, Database: "app", Mode: dto.TableDesignModeAlter,
+			OriginalTable: "orders", Draft: renameDraft, OriginalFingerprint: "fp-ord-2",
+		})
+		if err != nil || !planRen.CanApply {
+			t.Fatalf("rename preview failed: plan=%+v err=%v", planRen, err)
+		}
+		repRen, err := alterSt.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+			ConnectionID: mc.ID, Database: "app", Mode: dto.TableDesignModeAlter,
+			OriginalTable: "orders", Draft: renameDraft,
+			OriginalFingerprint: "fp-ord-2", TargetSnapshot: planRen.TargetSnapshot,
+		})
+		if err != nil || repRen.OverallStatus != "outcome_unknown" {
+			t.Fatalf("expected rename outcome_unknown: rep=%+v err=%v", repRen, err)
+		}
+		// ErrNotFound clears `orders_v2` (rename destination) but MUST NOT clear `orders`!
+		alterSt.fakeOpener.SetBehavior(fake.FaultBehavior{
+			DetectedType:     dto.EngineMySQL,
+			DesignInspectErr: dto.NewAppError(dto.ErrNotFound, "not found", ""),
+		})
+		_, _ = alterSt.designerSvc.LoadTableDesign(ctx, mc.ID, "app", "", "orders_v2")
+		_, _ = alterSt.designerSvc.LoadTableDesign(ctx, mc.ID, "app", "", "orders")
+
+		// Creating a new table named `orders_v2` is now allowed (orders_v2 lock cleared by ErrNotFound),
+		// while altering `orders` is STILL blocked until live LoadTableDesign("orders") succeeds!
+		planNewV2, err := alterSt.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+			ConnectionID: mc.ID, Database: "app", Mode: dto.TableDesignModeCreate, Draft: renameDraft,
+		})
+		if err != nil || !planNewV2.CanApply {
+			t.Fatalf("create orders_v2 preview failed: %+v err=%v", planNewV2, err)
+		}
+		alterSt.fakeOpener.SetBehavior(fake.FaultBehavior{DetectedType: dto.EngineMySQL})
+		if repV2, errV2 := alterSt.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+			ConnectionID: mc.ID, Database: "app", Mode: dto.TableDesignModeCreate,
+			Draft: renameDraft, TargetSnapshot: planNewV2.TargetSnapshot,
+		}); errV2 != nil || repV2.OverallStatus != "succeeded" {
+			t.Fatalf("expected orders_v2 lock cleared by ErrNotFound on rename destination: rep=%+v err=%v", repV2, errV2)
+		}
+		_, errOrigStillLocked := alterSt.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+			ConnectionID: mc.ID, Database: "app", Mode: dto.TableDesignModeAlter,
+			OriginalTable: "orders", Draft: alterDraft,
+			OriginalFingerprint: "fp-ord-2", TargetSnapshot: planRen.TargetSnapshot,
+		})
+		if !errors.As(errOrigStillLocked, &ae) || ae.Code != dto.ErrCommitOutcomeUnknown {
+			t.Fatalf("original table orders must remain locked on ErrNotFound after rename outcome_unknown; got %v", errOrigStillLocked)
+		}
+	})
 }

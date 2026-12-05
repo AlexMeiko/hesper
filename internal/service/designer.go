@@ -12,6 +12,11 @@ import (
 	"hesper/internal/session"
 )
 
+type unknownOutcomeEntry struct {
+	gen                uint64
+	allowNotFoundClear bool
+}
+
 // DesignerService orchestrates Table Designer inspection, single-source SQL migration planning,
 // and five-state execution over dedicated OperationLeases with OperationTargetSnapshot verification.
 type DesignerService struct {
@@ -23,7 +28,7 @@ type DesignerService struct {
 	opMu              sync.Mutex
 	activeOp          map[string]struct{}
 	unknownSeq        uint64
-	unresolvedUnknown map[string]uint64
+	unresolvedUnknown map[string]unknownOutcomeEntry
 }
 
 func NewDesignerService(sessMgr *session.Manager) *DesignerService {
@@ -44,12 +49,44 @@ func (s *DesignerService) SetSSHSecretPreparer(fn func(ctx context.Context, conn
 	s.prepareSSHSecret = fn
 }
 
+func asciiFoldLower(s string) string {
+	var sb strings.Builder
+	sb.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if ch >= 'A' && ch <= 'Z' {
+			sb.WriteByte(ch + ('a' - 'A'))
+		} else {
+			sb.WriteByte(ch)
+		}
+	}
+	return sb.String()
+}
+
+func normalizeDesignerScopeDB(engine dto.EngineType, db string) string {
+	if engine == dto.EngineSQLite {
+		trimmed := strings.TrimSpace(db)
+		if trimmed == "" || strings.EqualFold(trimmed, "main") {
+			return "main"
+		}
+		return asciiFoldLower(trimmed)
+	}
+	return db
+}
+
+func normalizeDesignerTargetTable(engine dto.EngineType, table string) string {
+	if engine == dto.EngineSQLite {
+		return asciiFoldLower(table)
+	}
+	return table
+}
+
 func (s *DesignerService) tryAcquireDesignerScope(
 	connID, database string,
 	targetID designerTargetIdentity,
 	tables ...string,
 ) (func(), string, dto.ErrorCode) {
-	key := connID + "\x00" + database
+	key := connID + "\x00" + normalizeDesignerScopeDB(targetID.engine, database)
 	s.opMu.Lock()
 	if s.activeOp == nil {
 		s.activeOp = make(map[string]struct{})
@@ -62,7 +99,7 @@ func (s *DesignerService) tryAcquireDesignerScope(
 		if strings.TrimSpace(tbl) == "" {
 			continue
 		}
-		if gen, blocked := s.unresolvedUnknown[designerTargetKey(targetID, tbl)]; blocked && gen > 0 {
+		if entry, blocked := s.unresolvedUnknown[designerTargetKey(targetID, tbl)]; blocked && entry.gen > 0 {
 			s.opMu.Unlock()
 			return nil, tbl, dto.ErrCommitOutcomeUnknown
 		}
@@ -97,29 +134,39 @@ func designerTargetIdentityFromSnapshot(snap dto.OperationTargetSnapshot) design
 		host:     snap.Host,
 		port:     snap.Port,
 		filePath: snap.FilePath,
-		database: snap.Database,
+		database: normalizeDesignerScopeDB(snap.Engine, snap.Database),
 		schema:   snap.Schema,
 	}
 }
 
 func designerTargetKey(id designerTargetIdentity, table string) string {
+	normDB := normalizeDesignerScopeDB(id.engine, id.database)
+	normTbl := normalizeDesignerTargetTable(id.engine, table)
 	return fmt.Sprintf("%s\x00%s\x00%s\x00%d\x00%s\x00%s\x00%s\x00%s",
-		id.connID, id.engine, id.host, id.port, id.filePath, id.database, id.schema, table)
+		id.connID, id.engine, id.host, id.port, id.filePath, normDB, id.schema, normTbl)
 }
 
-func (s *DesignerService) markOutcomeUnknown(id designerTargetIdentity, tables ...string) {
+type unknownTargetSpec struct {
+	table              string
+	allowNotFoundClear bool
+}
+
+func (s *DesignerService) markOutcomeUnknown(id designerTargetIdentity, targets ...unknownTargetSpec) {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	if s.unresolvedUnknown == nil {
-		s.unresolvedUnknown = make(map[string]uint64)
+		s.unresolvedUnknown = make(map[string]unknownOutcomeEntry)
 	}
 	s.unknownSeq++
 	gen := s.unknownSeq
-	for _, tbl := range tables {
-		if strings.TrimSpace(tbl) == "" {
+	for _, t := range targets {
+		if strings.TrimSpace(t.table) == "" {
 			continue
 		}
-		s.unresolvedUnknown[designerTargetKey(id, tbl)] = gen
+		s.unresolvedUnknown[designerTargetKey(id, t.table)] = unknownOutcomeEntry{
+			gen:                gen,
+			allowNotFoundClear: t.allowNotFoundClear,
+		}
 	}
 }
 
@@ -130,7 +177,7 @@ func (s *DesignerService) hasOutcomeUnknown(id designerTargetIdentity, tables ..
 		if strings.TrimSpace(tbl) == "" {
 			continue
 		}
-		if gen, blocked := s.unresolvedUnknown[designerTargetKey(id, tbl)]; blocked && gen > 0 {
+		if entry, blocked := s.unresolvedUnknown[designerTargetKey(id, tbl)]; blocked && entry.gen > 0 {
 			return tbl, true
 		}
 	}
@@ -143,17 +190,19 @@ func (s *DesignerService) captureOutcomeUnknownGen(id designerTargetIdentity, ta
 	}
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
-	return s.unresolvedUnknown[designerTargetKey(id, table)]
+	return s.unresolvedUnknown[designerTargetKey(id, table)].gen
 }
 
-func (s *DesignerService) clearOutcomeUnknownIfGen(id designerTargetIdentity, table string, expectedGen uint64) {
+func (s *DesignerService) clearOutcomeUnknownIfGen(id designerTargetIdentity, table string, expectedGen uint64, fromNotFound bool) {
 	if strings.TrimSpace(table) == "" || expectedGen == 0 {
 		return
 	}
 	key := designerTargetKey(id, table)
 	s.opMu.Lock()
-	if curGen, ok := s.unresolvedUnknown[key]; ok && curGen == expectedGen {
-		delete(s.unresolvedUnknown, key)
+	if cur, ok := s.unresolvedUnknown[key]; ok && cur.gen == expectedGen {
+		if !fromNotFound || cur.allowNotFoundClear {
+			delete(s.unresolvedUnknown, key)
+		}
 	}
 	s.opMu.Unlock()
 }
@@ -213,6 +262,10 @@ func (s *DesignerService) loadTableDesignInternal(
 		effectiveSchema = info.Snapshot.Schema
 		isConnReadOnly = info.Snapshot.ReadOnly
 		targetID = designerTargetIdentityFromSnapshot(info.Snapshot)
+		if info.EffectiveDialect == dto.EngineSQLite {
+			targetID.engine = dto.EngineSQLite
+			targetID.database = normalizeDesignerScopeDB(dto.EngineSQLite, effectiveDB)
+		}
 		ctx = withExpectedConfigVersion(ctx, info.Snapshot.ConfigVersion)
 		if carrier != nil {
 			carrier.expectedCfgVer = info.Snapshot.ConfigVersion
@@ -256,15 +309,16 @@ func (s *DesignerService) loadTableDesignInternal(
 	if err != nil {
 		appErr := asAppError(err, dto.ErrInternal, "加载表结构设计信息失败")
 		if appErr.Code == dto.ErrNotFound {
-			// Live catalog definitively confirmed the table does not exist (e.g. verifying an unknown CREATE).
-			s.clearOutcomeUnknownIfGen(targetID, table, capturedUnknownGen)
+			// Clear on ErrNotFound ONLY when the target was locked for a CREATE or ALTER rename destination
+			// (preventing invisible/missing table lookups from erroneously unlocking in-place ALTERs).
+			s.clearOutcomeUnknownIfGen(targetID, table, capturedUnknownGen, true)
 		}
 		attachSaveOutcomeToError(appErr, carrier)
 		return nil, appErr
 	}
 	// Live catalog inspection succeeded: clear the unresolved outcome_unknown lock only if its generation
 	// did not advance while this inspection was running.
-	s.clearOutcomeUnknownIfGen(targetID, table, capturedUnknownGen)
+	s.clearOutcomeUnknownIfGen(targetID, table, capturedUnknownGen, false)
 	return spec, nil
 }
 
@@ -525,13 +579,18 @@ func (s *DesignerService) applyTableDesignInternal(
 	if effectiveSchema == "" {
 		effectiveSchema = req.TargetSnapshot.Schema
 	}
+	targetEngine := targetSnap.Engine
+	if effectiveDialect == dto.EngineSQLite {
+		targetEngine = dto.EngineSQLite
+	}
+	scopeDB := normalizeDesignerScopeDB(targetEngine, effectiveDB)
 	targetID := designerTargetIdentity{
 		connID:   req.ConnectionID,
-		engine:   targetSnap.Engine,
+		engine:   targetEngine,
 		host:     targetSnap.Host,
 		port:     targetSnap.Port,
 		filePath: targetSnap.FilePath,
-		database: effectiveDB,
+		database: scopeDB,
 		schema:   effectiveSchema,
 	}
 
@@ -560,7 +619,7 @@ func (s *DesignerService) applyTableDesignInternal(
 	// Atomically acquire the apply scope and re-check unresolved outcome_unknown under s.opMu
 	// so a concurrent Apply that passed the early gate before an earlier Apply recorded outcome_unknown
 	// cannot slip through to AcquireOperation.
-	releaseScope, blockedTbl, scopeErrCode := s.tryAcquireDesignerScope(req.ConnectionID, effectiveDB, targetID, req.OriginalTable, req.Draft.Table)
+	releaseScope, blockedTbl, scopeErrCode := s.tryAcquireDesignerScope(req.ConnectionID, scopeDB, targetID, req.OriginalTable, req.Draft.Table)
 	if scopeErrCode != "" {
 		var appErr *dto.AppError
 		if scopeErrCode == dto.ErrCommitOutcomeUnknown {
@@ -623,7 +682,33 @@ func (s *DesignerService) applyTableDesignInternal(
 	}
 
 	if report != nil && (report.OverallStatus == "outcome_unknown" || report.RequireInspectDDL) {
-		s.markOutcomeUnknown(targetID, req.OriginalTable, req.Draft.Table)
+		var targets []unknownTargetSpec
+		if mode == dto.TableDesignModeCreate {
+			targets = append(targets, unknownTargetSpec{
+				table:              req.Draft.Table,
+				allowNotFoundClear: true,
+			})
+		} else {
+			origTbl := req.OriginalTable
+			if strings.TrimSpace(origTbl) == "" {
+				origTbl = req.Draft.Table
+			}
+			newTbl := req.Draft.Table
+			isRename := strings.TrimSpace(origTbl) != "" &&
+				strings.TrimSpace(newTbl) != "" &&
+				normalizeDesignerTargetTable(targetID.engine, origTbl) != normalizeDesignerTargetTable(targetID.engine, newTbl)
+			targets = append(targets, unknownTargetSpec{
+				table:              origTbl,
+				allowNotFoundClear: false,
+			})
+			if isRename {
+				targets = append(targets, unknownTargetSpec{
+					table:              newTbl,
+					allowNotFoundClear: true,
+				})
+			}
+		}
+		s.markOutcomeUnknown(targetID, targets...)
 	}
 
 	if carrier != nil && report != nil {

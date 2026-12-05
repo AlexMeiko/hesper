@@ -13,20 +13,24 @@ import (
 type ExecStepKind string
 
 const (
-	StepKindSQL             ExecStepKind = "sql"
-	StepKindSQLiteFKCheck   ExecStepKind = "sqlite_fk_check"
-	StepKindSQLiteViewCheck ExecStepKind = "sqlite_view_check"
+	StepKindSQL                ExecStepKind = "sql"
+	StepKindSQLiteFKCheck      ExecStepKind = "sqlite_fk_check"
+	StepKindSQLiteViewCheck    ExecStepKind = "sqlite_view_check"
+	StepKindSQLiteTriggerCheck ExecStepKind = "sqlite_trigger_check"
 )
 
 // PlannedStep pairs a preview step shown to the user with the exact execution metadata
 // consumed by MigrationExecutor (single source of truth between Preview and Apply).
 type PlannedStep struct {
-	Preview    dto.MigrationStepPreview
-	Kind       ExecStepKind
-	SQL        string
-	Targets    []string
-	CheckTable string // non-empty for StepKindSQLiteFKCheck
-	CheckView  string // non-empty for StepKindSQLiteViewCheck
+	Preview           dto.MigrationStepPreview
+	Kind              ExecStepKind
+	SQL               string
+	Targets           []string
+	CheckTable        string   // non-empty for StepKindSQLiteFKCheck
+	CheckView         string   // non-empty for StepKindSQLiteViewCheck / StepKindSQLiteTriggerCheck
+	CheckTrigger      string   // non-empty for StepKindSQLiteTriggerCheck
+	CheckTriggerEvent string   // "INSERT" | "UPDATE" | "DELETE" for StepKindSQLiteTriggerCheck
+	CheckTriggerCols  []string // optional UPDATE OF columns for StepKindSQLiteTriggerCheck
 }
 
 // BuiltPlan is the authoritative output of BuildPlan shared verbatim by PreviewTableDesign
@@ -262,6 +266,9 @@ func cloneTableDesignSpec(in dto.TableDesignSpec) dto.TableDesignSpec {
 		ff := fk
 		ff.Columns = append([]string(nil), fk.Columns...)
 		ff.RefColumns = append([]string(nil), fk.RefColumns...)
+		if len(fk.OnDeleteColumns) > 0 {
+			ff.OnDeleteColumns = append([]string(nil), fk.OnDeleteColumns...)
+		}
 		out.ForeignKeys[i] = ff
 	}
 	out.Checks = append([]dto.DesignerCheck(nil), in.Checks...)
@@ -523,8 +530,8 @@ func validateAndMatchDraft(
 	if dialect == dto.EngineSQLite {
 		for _, c := range draft.Columns {
 			if c.AutoIncrement {
-				if !c.PrimaryKey || pkCols != 1 || !strings.EqualFold(strings.TrimSpace(c.DataType), "INTEGER") || c.PrimaryKeyDesc {
-					addReason(fmt.Sprintf("SQLite 的 AUTOINCREMENT 仅允许用于单列升序 INTEGER PRIMARY KEY (列 %s)", c.Name))
+				if !c.PrimaryKey || pkCols != 1 || !strings.EqualFold(strings.TrimSpace(c.DataType), "INTEGER") || (c.PrimaryKeyDesc && !c.PrimaryKeyTableLevel) {
+					addReason(fmt.Sprintf("SQLite 的 AUTOINCREMENT 仅允许用于单列 INTEGER PRIMARY KEY 或表级 PRIMARY KEY (col DESC AUTOINCREMENT) (列 %s)", c.Name))
 				}
 				if draft.WithoutRowID {
 					addReason(fmt.Sprintf("SQLite WITHOUT ROWID 表不支持 AUTOINCREMENT (列 %s)", c.Name))
@@ -717,6 +724,36 @@ func validateAndMatchDraft(
 		}
 		if fk.Deferrable != "" && !validFKDeferrable(fk.Deferrable) {
 			addReason(fmt.Sprintf("外键 %s 的延迟约束属性无效: %s", fkLabel(*fk, i), fk.Deferrable))
+		}
+		fk.Modifier = normalizeFKModifier(fk.Modifier)
+		if fk.Modifier != "" && !validFKModifier(dialect, fk.Modifier) {
+			addReason(fmt.Sprintf("%s 外键 %s 的修饰符无效或不受支持: %s", dialectDisplayName(dialect), fkLabel(*fk, i), fk.Modifier))
+		}
+		if len(fk.OnDeleteColumns) > 0 {
+			if dialect != dto.EnginePostgres {
+				addReason(fmt.Sprintf("%s 外键 %s 不支持 ON DELETE 列子集 (OnDeleteColumns)", dialectDisplayName(dialect), fkLabel(*fk, i)))
+			} else if fk.OnDelete != "SET NULL" && fk.OnDelete != "SET DEFAULT" {
+				addReason(fmt.Sprintf("PostgreSQL 外键 %s 的 ON DELETE 列子集仅支持 SET NULL 或 SET DEFAULT (当前为 %s)", fkLabel(*fk, i), fk.OnDelete))
+			} else {
+				fkColSet := make(map[string]bool, len(fk.Columns))
+				for _, fc := range fk.Columns {
+					fkColSet[identKey(dialect, fc)] = true
+				}
+				seenDelCols := make(map[string]bool, len(fk.OnDeleteColumns))
+				for j, delCol := range fk.OnDeleteColumns {
+					remapped := remapCol(delCol)
+					fk.OnDeleteColumns[j] = remapped
+					dk := identKey(dialect, remapped)
+					if remapped == "" || !seenColKeys[dk] {
+						addReason(fmt.Sprintf("外键 %s 的 ON DELETE 列子集引用了不存在或已删除的列: %s", fkLabel(*fk, i), delCol))
+					} else if !fkColSet[dk] {
+						addReason(fmt.Sprintf("外键 %s 的 ON DELETE 列子集列 %s 必须属于该外键的本表列", fkLabel(*fk, i), remapped))
+					} else if seenDelCols[dk] {
+						addReason(fmt.Sprintf("外键 %s 的 ON DELETE 列子集包含重复列: %s", fkLabel(*fk, i), remapped))
+					}
+					seenDelCols[dk] = true
+				}
+			}
 		}
 		if dialect == dto.EngineMySQL || dialect == dto.EngineMariaDB {
 			if fk.Deferrable != "" {
@@ -966,12 +1003,21 @@ func buildForeignKeyClause(dialect dto.EngineType, defaultSchema string, fk dto.
 			sb.WriteString(" ")
 			sb.WriteString(defClause)
 		}
+		if mod := normalizeFKModifier(fk.Modifier); mod != "" {
+			sb.WriteString(" ")
+			sb.WriteString(mod)
+		}
 		return sb.String()
 	}
 
 	if fk.OnDelete != "" && fk.OnDelete != "NO ACTION" {
 		sb.WriteString(" ON DELETE ")
 		sb.WriteString(fk.OnDelete)
+		if dialect == dto.EnginePostgres && len(fk.OnDeleteColumns) > 0 && (fk.OnDelete == "SET NULL" || fk.OnDelete == "SET DEFAULT") {
+			sb.WriteString(" (")
+			sb.WriteString(joinQuotedCols(dialect, fk.OnDeleteColumns))
+			sb.WriteString(")")
+		}
 	}
 	if fk.OnUpdate != "" && fk.OnUpdate != "NO ACTION" {
 		sb.WriteString(" ON UPDATE ")
@@ -980,6 +1026,12 @@ func buildForeignKeyClause(dialect dto.EngineType, defaultSchema string, fk dto.
 	if (dialect == dto.EngineSQLite || dialect == dto.EnginePostgres) && normalizeFKDeferrable(fk.Deferrable) != "" {
 		sb.WriteString(" ")
 		sb.WriteString(normalizeFKDeferrable(fk.Deferrable))
+	}
+	if dialect == dto.EnginePostgres {
+		if mod := normalizeFKModifier(fk.Modifier); mod != "" {
+			sb.WriteString(" ")
+			sb.WriteString(mod)
+		}
 	}
 	return sb.String()
 }
@@ -1307,7 +1359,12 @@ func planCreateTable(dialect dto.EngineType, db, schema string, draft dto.TableD
 		if pkCols := orderedPKColumns(draft.Columns); len(pkCols) > 0 {
 			defs = append(defs, fmt.Sprintf("  PRIMARY KEY (%s)", joinQuotedCols(dto.EnginePostgres, pkCols)))
 		}
+		var deferredFKs []dto.DesignerForeignKey
 		for _, fk := range draft.ForeignKeys {
+			if normalizeFKModifier(fk.Modifier) == "NOT VALID" {
+				deferredFKs = append(deferredFKs, fk)
+				continue
+			}
 			defs = append(defs, "  "+buildForeignKeyClause(dto.EnginePostgres, schema, fk))
 		}
 		var deferredChecks []dto.DesignerCheck
@@ -1320,6 +1377,12 @@ func planCreateTable(dialect dto.EngineType, db, schema string, draft dto.TableD
 		}
 		createSQL := fmt.Sprintf("CREATE TABLE %s (\n%s\n)", qualifyTable(dto.EnginePostgres, db, schema, draft.Table), strings.Join(defs, ",\n"))
 		addStep(fmt.Sprintf("创建表 %s", draft.Table), createSQL)
+		for i, fk := range deferredFKs {
+			addStep(
+				fmt.Sprintf("添加延迟校验外键约束 %s", fkLabel(fk, i)),
+				fmt.Sprintf("ALTER TABLE %s ADD %s", qualifyTable(dto.EnginePostgres, db, schema, draft.Table), buildForeignKeyClause(dto.EnginePostgres, schema, fk)),
+			)
+		}
 		for i, chk := range deferredChecks {
 			addStep(
 				fmt.Sprintf("添加延迟校验检查约束 %s", chkLabel(chk, i)),
@@ -1364,6 +1427,7 @@ func hasAnyColumnComment(cols []dto.DesignerColumn) bool {
 type constraintRename struct {
 	oldName string
 	newName string
+	kind    string
 }
 
 type indexDiff struct {
@@ -1374,8 +1438,9 @@ type indexDiff struct {
 }
 
 type fkDiff struct {
-	drop []dto.DesignerForeignKey
-	add  []dto.DesignerForeignKey
+	drop   []dto.DesignerForeignKey
+	add    []dto.DesignerForeignKey
+	rename []constraintRename
 }
 
 type checkDiff struct {
@@ -1457,6 +1522,7 @@ func diffIndexes(dialect dto.EngineType, origIdxs, draftIdxs []dto.DesignerIndex
 					res.renameConstraints = append(res.renameConstraints, constraintRename{
 						oldName: strings.TrimSpace(oi.ConstraintName),
 						newName: di.Name,
+						kind:    "唯一约束",
 					})
 				}
 			} else {
@@ -1481,8 +1547,9 @@ func diffIndexes(dialect dto.EngineType, origIdxs, draftIdxs []dto.DesignerIndex
 	return res
 }
 
-func fkStructEqual(dialect dto.EngineType, a, b dto.DesignerForeignKey, renameMap map[string]string) bool {
+func fkBodyEqual(dialect dto.EngineType, a, b dto.DesignerForeignKey, renameMap map[string]string) bool {
 	aCols := remapNames(dialect, a.Columns, renameMap)
+	aDelCols := remapNames(dialect, a.OnDeleteColumns, renameMap)
 	normAction := func(s string) string {
 		u := strings.ToUpper(strings.TrimSpace(s))
 		if u == "" {
@@ -1490,14 +1557,19 @@ func fkStructEqual(dialect dto.EngineType, a, b dto.DesignerForeignKey, renameMa
 		}
 		return u
 	}
-	return identEqual(dialect, a.Name, b.Name) &&
-		stringSliceEqual(dialect, aCols, b.Columns) &&
+	return stringSliceEqual(dialect, aCols, b.Columns) &&
 		identEqual(dialect, a.RefSchema, b.RefSchema) &&
 		identEqual(dialect, a.RefTable, b.RefTable) &&
 		stringSliceEqual(dialect, a.RefColumns, b.RefColumns) &&
 		normAction(a.OnUpdate) == normAction(b.OnUpdate) &&
 		normAction(a.OnDelete) == normAction(b.OnDelete) &&
-		normalizeFKDeferrable(a.Deferrable) == normalizeFKDeferrable(b.Deferrable)
+		stringSliceEqual(dialect, aDelCols, b.OnDeleteColumns) &&
+		normalizeFKDeferrable(a.Deferrable) == normalizeFKDeferrable(b.Deferrable) &&
+		normalizeFKModifier(a.Modifier) == normalizeFKModifier(b.Modifier)
+}
+
+func fkStructEqual(dialect dto.EngineType, a, b dto.DesignerForeignKey, renameMap map[string]string) bool {
+	return identEqual(dialect, a.Name, b.Name) && fkBodyEqual(dialect, a, b, renameMap)
 }
 
 func diffForeignKeys(dialect dto.EngineType, origFKs, draftFKs []dto.DesignerForeignKey, renameMap map[string]string) fkDiff {
@@ -1534,10 +1606,23 @@ func diffForeignKeys(dialect dto.EngineType, origFKs, draftFKs []dto.DesignerFor
 			continue
 		}
 		matched[foundIdx] = true
-		if !fkStructEqual(dialect, origFKs[foundIdx], dfk, renameMap) {
-			res.drop = append(res.drop, origFKs[foundIdx])
-			res.add = append(res.add, dfk)
+		if fkStructEqual(dialect, origFKs[foundIdx], dfk, renameMap) {
+			continue
 		}
+		// On PostgreSQL and Oracle, a rename-only FK change uses native RENAME CONSTRAINT
+		// so DISABLE/NOT VALID/DEFERRABLE state and existing rows are never re-validated!
+		if (dialect == dto.EnginePostgres || dialect == dto.EngineOracle) &&
+			origFKs[foundIdx].Name != "" && dfk.Name != "" &&
+			fkBodyEqual(dialect, origFKs[foundIdx], dfk, renameMap) {
+			res.rename = append(res.rename, constraintRename{
+				oldName: origFKs[foundIdx].Name,
+				newName: dfk.Name,
+				kind:    "外键约束",
+			})
+			continue
+		}
+		res.drop = append(res.drop, origFKs[foundIdx])
+		res.add = append(res.add, dfk)
 	}
 	for i, ofk := range origFKs {
 		if !matched[i] {
@@ -1624,6 +1709,68 @@ func validFKDeferrable(norm string) bool {
 	default:
 		return false
 	}
+}
+
+func normalizeFKModifier(s string) string {
+	return strings.Join(strings.Fields(strings.ToUpper(strings.TrimSpace(s))), " ")
+}
+
+func validFKModifier(dialect dto.EngineType, norm string) bool {
+	if norm == "" {
+		return true
+	}
+	switch dialect {
+	case dto.EngineOracle:
+		switch norm {
+		case "DISABLE", "DISABLE NOVALIDATE", "DISABLE VALIDATE", "ENABLE NOVALIDATE":
+			return true
+		}
+	case dto.EnginePostgres:
+		if norm == "NOT VALID" {
+			return true
+		}
+	}
+	return false
+}
+
+// scheduleConstraintRenames topologically orders constraint renames (unique constraints + FKs)
+// so a chain like uq_b -> uq_c, uq_a -> uq_b executes uq_b -> uq_c BEFORE uq_a -> uq_b.
+// Returns a non-empty reason if a rename cycle (e.g. c1 <-> c2) is detected.
+func scheduleConstraintRenames(dialect dto.EngineType, pending []constraintRename) ([]constraintRename, string) {
+	if len(pending) <= 1 {
+		return pending, ""
+	}
+	scheduled := make([]bool, len(pending))
+	ordered := make([]constraintRename, 0, len(pending))
+	for len(ordered) < len(pending) {
+		remainingOrig := make(map[string]bool, len(pending))
+		for i, cr := range pending {
+			if !scheduled[i] {
+				remainingOrig[identKey(dialect, cr.oldName)] = true
+			}
+		}
+		progressed := false
+		for i, cr := range pending {
+			if scheduled[i] {
+				continue
+			}
+			if !remainingOrig[identKey(dialect, cr.newName)] {
+				scheduled[i] = true
+				ordered = append(ordered, cr)
+				progressed = true
+			}
+		}
+		if !progressed {
+			var cyc []string
+			for i, cr := range pending {
+				if !scheduled[i] {
+					cyc = append(cyc, fmt.Sprintf("%s -> %s", cr.oldName, cr.newName))
+				}
+			}
+			return nil, fmt.Sprintf("检测到循环约束重命名 (%s)，无法按顺序直接执行，请分步重命名", strings.Join(cyc, ", "))
+		}
+	}
+	return ordered, ""
 }
 
 func normalizeCheckModifier(s string) string {
@@ -1894,6 +2041,15 @@ func planPostgresAlterTable(schema, origTable string, orig *dto.TableDesignSpec,
 		return
 	}
 
+	combinedConstraintRenames := make([]constraintRename, 0, len(iDiff.renameConstraints)+len(fDiff.rename))
+	combinedConstraintRenames = append(combinedConstraintRenames, iDiff.renameConstraints...)
+	combinedConstraintRenames = append(combinedConstraintRenames, fDiff.rename...)
+	orderedConstraintRenames, crCycleErr := scheduleConstraintRenames(dto.EnginePostgres, combinedConstraintRenames)
+	if crCycleErr != "" {
+		built.Plan.UnsupportedReasons = append(built.Plan.UnsupportedReasons, crCycleErr)
+		return
+	}
+
 	curTable := origTable
 	qTbl := func() string { return qualifyTable(dto.EnginePostgres, "", schema, curTable) }
 	addStep := func(title, sql string) {
@@ -1930,18 +2086,24 @@ func planPostgresAlterTable(schema, origTable string, orig *dto.TableDesignSpec,
 			addStep(fmt.Sprintf("删除索引 %s", idx.Name), fmt.Sprintf("DROP INDEX %s", qualifyIndex(dto.EnginePostgres, "", schema, idx.Name)))
 		}
 	}
-	for _, cr := range iDiff.renameConstraints {
-		addStep(
-			fmt.Sprintf("重命名唯一约束 %s -> %s", cr.oldName, cr.newName),
-			fmt.Sprintf("ALTER TABLE %s RENAME CONSTRAINT %s TO %s", qTbl(), quoteIdent(dto.EnginePostgres, cr.oldName), quoteIdent(dto.EnginePostgres, cr.newName)),
-		)
-	}
 	if pkChanged && hadOrigPK {
 		pkName := findOrigPrimaryIndexName(orig)
 		if pkName == "" {
 			pkName = origTable + "_pkey"
 		}
 		addStep(fmt.Sprintf("删除原主键 %s", pkName), fmt.Sprintf("ALTER TABLE %s DROP CONSTRAINT %s", qTbl(), quoteIdent(dto.EnginePostgres, pkName)))
+	}
+	// Rename surviving unique/FK constraints AFTER dropping old PK & removed constraints so
+	// renamed constraints can safely reuse a dropped PK/constraint name and obey topological order.
+	for _, cr := range orderedConstraintRenames {
+		kindLabel := cr.kind
+		if kindLabel == "" {
+			kindLabel = "约束"
+		}
+		addStep(
+			fmt.Sprintf("重命名%s %s -> %s", kindLabel, cr.oldName, cr.newName),
+			fmt.Sprintf("ALTER TABLE %s RENAME CONSTRAINT %s TO %s", qTbl(), quoteIdent(dto.EnginePostgres, cr.oldName), quoteIdent(dto.EnginePostgres, cr.newName)),
+		)
 	}
 
 	// 2. Drop removed columns.
@@ -2343,6 +2505,11 @@ func planOracleAlterTable(schema, origTable string, orig *dto.TableDesignSpec, d
 		built.Plan.UnsupportedReasons = append(built.Plan.UnsupportedReasons, renameCycleErr)
 		return
 	}
+	orderedFKRenames, fkCycleErr := scheduleConstraintRenames(dto.EngineOracle, fDiff.rename)
+	if fkCycleErr != "" {
+		built.Plan.UnsupportedReasons = append(built.Plan.UnsupportedReasons, fkCycleErr)
+		return
+	}
 
 	curTable := origTable
 	qTbl := func() string { return qualifyTable(dto.EngineOracle, "", schema, curTable) }
@@ -2375,6 +2542,12 @@ func planOracleAlterTable(schema, origTable string, orig *dto.TableDesignSpec, d
 	}
 	if pkChanged && hadOrigPK {
 		addStep("删除原主键", fmt.Sprintf("ALTER TABLE %s DROP PRIMARY KEY", qTbl()))
+	}
+	for _, cr := range orderedFKRenames {
+		addStep(
+			fmt.Sprintf("重命名外键约束 %s -> %s", cr.oldName, cr.newName),
+			fmt.Sprintf("ALTER TABLE %s RENAME CONSTRAINT %s TO %s", qTbl(), quoteIdent(dto.EngineOracle, cr.oldName), quoteIdent(dto.EngineOracle, cr.newName)),
+		)
 	}
 
 	// 2. Drop removed columns.

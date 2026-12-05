@@ -1817,6 +1817,8 @@ export interface DesignerForeignKey {
     "onUpdate"?: string;
     "onDelete"?: string;
     "deferrable"?: string;
+    "onDeleteColumns"?: string[] | null;
+    "modifier"?: string;
 }
 
 /**
@@ -1848,6 +1850,7 @@ export interface DesignerTrigger {
 export interface DesignerDependentView {
     "name": string;
     "definition": string;
+    "bequeath"?: string;
     "insteadOfTriggers"?: DesignerTrigger[] | null;
 }
 

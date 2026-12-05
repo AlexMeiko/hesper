@@ -2925,6 +2925,11 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   async function closeTabsByConnection(connectionId: string): Promise<boolean> {
+    // Atomic all-or-nothing guard: if any tab on this connection is currently applying/submitting,
+    // reject immediately without closing ANY tab.
+    if (hasSubmittingTabs(connectionId)) {
+      return false
+    }
     const toClose = tabs.value.filter((t) => t.connectionId === connectionId).map((t) => t.id)
     for (const id of toClose) {
       await closeTab(id)

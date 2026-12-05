@@ -37,6 +37,24 @@ func TestFormatPGDeferrable(t *testing.T) {
 	}
 }
 
+func TestFormatPGFKModifierAndDelSetCols(t *testing.T) {
+	if got := formatPGFKModifier(true); got != "" {
+		t.Errorf("formatPGFKModifier(true) = %q, want empty", got)
+	}
+	if got := formatPGFKModifier(false); got != "NOT VALID" {
+		t.Errorf("formatPGFKModifier(false) = %q, want NOT VALID", got)
+	}
+
+	attMap := map[int16]string{1: "tenant_id", 2: "parent_id", 3: "sub_id"}
+	if got := mapPGAttNumsToNames(nil, attMap); got != nil {
+		t.Errorf("expected nil for empty attNums, got %v", got)
+	}
+	got := mapPGAttNumsToNames([]int16{3, 2}, attMap)
+	if len(got) != 2 || got[0] != "sub_id" || got[1] != "parent_id" {
+		t.Errorf("mapPGAttNumsToNames([3,2]) = %v, want [sub_id parent_id]", got)
+	}
+}
+
 func TestDecodePGTriggerType(t *testing.T) {
 	tests := []struct {
 		tgType     int16

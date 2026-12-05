@@ -265,7 +265,25 @@ func (c *Conn) inspectTableDesignInScope(ctx context.Context, db, schema, table 
 	colRows.Close()
 
 	// 3. Table constraints (PRIMARY KEY, UNIQUE, CHECK, FOREIGN KEY, EXCLUDE).
-	conRows, err := c.conn.Query(ctx, `
+	// Probe pg_constraint.confdelsetcols existence so PostgreSQL <= 14 stays compatible while PG 15+
+	// accurately populates DesignerForeignKey.OnDeleteColumns.
+	var hasConfDelSetCols bool
+	if probeErr := c.conn.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM pg_catalog.pg_attribute
+			WHERE attrelid = 'pg_catalog.pg_constraint'::regclass
+			  AND attname = 'confdelsetcols'
+			  AND NOT attisdropped
+		)`, pgx.QueryExecModeExec).Scan(&hasConfDelSetCols); probeErr != nil {
+		return nil, c.classifyError(probeErr)
+	}
+	delSetColsExpr := "ARRAY[]::int2[]"
+	if hasConfDelSetCols {
+		delSetColsExpr = "COALESCE(con.confdelsetcols, ARRAY[]::int2[])"
+	}
+
+	conQuery := fmt.Sprintf(`
 		SELECT con.conname,
 		       con.contype::text,
 		       COALESCE(con.conkey, ARRAY[]::int2[]),
@@ -276,6 +294,8 @@ func (c *Conn) inspectTableDesignInScope(ctx context.Context, db, schema, table 
 		       COALESCE(con.confdeltype::text, ''),
 		       con.condeferrable,
 		       con.condeferred,
+		       con.convalidated,
+		       %s,
 		       CASE
 		           WHEN con.contype = 'f' AND con.confrelid <> 0 THEN
 		               ARRAY(
@@ -299,23 +319,24 @@ func (c *Conn) inspectTableDesignInScope(ctx context.Context, db, schema, table 
 		             WHEN 'f' THEN 4
 		             ELSE 5
 		         END,
-		         con.conname`, pgx.QueryExecModeExec, relOID)
+		         con.conname`, delSetColsExpr)
+	conRows, err := c.conn.Query(ctx, conQuery, pgx.QueryExecModeExec, relOID)
 	if err != nil {
 		return nil, c.classifyError(err)
 	}
 	for conRows.Next() {
 		var (
-			conName, conType, conDef     string
-			conKey                       []int16
-			refSchema, refTable          string
-			confUpdType, confDelType     string
-			conDeferrable, conDeferred   bool
-			refCols                      []string
+			conName, conType, conDef                 string
+			conKey, confDelSetCols                   []int16
+			refSchema, refTable                      string
+			confUpdType, confDelType                 string
+			conDeferrable, conDeferred, conValidated bool
+			refCols                                  []string
 		)
 		if scanErr := conRows.Scan(
 			&conName, &conType, &conKey, &conDef,
 			&refSchema, &refTable, &confUpdType, &confDelType,
-			&conDeferrable, &conDeferred, &refCols,
+			&conDeferrable, &conDeferred, &conValidated, &confDelSetCols, &refCols,
 		); scanErr != nil {
 			conRows.Close()
 			return nil, c.classifyError(scanErr)
@@ -340,22 +361,20 @@ func (c *Conn) inspectTableDesignInScope(ctx context.Context, db, schema, table 
 				Modifier:     mod,
 			})
 		case "f":
-			localCols := make([]string, 0, len(conKey))
-			for _, attNum := range conKey {
-				if name, ok := attNameByNum[attNum]; ok {
-					localCols = append(localCols, name)
-				}
-			}
+			localCols := mapPGAttNumsToNames(conKey, attNameByNum)
+			onDeleteCols := mapPGAttNumsToNames(confDelSetCols, attNameByNum)
 			spec.ForeignKeys = append(spec.ForeignKeys, dto.DesignerForeignKey{
-				OriginalName: conName,
-				Name:         conName,
-				Columns:      localCols,
-				RefSchema:    refSchema,
-				RefTable:     refTable,
-				RefColumns:   refCols,
-				OnUpdate:     decodePGFKAction(confUpdType),
-				OnDelete:     decodePGFKAction(confDelType),
-				Deferrable:   formatPGDeferrable(conDeferrable, conDeferred),
+				OriginalName:    conName,
+				Name:            conName,
+				Columns:         localCols,
+				RefSchema:       refSchema,
+				RefTable:        refTable,
+				RefColumns:      refCols,
+				OnUpdate:        decodePGFKAction(confUpdType),
+				OnDelete:        decodePGFKAction(confDelType),
+				OnDeleteColumns: onDeleteCols,
+				Deferrable:      formatPGDeferrable(conDeferrable, conDeferred),
+				Modifier:        formatPGFKModifier(conValidated),
 			})
 		case "x":
 			spec.UnsupportedReasons = append(spec.UnsupportedReasons, fmt.Sprintf("表包含 PostgreSQL 排他约束 (EXCLUDE): %s", conName))
@@ -567,6 +586,29 @@ func formatPGDeferrable(deferrable, deferred bool) string {
 		return "DEFERRABLE INITIALLY DEFERRED"
 	}
 	return "DEFERRABLE INITIALLY IMMEDIATE"
+}
+
+func formatPGFKModifier(validated bool) string {
+	if !validated {
+		return "NOT VALID"
+	}
+	return ""
+}
+
+func mapPGAttNumsToNames(attNums []int16, attNameByNum map[int16]string) []string {
+	if len(attNums) == 0 {
+		return nil
+	}
+	cols := make([]string, 0, len(attNums))
+	for _, attNum := range attNums {
+		if name, ok := attNameByNum[attNum]; ok {
+			cols = append(cols, name)
+		}
+	}
+	if len(cols) == 0 {
+		return nil
+	}
+	return cols
 }
 
 func decodePGTriggerType(tgType int16) (timing, event string) {

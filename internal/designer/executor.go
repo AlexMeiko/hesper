@@ -368,6 +368,8 @@ func executeSQLitePlan(
 			stepErr = runSQLiteForeignKeyCheck(ctx, qExec, step.SQL)
 		case StepKindSQLiteViewCheck:
 			stepErr = runSQLiteViewCheck(ctx, qExec, step.CheckView, step.SQL)
+		case StepKindSQLiteTriggerCheck:
+			stepErr = runSQLiteTriggerCheck(ctx, qExec, step)
 		default:
 			conn.ResetWireTracker()
 			_, stepErr = runExecStmt(ctx, qExec, ctxExec, step.SQL)
@@ -482,6 +484,90 @@ func runSQLiteViewCheck(ctx context.Context, qExec driver.QueryExecutor, viewNam
 			return dto.NewAppError(
 				dto.ErrTxAborted,
 				fmt.Sprintf("依赖视图 %s 在重建后解析失败，已阻止提交", viewName),
+				nextErr.Error(),
+			).WithCause(nextErr)
+		}
+		if !ok {
+			break
+		}
+	}
+	_ = stream.Close()
+	return nil
+}
+
+func querySQLiteFirstColumn(ctx context.Context, qExec driver.QueryExecutor, viewName string) (string, error) {
+	stream, err := qExec.Query(ctx, driver.BoundStatement{
+		SQL: fmt.Sprintf(`PRAGMA "main".table_info(%s)`, quoteIdent(dto.EngineSQLite, viewName)),
+	})
+	if err != nil {
+		return "", err
+	}
+	row, ok, nextErr := stream.Next(nil)
+	_ = stream.Close()
+	if nextErr != nil {
+		return "", nextErr
+	}
+	if !ok || len(row) < 2 {
+		return "", nil
+	}
+	return cellTextAt(row, 1), nil
+}
+
+func runSQLiteTriggerCheck(ctx context.Context, qExec driver.QueryExecutor, step PlannedStep) error {
+	qView := `"main".` + quoteIdent(dto.EngineSQLite, step.CheckView)
+	explainSQL := step.SQL
+	switch step.CheckTriggerEvent {
+	case "DELETE":
+		explainSQL = fmt.Sprintf("EXPLAIN DELETE FROM %s WHERE 0", qView)
+	case "UPDATE":
+		if len(step.CheckTriggerCols) > 0 {
+			sets := make([]string, len(step.CheckTriggerCols))
+			for i, c := range step.CheckTriggerCols {
+				sets[i] = quoteIdent(dto.EngineSQLite, c) + " = NULL"
+			}
+			explainSQL = fmt.Sprintf("EXPLAIN UPDATE %s SET %s WHERE 0", qView, strings.Join(sets, ", "))
+		} else {
+			firstCol, ferr := querySQLiteFirstColumn(ctx, qExec, step.CheckView)
+			if ferr != nil {
+				return dto.NewAppError(
+					dto.ErrTxAborted,
+					fmt.Sprintf("校验视图触发器 %s (视图 %s) 前读取视图列信息失败，已阻止提交", step.CheckTrigger, step.CheckView),
+					ferr.Error(),
+				).WithCause(ferr)
+			}
+			if firstCol != "" {
+				explainSQL = fmt.Sprintf("EXPLAIN UPDATE %s SET %s = NULL WHERE 0", qView, quoteIdent(dto.EngineSQLite, firstCol))
+			}
+		}
+	default: // INSERT
+		firstCol, ferr := querySQLiteFirstColumn(ctx, qExec, step.CheckView)
+		if ferr != nil {
+			return dto.NewAppError(
+				dto.ErrTxAborted,
+				fmt.Sprintf("校验视图触发器 %s (视图 %s) 前读取视图列信息失败，已阻止提交", step.CheckTrigger, step.CheckView),
+				ferr.Error(),
+			).WithCause(ferr)
+		}
+		if firstCol != "" {
+			explainSQL = fmt.Sprintf("EXPLAIN INSERT INTO %s (%s) VALUES (NULL)", qView, quoteIdent(dto.EngineSQLite, firstCol))
+		}
+	}
+
+	stream, err := qExec.Query(ctx, driver.BoundStatement{SQL: explainSQL})
+	if err != nil {
+		return dto.NewAppError(
+			dto.ErrTxAborted,
+			fmt.Sprintf("视图 INSTEAD OF 触发器 %s (视图 %s) 在重建后编译失败 (可能引用了已删除或重命名的基表列)，已阻止提交", step.CheckTrigger, step.CheckView),
+			err.Error(),
+		).WithCause(err)
+	}
+	for {
+		_, ok, nextErr := stream.Next(nil)
+		if nextErr != nil {
+			_ = stream.Close()
+			return dto.NewAppError(
+				dto.ErrTxAborted,
+				fmt.Sprintf("视图 INSTEAD OF 触发器 %s (视图 %s) 在重建后编译校验失败，已阻止提交", step.CheckTrigger, step.CheckView),
 				nextErr.Error(),
 			).WithCause(nextErr)
 		}

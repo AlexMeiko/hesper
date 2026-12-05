@@ -811,6 +811,211 @@ func TestRealDBDesigner_SQLiteRound2Regressions(t *testing.T) {
 	}
 }
 
+func TestRealDBDesigner_SQLiteRound3Regressions(t *testing.T) {
+	ctx := context.Background()
+	st := newRealDesignerStack(t)
+
+	dbPath := filepath.Join(st.tmpDir, "sqlite_r3.db")
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rawDB.Close() })
+
+	seedSQL := `
+		-- 1. Table-level PRIMARY KEY (id DESC AUTOINCREMENT) with sqlite_sequence high-water mark > max(id).
+		CREATE TABLE pk_desc_ai (
+			id INTEGER,
+			val TEXT,
+			PRIMARY KEY (id DESC AUTOINCREMENT)
+		);
+		INSERT INTO pk_desc_ai (val) VALUES ('a'), ('b'), ('c');
+		DELETE FROM pk_desc_ai WHERE id = 3;
+
+		-- 2. Regular rowid table with nullable composite PK containing (NULL, 'b')!
+		CREATE TABLE pk_nullable_comp (
+			a TEXT,
+			b TEXT,
+			c TEXT,
+			PRIMARY KEY (a, b)
+		);
+		INSERT INTO pk_nullable_comp (a, b, c) VALUES (NULL, 'b', 'keep');
+
+		-- 3. Standalone index with COLLATE NOCASE DESC on column that will be renamed (code -> sku).
+		CREATE TABLE idx_col_ren (
+			id INTEGER PRIMARY KEY,
+			code TEXT
+		);
+		CREATE INDEX idx_col_ren_ci ON idx_col_ren (code COLLATE NOCASE DESC);
+		INSERT INTO idx_col_ren (code) VALUES ('AbC');
+
+		-- 4. Writable view selecting ONLY id, while INSTEAD OF INSERT writes to base column note!
+		CREATE TABLE trig_base (
+			id INTEGER PRIMARY KEY,
+			note TEXT,
+			extra TEXT
+		);
+		INSERT INTO trig_base (id, note, extra) VALUES (1, 'orig', 'ok');
+		CREATE VIEW v_id_only AS SELECT id FROM trig_base;
+		CREATE TRIGGER trg_v_id_ins INSTEAD OF INSERT ON v_id_only BEGIN
+			INSERT INTO trig_base (id, note, extra) VALUES (NEW.id, 'via_view', 'ok');
+		END;
+	`
+	if _, err := rawDB.Exec(seedSQL); err != nil {
+		t.Fatalf("seed SQLite R3 fixture: %v", err)
+	}
+
+	connDTO := saveDesignerConn(t, st.connSvc, dto.SaveConnectionRequest{
+		Name:   "sqlite-r3-rw",
+		Driver: dto.EngineSQLite,
+		Params: dto.ConnectionParams{FilePath: dbPath},
+	})
+
+	// 1. Table-level PRIMARY KEY (id DESC AUTOINCREMENT) rebuild preserves AutoIncrement + sqlite_sequence (> 3)!
+	aiSpec, err := st.designerSvc.LoadTableDesign(ctx, connDTO.ID, "main", "", "pk_desc_ai")
+	if err != nil {
+		t.Fatalf("LoadTableDesign(pk_desc_ai): %v", err)
+	}
+	if !aiSpec.Columns[0].PrimaryKeyDesc || !aiSpec.Columns[0].PrimaryKeyTableLevel || !aiSpec.Columns[0].AutoIncrement {
+		t.Fatalf("expected table-level PRIMARY KEY (id DESC AUTOINCREMENT) metadata, got %+v", aiSpec.Columns[0])
+	}
+	aiDraft := *aiSpec
+	aiDraft.Columns = append([]dto.DesignerColumn(nil), aiSpec.Columns...)
+	aiDraft.Columns[1].Nullable = false
+	aiPlan, err := st.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+		ConnectionID: connDTO.ID, Database: "main", Mode: dto.TableDesignModeAlter,
+		OriginalTable: "pk_desc_ai", Draft: aiDraft, OriginalFingerprint: aiSpec.Fingerprint,
+	})
+	if err != nil || !aiPlan.CanApply || !aiPlan.RequiresTableRebuild {
+		t.Fatalf("pk_desc_ai preview failed: plan=%+v err=%v", aiPlan, err)
+	}
+	aiRep, err := st.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+		ConnectionID: connDTO.ID, Database: "main", Mode: dto.TableDesignModeAlter,
+		OriginalTable: "pk_desc_ai", Draft: aiDraft,
+		OriginalFingerprint: aiPlan.OriginalFingerprint, TargetSnapshot: aiPlan.TargetSnapshot,
+	})
+	if err != nil || aiRep.OverallStatus != "succeeded" {
+		t.Fatalf("pk_desc_ai apply failed: rep=%+v err=%v", aiRep, err)
+	}
+	if _, err := rawDB.Exec(`INSERT INTO pk_desc_ai (val) VALUES ('d')`); err != nil {
+		t.Fatalf("insert pk_desc_ai after rebuild: %v", err)
+	}
+	var nextID int64
+	if err := rawDB.QueryRow(`SELECT MAX(id) FROM pk_desc_ai`).Scan(&nextID); err != nil || nextID <= 3 {
+		t.Fatalf("expected sqlite_sequence high-water mark preserved (> 3) for table-level DESC AUTOINCREMENT, got %d err=%v", nextID, err)
+	}
+
+	// 2. Regular SQLite rowid table with nullable composite PK preserves (NULL, 'b') row across rebuild!
+	nullPKSpec, err := st.designerSvc.LoadTableDesign(ctx, connDTO.ID, "main", "", "pk_nullable_comp")
+	if err != nil {
+		t.Fatalf("LoadTableDesign(pk_nullable_comp): %v", err)
+	}
+	nullPKDraft := *nullPKSpec
+	nullPKDraft.Columns = append([]dto.DesignerColumn(nil), nullPKSpec.Columns...)
+	nullPKDraft.Columns[2].Nullable = false
+	nullPKPlan, err := st.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+		ConnectionID: connDTO.ID, Database: "main", Mode: dto.TableDesignModeAlter,
+		OriginalTable: "pk_nullable_comp", Draft: nullPKDraft, OriginalFingerprint: nullPKSpec.Fingerprint,
+	})
+	if err != nil || !nullPKPlan.CanApply || !nullPKPlan.RequiresTableRebuild {
+		t.Fatalf("pk_nullable_comp preview failed: plan=%+v err=%v", nullPKPlan, err)
+	}
+	nullPKRep, err := st.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+		ConnectionID: connDTO.ID, Database: "main", Mode: dto.TableDesignModeAlter,
+		OriginalTable: "pk_nullable_comp", Draft: nullPKDraft,
+		OriginalFingerprint: nullPKPlan.OriginalFingerprint, TargetSnapshot: nullPKPlan.TargetSnapshot,
+	})
+	if err != nil || nullPKRep.OverallStatus != "succeeded" {
+		t.Fatalf("rebuilding regular rowid table with (NULL, 'b') composite PK failed: rep=%+v err=%v", nullPKRep, err)
+	}
+	var nullCount int
+	if err := rawDB.QueryRow(`SELECT COUNT(*) FROM pk_nullable_comp WHERE a IS NULL AND b = 'b' AND c = 'keep'`).Scan(&nullCount); err != nil || nullCount != 1 {
+		t.Fatalf("expected (NULL, 'b', 'keep') row intact after rebuild, got count=%d err=%v", nullCount, err)
+	}
+
+	// 3. Renaming indexed column `code` -> `sku` during rebuild rewrites RawCreateSQL preserving COLLATE NOCASE DESC!
+	idxSpec, err := st.designerSvc.LoadTableDesign(ctx, connDTO.ID, "main", "", "idx_col_ren")
+	if err != nil {
+		t.Fatalf("LoadTableDesign(idx_col_ren): %v", err)
+	}
+	idxDraft := *idxSpec
+	idxDraft.Columns = append([]dto.DesignerColumn(nil), idxSpec.Columns...)
+	idxDraft.Columns[1].Name = "sku"
+	idxDraft.Columns[1].Nullable = false
+	idxPlan, err := st.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+		ConnectionID: connDTO.ID, Database: "main", Mode: dto.TableDesignModeAlter,
+		OriginalTable: "idx_col_ren", Draft: idxDraft, OriginalFingerprint: idxSpec.Fingerprint,
+	})
+	if err != nil || !idxPlan.CanApply || !idxPlan.RequiresTableRebuild {
+		t.Fatalf("idx_col_ren preview failed: plan=%+v err=%v", idxPlan, err)
+	}
+	idxRep, err := st.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+		ConnectionID: connDTO.ID, Database: "main", Mode: dto.TableDesignModeAlter,
+		OriginalTable: "idx_col_ren", Draft: idxDraft,
+		OriginalFingerprint: idxPlan.OriginalFingerprint, TargetSnapshot: idxPlan.TargetSnapshot,
+	})
+	if err != nil || idxRep.OverallStatus != "succeeded" {
+		t.Fatalf("idx_col_ren apply failed: rep=%+v err=%v", idxRep, err)
+	}
+	var rewrittenIdxSQL string
+	if err := rawDB.QueryRow(`SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_col_ren_ci'`).Scan(&rewrittenIdxSQL); err != nil {
+		t.Fatalf("query rewritten index: %v", err)
+	}
+	if !strings.Contains(rewrittenIdxSQL, `"sku"`) || !strings.Contains(strings.ToUpper(rewrittenIdxSQL), "COLLATE NOCASE DESC") {
+		t.Fatalf("expected rewritten index on sku preserving COLLATE NOCASE DESC, got: %q", rewrittenIdxSQL)
+	}
+
+	// 4. Writable view selecting ONLY `id` while INSTEAD OF INSERT writes to `note`:
+	//    Renaming `note` -> `remarks` MUST fail at EXPLAIN trigger check and roll back atomically!
+	tbSpec, err := st.designerSvc.LoadTableDesign(ctx, connDTO.ID, "main", "", "trig_base")
+	if err != nil {
+		t.Fatalf("LoadTableDesign(trig_base): %v", err)
+	}
+	tbDraft := *tbSpec
+	tbDraft.Columns = append([]dto.DesignerColumn(nil), tbSpec.Columns...)
+	tbDraft.Columns[1].Name = "remarks"
+	tbDraft.Columns[2].Nullable = false // force 12-step rebuild!
+	tbPlan, err := st.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+		ConnectionID: connDTO.ID, Database: "main", Mode: dto.TableDesignModeAlter,
+		OriginalTable: "trig_base", Draft: tbDraft, OriginalFingerprint: tbSpec.Fingerprint,
+	})
+	if err != nil || !tbPlan.CanApply || !tbPlan.RequiresTableRebuild {
+		t.Fatalf("trig_base preview failed: plan=%+v err=%v", tbPlan, err)
+	}
+	tbRep, err := st.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+		ConnectionID: connDTO.ID, Database: "main", Mode: dto.TableDesignModeAlter,
+		OriginalTable: "trig_base", Draft: tbDraft,
+		OriginalFingerprint: tbPlan.OriginalFingerprint, TargetSnapshot: tbPlan.TargetSnapshot,
+	})
+	if err != nil {
+		t.Fatalf("trig_base apply err: %v", err)
+	}
+	if tbRep.OverallStatus != "rolled_back" || tbRep.FailedCount != 1 || tbRep.RequireInspectDDL {
+		t.Fatalf("expected rolled_back when INSTEAD OF trigger references renamed column `note`, got: %+v", tbRep)
+	}
+	foundTriggerFail := false
+	for _, sr := range tbRep.StepResults {
+		if sr.Outcome == dto.StepFailed {
+			if strings.Contains(sr.SQL, "EXPLAIN INSERT") && strings.Contains(sr.Title, "trg_v_id_ins") {
+				foundTriggerFail = true
+			} else {
+				t.Fatalf("expected failing step to be EXPLAIN trigger check for trg_v_id_ins, got: %+v", sr)
+			}
+		}
+	}
+	if !foundTriggerFail {
+		t.Fatalf("expected StepFailed on EXPLAIN trigger check, got: %+v", tbRep.StepResults)
+	}
+	// Verify original table + writable view + INSTEAD OF INSERT trigger remain 100% intact & working!
+	if _, err := rawDB.Exec(`INSERT INTO v_id_only (id) VALUES (2)`); err != nil {
+		t.Fatalf("writable view v_id_only broke after rolled-back rebuild: %v", err)
+	}
+	var noteVal string
+	if err := rawDB.QueryRow(`SELECT note FROM trig_base WHERE id = 2`).Scan(&noteVal); err != nil || noteVal != "via_view" {
+		t.Fatalf("expected row inserted through intact INSTEAD OF trigger, got %q err=%v", noteVal, err)
+	}
+}
+
 // =============================================================================
 // Real MySQL 8.4 & MariaDB 11.4 Integration Tests (guarded by HESPER_REQUIRE_REAL_DB)
 // Exercises CREATE TABLE, single-stmt ALTER TABLE, and multi-step `partial_applied`!

@@ -415,9 +415,11 @@ func TestBuildPlan_SQLiteNativeFastPathVsTwelveStepRebuild(t *testing.T) {
 		// 11: CREATE VIEW v_items_top
 		// 12: SELECT 1 FROM "main"."v_items" WHERE 0 (verify recreated view resolves!)
 		// 13: SELECT 1 FROM "main"."v_items_top" WHERE 0 (verify recreated chained view resolves!)
-		// 14: PRAGMA "main".foreign_key_check
-		if len(built.ExecSteps) != 15 {
-			t.Fatalf("expected 15 rebuild steps, got %d:\n%+v", len(built.ExecSteps), built.Plan.Steps)
+		// 14: EXPLAIN INSERT INTO "main"."v_items" DEFAULT VALUES (compile-check trg_v_items_ins!)
+		// 15: EXPLAIN UPDATE "main"."v_items" SET ... WHERE 0 (compile-check trg_v_items_upd!)
+		// 16: PRAGMA "main".foreign_key_check
+		if len(built.ExecSteps) != 17 {
+			t.Fatalf("expected 17 rebuild steps, got %d:\n%+v", len(built.ExecSteps), built.Plan.Steps)
 		}
 		if !strings.Contains(built.ExecSteps[0].SQL, `DROP VIEW IF EXISTS "main"."v_items_top"`) {
 			t.Errorf("step 0 should drop dependent leaf view first: %s", built.ExecSteps[0].SQL)
@@ -449,8 +451,20 @@ func TestBuildPlan_SQLiteNativeFastPathVsTwelveStepRebuild(t *testing.T) {
 			built.ExecSteps[13].SQL != `SELECT 1 FROM "main"."v_items_top" WHERE 0` {
 			t.Errorf("step 13 must verify v_items_top view, got kind=%s view=%q sql=%q", built.ExecSteps[13].Kind, built.ExecSteps[13].CheckView, built.ExecSteps[13].SQL)
 		}
-		if built.ExecSteps[14].Kind != StepKindSQLiteFKCheck {
-			t.Errorf("final step must be StepKindSQLiteFKCheck, got %s", built.ExecSteps[14].Kind)
+		if built.ExecSteps[14].Kind != StepKindSQLiteTriggerCheck ||
+			built.ExecSteps[14].CheckView != "v_items" ||
+			built.ExecSteps[14].CheckTrigger != "trg_v_items_ins" ||
+			built.ExecSteps[14].CheckTriggerEvent != "INSERT" {
+			t.Errorf("step 14 must verify trg_v_items_ins INSERT trigger, got %+v", built.ExecSteps[14])
+		}
+		if built.ExecSteps[15].Kind != StepKindSQLiteTriggerCheck ||
+			built.ExecSteps[15].CheckView != "v_items" ||
+			built.ExecSteps[15].CheckTrigger != "trg_v_items_upd" ||
+			built.ExecSteps[15].CheckTriggerEvent != "UPDATE" {
+			t.Errorf("step 15 must verify trg_v_items_upd UPDATE trigger, got %+v", built.ExecSteps[15])
+		}
+		if built.ExecSteps[16].Kind != StepKindSQLiteFKCheck {
+			t.Errorf("final step must be StepKindSQLiteFKCheck, got %s", built.ExecSteps[16].Kind)
 		}
 	})
 }
@@ -804,7 +818,7 @@ func TestBuildPlan_AuditRegressions_CheckParensIndexMethodsAndSQLiteExprIndex(t 
 			// with ADD COLUMN in Step 0 and ADD CONSTRAINT in Step 1.
 			appendDraft := cloneTableDesignSpec(*orig)
 			appendDraft.Columns = append(appendDraft.Columns, dto.DesignerColumn{Name: "good_col", DataType: "TEXT", Nullable: true})
-			appendDraft.Checks = append(appendDraft.Checks, dto.DesignerCheck{Name: "chk_b_valid", Expression: "b <> 'not-an-int'"})
+			appendDraft.Checks = append(appendDraft.Checks, dto.DesignerCheck{Name: "chk_b_valid", Expression: "b >= 0"})
 			b3, err := BuildPlan(PlanInput{
 				Dialect: dialect, Schema: "public", Mode: dto.TableDesignModeAlter,
 				OriginalTable: "items", Original: orig, Draft: appendDraft,
@@ -1289,6 +1303,304 @@ func TestBuildPlan_AuditRegressions_CheckParensIndexMethodsAndSQLiteExprIndex(t 
 		})
 		if err != nil || !bTrgSafe.Plan.CanApply || !bTrgSafe.SQLiteRebuild {
 			t.Fatalf("triggers not referencing dropped/renamed UPDATE OF columns must allow rebuild: err=%v plan=%+v", err, bTrgSafe.Plan)
+		}
+	})
+
+	t.Run("Round3_OracleAndPG_FKModifiers_OnDeleteCols_NativeRenames_And_ConstraintTopoSort", func(t *testing.T) {
+		// 1. Oracle FK native RENAME CONSTRAINT + Modifier preservation + invalid modifier rejection.
+		oraOrig := &dto.TableDesignSpec{
+			Table:       "CHILD_T",
+			Schema:      "APP",
+			Fingerprint: "fp-ora-fk",
+			Columns: []dto.DesignerColumn{
+				{OriginalName: "ID", Name: "ID", DataType: "NUMBER(10)", PrimaryKey: true},
+				{OriginalName: "PID", Name: "PID", DataType: "NUMBER(10)"},
+			},
+			ForeignKeys: []dto.DesignerForeignKey{
+				{
+					OriginalName: "FK_OLD",
+					Name:         "FK_OLD",
+					Columns:      []string{"PID"},
+					RefTable:     "PARENT_T",
+					RefColumns:   []string{"ID"},
+					Modifier:     "DISABLE NOVALIDATE",
+				},
+			},
+		}
+		oraRenDraft := cloneTableDesignSpec(*oraOrig)
+		oraRenDraft.ForeignKeys[0].Name = "FK_NEW"
+		bOraRen, err := BuildPlan(PlanInput{
+			Dialect: dto.EngineOracle, Schema: "APP", Mode: dto.TableDesignModeAlter,
+			OriginalTable: "CHILD_T", Original: oraOrig, Draft: oraRenDraft,
+		})
+		if err != nil || !bOraRen.Plan.CanApply || len(bOraRen.Plan.Steps) != 1 {
+			t.Fatalf("Oracle FK rename-only failed: err=%v plan=%+v", err, bOraRen.Plan)
+		}
+		wantOraRen := `ALTER TABLE "APP"."CHILD_T" RENAME CONSTRAINT "FK_OLD" TO "FK_NEW"`
+		if bOraRen.Plan.Steps[0].SQL != wantOraRen {
+			t.Errorf("Oracle FK rename SQL mismatch:\ngot:  %s\nwant: %s", bOraRen.Plan.Steps[0].SQL, wantOraRen)
+		}
+
+		// Changing Oracle FK modifier drops & recreates preserving new modifier!
+		oraModDraft := cloneTableDesignSpec(*oraOrig)
+		oraModDraft.ForeignKeys[0].Modifier = "ENABLE NOVALIDATE"
+		bOraMod, err := BuildPlan(PlanInput{
+			Dialect: dto.EngineOracle, Schema: "APP", Mode: dto.TableDesignModeAlter,
+			OriginalTable: "CHILD_T", Original: oraOrig, Draft: oraModDraft,
+		})
+		if err != nil || !bOraMod.Plan.CanApply || len(bOraMod.Plan.Steps) != 2 ||
+			!strings.Contains(bOraMod.Plan.Steps[1].SQL, "ENABLE NOVALIDATE") {
+			t.Fatalf("Oracle FK modifier rebuild failed: err=%v plan=%+v", err, bOraMod.Plan)
+		}
+
+		// Invalid Oracle FK modifier must be rejected via UnsupportedReasons!
+		oraBadMod := cloneTableDesignSpec(*oraOrig)
+		oraBadMod.ForeignKeys[0].Modifier = "NOT VALID"
+		bOraBad, err := BuildPlan(PlanInput{
+			Dialect: dto.EngineOracle, Schema: "APP", Mode: dto.TableDesignModeAlter,
+			OriginalTable: "CHILD_T", Original: oraOrig, Draft: oraBadMod,
+		})
+		if err != nil || bOraBad.Plan.CanApply || len(bOraBad.Plan.UnsupportedReasons) == 0 {
+			t.Fatalf("Oracle must reject PG-only NOT VALID FK modifier: err=%v plan=%+v", err, bOraBad.Plan)
+		}
+
+		// 2. PG FK NOT VALID (CREATE split vs ALTER inline), OnDeleteColumns, native RENAME CONSTRAINT,
+		//    PK drop BEFORE constraint rename, and topological constraint rename ordering + cycle rejection!
+		bPGCreate, err := BuildPlan(PlanInput{
+			Dialect: dto.EnginePostgres, Schema: "public", Mode: dto.TableDesignModeCreate,
+			Draft: dto.TableDesignSpec{
+				Table: "orders",
+				Columns: []dto.DesignerColumn{
+					{Name: "id", DataType: "bigint", PrimaryKey: true},
+					{Name: "tenant_id", DataType: "bigint"},
+					{Name: "user_id", DataType: "bigint", Nullable: true},
+				},
+				ForeignKeys: []dto.DesignerForeignKey{
+					{
+						Name:            "fk_orders_user",
+						Columns:         []string{"tenant_id", "user_id"},
+						RefTable:        "users",
+						RefColumns:      []string{"tenant_id", "id"},
+						OnDelete:        "SET NULL",
+						OnDeleteColumns: []string{"user_id"},
+						Modifier:        "NOT VALID",
+					},
+				},
+			},
+		})
+		if err != nil || !bPGCreate.Plan.CanApply || len(bPGCreate.Plan.Steps) != 2 {
+			t.Fatalf("PG CREATE with NOT VALID FK expected 2 steps: err=%v plan=%+v", err, bPGCreate.Plan)
+		}
+		if strings.Contains(bPGCreate.Plan.Steps[0].SQL, "NOT VALID") {
+			t.Errorf("PG CREATE TABLE must not include NOT VALID FK inline:\n%s", bPGCreate.Plan.Steps[0].SQL)
+		}
+		wantFKAdd := `ALTER TABLE "public"."orders" ADD CONSTRAINT "fk_orders_user" FOREIGN KEY ("tenant_id", "user_id") REFERENCES "public"."users" ("tenant_id", "id") ON DELETE SET NULL ("user_id") NOT VALID`
+		if bPGCreate.Plan.Steps[1].SQL != wantFKAdd {
+			t.Errorf("PG deferred FK SQL mismatch:\ngot:  %s\nwant: %s", bPGCreate.Plan.Steps[1].SQL, wantFKAdd)
+		}
+
+		// Non-PG must reject OnDeleteColumns!
+		bMyBadDel, err := BuildPlan(PlanInput{
+			Dialect: dto.EngineMySQL, Database: "app", Mode: dto.TableDesignModeCreate,
+			Draft: dto.TableDesignSpec{
+				Table: "orders",
+				Columns: []dto.DesignerColumn{
+					{Name: "id", DataType: "BIGINT", PrimaryKey: true},
+					{Name: "uid", DataType: "BIGINT", Nullable: true},
+				},
+				ForeignKeys: []dto.DesignerForeignKey{
+					{
+						Name: "fk_u", Columns: []string{"uid"}, RefTable: "users", RefColumns: []string{"id"},
+						OnDelete: "SET NULL", OnDeleteColumns: []string{"uid"},
+					},
+				},
+			},
+		})
+		if err != nil || bMyBadDel.Plan.CanApply || len(bMyBadDel.Plan.UnsupportedReasons) == 0 {
+			t.Fatalf("MySQL must reject OnDeleteColumns: err=%v plan=%+v", err, bMyBadDel.Plan)
+		}
+
+		// PG PK drop BEFORE constraint rename + topological chain (uq_b -> orders_pkey BEFORE uq_a -> uq_b, plus fk_1 -> fk_2)!
+		pgOrig := &dto.TableDesignSpec{
+			Table:       "orders",
+			Schema:      "public",
+			Fingerprint: "fp-pg-topo",
+			Columns: []dto.DesignerColumn{
+				{OriginalName: "id", Name: "id", DataType: "bigint", PrimaryKey: true},
+				{OriginalName: "a", Name: "a", DataType: "text"},
+				{OriginalName: "b", Name: "b", DataType: "text"},
+				{OriginalName: "pid", Name: "pid", DataType: "bigint", Nullable: true},
+			},
+			Indexes: []dto.DesignerIndex{
+				{OriginalName: "orders_pkey", Name: "orders_pkey", IsPrimary: true, Unique: true, Columns: []string{"id"}},
+				{OriginalName: "uq_a", Name: "uq_a", Unique: true, Columns: []string{"a"}, ConstraintName: "uq_a"},
+				{OriginalName: "uq_b", Name: "uq_b", Unique: true, Columns: []string{"b"}, ConstraintName: "uq_b"},
+			},
+			ForeignKeys: []dto.DesignerForeignKey{
+				{OriginalName: "fk_1", Name: "fk_1", Columns: []string{"pid"}, RefTable: "parents", RefColumns: []string{"id"}, Modifier: "NOT VALID"},
+			},
+		}
+		pgTopoDraft := cloneTableDesignSpec(*pgOrig)
+		pgTopoDraft.Columns[0].PrimaryKey = false // drop orders_pkey!
+		pgTopoDraft.Indexes[1].Name = "uq_b"      // uq_a -> uq_b (must run AFTER uq_b -> orders_pkey!)
+		pgTopoDraft.Indexes[2].Name = "orders_pkey"
+		pgTopoDraft.ForeignKeys[0].Name = "fk_2" // native RENAME CONSTRAINT preserving NOT VALID!
+		bPGTopo, err := BuildPlan(PlanInput{
+			Dialect: dto.EnginePostgres, Schema: "public", Mode: dto.TableDesignModeAlter,
+			OriginalTable: "orders", Original: pgOrig, Draft: pgTopoDraft,
+		})
+		if err != nil || !bPGTopo.Plan.CanApply || len(bPGTopo.Plan.Steps) != 4 {
+			t.Fatalf("PG PK-drop + topo constraint rename expected 4 steps: err=%v plan=%+v", err, bPGTopo.Plan)
+		}
+		if bPGTopo.Plan.Steps[0].SQL != `ALTER TABLE "public"."orders" DROP CONSTRAINT "orders_pkey"` {
+			t.Errorf("step 0 must DROP old PK before renaming constraints: %s", bPGTopo.Plan.Steps[0].SQL)
+		}
+		if bPGTopo.Plan.Steps[1].SQL != `ALTER TABLE "public"."orders" RENAME CONSTRAINT "uq_b" TO "orders_pkey"` {
+			t.Errorf("step 1 must rename uq_b -> orders_pkey before uq_a -> uq_b: %s", bPGTopo.Plan.Steps[1].SQL)
+		}
+		if bPGTopo.Plan.Steps[2].SQL != `ALTER TABLE "public"."orders" RENAME CONSTRAINT "fk_1" TO "fk_2"` {
+			t.Errorf("step 2 must natively rename independent FK constraint: %s", bPGTopo.Plan.Steps[2].SQL)
+		}
+		if bPGTopo.Plan.Steps[3].SQL != `ALTER TABLE "public"."orders" RENAME CONSTRAINT "uq_a" TO "uq_b"` {
+			t.Errorf("step 3 must rename uq_a -> uq_b after uq_b -> orders_pkey: %s", bPGTopo.Plan.Steps[3].SQL)
+		}
+
+		// PG constraint rename cycle (uq_a -> uq_b, uq_b -> uq_a) must be blocked with 0 steps!
+		pgCycleDraft := cloneTableDesignSpec(*pgOrig)
+		pgCycleDraft.Indexes[1].Name = "uq_b"
+		pgCycleDraft.Indexes[2].Name = "uq_a"
+		bPGCycle, err := BuildPlan(PlanInput{
+			Dialect: dto.EnginePostgres, Schema: "public", Mode: dto.TableDesignModeAlter,
+			OriginalTable: "orders", Original: pgOrig, Draft: pgCycleDraft,
+		})
+		if err != nil || bPGCycle.Plan.CanApply || len(bPGCycle.Plan.UnsupportedReasons) == 0 || len(bPGCycle.Plan.Steps) != 0 {
+			t.Fatalf("PG constraint rename cycle must be rejected with 0 steps: err=%v plan=%+v", err, bPGCycle.Plan)
+		}
+	})
+
+	t.Run("Round3_SQLite_TableLevelDescAutoInc_UpdateOfNewBinding_And_IndexColAndSingleQuoteRewrite", func(t *testing.T) {
+		// 1. Table-level PRIMARY KEY (id DESC AUTOINCREMENT) is allowed & sets SQLitePreserveAutoInc=true;
+		//    inline INTEGER PRIMARY KEY DESC AUTOINCREMENT remains rejected!
+		tlAutoOrig := &dto.TableDesignSpec{
+			Table:       "seq_tbl",
+			Fingerprint: "fp-tl-ai",
+			Columns: []dto.DesignerColumn{
+				{OriginalName: "id", Name: "id", DataType: "INTEGER", Nullable: true, PrimaryKey: true, PrimaryKeyDesc: true, PrimaryKeyTableLevel: true, AutoIncrement: true},
+				{OriginalName: "v", Name: "v", DataType: "TEXT", Nullable: true},
+			},
+		}
+		tlAutoDraft := cloneTableDesignSpec(*tlAutoOrig)
+		tlAutoDraft.Columns[1].Nullable = false
+		bTL, err := BuildPlan(PlanInput{
+			Dialect: dto.EngineSQLite, Database: "main", Mode: dto.TableDesignModeAlter,
+			OriginalTable: "seq_tbl", Original: tlAutoOrig, Draft: tlAutoDraft,
+		})
+		if err != nil || !bTL.Plan.CanApply || !bTL.SQLiteRebuild || !bTL.SQLitePreserveAutoInc {
+			t.Fatalf("table-level DESC AUTOINCREMENT rebuild failed: err=%v built=%+v", err, bTL)
+		}
+		if !strings.Contains(bTL.ExecSteps[0].SQL, `PRIMARY KEY ("id" DESC AUTOINCREMENT)`) {
+			t.Errorf("expected table-level PRIMARY KEY (\"id\" DESC AUTOINCREMENT):\n%s", bTL.ExecSteps[0].SQL)
+		}
+
+		inlineBad := cloneTableDesignSpec(*tlAutoOrig)
+		inlineBad.Columns[0].PrimaryKeyTableLevel = false
+		bInlineBad, err := BuildPlan(PlanInput{
+			Dialect: dto.EngineSQLite, Database: "main", Mode: dto.TableDesignModeCreate,
+			Draft: inlineBad,
+		})
+		if err != nil || bInlineBad.Plan.CanApply || len(bInlineBad.Plan.UnsupportedReasons) == 0 {
+			t.Fatalf("inline INTEGER PRIMARY KEY DESC AUTOINCREMENT must still be rejected: err=%v plan=%+v", err, bInlineBad.Plan)
+		}
+
+		// 2. Single-quoted table name (ON 'items') + indexed column rename preserves COLLATE NOCASE DESC!
+		idxOrig := &dto.TableDesignSpec{
+			Table:       "items",
+			Fingerprint: "fp-idx-sq",
+			Columns: []dto.DesignerColumn{
+				{OriginalName: "id", Name: "id", DataType: "INTEGER", PrimaryKey: true},
+				{OriginalName: "code", Name: "code", DataType: "TEXT", Nullable: true},
+				{OriginalName: "active", Name: "active", DataType: "INTEGER", Nullable: true},
+			},
+			Indexes: []dto.DesignerIndex{
+				{
+					OriginalName: "idx_code_ci",
+					Name:         "idx_code_ci",
+					Columns:      []string{"code"},
+					WhereClause:  "active = 1",
+					RawCreateSQL: `CREATE INDEX idx_code_ci ON 'items' (code COLLATE NOCASE DESC) WHERE active = 1;`,
+				},
+			},
+		}
+		idxDraft := cloneTableDesignSpec(*idxOrig)
+		idxDraft.Table = "items_v2"
+		idxDraft.Columns[1].Name = "sku"
+		idxDraft.Columns[1].Nullable = false
+		bIdx, err := BuildPlan(PlanInput{
+			Dialect: dto.EngineSQLite, Database: "main", Mode: dto.TableDesignModeAlter,
+			OriginalTable: "items", Original: idxOrig, Draft: idxDraft,
+		})
+		if err != nil || !bIdx.Plan.CanApply || !bIdx.SQLiteRebuild {
+			t.Fatalf("SQLite single-quote table + col rename index rewrite failed: err=%v plan=%+v", err, bIdx.Plan)
+		}
+		wantIdx := `CREATE INDEX idx_code_ci ON "items_v2" ("sku" COLLATE NOCASE DESC) WHERE active = 1`
+		foundIdx := false
+		for _, st := range bIdx.ExecSteps {
+			if st.SQL == wantIdx {
+				foundIdx = true
+				break
+			}
+		}
+		if !foundIdx {
+			t.Errorf("expected rewritten index %q; steps=%+v", wantIdx, bIdx.Plan.Steps)
+		}
+
+		// Partial index WHERE referencing renamed column (`active -> is_active`) MUST block!
+		idxBadWhereDraft := cloneTableDesignSpec(*idxOrig)
+		idxBadWhereDraft.Columns[2].Name = "is_active"
+		idxBadWhereDraft.Columns[2].Nullable = false
+		bIdxBadWhere, err := BuildPlan(PlanInput{
+			Dialect: dto.EngineSQLite, Database: "main", Mode: dto.TableDesignModeAlter,
+			OriginalTable: "items", Original: idxOrig, Draft: idxBadWhereDraft,
+		})
+		if err != nil || bIdxBadWhere.Plan.CanApply || len(bIdxBadWhere.Plan.UnsupportedReasons) == 0 {
+			t.Fatalf("partial index WHERE referencing renamed column must block: err=%v plan=%+v", err, bIdxBadWhere.Plan)
+		}
+
+		// 3. UPDATE OF trigger newly binding a previously unresolved column (via ADD or RENAME) MUST block!
+		ghostOrig := &dto.TableDesignSpec{
+			Table:       "items",
+			Fingerprint: "fp-ghost",
+			Columns: []dto.DesignerColumn{
+				{OriginalName: "id", Name: "id", DataType: "INTEGER", PrimaryKey: true},
+				{OriginalName: "title", Name: "title", DataType: "TEXT", Nullable: true},
+			},
+			Triggers: []dto.DesignerTrigger{
+				{
+					Name:       "trg_ghost",
+					Definition: `CREATE TRIGGER trg_ghost AFTER UPDATE OF ghost ON items BEGIN SELECT 1; END`,
+				},
+			},
+		}
+		// Adding column `ghost` newly binds `trg_ghost` -> MUST block!
+		ghostAddDraft := cloneTableDesignSpec(*ghostOrig)
+		ghostAddDraft.Columns[1].Nullable = false
+		ghostAddDraft.Columns = append(ghostAddDraft.Columns, dto.DesignerColumn{Name: "ghost", DataType: "TEXT", Nullable: true})
+		bGhostAdd, err := BuildPlan(PlanInput{
+			Dialect: dto.EngineSQLite, Database: "main", Mode: dto.TableDesignModeAlter,
+			OriginalTable: "items", Original: ghostOrig, Draft: ghostAddDraft,
+		})
+		if err != nil || bGhostAdd.Plan.CanApply || len(bGhostAdd.Plan.UnsupportedReasons) == 0 {
+			t.Fatalf("newly binding previously unresolved UPDATE OF column via ADD must block: err=%v plan=%+v", err, bGhostAdd.Plan)
+		}
+		// Keeping `ghost` unresolved while rebuilding `title` -> MUST succeed!
+		ghostSafeDraft := cloneTableDesignSpec(*ghostOrig)
+		ghostSafeDraft.Columns[1].Nullable = false
+		bGhostSafe, err := BuildPlan(PlanInput{
+			Dialect: dto.EngineSQLite, Database: "main", Mode: dto.TableDesignModeAlter,
+			OriginalTable: "items", Original: ghostOrig, Draft: ghostSafeDraft,
+		})
+		if err != nil || !bGhostSafe.Plan.CanApply || !bGhostSafe.SQLiteRebuild {
+			t.Fatalf("unchanged unresolved UPDATE OF binding must still allow rebuild: err=%v plan=%+v", err, bGhostSafe.Plan)
 		}
 	})
 }

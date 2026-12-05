@@ -46,15 +46,17 @@ type DesignerIndex struct {
 
 // DesignerForeignKey describes one foreign key constraint on the designed table.
 type DesignerForeignKey struct {
-	OriginalName string   `json:"originalName,omitempty"`
-	Name         string   `json:"name"`
-	Columns      []string `json:"columns"`
-	RefSchema    string   `json:"refSchema,omitempty"`
-	RefTable     string   `json:"refTable"`
-	RefColumns   []string `json:"refColumns"`
-	OnUpdate     string   `json:"onUpdate,omitempty"`
-	OnDelete     string   `json:"onDelete,omitempty"`
-	Deferrable   string   `json:"deferrable,omitempty"`
+	OriginalName    string   `json:"originalName,omitempty"`
+	Name            string   `json:"name"`
+	Columns         []string `json:"columns"`
+	RefSchema       string   `json:"refSchema,omitempty"`
+	RefTable        string   `json:"refTable"`
+	RefColumns      []string `json:"refColumns"`
+	OnUpdate        string   `json:"onUpdate,omitempty"`
+	OnDelete        string   `json:"onDelete,omitempty"`
+	OnDeleteColumns []string `json:"onDeleteColumns,omitempty"`
+	Deferrable      string   `json:"deferrable,omitempty"`
+	Modifier        string   `json:"modifier,omitempty"`
 }
 
 // DesignerCheck describes one CHECK constraint on the designed table.
@@ -80,6 +82,7 @@ type DesignerTrigger struct {
 type DesignerDependentView struct {
 	Name              string            `json:"name"`
 	Definition        string            `json:"definition"`
+	Bequeath          string            `json:"bequeath,omitempty"`
 	InsteadOfTriggers []DesignerTrigger `json:"insteadOfTriggers,omitempty"`
 }
 

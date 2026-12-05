@@ -566,6 +566,21 @@ async function handleVerifyTableData() {
         </div>
       </div>
 
+      <!-- Prominent Post-Execution / Diagnostic Warning (shown for ALL overallStatus values) -->
+      <div
+        v-if="report.saveWarning"
+        data-testid="ddl-report-save-warning"
+        class="rounded-lg border border-warning bg-warning-soft text-warning p-3 flex items-start gap-2"
+      >
+        <AlertTriangle class="w-4 h-4 shrink-0 mt-0.5" />
+        <div class="space-y-0.5 min-w-0">
+          <div class="font-semibold">执行告警 / 恢复提示</div>
+          <p class="m-0 leading-relaxed whitespace-pre-wrap break-all select-text">
+            {{ report.saveWarning }}
+          </p>
+        </div>
+      </div>
+
       <!-- Summary Counters -->
       <div class="rounded-lg border border-border bg-subtle px-3 py-2 flex flex-wrap items-center gap-4 text-ink-secondary">
         <span>已生效：<strong class="text-success">{{ report.succeededCount }}</strong></span>

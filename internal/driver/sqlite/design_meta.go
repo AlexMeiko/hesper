@@ -209,13 +209,13 @@ func (c *Conn) InspectTableDesign(ctx context.Context, db, _, table string) (*dt
 		return strings.ToLower(spec.Indexes[i].Name) < strings.ToLower(spec.Indexes[j].Name)
 	})
 
-	// Only a single-column rowid-alias INTEGER PRIMARY KEY (not inline DESC, not WITHOUT ROWID, no pk autoindex)
-	// can carry AUTOINCREMENT.
+	// A single-column rowid-alias INTEGER PRIMARY KEY (including table-level PRIMARY KEY (id DESC AUTOINCREMENT),
+	// excluding inline INTEGER PRIMARY KEY DESC, WITHOUT ROWID, or tables with a pk autoindex) can carry AUTOINCREMENT.
 	hasGlobalAutoInc := hasSQLiteAutoIncrementKeyword(rawDDL)
 	for i := range spec.Columns {
 		col := &spec.Columns[i]
 		asciiName := asciiFoldLower(col.Name)
-		if pkCount == 1 && col.PrimaryKey && !col.PrimaryKeyDesc && !spec.WithoutRowID && !pkAutoIndexExists &&
+		if pkCount == 1 && col.PrimaryKey && (!col.PrimaryKeyDesc || col.PrimaryKeyTableLevel) && !spec.WithoutRowID && !pkAutoIndexExists &&
 			strings.EqualFold(strings.TrimSpace(col.DataType), "INTEGER") {
 			if parsedDDL.autoIncByCol[asciiName] || hasGlobalAutoInc {
 				col.AutoIncrement = true
@@ -1144,8 +1144,12 @@ func parseSQLitePKColumns(inner []sqliteToken, out *parsedSQLiteTableDDL) {
 					d--
 				}
 			default:
-				if d == 0 && seg[k].isKeyword("DESC") {
-					out.pkDescByCol[colName] = true
+				if d == 0 {
+					if seg[k].isKeyword("DESC") {
+						out.pkDescByCol[colName] = true
+					} else if seg[k].isKeyword("AUTOINCREMENT") {
+						out.autoIncByCol[colName] = true
+					}
 				}
 			}
 		}
@@ -1274,6 +1278,41 @@ func parseSQLiteFKTail(tail []sqliteToken, stopAtColConstraint bool) (refCols []
 	return refCols, onUpdate, onDelete, deferrable, i
 }
 
+func parseSQLiteDeferrableAt(toks []sqliteToken, start int) (clause string, consumed int) {
+	if start >= len(toks) {
+		return "", 0
+	}
+	if toks[start].isKeyword("NOT") && start+1 < len(toks) && toks[start+1].isKeyword("DEFERRABLE") {
+		n := 2
+		clause = "NOT DEFERRABLE"
+		if start+3 < len(toks) && toks[start+2].isKeyword("INITIALLY") {
+			if toks[start+3].isKeyword("DEFERRED") {
+				clause = "NOT DEFERRABLE INITIALLY DEFERRED"
+				n = 4
+			} else if toks[start+3].isKeyword("IMMEDIATE") {
+				clause = "NOT DEFERRABLE INITIALLY IMMEDIATE"
+				n = 4
+			}
+		}
+		return clause, n
+	}
+	if toks[start].isKeyword("DEFERRABLE") {
+		n := 1
+		clause = "DEFERRABLE"
+		if start+2 < len(toks) && toks[start+1].isKeyword("INITIALLY") {
+			if toks[start+2].isKeyword("DEFERRED") {
+				clause = "DEFERRABLE INITIALLY DEFERRED"
+				n = 3
+			} else if toks[start+2].isKeyword("IMMEDIATE") {
+				clause = "DEFERRABLE INITIALLY IMMEDIATE"
+				n = 3
+			}
+		}
+		return clause, n
+	}
+	return "", 0
+}
+
 func parseSQLiteColumnElement(ddl string, elem []sqliteToken, out *parsedSQLiteTableDDL) {
 	if len(elem) == 0 || !elem[0].isIdent() {
 		return
@@ -1282,6 +1321,7 @@ func parseSQLiteColumnElement(ddl string, elem []sqliteToken, out *parsedSQLiteT
 	lowerCol := asciiFoldLower(colName)
 
 	pendingConstraintName := ""
+	lastInlineFKIdx := -1
 	depth := 0
 	for i := 1; i < len(elem); i++ {
 		tk := elem[i]
@@ -1347,9 +1387,21 @@ func parseSQLiteColumnElement(ddl string, elem []sqliteToken, out *parsedSQLiteT
 				onDelete:   onDelete,
 				deferrable: defClause,
 			})
+			lastInlineFKIdx = len(out.fkMetas) - 1
 			pendingConstraintName = ""
 			i += 1 + consumed
 			continue
+		}
+		// Associate a trailing [NOT] DEFERRABLE [INITIALLY ...] appearing after another column
+		// constraint (e.g. REFERENCES parent(id) CHECK (col > 0) DEFERRABLE INITIALLY DEFERRED)
+		// with the most recent inline FK declared on this column.
+		if lastInlineFKIdx >= 0 && ((tk.isKeyword("NOT") && i+1 < len(elem) && elem[i+1].isKeyword("DEFERRABLE")) || tk.isKeyword("DEFERRABLE")) {
+			defClause, advance := parseSQLiteDeferrableAt(elem, i)
+			if defClause != "" {
+				out.fkMetas[lastInlineFKIdx].deferrable = defClause
+				i += advance - 1
+				continue
+			}
 		}
 		if tk.isKeyword("AS") && i+1 < len(elem) && elem[i+1].kind == sTokLParen {
 			closeIdx := findMatchingRParen(elem, i+1)

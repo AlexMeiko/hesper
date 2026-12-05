@@ -623,21 +623,25 @@ async function onDisconnect(connId: string) {
       cancelLabel: '保留连接',
     })
     if (!confirmed) return
-    if (wsStore.hasSubmittingTabs(connId)) {
-      uiStore.notify('warning', '该连接有变更正在提交中', '请等待当前提交结果返回后再断开连接')
-      return
-    }
-    if (hasActiveTransfer) {
-      await transferStore.cancelActiveTransfers(connId)
-    }
-  }
-  if (wsStore.hasSubmittingTabs(connId)) {
-    uiStore.notify('warning', '该连接有变更正在提交中', '请等待当前提交结果返回后再断开连接')
-    return
   }
   const disconnected = await connStore.disconnect(connId, {
     canProceed: () => !wsStore.hasSubmittingTabs(connId),
-    beforeClose: () => wsStore.closeTabsByConnection(connId),
+    beforeClose: async () => {
+      // Runs AFTER pendingTeardown is set (preventing new TableDesigner Apply from starting):
+      // check submitting/applying tabs BEFORE canceling any transfer or closing any tab!
+      if (wsStore.hasSubmittingTabs(connId)) {
+        uiStore.notify('warning', '该连接有变更正在提交中', '请等待当前提交结果返回后再断开连接')
+        return false
+      }
+      if (hasActiveTransfer || transferStore.hasActiveTransfers(connId)) {
+        await transferStore.cancelActiveTransfers(connId)
+      }
+      if (wsStore.hasSubmittingTabs(connId)) {
+        uiStore.notify('warning', '该连接有变更正在提交中', '请等待当前提交结果返回后再断开连接')
+        return false
+      }
+      return wsStore.closeTabsByConnection(connId)
+    },
   })
   if (disconnected) {
     expandedConns.value[connId] = false
@@ -670,20 +674,22 @@ async function onDelete(conn: ConnectionDTO) {
     cancelLabel: '取消',
   })
   if (!confirmed) return
-  if (wsStore.hasSubmittingTabs(conn.id)) {
-    uiStore.notify('warning', '该连接有变更正在提交中', '请等待当前提交结果返回后再删除连接')
-    return
-  }
-  if (hasActiveTransfer) {
-    await transferStore.cancelActiveTransfers(conn.id)
-  }
-  if (wsStore.hasSubmittingTabs(conn.id)) {
-    uiStore.notify('warning', '该连接有变更正在提交中', '请等待当前提交结果返回后再删除连接')
-    return
-  }
   const deleted = await connStore.deleteConnection(conn.id, {
     canProceed: () => !wsStore.hasSubmittingTabs(conn.id),
-    beforeDelete: () => wsStore.closeTabsByConnection(conn.id),
+    beforeDelete: async () => {
+      if (wsStore.hasSubmittingTabs(conn.id)) {
+        uiStore.notify('warning', '该连接有变更正在提交中', '请等待当前提交结果返回后再删除连接')
+        return false
+      }
+      if (hasActiveTransfer || transferStore.hasActiveTransfers(conn.id)) {
+        await transferStore.cancelActiveTransfers(conn.id)
+      }
+      if (wsStore.hasSubmittingTabs(conn.id)) {
+        uiStore.notify('warning', '该连接有变更正在提交中', '请等待当前提交结果返回后再删除连接')
+        return false
+      }
+      return wsStore.closeTabsByConnection(conn.id)
+    },
   })
   if (deleted) {
     expandedConns.value[conn.id] = false

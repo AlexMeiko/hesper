@@ -125,6 +125,7 @@ interface UnknownOutcomeState {
   capturedTarget: CapturedExecutionTarget
   reportPayload: DDLReportModalState
   inspected: boolean
+  verifiedConnEpoch: number
   inspectMessage: string
   tableMissingConfirmed: boolean
 }
@@ -295,6 +296,8 @@ function normalizeSpec(spec: TableDesignSpec, preserveOriginalNames: boolean): T
     onUpdate: f.onUpdate ?? '',
     onDelete: f.onDelete ?? '',
     ...(f.deferrable ? { deferrable: f.deferrable } : {}),
+    ...(f.onDeleteColumns && f.onDeleteColumns.length > 0 ? { onDeleteColumns: [...f.onDeleteColumns] } : {}),
+    ...(f.modifier ? { modifier: f.modifier } : {}),
   }))
   const chks: DesignerCheck[] = (spec.checks ?? []).map((ck) => ({
     originalName: preserveOriginalNames ? (ck.originalName || ck.name) : (ck.originalName ?? ''),
@@ -313,6 +316,7 @@ function normalizeSpec(spec: TableDesignSpec, preserveOriginalNames: boolean): T
   const views: DesignerDependentView[] = (spec.dependentViews ?? []).map((v) => ({
     name: v.name ?? '',
     definition: v.definition ?? '',
+    ...(v.bequeath ? { bequeath: v.bequeath } : {}),
     insteadOfTriggers: (v.insteadOfTriggers ?? []).map((t) => ({
       name: t.name ?? '',
       timing: t.timing ?? '',
@@ -411,9 +415,8 @@ function matchesTargetSnapshot(a: OperationTargetSnapshot, b: OperationTargetSna
   )
 }
 
-function matchesExecutionTarget(captured: CapturedExecutionTarget): boolean {
+function matchesPhysicalEndpoint(captured: CapturedExecutionTarget): boolean {
   if (connStore.isSavingConnection(props.tab.connectionId)) return false
-  if (connStore.getConnectionEpoch(props.tab.connectionId) !== captured.connEpoch) return false
   const curConn = connStore.getConnection(props.tab.connectionId)
   if (!curConn) return false
   const snap = captured.targetSnapshot
@@ -430,16 +433,50 @@ function matchesExecutionTarget(captured: CapturedExecutionTarget): boolean {
   if ((props.tab.schema ?? '') !== captured.schema) return false
   if (snap.database && props.tab.database !== snap.database) return false
   if (snap.schema !== undefined && (props.tab.schema ?? '') !== snap.schema) return false
-  if (plan.value?.targetSnapshot && !matchesTargetSnapshot(plan.value.targetSnapshot, snap)) {
-    return false
+  if (plan.value?.targetSnapshot) {
+    const pSnap = plan.value.targetSnapshot
+    // Compare physical target identity & configVersion (allowing lifecycleEpoch to increase on same-endpoint reconnect).
+    if (
+      pSnap.connectionId !== snap.connectionId ||
+      pSnap.configVersion !== snap.configVersion ||
+      pSnap.engine !== snap.engine ||
+      (pSnap.host ?? '') !== (snap.host ?? '') ||
+      (pSnap.port ?? 0) !== (snap.port ?? 0) ||
+      (pSnap.filePath ?? '') !== (snap.filePath ?? '') ||
+      pSnap.database !== snap.database ||
+      (pSnap.schema ?? '') !== (snap.schema ?? '') ||
+      Boolean(pSnap.readOnly) !== Boolean(snap.readOnly)
+    ) {
+      return false
+    }
   }
   return true
 }
 
-const isUnknownTargetMatching = computed(() => {
+function matchesExecutionTarget(captured: CapturedExecutionTarget): boolean {
+  if (connStore.getConnectionEpoch(props.tab.connectionId) !== captured.connEpoch) return false
+  if (plan.value?.targetSnapshot && !matchesTargetSnapshot(plan.value.targetSnapshot, captured.targetSnapshot)) {
+    return false
+  }
+  return matchesPhysicalEndpoint(captured)
+}
+
+const isUnknownEndpointMatching = computed(() => {
   const cur = unknownOutcomeState.value
   if (!cur) return false
-  return matchesExecutionTarget(cur.capturedTarget)
+  return matchesPhysicalEndpoint(cur.capturedTarget)
+})
+
+const isUnknownReconnectedSameEndpoint = computed(() => {
+  const cur = unknownOutcomeState.value
+  if (!cur || !isUnknownEndpointMatching.value) return false
+  return connStore.getConnectionEpoch(props.tab.connectionId) !== cur.capturedTarget.connEpoch
+})
+
+const canAcknowledgeUnknown = computed(() => {
+  const cur = unknownOutcomeState.value
+  if (!cur || !cur.inspected || !isUnknownEndpointMatching.value) return false
+  return cur.verifiedConnEpoch === connStore.getConnectionEpoch(props.tab.connectionId)
 })
 
 const isReadOnly = computed(() =>
@@ -614,6 +651,7 @@ const previewOutdated = computed(
 
 const applyDisabledReason = computed(() => {
   if (isReadOnly.value) return '当前连接处于只读模式，仅支持查看结构与预览 SQL，已禁用应用变更'
+  if (connStore.isPendingTeardown(props.tab.connectionId)) return '连接正在断开或删除中，已禁止发起新的表结构变更'
   if (unknownOutcomeState.value) return '上次变更存在结果未知步骤，请先核实目标表结构并显式确认解除锁定，切勿直接重试'
   if (applying.value) return '正在执行表结构变更...'
   if (previewLoading.value) return '正在生成 SQL 预览...'
@@ -751,8 +789,6 @@ function toggleColumnPrimaryKey(col: DesignerColumn, checked: boolean) {
     col.primaryKeyOrdinal = maxOrd + 1
   } else {
     col.primaryKeyOrdinal = 0
-    delete col.primaryKeyDesc
-    delete col.primaryKeyTableLevel
   }
   renumberPrimaryKeys()
 }
@@ -1085,18 +1121,19 @@ async function verifyUnknownOutcomeTarget() {
     verifyingUnknown.value ||
     applying.value ||
     loadingSpec.value ||
-    !matchesExecutionTarget(curUnknown.capturedTarget)
+    !matchesPhysicalEndpoint(curUnknown.capturedTarget)
   ) {
     return
   }
   verifyingUnknown.value = true
   previewSeq++
   previewLoading.value = false
-  const startEpoch = curUnknown.capturedTarget.connEpoch
+  const verifyStartEpoch = connStore.getConnectionEpoch(props.tab.connectionId)
   const isStillValid = () =>
     unknownOutcomeState.value === curUnknown &&
     Boolean(wsStore.findDesignerTab(props.tab.id)) &&
-    matchesExecutionTarget(curUnknown.capturedTarget)
+    connStore.getConnectionEpoch(props.tab.connectionId) === verifyStartEpoch &&
+    matchesPhysicalEndpoint(curUnknown.capturedTarget)
 
   const inspectOne = (targetTable: string) =>
     runWithSSHChallenges<TableDesignSpec & SaveFeedbackPayload>({
@@ -1150,7 +1187,12 @@ async function verifyUnknownOutcomeTarget() {
         return
       } else if (fallback.error?.code === ErrorCode.ErrNotFound) {
         curUnknown.inspected = true
+        curUnknown.verifiedConnEpoch = verifyStartEpoch
         curUnknown.tableMissingConfirmed = true
+        wsStore.setDesignerTabState(props.tab.id, {
+          staleNotice: '',
+          loadedConnEpoch: verifyStartEpoch,
+        })
         curUnknown.inspectMessage = `核实结果：数据库中未找到目标表「${primaryTarget}」及原表「${curUnknown.originalTable}」，请手动核实对象状态后再决定下一步操作。`
         return
       } else {
@@ -1179,9 +1221,10 @@ async function verifyUnknownOutcomeTarget() {
         title: `设计表: ${resolvedTable}`,
         dirty: false,
         staleNotice: '',
-        loadedConnEpoch: startEpoch,
+        loadedConnEpoch: verifyStartEpoch,
       })
       curUnknown.inspected = true
+      curUnknown.verifiedConnEpoch = verifyStartEpoch
       curUnknown.tableMissingConfirmed = false
       curUnknown.inspectMessage =
         curUnknown.mode === 'create'
@@ -1194,7 +1237,12 @@ async function verifyUnknownOutcomeTarget() {
 
     if (outcome.error?.code === ErrorCode.ErrNotFound) {
       curUnknown.inspected = true
+      curUnknown.verifiedConnEpoch = verifyStartEpoch
       curUnknown.tableMissingConfirmed = true
+      wsStore.setDesignerTabState(props.tab.id, {
+        staleNotice: '',
+        loadedConnEpoch: verifyStartEpoch,
+      })
       curUnknown.inspectMessage =
         curUnknown.mode === 'create'
           ? `核实结果：数据库中未找到表「${primaryTarget}」(建表可能未生效)，原新建表草稿已保留，确认后可解除锁定。`
@@ -1211,9 +1259,7 @@ async function verifyUnknownOutcomeTarget() {
 }
 
 function acknowledgeUnknownOutcome() {
-  const cur = unknownOutcomeState.value
-  if (!cur) return
-  if (!cur.inspected || !matchesExecutionTarget(cur.capturedTarget)) return
+  if (!canAcknowledgeUnknown.value) return
   unknownOutcomeState.value = null
 }
 
@@ -1223,6 +1269,14 @@ function buildPlanDraftPayload(): TableDesignSpec {
   cloned.database = props.tab.database
   cloned.schema = props.tab.schema
   cloned.dialect = dialect.value
+  if (cloned.columns) {
+    for (const col of cloned.columns) {
+      if (!col.primaryKey) {
+        delete col.primaryKeyDesc
+        delete col.primaryKeyTableLevel
+      }
+    }
+  }
   if (isOracle.value && cloned.foreignKeys) {
     for (const fk of cloned.foreignKeys) {
       fk.onUpdate = ''
@@ -1327,6 +1381,10 @@ async function copyAllPreviewSql() {
 }
 
 async function handleApplyClick() {
+  if (connStore.isPendingTeardown(props.tab.connectionId)) {
+    uiStore.notify('warning', '连接正在断开或删除中', '请等待连接操作完成后再应用表结构变更')
+    return
+  }
   if (applyDisabled.value || !plan.value) return
   if (isProduction.value) {
     typedConfirm.value = ''
@@ -1345,6 +1403,12 @@ function closeProdConfirm() {
 }
 
 async function submitProdConfirm() {
+  if (connStore.isPendingTeardown(props.tab.connectionId)) {
+    uiStore.notify('warning', '连接正在断开或删除中', '请等待连接操作完成后再应用表结构变更')
+    prodConfirmOpen.value = false
+    typedConfirm.value = ''
+    return
+  }
   if (!isProdConfirmValid.value || applying.value) return
   const confirmText = typedConfirm.value
   prodConfirmOpen.value = false
@@ -1368,6 +1432,10 @@ function buildTargetSummary(curPlan: TableDesignPlan): string {
 }
 
 async function executeApply(confirmText: string) {
+  if (connStore.isPendingTeardown(props.tab.connectionId)) {
+    uiStore.notify('warning', '连接正在断开或删除中', '请等待连接操作完成后再应用表结构变更')
+    return
+  }
   const curPlan = plan.value
   if (!curPlan || applyDisabled.value) return
   applying.value = true
@@ -1488,6 +1556,7 @@ async function executeApply(confirmText: string) {
         capturedTarget,
         reportPayload,
         inspected: false,
+        verifiedConnEpoch: -1,
         inspectMessage: '',
         tableMissingConfirmed: false,
       }
@@ -1641,7 +1710,7 @@ onBeforeUnmount(() => {
           <p class="m-0 font-mono-tabular text-[11px] opacity-90 break-all">
             原执行目标：{{ unknownOutcomeState.targetSummary }}
           </p>
-          <p v-if="!isUnknownTargetMatching" data-testid="designer-unknown-target-mismatch-msg" class="m-0 font-medium">
+          <p v-if="!isUnknownEndpointMatching" data-testid="designer-unknown-target-mismatch-msg" class="m-0 font-medium">
             当前连接或目标快照已与原执行目标不一致，禁止自动核实或解除原目标锁定；请核实原目标后关闭并重新打开设计器。
           </p>
           <p
@@ -1650,6 +1719,13 @@ onBeforeUnmount(() => {
             class="m-0 font-medium"
           >
             {{ unknownOutcomeState.inspectMessage }}
+          </p>
+          <p
+            v-else-if="isUnknownReconnectedSameEndpoint"
+            data-testid="designer-unknown-reconnected-msg"
+            class="m-0 font-medium"
+          >
+            连接已断开或重连至同一目标端点 (未切换目标配置)；请点击「复核同端点并核实表现状」重新核查目标表实际结构后再解除锁定。
           </p>
           <p v-else class="m-0">
             请先查看执行报告并点击「核实目标表现状」检查数据库实际结构，确认现状后再显式解除锁定。
@@ -1666,7 +1742,7 @@ onBeforeUnmount(() => {
           查看执行报告
         </button>
         <button
-          v-if="isUnknownTargetMatching"
+          v-if="isUnknownEndpointMatching"
           type="button"
           data-testid="designer-unknown-verify-btn"
           class="btn btn-sm"
@@ -1675,18 +1751,18 @@ onBeforeUnmount(() => {
         >
           <Loader2 v-if="verifyingUnknown" class="w-3.5 h-3.5 animate-spin" />
           <RefreshCw v-else class="w-3.5 h-3.5" />
-          核实目标表现状
+          {{ isUnknownReconnectedSameEndpoint ? '复核同端点并核实表现状' : '核实目标表现状' }}
         </button>
         <button
           type="button"
           data-testid="designer-unknown-ack-btn"
           class="btn btn-danger btn-sm"
-          :disabled="!unknownOutcomeState.inspected || !isUnknownTargetMatching || verifyingUnknown || applying"
+          :disabled="!canAcknowledgeUnknown || verifyingUnknown || applying"
           :title="
-            !isUnknownTargetMatching
+            !isUnknownEndpointMatching
               ? '当前连接或目标已与原执行目标不一致，禁止解除原目标锁定'
-              : !unknownOutcomeState.inspected
-                ? '请先点击「核实目标表现状」后再解除锁定'
+              : !canAcknowledgeUnknown
+                ? '请先在当前连接上完成「核实目标表现状」后再解除锁定'
                 : '确认已核实数据库现状并解除应用锁定'
           "
           @click="acknowledgeUnknownOutcome"

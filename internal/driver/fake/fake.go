@@ -816,6 +816,9 @@ func cloneFakeTableDesignSpec(in *dto.TableDesignSpec) *dto.TableDesignSpec {
 		for i, fk := range in.ForeignKeys {
 			fk.Columns = append([]string(nil), fk.Columns...)
 			fk.RefColumns = append([]string(nil), fk.RefColumns...)
+			if fk.OnDeleteColumns != nil {
+				fk.OnDeleteColumns = append([]string(nil), fk.OnDeleteColumns...)
+			}
 			cp.ForeignKeys[i] = fk
 		}
 	}
