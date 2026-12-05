@@ -20,6 +20,7 @@ import {
   Table2,
   Trash2,
   Undo2,
+  Wrench,
   X,
 } from 'lucide-vue-next'
 import { EngineType, RowIdentityKind } from '@/api/types'
@@ -300,6 +301,10 @@ function openDdl() {
   })
 }
 
+function openTableDesigner() {
+  void wsStore.openTableDesigner(props.tab.connectionId, props.tab.database, props.tab.schema, props.tab.table)
+}
+
 function openNewQueryFromTable() {
   void wsStore.openSchemaQuery(
     props.tab.connectionId,
@@ -472,6 +477,17 @@ function onGridCopied(notice: GridCopyNotice) {
         >
           <FileUp class="w-3.5 h-3.5" />
           导入 CSV/JSON
+        </button>
+
+        <button
+          type="button"
+          data-testid="browse-design-table-btn"
+          class="btn"
+          :title="isReadOnly ? '以只读检查模式打开表设计器 (可预览 SQL，已禁用应用变更)' : '打开透明表设计器修改当前表结构'"
+          @click="openTableDesigner"
+        >
+          <Wrench class="w-3.5 h-3.5" />
+          设计表
         </button>
 
         <button type="button" class="btn" title="查看列定义、索引与 DDL" @click="openDdl">

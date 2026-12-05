@@ -1758,3 +1758,180 @@ export interface ViewDefinition {
     "kind": string;
     "text": string;
 }
+
+/**
+ * DesignerColumn describes one column in the Table Designer draft or inspected schema.
+ */
+export interface DesignerColumn {
+    "originalName"?: string;
+    "name": string;
+    "dataType": string;
+    "nullable": boolean;
+    "defaultExpr"?: string | null;
+    "primaryKey": boolean;
+    "primaryKeyOrdinal"?: number;
+    "autoIncrement": boolean;
+    /**
+     * "" | "always" | "by_default" | "by_default_on_null"
+     */
+    "identityKind"?: string;
+    "isGenerated": boolean;
+    "generatedExpr"?: string;
+    "generatedStored": boolean;
+    "comment"?: string;
+    "charset"?: string;
+    "collation"?: string;
+}
+
+/**
+ * DesignerIndex describes one index on the designed table.
+ */
+export interface DesignerIndex {
+    "originalName"?: string;
+    "name": string;
+    "unique": boolean;
+    "method"?: string;
+    "columns": string[] | null;
+    "isPrimary": boolean;
+    "isExpression": boolean;
+    "rawCreateSql"?: string;
+    "whereClause"?: string;
+}
+
+/**
+ * DesignerForeignKey describes one foreign key constraint on the designed table.
+ */
+export interface DesignerForeignKey {
+    "originalName"?: string;
+    "name": string;
+    "columns": string[] | null;
+    "refSchema"?: string;
+    "refTable": string;
+    "refColumns": string[] | null;
+    "onUpdate"?: string;
+    "onDelete"?: string;
+}
+
+/**
+ * DesignerCheck describes one CHECK constraint on the designed table.
+ */
+export interface DesignerCheck {
+    "originalName"?: string;
+    "name": string;
+    "expression": string;
+}
+
+/**
+ * DesignerTrigger describes a trigger attached to the table or a dependent view (e.g. SQLite INSTEAD OF trigger).
+ */
+export interface DesignerTrigger {
+    "name": string;
+    "timing"?: string;
+    "event"?: string;
+    "definition": string;
+    "targetView"?: string;
+}
+
+/**
+ * DesignerDependentView describes a view that depends on the designed table and any INSTEAD OF triggers on it.
+ * Views are ordered in creation/dependency order (a view referencing another view appears after its dependency).
+ */
+export interface DesignerDependentView {
+    "name": string;
+    "definition": string;
+    "insteadOfTriggers"?: DesignerTrigger[] | null;
+}
+
+/**
+ * TableDesignSpec is the complete structural model of a table inspected from or edited in the Table Designer.
+ */
+export interface TableDesignSpec {
+    "database": string;
+    "schema"?: string;
+    "table": string;
+    "dialect"?: EngineType;
+    "engine"?: string;
+    "charset"?: string;
+    "collation"?: string;
+    "comment"?: string;
+    "withoutRowId"?: boolean;
+    "strict"?: boolean;
+    "columns": DesignerColumn[] | null;
+    "indexes": DesignerIndex[] | null;
+    "foreignKeys": DesignerForeignKey[] | null;
+    "checks": DesignerCheck[] | null;
+    "triggers"?: DesignerTrigger[] | null;
+    "dependentViews"?: DesignerDependentView[] | null;
+    "createTableSql"?: string;
+    "fingerprint"?: string;
+    "unsupportedReasons"?: string[] | null;
+    "readOnly": boolean;
+    "tableIdentity"?: TableIdentity | null;
+}
+
+/**
+ * TableDesignPlanRequest requests an authoritative single-source SQL migration preview for create or alter mode.
+ */
+export interface TableDesignPlanRequest {
+    "connectionId": string;
+    "database": string;
+    "schema"?: string;
+    /**
+     * "create" | "alter"
+     */
+    "mode": string;
+    "originalTable"?: string;
+    "draft": TableDesignSpec;
+    "originalFingerprint"?: string;
+}
+
+/**
+ * MigrationStepPreview describes one ordered DDL step rendered verbatim in SQL Preview and executed on Apply.
+ */
+export interface MigrationStepPreview {
+    "index": number;
+    "title": string;
+    "sql": string;
+    "notes"?: string[] | null;
+}
+
+/**
+ * TableDesignPlan is the authoritative backend preview returned to the Table Designer SQL Preview tab.
+ */
+export interface TableDesignPlan {
+    /**
+     * "create" | "alter"
+     */
+    "mode": string;
+    "engine": EngineType;
+    "targetSnapshot": OperationTargetSnapshot;
+    "planAtomicity": DDLAtomicity;
+    "requiresTableRebuild": boolean;
+    "steps": MigrationStepPreview[] | null;
+    "warnings"?: string[] | null;
+    "unsupportedReasons"?: string[] | null;
+    "canApply": boolean;
+    "confirmTarget": string;
+    "affectedViews"?: string[] | null;
+    "affectedTriggers"?: string[] | null;
+    "originalFingerprint"?: string;
+}
+
+/**
+ * ApplyTableDesignRequest executes a planned Table Designer create or alter migration pinned to TargetSnapshot.
+ * Execution returns the shared five-state *dto.MigrationReport.
+ */
+export interface ApplyTableDesignRequest {
+    "connectionId": string;
+    "database": string;
+    "schema"?: string;
+    /**
+     * "create" | "alter"
+     */
+    "mode": string;
+    "originalTable"?: string;
+    "draft": TableDesignSpec;
+    "originalFingerprint"?: string;
+    "targetSnapshot": OperationTargetSnapshot;
+    "confirmText"?: string;
+}

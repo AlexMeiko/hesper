@@ -21,6 +21,7 @@ import {
   Shield,
   Table2,
   Trash2,
+  Wrench,
 } from 'lucide-vue-next'
 import { parseAppError } from '@/api/client'
 import {
@@ -964,6 +965,16 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
             <!-- Hover Quick Actions -->
             <div class="hidden group-hover:flex items-center gap-0.5 shrink-0" @click.stop>
               <button
+                v-if="node.active && !node.active.capabilities.hasDatabases && !viewDefinitionsOnly(node.conn.id)"
+                type="button"
+                data-testid="explorer-conn-new-table-btn"
+                class="btn btn-ghost btn-icon-xs"
+                title="新建表"
+                @click="wsStore.openTableDesigner(node.conn.id, schemaStore.resolveEffectiveDatabase(node.conn.id), '', '')"
+              >
+                <Plus class="w-3 h-3" />
+              </button>
+              <button
                 v-if="!viewDefinitionsOnly(node.conn.id)"
                 type="button"
                 class="btn btn-ghost btn-icon-xs"
@@ -1063,6 +1074,16 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
               <button
                 v-if="!viewDefinitionsOnly(node.connId)"
                 type="button"
+                data-testid="explorer-db-new-table-btn"
+                class="btn btn-ghost btn-icon-xs"
+                title="在此库新建表"
+                @click="wsStore.openTableDesigner(node.connId, node.db.name, '', '')"
+              >
+                <Plus class="w-3 h-3" />
+              </button>
+              <button
+                v-if="!viewDefinitionsOnly(node.connId)"
+                type="button"
                 data-testid="explorer-db-new-query-btn"
                 class="btn btn-ghost btn-icon-xs"
                 title="在此库新建查询"
@@ -1123,6 +1144,16 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
               <button
                 v-if="!viewDefinitionsOnly(node.connId)"
                 type="button"
+                data-testid="explorer-schema-new-table-btn"
+                class="btn btn-ghost btn-icon-xs"
+                title="在此 Schema 新建表"
+                @click="wsStore.openTableDesigner(node.connId, node.db, node.schema, '')"
+              >
+                <Plus class="w-3 h-3" />
+              </button>
+              <button
+                v-if="!viewDefinitionsOnly(node.connId)"
+                type="button"
                 data-testid="explorer-schema-new-query-btn"
                 class="btn btn-ghost btn-icon-xs"
                 title="在此 Schema 新建查询"
@@ -1165,6 +1196,15 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
             >
               {{ node.table.engine }}
             </span>
+            <button
+              type="button"
+              data-testid="explorer-table-design-btn"
+              class="hidden group-hover:inline-flex btn btn-ghost btn-icon-xs shrink-0"
+              title="设计表"
+              @click.stop="wsStore.openTableDesigner(node.connId, node.db, node.schema, node.table.name)"
+            >
+              <Wrench class="w-3 h-3" />
+            </button>
             <button
               type="button"
               class="hidden group-hover:inline-flex btn btn-ghost btn-icon-xs shrink-0"
@@ -1275,6 +1315,14 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
         @click="wsStore.openTableBrowse(ctxMenu.connId, ctxMenu.db, ctxMenu.schema, ctxMenu.table); closeContextMenu()"
       >
         实时浏览数据
+      </button>
+      <button
+        type="button"
+        data-testid="explorer-ctx-design-table"
+        class="w-full text-left px-3 py-1.5 text-xs text-ink hover:bg-subtle border-0 bg-transparent cursor-pointer"
+        @click="wsStore.openTableDesigner(ctxMenu.connId, ctxMenu.db, ctxMenu.schema, ctxMenu.table); closeContextMenu()"
+      >
+        设计表
       </button>
       <button
         type="button"

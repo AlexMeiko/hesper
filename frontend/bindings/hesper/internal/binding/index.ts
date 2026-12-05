@@ -3,12 +3,14 @@
 
 import * as ChangeBinding from "./changebinding.js";
 import * as ConnectionBinding from "./connectionbinding.js";
+import * as DesignerBinding from "./designerbinding.js";
 import * as QueryBinding from "./querybinding.js";
 import * as SchemaBinding from "./schemabinding.js";
 import * as TransferBinding from "./transferbinding.js";
 export {
     ChangeBinding,
     ConnectionBinding,
+    DesignerBinding,
     QueryBinding,
     SchemaBinding,
     TransferBinding

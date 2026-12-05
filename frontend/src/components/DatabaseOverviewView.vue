@@ -14,11 +14,13 @@ import {
   Loader2,
   MoreVertical,
   Play,
+  Plus,
   RefreshCw,
   Search,
   Shield,
   Table2,
   Trash2,
+  Wrench,
   X,
 } from 'lucide-vue-next'
 import { api, parseAppError } from '@/api/client'
@@ -68,6 +70,16 @@ const isRestrictedReadOnly = computed(() => Boolean(caps.value?.restrictedReadOn
 const cleanupDisabled = computed(() => isReadOnly.value || Boolean(caps.value?.viewDefinitionsOnly))
 const sqlTransferDisabled = computed(() => !isSchemaConfirmed.value)
 const sqlImportDisabled = computed(() => isReadOnly.value || !isSchemaConfirmed.value)
+const newTableDisabled = computed(() => !isSchemaConfirmed.value || Boolean(caps.value?.viewDefinitionsOnly))
+const newTableDisabledTitle = computed(() =>
+  !isSchemaConfirmed.value
+    ? '请先确认当前 Schema 后再新建表'
+    : Boolean(caps.value?.viewDefinitionsOnly)
+      ? '当前连接仅支持只读视图声明'
+      : isReadOnly.value
+        ? '只读连接：可打开表设计器预览建表 SQL (已禁用应用变更)'
+        : '在当前库/Schema 打开表设计器新建表',
+)
 const sqlExportDisabledTitle = computed(() =>
   !isSchemaConfirmed.value
     ? '请先确认当前 Schema 后再导出'
@@ -336,6 +348,16 @@ function openQuickQuery(name?: string) {
   void wsStore.openOverviewQuery(props.tab.id, name)
 }
 
+function openNewTableDesigner() {
+  if (newTableDisabled.value) return
+  void wsStore.openTableDesigner(props.tab.connectionId, props.tab.database, props.tab.schema, '')
+}
+
+function openTableDesigner(name: string) {
+  if (!isSchemaConfirmed.value || !name) return
+  void wsStore.openTableDesigner(props.tab.connectionId, props.tab.database, props.tab.schema, name)
+}
+
 function openSqlExport(tables?: string[]) {
   if (sqlTransferDisabled.value) return
   const storedSelectedTables =
@@ -594,6 +616,17 @@ onBeforeUnmount(() => {
       <div class="flex items-center gap-1.5 shrink-0">
         <button
           type="button"
+          data-testid="overview-new-table-btn"
+          class="btn btn-primary btn-sm"
+          :disabled="newTableDisabled"
+          :title="newTableDisabledTitle"
+          @click="openNewTableDesigner"
+        >
+          <Plus class="w-3.5 h-3.5" />
+          新建表
+        </button>
+        <button
+          type="button"
           data-testid="overview-new-query-btn"
           class="btn btn-sm"
           @click="openQuickQuery()"
@@ -744,7 +777,7 @@ onBeforeUnmount(() => {
       <div v-if="tab.activeSection === 'tables'" class="w-24 text-right shrink-0">估算行数</div>
       <div v-if="tab.activeSection === 'views'" class="w-24 shrink-0">类型</div>
       <div class="flex-1 min-w-0">{{ tab.activeSection === 'sequences' ? '元数据 / 注释' : '注释' }}</div>
-      <div class="w-44 text-right shrink-0">操作</div>
+      <div class="w-56 text-right shrink-0">操作</div>
     </div>
 
     <!-- Virtualized Object List Body -->
@@ -881,7 +914,7 @@ onBeforeUnmount(() => {
             }}
           </div>
 
-          <div class="w-44 shrink-0 flex items-center justify-end gap-1" @click.stop>
+          <div class="w-56 shrink-0 flex items-center justify-end gap-1" @click.stop>
             <button
               v-if="row.section === 'views' && viewsDefinitionOnly"
               type="button"
@@ -900,6 +933,17 @@ onBeforeUnmount(() => {
               @click="openBrowse(row.name)"
             >
               浏览
+            </button>
+            <button
+              v-if="row.section === 'tables'"
+              type="button"
+              :data-testid="`overview-row-design-${row.name}`"
+              class="btn btn-ghost btn-xs"
+              :title="isReadOnly ? '以只读检查模式打开表设计器' : '打开透明表设计器修改表结构'"
+              @click="openTableDesigner(row.name)"
+            >
+              <Wrench class="w-3 h-3" />
+              设计表
             </button>
             <button
               v-if="row.section !== 'sequences' && !(row.section === 'views' && viewsDefinitionOnly)"
@@ -1048,6 +1092,15 @@ onBeforeUnmount(() => {
       :style="{ left: `${rowMenu.x}px`, top: `${rowMenu.y}px` }"
       @click.stop
     >
+      <button
+        v-if="rowMenu.isTable"
+        type="button"
+        data-testid="overview-row-menu-design"
+        class="w-full text-left px-3 py-1.5 text-xs text-ink hover:bg-subtle border-0 bg-transparent cursor-pointer"
+        @click="openTableDesigner(rowMenu.name); closeRowMenu()"
+      >
+        设计表
+      </button>
       <button
         type="button"
         class="w-full text-left px-3 py-1.5 text-xs text-ink hover:bg-subtle border-0 bg-transparent cursor-pointer"
