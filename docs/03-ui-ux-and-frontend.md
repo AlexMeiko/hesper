@@ -62,7 +62,7 @@
 | `useSchemaStore` | 左侧虚拟树已加载库/Schema/表对象与补全字典缓存，含在途请求去重及按连接代次/请求序号防乱序覆写 |
 | `useWorkspaceStore` | 打开的 Tab (`BrowseTab` / `QueryTab` / `OverviewTab` / `DesignerTab` / `SchemaDiffTab` / `ERTab`)、统一 Tab 修改 Actions、未保存草稿关闭门禁、当前在途 `execID`、EXPLAIN 执行计划态、只读快照行 (`markRaw`)、以及**后端权威回报的 `SessionState`** (前端严禁自行推断事务是否已结束) |
 | `useUiStore` | 全局 Toast 通知与全部浮窗状态（连接/设置/DDL/值预览/快速跳转/二次确认框），统一管理 `Esc` 关闭层级栈 |
-| `useSettingsStore` | 外观主题 (跟随系统/亮色/暗色)、字号缩放与统一行高指标 (`densityMetrics`)、侧栏宽度、默认页大小、不可见空白符显示开关、单元格编辑方式 (`gridEditSurface`: 默认贴附气泡 / 可切右侧常驻可关闭面板) 及面板宽度、草稿新增行位置 (`draftInsertPosition`: 默认置顶 / 可切置底)、以及启动自动检查更新 (`autoCheckUpdates`, 默认开启) 与已忽略更新版本 (`ignoredUpdateVersion`) |
+| `useSettingsStore` | 外观主题 (跟随系统/亮色/暗色)、界面语言偏好 (`localePreference`: `system` / `zh-CN` / `en-US`，持久化于 `sqlm:locale`，结合后端 `AppInfo.systemLocale` 与 `navigator.languages` 自动检测并监听 `languagechange`，同步 `document.documentElement.lang`)、字号缩放与统一行高指标 (`densityMetrics`)、侧栏宽度、默认页大小、不可见空白符显示开关、单元格编辑方式 (`gridEditSurface`: 默认贴附气泡 / 可切右侧常驻可关闭面板) 及面板宽度、草稿新增行位置 (`draftInsertPosition`: 默认置顶 / 可切置底)、以及启动自动检查更新 (`autoCheckUpdates`, 默认开启) 与已忽略更新版本 (`ignoredUpdateVersion`) |
 | `useGridEditStore` | 按 `tabId` 绑定读取页连接代次的未提交草稿 (增/改/删单元格)、Undo/Redo 栈、单飞行提交门禁、`unknown` 冻结摘要与原目标核对状态、分标签右侧编辑面板开关状态、以及气泡 / 右侧面板 / `ValueInspector` 三端共享编辑缓冲 |
 | `useTransferStore` | 订阅 `transfer:progress` 后台进度事件、跟踪在途 SQL 与 CSV/JSON 导出/导入任务与取消请求，并在断开连接、删除连接或关闭库总览标签页时提供活跃传输二次确认门禁 |
 | `useUpdaterStore` | 缓存当前运行版本元数据 (`appInfo`)、静默/手动 GitHub Releases 检查结果与错误、订阅 `updater:progress` 实时下载与校验进度、管理下载取消及已忽略版本可见性 (`hasVisibleUpdate`) |
@@ -154,6 +154,11 @@
 ### 4.9 应用版本与安全更新检查 (`TopBar` / `SettingsModal`)
 - **启动静默检查与顶部轻量提醒**：`App.vue` 挂载后在 Wails 运行时下异步拉取 `appInfo` 并订阅 `updater:progress` 事件 (卸载时严格取消订阅)，当 `settings.autoCheckUpdates === true` 时静默执行一次 `checkForUpdates({ silent: true })`，离线或网络超时绝不弹出错误框或 Toast。检测到未忽略的新版本时，`TopBar` 在偏好设置图标左侧展示可点击胶囊徽标 (`更新 vX.Y.Z`)，点击直接打开 `SettingsModal`。
 - **偏好设置「应用版本与更新」面板 (`SettingsModal.vue`)**：展示当前版本、短 Commit、构建时间与运行平台 (`OS/Arch`)，提供「启动时自动检查更新」开关与 `[检查更新]` 按钮，覆盖五类明确状态：已是最新 (`当前已是最新版本`)、仓库尚无正式发布 (`暂未发布正式版本`)、发现新版本 (纯文本可折叠滚动更新说明、平台匹配安装包与大小、`SHA-256` 校验徽标、`[下载并校验安装包]`、`[打开发布页]` 与 `[忽略此版本]`/`[取消忽略]`)、下载与校验进度条 (已下载/总字节、百分比、`正在校验 SHA-256` 提示与 `[取消下载]`)、以及校验通过后的本地保存路径展示与 `[复制路径]` (明确提示 Hesper 绝不自动执行下载文件)。发布页链接统一交由后端 `OpenReleaseURL` 校验并打开。
+
+### 4.10 多语言国际化与系统语言自动检测 (`i18n` / `SettingsModal`)
+- **零依赖强类型双语引擎 (`frontend/src/i18n/`)**：内置 `zh-CN` (简体中文) 与 `en-US` (English) 双语词典，按 `locales/core.ts` (`core.*`)、`locales/workbench.ts` (`wb.*`) 与 `locales/tools.ts` (`tools.*`) 三个命名空间维护，通过 `defineLocaleMessages` 在编译期及 `i18n.spec.ts` 单测中强制校验 100% 键集合与 `{param}` 占位符一致，确保安全关键文案 (如 `执行成功语句数` / `Succeeded statements`、`事务性改动已回滚` / `Transactional changes rolled back`) 在双语下保持同样严谨的语义边界。
+- **首次启动系统语言自动检测**：当 `localStorage` 中尚无 `sqlm:locale` 记录时，默认启用 `localePreference = 'system'`，优先消费后端 `GetAppInfo` 返回的操作系统语言 (`AppInfo.systemLocale`) 并结合 WebView/浏览器 `navigator.languages` / `navigator.language` 归一化判定 (`C`/`POSIX`/`C.UTF-8` 安全跳过，`zh*` 映射为 `zh-CN`，其余映射为 `en-US`)，并在运行期监听 `window` 的 `languagechange` 事件自动更新。
+- **偏好设置手动切换**：在「偏好设置 (`Ctrl+,`) -> 语言 / Language」面板提供 `跟随系统 (自动)` / `简体中文` / `English` 三项切换，实时展示当前检测到的系统语言；切换后立即响应式更新工作台视图、工具页、新打开的弹窗与 `document.documentElement.lang` (无需重启)，并持久化至 `localStorage` (`sqlm:locale`)。
 
 ---
 

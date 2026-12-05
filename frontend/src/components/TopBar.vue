@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { ArrowUpCircle, Database, FilePlus2, Plus, Search, Settings, Shield } from 'lucide-vue-next'
 import { api } from '@/api/client'
+import { useI18n } from '@/i18n'
 import { useConnectionsStore } from '@/stores/connections'
 import { useUiStore } from '@/stores/ui'
 import { useUpdaterStore } from '@/stores/updater'
@@ -12,6 +13,7 @@ const connStore = useConnectionsStore()
 const wsStore = useWorkspaceStore()
 const uiStore = useUiStore()
 const updaterStore = useUpdaterStore()
+const { t } = useI18n()
 
 const showWindowControls = computed(() => api.hasDesktopWindowControls())
 const isMaximised = ref(false)
@@ -92,18 +94,18 @@ const activeContext = computed(() => {
 
       <button type="button" class="btn" @click="uiStore.openNewConnectionModal()">
         <Plus class="w-3.5 h-3.5" />
-        新建连接
+        {{ t('core.topbar.newConnection') }}
       </button>
 
       <button
         type="button"
         data-testid="topbar-new-query-btn"
         class="btn"
-        title="新建查询标签 (Ctrl+N)"
+        :title="t('core.topbar.newQueryTitle')"
         @click="wsStore.openQuickQuery()"
       >
         <FilePlus2 class="w-3.5 h-3.5" />
-        新建查询
+        {{ t('core.topbar.newQuery') }}
       </button>
     </div>
 
@@ -123,7 +125,7 @@ const activeContext = computed(() => {
       <Shield
         v-if="activeContext.conn.readOnly"
         class="w-3.5 h-3.5 shrink-0 text-warning"
-        title="客户端只读保护已开启"
+        :title="t('core.topbar.readOnlyProtection')"
       />
     </div>
 
@@ -133,11 +135,11 @@ const activeContext = computed(() => {
         <button
           type="button"
           class="btn btn-sm text-ink-muted"
-          title="快速跳转表、连接或命令 (Ctrl+K)"
+          :title="t('core.topbar.quickJumpTitle')"
           @click="uiStore.openCommandPalette()"
         >
           <Search class="w-3.5 h-3.5" />
-          <span>快速跳转</span>
+          <span>{{ t('core.topbar.quickJump') }}</span>
           <kbd class="ml-1 px-1 py-0 rounded border border-border-strong font-mono-tabular text-[11px]">
             Ctrl+K
           </kbd>
@@ -148,18 +150,18 @@ const activeContext = computed(() => {
           type="button"
           data-testid="topbar-update-badge"
           class="titlebar-no-drag h-7 px-2.5 rounded-full border border-accent/40 bg-accent-soft text-accent-text hover:bg-accent hover:text-white hover:border-accent flex items-center gap-1 text-xs font-medium cursor-pointer transition-colors"
-          :title="`发现新版本 ${updaterStore.latestVersionLabel}，点击打开偏好设置查看更新`"
+          :title="t('core.topbar.updateBadgeTitle', { version: updaterStore.latestVersionLabel })"
           @click="uiStore.openSettingsModal()"
         >
           <ArrowUpCircle class="w-3.5 h-3.5 shrink-0" />
-          <span class="font-mono-tabular">更新 {{ updaterStore.latestVersionLabel }}</span>
+          <span class="font-mono-tabular">{{ t('core.topbar.updateBadge', { version: updaterStore.latestVersionLabel }) }}</span>
         </button>
 
         <button
           type="button"
           data-testid="open-settings-btn"
           class="btn btn-ghost btn-icon"
-          title="偏好设置 (外观主题与界面字号，Ctrl+,)"
+          :title="t('core.topbar.settingsTitle')"
           @click="uiStore.openSettingsModal()"
         >
           <Settings class="w-4 h-4" />
@@ -175,8 +177,8 @@ const activeContext = computed(() => {
           type="button"
           data-testid="window-minimize-btn"
           class="window-ctrl-btn"
-          title="最小化"
-          aria-label="最小化"
+          :title="t('core.topbar.minimize')"
+          :aria-label="t('core.topbar.minimize')"
           @click="minimiseWindow"
         >
           <svg class="w-3 h-3" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2">
@@ -188,8 +190,8 @@ const activeContext = computed(() => {
           type="button"
           data-testid="window-maximize-btn"
           class="window-ctrl-btn"
-          :title="isMaximised ? '还原' : '最大化'"
-          :aria-label="isMaximised ? '还原' : '最大化'"
+          :title="isMaximised ? t('core.topbar.restore') : t('core.topbar.maximize')"
+          :aria-label="isMaximised ? t('core.topbar.restore') : t('core.topbar.maximize')"
           @click="toggleMaximise"
         >
           <svg v-if="isMaximised" class="w-3 h-3" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.15">
@@ -205,8 +207,8 @@ const activeContext = computed(() => {
           type="button"
           data-testid="window-close-btn"
           class="window-ctrl-btn window-ctrl-close"
-          title="关闭"
-          aria-label="关闭"
+          :title="t('core.topbar.closeWindow')"
+          :aria-label="t('core.topbar.closeWindow')"
           @click="closeWindow"
         >
           <svg class="w-3 h-3" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2">

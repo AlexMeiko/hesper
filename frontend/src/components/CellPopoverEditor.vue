@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Braces, Maximize2 } from 'lucide-vue-next'
 import { CellInputMode } from '@/api/types'
+import { useI18n } from '@/i18n'
 import { useGridEditStore } from '@/stores/gridEdit'
 import { useUiStore } from '@/stores/ui'
 import { formatJsonLossless } from '@/utils/jsonFormat'
@@ -18,6 +19,7 @@ const emit = defineEmits<{
 
 const gridEdit = useGridEditStore()
 const uiStore = useUiStore()
+const { t } = useI18n()
 
 const editor = computed(() => {
   const ed = gridEdit.activeEditor
@@ -310,7 +312,7 @@ function onInputKeydown(ev: KeyboardEvent) {
               type="button"
               data-testid="popover-expand-modal-btn"
               class="btn btn-ghost btn-icon-xs"
-              title="在大窗 Value Inspector 中继续编辑 (保留未应用输入)"
+              :title="t('wb.cellPopover.expandModalTitle')"
               @click="expandToModal"
             >
               <Maximize2 class="w-3 h-3" />
@@ -327,7 +329,7 @@ function onInputKeydown(ev: KeyboardEvent) {
             :class="editor.draftValue.mode === CellInputMode.CellInputLiteral ? 'btn-active' : ''"
             @click="setModeLiteral"
           >
-            文本
+            {{ t('wb.common.text') }}
           </button>
           <button
             v-if="editor.allowNull"
@@ -335,7 +337,7 @@ function onInputKeydown(ev: KeyboardEvent) {
             data-testid="popover-set-null-btn"
             class="btn btn-xs"
             :class="editor.draftValue.mode === CellInputMode.CellInputNull ? 'btn-active' : ''"
-            title="将该单元格设为 SQL NULL"
+            :title="t('wb.cellPopover.setNullTitle')"
             @click="setModeNull"
           >
             NULL
@@ -346,7 +348,7 @@ function onInputKeydown(ev: KeyboardEvent) {
             data-testid="popover-set-default-btn"
             class="btn btn-xs"
             :class="editor.draftValue.mode === CellInputMode.CellInputDefault ? 'btn-active' : ''"
-            title="交由数据库使用默认值 / 自增值填充"
+            :title="t('wb.cellPopover.setDefaultTitle')"
             @click="setModeDefault"
           >
             DEFAULT
@@ -356,11 +358,11 @@ function onInputKeydown(ev: KeyboardEvent) {
             type="button"
             data-testid="popover-format-json-btn"
             class="btn btn-xs ml-auto"
-            title="无损格式化 JSON (保持大整数、转义与键顺序不变)"
+            :title="t('wb.valueInspector.formatJsonTitle')"
             @click="formatJson"
           >
             <Braces class="w-3 h-3" />
-            格式化
+            {{ t('wb.common.format') }}
           </button>
         </div>
 
@@ -375,10 +377,10 @@ function onInputKeydown(ev: KeyboardEvent) {
             class="input-field w-full min-h-[112px] py-2 font-mono-tabular text-xs resize-y leading-relaxed"
             :placeholder="
               editor.draftValue.mode === CellInputMode.CellInputNull
-                ? '当前已选 NULL (直接输入可切回文本，Ctrl+Enter 应用)'
+                ? t('wb.cellPopover.multilinePlaceholderNull')
                 : editor.draftValue.mode === CellInputMode.CellInputDefault
-                  ? '当前已选 DEFAULT (直接输入可切回文本，Ctrl+Enter 应用)'
-                  : '输入内容 (Ctrl+Enter 应用 · Esc 取消)'
+                  ? t('wb.cellPopover.multilinePlaceholderDefault')
+                  : t('wb.cellPopover.multilinePlaceholderText')
             "
             @keydown="onInputKeydown"
           />
@@ -391,10 +393,10 @@ function onInputKeydown(ev: KeyboardEvent) {
             class="input-field input-field-sm w-full font-mono-tabular text-xs"
             :placeholder="
               editor.draftValue.mode === CellInputMode.CellInputNull
-                ? '当前已选 NULL (直接输入可切回文本，Enter 应用)'
+                ? t('wb.cellPopover.singlePlaceholderNull')
                 : editor.draftValue.mode === CellInputMode.CellInputDefault
-                  ? '当前已选 DEFAULT (直接输入可切回文本，Enter 应用)'
-                  : '输入新值 (Enter 应用 · Tab 下一列 · Esc 取消)'
+                  ? t('wb.cellPopover.singlePlaceholderDefault')
+                  : t('wb.cellPopover.singlePlaceholderText')
             "
             @keydown="onInputKeydown"
           />
@@ -406,9 +408,9 @@ function onInputKeydown(ev: KeyboardEvent) {
         <!-- Footer -->
         <div class="flex items-center justify-between gap-2 pt-1.5 border-t border-border">
           <span class="text-[11px] text-ink-muted font-mono-tabular">
-            <template v-if="editor.draftValue.mode === CellInputMode.CellInputNull">将设为 NULL</template>
-            <template v-else-if="editor.draftValue.mode === CellInputMode.CellInputDefault">将恢复 DEFAULT</template>
-            <template v-else>{{ (editor.draftValue.text ?? '').length === 0 ? '空字符串 ""' : `${(editor.draftValue.text ?? '').length} 字符` }}</template>
+            <template v-if="editor.draftValue.mode === CellInputMode.CellInputNull">{{ t('wb.cellPopover.willSetNull') }}</template>
+            <template v-else-if="editor.draftValue.mode === CellInputMode.CellInputDefault">{{ t('wb.cellPopover.willUseDefault') }}</template>
+            <template v-else>{{ (editor.draftValue.text ?? '').length === 0 ? t('wb.cellPopover.emptyString') : t('wb.valueInspector.charCount', { count: (editor.draftValue.text ?? '').length }) }}</template>
           </span>
 
           <div class="flex items-center gap-1.5">
@@ -418,7 +420,7 @@ function onInputKeydown(ev: KeyboardEvent) {
               class="btn btn-xs"
               @click="gridEdit.closeCellEditor(tabId)"
             >
-              取消
+              {{ t('wb.common.cancel') }}
             </button>
             <button
               type="button"
@@ -426,7 +428,7 @@ function onInputKeydown(ev: KeyboardEvent) {
               class="btn btn-primary btn-xs"
               @click="applyCurrent()"
             >
-              应用
+              {{ t('wb.common.apply') }}
             </button>
           </div>
         </div>

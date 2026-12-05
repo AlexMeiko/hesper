@@ -24,6 +24,7 @@ import {
   X,
 } from 'lucide-vue-next'
 import { EngineType, RowIdentityKind } from '@/api/types'
+import { useI18n } from '@/i18n'
 import { useConnectionsStore } from '@/stores/connections'
 import { useGridEditStore } from '@/stores/gridEdit'
 import { useSettingsStore } from '@/stores/settings'
@@ -51,6 +52,7 @@ const wsStore = useWorkspaceStore()
 const uiStore = useUiStore()
 const gridEdit = useGridEditStore()
 const settings = useSettingsStore()
+const { t } = useI18n()
 
 const gridRef = ref<InstanceType<typeof DataGrid> | null>(null)
 const selectedRow = ref<GridSelectedRow | null>(null)
@@ -78,12 +80,12 @@ const isDataImportDisabled = computed(
   () => isReadOnly.value || Boolean(props.tab.droppedNotice) || isTabStale.value,
 )
 const dataImportDisabledTitle = computed(() => {
-  if (isReadOnly.value) return '当前连接处于只读模式，已禁用 CSV/JSON 数据导入'
+  if (isReadOnly.value) return t('wb.common.readOnlyDataImportDisabled')
   if (props.tab.droppedNotice) return props.tab.droppedNotice
   if (isTabStale.value) {
-    return props.tab.staleConnectionNotice || '连接配置或目标表状态已变化，请先重新读取表数据后再导入'
+    return props.tab.staleConnectionNotice || t('wb.browse.staleImportTitle')
   }
-  return '从本地 CSV / JSON / NDJSON 文件流式导入数据到当前表'
+  return t('wb.browse.importStreamTitle')
 })
 const isSavingConn = computed(() => connStore.isSavingConnection(props.tab.connectionId))
 
@@ -97,13 +99,13 @@ const isUnknownConnChanged = computed(() => {
 })
 
 const extraLockReason = computed(() => {
-  if (isSubmitting.value) return '当前批次正在提交中，暂不可编辑'
-  if (unknownCtx.value) return '上一批提交结果未知，请先在顶部横幅核对并显式结束该批草稿'
-  if (postCommitRefreshError.value) return '上一批变更已提交但刷新失败，请先点击重新读取表数据'
+  if (isSubmitting.value) return t('wb.browse.lockSubmitting')
+  if (unknownCtx.value) return t('wb.browse.lockUnknown')
+  if (postCommitRefreshError.value) return t('wb.browse.lockPostCommitRefresh')
   if (isTabStale.value) {
-    return props.tab.droppedNotice || props.tab.staleConnectionNotice || '连接状态已变化，请重新读取表数据后再编辑'
+    return props.tab.droppedNotice || props.tab.staleConnectionNotice || t('wb.browse.lockStale')
   }
-  if (props.tab.loading) return '正在加载最新表数据，暂不可编辑'
+  if (props.tab.loading) return t('wb.browse.lockLoading')
   return ''
 })
 
@@ -132,27 +134,27 @@ const deleteButtonState = computed(() => {
   const sel = selectedRow.value
   if (!sel) {
     return {
-      label: '删除行',
+      label: t('wb.browse.deleteRow'),
       disabled: true,
       title: writeCaps.value.canMutateExisting
-        ? '请先点击选中一行'
-        : writeCaps.value.mutateLockedReason || writeCaps.value.lockedReason || '当前表不支持删除行',
+        ? t('wb.browse.selectRowFirst')
+        : writeCaps.value.mutateLockedReason || writeCaps.value.lockedReason || t('wb.browse.deleteUnsupported'),
     }
   }
   if (sel.kind === 'insert') {
     return {
-      label: '移除新增行',
+      label: t('wb.browse.removeNewRow'),
       disabled: !writeCaps.value.canInsert,
-      title: writeCaps.value.canInsert ? '移除当前选中的未提交新增草稿行' : writeCaps.value.lockedReason,
+      title: writeCaps.value.canInsert ? t('wb.browse.removeNewRowTitle') : writeCaps.value.lockedReason,
     }
   }
   return {
-    label: sel.isDeleted ? '取消删除' : '删除行',
+    label: sel.isDeleted ? t('wb.browse.undoDelete') : t('wb.browse.deleteRow'),
     disabled: !sel.canMutate,
     title: sel.canMutate
       ? sel.isDeleted
-        ? '取消该行的待删除标记'
-        : '将当前选中行标记为待删除 (提交前不会真正删除数据库行)'
+        ? t('wb.browse.undoDeleteTitle')
+        : t('wb.browse.markDeleteTitle')
       : sel.mutateReason || writeCaps.value.mutateLockedReason || writeCaps.value.lockedReason,
   }
 })
@@ -210,11 +212,16 @@ function openChangePlan() {
 async function discardAllDrafts() {
   if (draftActionsLocked.value || !gridEdit.hasChanges(props.tab.id)) return
   const ok = await uiStore.requestConfirm({
-    title: '放弃全部未提交草稿',
-    message: `确认放弃表「${props.tab.title}」的本地未提交草稿 (新增 ${changeCounts.value.insertCount} · 修改 ${changeCounts.value.updateCount} · 删除 ${changeCounts.value.deleteCount}) 吗？`,
+    title: t('wb.browse.discardAllTitle'),
+    message: t('wb.browse.discardAllMsg', {
+      title: props.tab.title,
+      inserts: changeCounts.value.insertCount,
+      updates: changeCounts.value.updateCount,
+      deletes: changeCounts.value.deleteCount,
+    }),
     tone: 'warning',
-    confirmLabel: '放弃草稿',
-    cancelLabel: '保留',
+    confirmLabel: t('wb.browse.discardDraftsBtn'),
+    cancelLabel: t('wb.common.keep'),
   })
   if (!ok) return
   gridEdit.discardDrafts(props.tab.id)
@@ -224,7 +231,7 @@ async function discardAndRefreshFromConflict() {
   if (isSubmitting.value || unknownCtx.value) return
   await wsStore.refreshBrowseTab(props.tab.id, {
     reloadDetail: true,
-    actionLabel: '放弃未提交草稿并重新读取表数据',
+    actionLabel: t('wb.changePlan.discardAndReloadAction'),
   })
 }
 
@@ -250,13 +257,13 @@ async function confirmResolveUnknown() {
     Boolean(props.tab.droppedNotice) ||
     capturedConnEpoch !== ctx.connEpoch
   const ok = await uiStore.requestConfirm({
-    title: '确认已核对并结束未知批次',
+    title: t('wb.changePlan.resolveUnknownTitle'),
     message: wasConnChanged
-      ? `请确认你已在原目标 (${ctx.targetSummary}) 核实该批变更的实际结果。确认后将清除冻结摘要、旧草稿与旧计划并解除锁定。`
-      : `请确认你已对照数据库回读结果核实该批变更 (注意新增行可能不在当前页、已改行可能不再满足当前筛选)。确认后将清除冻结摘要、旧草稿与旧计划并解除锁定。`,
+      ? t('wb.changePlan.resolveUnknownChangedMsg', { target: ctx.targetSummary })
+      : t('wb.browse.resolveUnknownSameTargetMsg'),
     tone: 'warning',
-    confirmLabel: '确认已核对，结束这批草稿',
-    cancelLabel: '继续核对',
+    confirmLabel: t('wb.changePlan.resolveUnknownConfirmLabel'),
+    cancelLabel: t('wb.changePlan.resolveUnknownCancelLabel'),
   })
   if (!ok) return
   const latestTab = wsStore.findBrowseTab(capturedTabId)
@@ -275,13 +282,15 @@ async function confirmResolveUnknown() {
     latestConnEpoch !== capturedConnEpoch ||
     latestConnChanged !== wasConnChanged
   ) {
-    uiStore.notify('warning', '核对期间目标状态已变化，请按最新提示重新确认')
+    uiStore.notify('warning', t('wb.changePlan.resolveUnknownStateChanged'))
     return
   }
   const needsReload = !latestCtx.refreshedOnSameTarget
   gridEdit.resolveCommitUnknown(capturedTabId)
   if (needsReload && !wsStore.isBrowseTabStale(latestTab)) {
-    wsStore.markBrowseTabStale(capturedTabId, '未知批次已结束，当前页仍为提交前旧视图，请重新读取表数据后再编辑')
+    wsStore.markBrowseTabStale(capturedTabId, t('wb.changePlan.resolveUnknownReloadNotice'), {
+      key: 'wb.changePlan.resolveUnknownReloadNotice',
+    })
   }
 }
 
@@ -290,7 +299,7 @@ async function reloadAfterPostCommitFailure() {
 }
 
 async function reloadStaleTable() {
-  await wsStore.refreshBrowseTab(props.tab.id, { reloadDetail: true, actionLabel: '重新读取表数据' })
+  await wsStore.refreshBrowseTab(props.tab.id, { reloadDetail: true, actionLabel: t('wb.common.reloadTableData') })
 }
 
 function openDdl() {
@@ -312,7 +321,8 @@ function openNewQueryFromTable() {
     props.tab.database,
     props.tab.schema,
     buildQuickSelectSQL(props.tab.schema, props.tab.table, dialect.value),
-    `查询 ${props.tab.table}`,
+    t('wb.common.queryObjectTitle', { name: props.tab.table }),
+    { titleI18n: { key: 'wb.common.queryObjectTitle', params: { name: props.tab.table } } },
   )
 }
 
@@ -346,10 +356,10 @@ function onGridCopied(notice: GridCopyNotice) {
     <div class="px-3 py-2 border-b border-border bg-surface flex flex-wrap items-center gap-2 shrink-0">
       <span
         class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium bg-success-soft text-success shrink-0"
-        title="双击表打开实时表浏览：按稳定键排序实时查库，与编辑器一次性快照严格分离"
+        :title="t('wb.browse.liveBrowseTitle')"
       >
         <Table2 class="w-3.5 h-3.5" />
-        实时浏览
+        {{ t('wb.browse.liveBrowseBadge') }}
       </span>
 
       <!-- Write Action Group -->
@@ -360,11 +370,11 @@ function onGridCopied(notice: GridCopyNotice) {
           data-preserve-cell-editor="true"
           class="btn"
           :disabled="!writeCaps.canInsert"
-          :title="writeCaps.canInsert ? '新增一条未提交草稿行' : writeCaps.lockedReason"
+          :title="writeCaps.canInsert ? t('wb.browse.addRowTitle') : writeCaps.lockedReason"
           @click="addDraftRow"
         >
           <Plus class="w-3.5 h-3.5" />
-          新增行
+          {{ t('wb.browse.addRow') }}
         </button>
 
         <button
@@ -391,8 +401,8 @@ function onGridCopied(notice: GridCopyNotice) {
             class="input-field input-field-sm w-full pl-8 font-mono-tabular"
             :placeholder="
               isRestrictedReadOnly
-                ? '受限 WHERE 过滤，例如 &quot;STATE&quot; = \'OPEN\' AND &quot;TOTAL&quot; >= 100 (按 Enter 应用)'
-                : 'WHERE 过滤条件，例如 id > 10 (按 Enter 应用)'
+                ? t('wb.browse.restrictedFilterPlaceholder')
+                : t('wb.browse.filterPlaceholder')
             "
             :disabled="isSubmitting || Boolean(unknownCtx)"
             @input="wsStore.setBrowseFilterInput(tab.id, ($event.target as HTMLInputElement).value)"
@@ -406,7 +416,7 @@ function onGridCopied(notice: GridCopyNotice) {
           :disabled="tab.loading || isSubmitting || Boolean(unknownCtx)"
           @click="wsStore.applyBrowseFilter(tab.id)"
         >
-          筛选
+          {{ t('wb.browse.filterBtn') }}
         </button>
         <button
           v-if="tab.filterInput || tab.appliedFilterWhere"
@@ -416,7 +426,7 @@ function onGridCopied(notice: GridCopyNotice) {
           :disabled="tab.loading || isSubmitting || Boolean(unknownCtx)"
           @click="wsStore.clearBrowseFilter(tab.id)"
         >
-          清除
+          {{ t('wb.browse.clearBtn') }}
         </button>
       </div>
 
@@ -426,11 +436,11 @@ function onGridCopied(notice: GridCopyNotice) {
           data-testid="browse-refresh-btn"
           class="btn"
           :disabled="tab.loading || isSubmitting || Boolean(unknownCtx)"
-          title="刷新当前页 (F5)"
+          :title="t('wb.browse.refreshPageTitle')"
           @click="wsStore.refreshBrowseTab(tab.id)"
         >
           <RefreshCw class="w-3.5 h-3.5" :class="tab.loading ? 'animate-spin' : ''" />
-          刷新
+          {{ t('wb.common.refresh') }}
         </button>
 
         <button
@@ -439,18 +449,18 @@ function onGridCopied(notice: GridCopyNotice) {
           data-testid="browse-toggle-drawer-btn"
           class="btn"
           :class="isDrawerOpen ? 'btn-active' : ''"
-          :title="isDrawerOpen ? '收起右侧编辑面板' : '展开右侧编辑面板 (双击单元格也可打开)'"
+          :title="isDrawerOpen ? t('wb.browse.collapseDrawerTitle') : t('wb.browse.expandDrawerTitle')"
           @click="gridEdit.toggleDrawer(tab.id)"
         >
           <PanelRight class="w-3.5 h-3.5" />
-          编辑面板
+          {{ t('wb.browse.editorPanel') }}
         </button>
 
         <button
           type="button"
           class="btn"
           :class="tab.showExecutedSql ? 'btn-active' : ''"
-          title="展开/收起本次实时浏览执行的 SQL"
+          :title="t('wb.browse.toggleSqlTitle')"
           @click="wsStore.toggleBrowseExecutedSql(tab.id)"
         >
           <Code2 class="w-3.5 h-3.5" />
@@ -461,11 +471,11 @@ function onGridCopied(notice: GridCopyNotice) {
           type="button"
           data-testid="browse-export-data-btn"
           class="btn"
-          title="导出当前表数据为 CSV / JSON / NDJSON"
+          :title="t('wb.browse.exportCurrentTableTitle')"
           @click="openDataExport"
         >
           <Download class="w-3.5 h-3.5" />
-          导出 CSV/JSON
+          {{ t('wb.common.exportCsvJson') }}
         </button>
 
         <button
@@ -477,7 +487,7 @@ function onGridCopied(notice: GridCopyNotice) {
           @click="openDataImport"
         >
           <FileUp class="w-3.5 h-3.5" />
-          导入 CSV/JSON
+          {{ t('wb.common.importCsvJson') }}
         </button>
 
         <button
@@ -485,21 +495,21 @@ function onGridCopied(notice: GridCopyNotice) {
           type="button"
           data-testid="browse-design-table-btn"
           class="btn"
-          :title="isReadOnly ? '以只读检查模式打开表设计器 (可预览 SQL，已禁用应用变更)' : '打开透明表设计器修改当前表结构'"
+          :title="isReadOnly ? t('wb.browse.roDesignTitle') : t('wb.browse.designCurrentTitle')"
           @click="openTableDesigner"
         >
           <Wrench class="w-3.5 h-3.5" />
-          设计表
+          {{ t('wb.common.designTable') }}
         </button>
 
-        <button type="button" class="btn" title="查看列定义、索引与 DDL" @click="openDdl">
+        <button type="button" class="btn" :title="t('wb.browse.ddlBtnTitle')" @click="openDdl">
           <FileCode2 class="w-3.5 h-3.5" />
-          结构 / DDL
+          {{ t('wb.browse.ddlBtn') }}
         </button>
 
-        <button type="button" class="btn" title="以此表为基础新建 SQL 查询标签" @click="openNewQueryFromTable">
+        <button type="button" class="btn" :title="t('wb.browse.newQueryBtnTitle')" @click="openNewQueryFromTable">
           <Database class="w-3.5 h-3.5" />
-          新建查询
+          {{ t('wb.common.newQuery') }}
         </button>
       </div>
     </div>
@@ -511,7 +521,7 @@ function onGridCopied(notice: GridCopyNotice) {
     >
       <span class="truncate select-text" :title="tab.response.executedSql">{{ tab.response.executedSql }}</span>
       <span v-if="tab.response.stableOrderUsed" class="shrink-0 text-xs text-ink-muted">
-        稳定排序: {{ (tab.response.orderColumns ?? []).join(', ') }}
+        {{ t('wb.browse.stableOrder', { columns: (tab.response.orderColumns ?? []).join(', ') }) }}
       </span>
     </div>
 
@@ -526,16 +536,20 @@ function onGridCopied(notice: GridCopyNotice) {
           <div class="flex items-start gap-2 min-w-0">
             <AlertOctagon class="w-4 h-4 shrink-0 mt-0.5" />
             <div class="space-y-0.5 min-w-0">
-              <div class="font-semibold text-[13px]">上一批提交结果未知，已锁定本页编辑与提交 (切勿重试)</div>
+              <div class="font-semibold text-[13px]">{{ t('wb.browse.unknownBannerTitle') }}</div>
               <p class="m-0 leading-relaxed">{{ unknownCtx.error.message }}</p>
               <p class="m-0 font-mono-tabular text-[11px] opacity-90">
-                原提交目标：{{ unknownCtx.targetSummary }}
+                {{ t('wb.browse.unknownOriginalTarget', { target: unknownCtx.targetSummary }) }}
               </p>
               <p v-if="isUnknownConnChanged" class="m-0 font-semibold">
-                {{ unknownCtx.targetInvalidatedReason || '连接状态已变化，无法自动确认仍是原目标' }}。请前往上述原目标核实变更，确认后再手动结束这批草稿。
+                {{
+                  t('wb.browse.unknownConnChangedGuide', {
+                    reason: unknownCtx.targetInvalidatedReason || t('wb.changePlan.unknownConnChangedDefault'),
+                  })
+                }}
               </p>
               <p v-else-if="unknownCtx.refreshedOnSameTarget" class="m-0 opacity-90">
-                已重新读取数据库原值供对照 (下方网格仅显示库内真实值，不叠加冻结草稿；注意新增行可能不在当前页，已改行可能不满足当前筛选)。
+                {{ t('wb.browse.unknownRefreshedNote') }}
               </p>
             </div>
           </div>
@@ -549,7 +563,7 @@ function onGridCopied(notice: GridCopyNotice) {
               @click="refreshUnknownForVerify"
             >
               <RefreshCw class="w-3.5 h-3.5" :class="tab.loading ? 'animate-spin' : ''" />
-              刷新当前表以便核对
+              {{ t('wb.changePlan.refreshForVerifyBtn') }}
             </button>
             <button
               type="button"
@@ -558,15 +572,20 @@ function onGridCopied(notice: GridCopyNotice) {
               :disabled="tab.loading"
               @click="confirmResolveUnknown"
             >
-              {{ isUnknownConnChanged ? '我已在原目标核对，结束这批草稿' : '已核对，结束这批草稿' }}
+              {{ isUnknownConnChanged ? t('wb.changePlan.ackUnknownChangedBtn') : t('wb.changePlan.ackUnknownBtn') }}
             </button>
           </div>
         </div>
 
         <div class="rounded-md border border-danger/35 bg-canvas/90 text-ink px-2.5 py-2 space-y-1">
           <div class="text-[11px] font-medium text-ink-secondary">
-            冻结变更摘要 (当时打算执行：删除 {{ unknownCtx.deleteCount }} 行 · 修改 {{ unknownCtx.updateCount }} 行 · 新增
-            {{ unknownCtx.insertCount }} 行)：
+            {{
+              t('wb.browse.unknownFrozenSummary', {
+                deletes: unknownCtx.deleteCount,
+                updates: unknownCtx.updateCount,
+                inserts: unknownCtx.insertCount,
+              })
+            }}
           </div>
           <pre
             v-if="unknownCtx.stepsPreview.length > 0"
@@ -587,7 +606,7 @@ function onGridCopied(notice: GridCopyNotice) {
         <div class="flex items-center gap-2 min-w-0">
           <AlertTriangle class="w-4 h-4 shrink-0" />
           <span>
-            已提交，刷新失败 ({{ postCommitRefreshError.message }})。该批变更已在数据库提交且草稿不再恢复，请重新读取表数据查看最新结果。
+            {{ t('wb.browse.postCommitRefreshFailed', { message: postCommitRefreshError.message }) }}
           </span>
         </div>
         <button
@@ -598,7 +617,7 @@ function onGridCopied(notice: GridCopyNotice) {
           @click="reloadAfterPostCommitFailure"
         >
           <RefreshCw class="w-3.5 h-3.5" :class="tab.loading ? 'animate-spin' : ''" />
-          重新读取表数据
+          {{ t('wb.common.reloadTableData') }}
         </button>
       </div>
     </div>
@@ -612,7 +631,7 @@ function onGridCopied(notice: GridCopyNotice) {
       <div class="flex items-center justify-between gap-3 rounded-lg border border-warning bg-warning-soft text-warning px-3 py-2 text-xs">
         <div class="flex items-center gap-2 min-w-0">
           <AlertTriangle class="w-4 h-4 shrink-0" />
-          <span>{{ tab.staleConnectionNotice || '连接状态已变化，当前浏览页数据与旧草稿已失效，请重新读取表数据后再编辑。' }}</span>
+          <span>{{ tab.staleConnectionNotice || t('wb.browse.staleBannerDefault') }}</span>
         </div>
         <button
           type="button"
@@ -622,7 +641,7 @@ function onGridCopied(notice: GridCopyNotice) {
           @click="reloadStaleTable"
         >
           <RefreshCw class="w-3.5 h-3.5" :class="tab.loading ? 'animate-spin' : ''" />
-          重新读取表数据
+          {{ t('wb.common.reloadTableData') }}
         </button>
       </div>
     </div>
@@ -637,7 +656,12 @@ function onGridCopied(notice: GridCopyNotice) {
         <div class="flex items-center gap-2 min-w-0">
           <AlertTriangle class="w-4 h-4 shrink-0" />
           <span>
-            并发冲突 ({{ draft.conflictRowKey }})：{{ draft.conflictMessage || '目标行已被其他会话修改或删除，全部本地草稿已保留。' }}
+            {{
+              t('wb.browse.conflictBanner', {
+                rowKey: draft.conflictRowKey,
+                message: draft.conflictMessage || t('wb.browse.conflictDefaultMsg'),
+              })
+            }}
           </span>
         </div>
         <div class="flex items-center gap-1.5 shrink-0">
@@ -648,14 +672,14 @@ function onGridCopied(notice: GridCopyNotice) {
             @click="locateConflictRow"
           >
             <MapPin class="w-3 h-3" />
-            定位冲突行
+            {{ t('wb.browse.locateConflictBtn') }}
           </button>
           <button
             type="button"
             class="btn btn-xs"
             @click="discardAndRefreshFromConflict"
           >
-            放弃草稿并刷新
+            {{ t('wb.browse.discardAndRefreshBtn') }}
           </button>
         </div>
       </div>
@@ -670,7 +694,7 @@ function onGridCopied(notice: GridCopyNotice) {
       <div class="flex items-center justify-between gap-3 rounded-lg border border-warning bg-warning-soft text-warning px-3 py-2 text-xs">
         <div class="flex items-center gap-2 min-w-0">
           <AlertTriangle class="w-4 h-4 shrink-0" />
-          <span>表列元数据加载失败 ({{ tab.tableDetailError }})，当前页仅可只读浏览，不沿用旧列权限。</span>
+          <span>{{ t('wb.browse.detailErrorBanner', { error: tab.tableDetailError }) }}</span>
         </div>
         <button
           type="button"
@@ -678,7 +702,7 @@ function onGridCopied(notice: GridCopyNotice) {
           :disabled="tab.loading"
           @click="wsStore.refreshBrowseTab(tab.id, { reloadDetail: true })"
         >
-          重试刷新
+          {{ t('wb.browse.retryRefreshBtn') }}
         </button>
       </div>
     </div>
@@ -692,7 +716,7 @@ function onGridCopied(notice: GridCopyNotice) {
       <div class="flex items-center justify-between gap-3 rounded-lg border border-warning bg-warning-soft text-warning px-3 py-2 text-xs">
         <div class="flex items-center gap-2 min-w-0">
           <AlertTriangle class="w-4 h-4 shrink-0" />
-          <span>{{ tab.droppedNotice }} 已锁定编辑与提交，需重新读取最新表数据后方可恢复写入。</span>
+          <span>{{ t('wb.browse.droppedNoticeLocked', { notice: tab.droppedNotice }) }}</span>
         </div>
         <div class="flex items-center gap-1.5 shrink-0">
           <button
@@ -703,7 +727,7 @@ function onGridCopied(notice: GridCopyNotice) {
             @click="reloadStaleTable"
           >
             <RefreshCw class="w-3 h-3" :class="tab.loading ? 'animate-spin' : ''" />
-            重新读取表数据
+            {{ t('wb.common.reloadTableData') }}
           </button>
           <button
             type="button"
@@ -712,7 +736,7 @@ function onGridCopied(notice: GridCopyNotice) {
             @click="wsStore.closeTab(tab.id, { confirmDirty: true })"
           >
             <X class="w-3 h-3" />
-            关闭标签
+            {{ t('wb.common.closeTab') }}
           </button>
         </div>
       </div>
@@ -735,8 +759,7 @@ function onGridCopied(notice: GridCopyNotice) {
       >
         <template #summary>
           <span v-if="tab.response" class="font-mono-tabular text-xs ml-1 text-ink-muted">
-            本页 {{ rows.length }} 行
-            <template v-if="tab.response.totalKnown"> · 共 {{ tab.response.totalRows }} 行</template>
+            {{ t('wb.browse.pageRowCount', { count: rows.length }) }}<template v-if="tab.response.totalKnown">{{ t('wb.browse.totalRowCount', { total: tab.response.totalRows }) }}</template>
             · {{ formatDuration(tab.response.durationMs) }}
           </span>
         </template>
@@ -747,15 +770,15 @@ function onGridCopied(notice: GridCopyNotice) {
           v-if="tab.response && !tab.response.stableOrderUsed"
           data-testid="browse-unstable-order-badge"
           class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] bg-warning-soft text-warning"
-          title="当前表无主键或非空唯一键，实时翻页可能受并发改动影响"
+          :title="t('wb.browse.unstableOrderTitle')"
         >
-          无稳定键排序
+          {{ t('wb.browse.unstableOrderBadge') }}
         </span>
         <div
           v-if="editabilitySummary"
           data-testid="browse-editability-summary"
           class="flex items-center gap-1.5 text-xs text-ink-muted"
-          :title="writeCaps.lockedReason || writeCaps.mutateLockedReason || (tab.response?.editability.reasons ?? []).join('；')"
+          :title="writeCaps.lockedReason || writeCaps.mutateLockedReason || (tab.response?.editability.reasons ?? []).join(t('wb.common.reasonSep'))"
         >
           <ShieldCheck
             v-if="writeCaps.canMutateExisting"
@@ -796,16 +819,21 @@ function onGridCopied(notice: GridCopyNotice) {
     >
       <div class="flex flex-wrap items-center gap-2 text-ink">
         <span class="font-semibold text-warning">
-          待提交草稿：新增 {{ changeCounts.insertCount }} · 修改 {{ changeCounts.updateCount }} · 删除
-          {{ changeCounts.deleteCount }}
+          {{
+            t('wb.browse.pendingDraftSummary', {
+              inserts: changeCounts.insertCount,
+              updates: changeCounts.updateCount,
+              deletes: changeCounts.deleteCount,
+            })
+          }}
         </span>
-        <span class="text-ink-muted">变更仅存于本地，提交前不会写入数据库</span>
+        <span class="text-ink-muted">{{ t('wb.browse.draftLocalHint') }}</span>
         <span
           v-if="dialect === EngineType.EngineOracle"
           data-testid="oracle-empty-string-hint"
           class="text-[11px] text-ink-secondary"
         >
-          Oracle 提示：VARCHAR2 / CHAR 中空字符串 "" 在服务端等价于 NULL；为防静默转 NULL，请显式设为 NULL (空串文本会在预览时拦截)
+          {{ t('wb.browse.oracleEmptyStringHint') }}
         </span>
       </div>
 
@@ -815,22 +843,22 @@ function onGridCopied(notice: GridCopyNotice) {
           data-testid="browse-undo-btn"
           class="btn btn-sm"
           :disabled="draftActionsLocked || !gridEdit.canUndo(tab.id)"
-          title="撤销上一步草稿修改 (Ctrl+Z)"
+          :title="t('wb.browse.undoTitle')"
           @click="gridEdit.undo(tab.id)"
         >
           <Undo2 class="w-3.5 h-3.5" />
-          撤销
+          {{ t('wb.browse.undo') }}
         </button>
         <button
           type="button"
           data-testid="browse-redo-btn"
           class="btn btn-sm"
           :disabled="draftActionsLocked || !gridEdit.canRedo(tab.id)"
-          title="重做草稿修改 (Ctrl+Shift+Z)"
+          :title="t('wb.browse.redoTitle')"
           @click="gridEdit.redo(tab.id)"
         >
           <Redo2 class="w-3.5 h-3.5" />
-          重做
+          {{ t('wb.browse.redo') }}
         </button>
         <button
           type="button"
@@ -839,7 +867,7 @@ function onGridCopied(notice: GridCopyNotice) {
           :disabled="draftActionsLocked"
           @click="discardAllDrafts"
         >
-          放弃
+          {{ t('wb.browse.discard') }}
         </button>
         <button
           type="button"
@@ -847,11 +875,11 @@ function onGridCopied(notice: GridCopyNotice) {
           data-preserve-cell-editor="true"
           class="btn btn-primary btn-sm"
           :disabled="draftActionsLocked || isSavingConn"
-          :title="isSavingConn ? '连接配置正在保存中，暂不可预览或提交' : '预览同源事务 SQL 并确认提交 (Ctrl+S)'"
+          :title="isSavingConn ? t('wb.browse.savingConnPreviewDisabled') : t('wb.browse.previewCommitTitle')"
           @click="openChangePlan"
         >
           <Send class="w-3.5 h-3.5" />
-          预览并提交 (Ctrl+S)
+          {{ t('wb.browse.previewCommitBtn') }}
         </button>
       </div>
     </div>

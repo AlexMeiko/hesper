@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { AlertOctagon, AlertTriangle, Info } from 'lucide-vue-next'
+import { useI18n } from '@/i18n'
 import { useUiStore } from '@/stores/ui'
 import BaseModal from './BaseModal.vue'
 
 const uiStore = useUiStore()
+const { t } = useI18n()
 const dlg = computed(() => uiStore.confirmDialog)
 
 const BATCH_COLLAPSE_THRESHOLD = 6
@@ -102,8 +104,7 @@ function formatStatementSql(sql: string, index: number): string {
         class="rounded-lg border border-warning bg-warning-soft text-warning px-3 py-2 leading-relaxed font-medium"
       >
         {{
-          dlg.contextInfo.contextChangedNotice ||
-          '执行上下文已变化：检测到当前会话的数据库、Schema 或有效 search_path 已变化，未限定表名可能解析到其他对象，请核对下方实时目标上下文后再确认执行。'
+          dlg.contextInfo.contextChangedNotice || t('core.confirm.contextChangedDefault')
         }}
       </div>
 
@@ -117,27 +118,27 @@ function formatStatementSql(sql: string, index: number): string {
           data-testid="confirm-batch-context-note"
           class="text-[11px] leading-relaxed text-warning font-medium"
         >
-          本次确认将按实际执行顺序运行共 {{ dlg.contextInfo.batchTotalCount ?? batchList.length }} 条语句；前置语句 (如 USE / SET search_path) 可能改变后续语句的实际执行目标。
+          {{ t('core.confirm.batchContextNote', { count: dlg.contextInfo.batchTotalCount ?? batchList.length }) }}
         </div>
         <div class="flex items-baseline gap-2">
           <span data-testid="confirm-context-db-label" class="text-ink-muted shrink-0">{{
-            dlg.contextInfo.isBatch ? '批次开始时的数据库' : '数据库'
+            dlg.contextInfo.isBatch ? t('core.confirm.dbLabelBatch') : t('core.confirm.dbLabelSingle')
           }}</span>
-          <code data-testid="confirm-context-db" class="font-mono-tabular text-ink whitespace-break-spaces break-all">{{ dlg.contextInfo.database || '(未指定)' }}</code>
+          <code data-testid="confirm-context-db" class="font-mono-tabular text-ink whitespace-break-spaces break-all">{{ dlg.contextInfo.database || t('core.common.unspecifiedParen') }}</code>
         </div>
         <div v-if="dlg.contextInfo.previousDatabase" class="flex items-baseline gap-2">
-          <span class="text-ink-muted shrink-0">变更前数据库</span>
+          <span class="text-ink-muted shrink-0">{{ t('core.confirm.prevDbLabel') }}</span>
           <code data-testid="confirm-context-prev-db" class="font-mono-tabular text-ink-muted whitespace-break-spaces break-all">{{ dlg.contextInfo.previousDatabase }}</code>
         </div>
         <div v-if="dlg.contextInfo.showSchema" class="flex items-baseline gap-2">
           <span data-testid="confirm-context-schema-label" class="text-ink-muted shrink-0">{{
-            dlg.contextInfo.isBatch ? '批次开始时的 Schema' : '当前 Schema'
+            dlg.contextInfo.isBatch ? t('core.confirm.schemaLabelBatch') : t('core.confirm.schemaLabelSingle')
           }}</span>
-          <code data-testid="confirm-context-schema" class="font-mono-tabular text-ink whitespace-break-spaces break-all">{{ dlg.contextInfo.schemaKnown ? dlg.contextInfo.schema || '(空)' : '未知' }}</code>
+          <code data-testid="confirm-context-schema" class="font-mono-tabular text-ink whitespace-break-spaces break-all">{{ dlg.contextInfo.schemaKnown ? dlg.contextInfo.schema || t('core.common.emptyParen') : t('core.common.unknown') }}</code>
         </div>
         <div v-if="dlg.contextInfo.effectiveSearchPath !== undefined" class="space-y-1">
           <div data-testid="confirm-context-search-path-label" class="text-ink-muted">
-            {{ dlg.contextInfo.isBatch ? '批次开始时的有效 search_path (按解析顺序)' : '有效 search_path (按解析顺序)' }}
+            {{ dlg.contextInfo.isBatch ? t('core.confirm.searchPathLabelBatch') : t('core.confirm.searchPathLabelSingle') }}
           </div>
           <div
             v-if="dlg.contextInfo.effectiveSearchPath.length > 0"
@@ -149,13 +150,13 @@ function formatStatementSql(sql: string, index: number): string {
               <code data-testid="confirm-context-search-path-item" class="px-1.5 py-0.5 rounded border border-border bg-canvas font-mono-tabular text-ink whitespace-break-spaces break-all">{{ item }}</code>
             </template>
           </div>
-          <code v-else data-testid="confirm-context-search-path" class="font-mono-tabular text-ink-muted">(空)</code>
+          <code v-else data-testid="confirm-context-search-path" class="font-mono-tabular text-ink-muted">{{ t('core.common.emptyParen') }}</code>
         </div>
         <div
           v-if="dlg.contextInfo.previousSearchPath && dlg.contextInfo.previousSearchPath.length > 0"
           class="space-y-1 pt-1 border-t border-border/60"
         >
-          <div class="text-ink-muted">变更前有效 search_path</div>
+          <div class="text-ink-muted">{{ t('core.confirm.prevSearchPathLabel') }}</div>
           <div data-testid="confirm-context-prev-search-path" class="flex flex-wrap items-center gap-1">
             <template v-for="(item, idx) in dlg.contextInfo.previousSearchPath" :key="`${idx}-${item}`">
               <span v-if="idx > 0" class="text-ink-muted select-none" aria-hidden="true">→</span>
@@ -184,7 +185,7 @@ function formatStatementSql(sql: string, index: number): string {
       >
         <div class="flex items-center justify-between gap-2 text-[11px] text-ink-muted">
           <span data-testid="confirm-batch-preview-header" class="font-medium text-ink">
-            待执行批次 (按实际执行顺序，共 {{ batchList.length }} 条，含 {{ batchHighRiskCount }} 条高危语句)
+            {{ t('core.confirm.batchPreviewHeader', { total: batchList.length, highRisk: batchHighRiskCount }) }}
           </span>
           <button
             v-if="batchList.length > BATCH_COLLAPSE_THRESHOLD"
@@ -195,8 +196,17 @@ function formatStatementSql(sql: string, index: number): string {
           >
             {{
               batchExpanded
-                ? '收起长批次'
-                : `展开全部 ${batchList.length} 条语句 (已折叠 ${hiddenBatchStatements.length} 条${hiddenHighRiskCount > 0 ? `，含 ${hiddenHighRiskCount} 条高危` : ''})`
+                ? t('core.confirm.collapseBatch')
+                : hiddenHighRiskCount > 0
+                  ? t('core.confirm.expandAllBatchHighRisk', {
+                      total: batchList.length,
+                      hidden: hiddenBatchStatements.length,
+                      highRisk: hiddenHighRiskCount,
+                    })
+                  : t('core.confirm.expandAllBatch', {
+                      total: batchList.length,
+                      hidden: hiddenBatchStatements.length,
+                    })
             }}
           </button>
         </div>
@@ -221,7 +231,7 @@ function formatStatementSql(sql: string, index: number): string {
                   v-if="stmt.highRisk"
                   data-testid="confirm-batch-stmt-risk-badge"
                   class="px-1.5 py-0.5 rounded bg-danger text-white font-semibold text-[10px]"
-                >高危</span>
+                >{{ t('core.confirm.highRiskBadge') }}</span>
                 <span
                   v-for="(label, lidx) in stmt.riskLabels ?? []"
                   :key="lidx"
@@ -235,7 +245,7 @@ function formatStatementSql(sql: string, index: number): string {
                 class="px-1.5 py-0.5 rounded border border-border bg-canvas text-ink-muted hover:text-ink cursor-pointer text-[10px]"
                 @click="toggleStmtExpanded(stmt.index)"
               >
-                {{ isStmtExpanded(stmt.index) ? '收起' : '展开完整语句' }}
+                {{ isStmtExpanded(stmt.index) ? t('core.common.collapse') : t('core.confirm.expandFullStmt') }}
               </button>
             </div>
             <pre

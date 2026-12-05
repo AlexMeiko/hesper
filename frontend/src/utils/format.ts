@@ -1,4 +1,5 @@
 import { EngineType, ValueKind, type CellValue, type ColumnMeta } from '@/api/types'
+import { t } from '@/i18n'
 import { defaultPortForEngine, quoteIdent, quoteTableTarget, type TableTarget } from './tableMeta'
 
 export function formatBytes(bytes?: number): string {
@@ -230,18 +231,18 @@ export function formatExportCaveat(
 ): string | undefined {
   const notes: string[] = []
   if (summary.truncatedCount > 0) {
-    notes.push(`含 ${summary.truncatedCount} 格超长文本预览 (已截断，完整原文请双击单元格查看/下载)`)
+    notes.push(t('wb.format.caveatTruncated', { count: summary.truncatedCount }))
   }
   if (summary.binaryPreviewCount > 0) {
-    notes.push(`含 ${summary.binaryPreviewCount} 格 BLOB 十六进制预览 (非原始二进制，完整字节请双击下载)`)
+    notes.push(t('wb.format.caveatBinary', { count: summary.binaryPreviewCount }))
   }
   if (format === 'tsv' && summary.hasTsvNormalizedWhitespace) {
-    notes.push('TSV 已将单元格内制表符/换行转为空格以适配表格粘贴')
+    notes.push(t('wb.format.caveatTsvWhitespace'))
   }
   if ((format === 'tsv' || format === 'csv') && summary.hasNullAndEmpty) {
-    notes.push(`${format.toUpperCase()} 格式中 NULL 与空串均导出为空`)
+    notes.push(t('wb.format.caveatNullAndEmpty', { format: format.toUpperCase() }))
   }
-  return notes.length > 0 ? notes.join('；') : undefined
+  return notes.length > 0 ? notes.join(t('wb.common.reasonSep')) : undefined
 }
 
 export function rowsToTSV(columns: ColumnMeta[], rows: (CellValue[] | null)[]): string {
@@ -413,7 +414,7 @@ export function rowsToInsertSQL(
   })
 
   if (!hasRealTable) {
-    return `-- 注意：当前结果来自自定义 SQL，未绑定表名，请将 ${tbl} 替换为目标表名\n${lines.join('\n')}`
+    return `${t('wb.format.insertSqlNoTableComment', { table: tbl })}\n${lines.join('\n')}`
   }
   return lines.join('\n')
 }
@@ -434,7 +435,7 @@ export function formatHexDump(bytes: Uint8Array, maxBytes = 4096): string {
     lines.push(`${addr}  ${hex}  |${ascii}|`)
   }
   if (bytes.length > maxBytes) {
-    lines.push(`... (${bytes.length - maxBytes} 更多字节未展开，可点击下载完整文件)`)
+    lines.push(t('wb.format.hexDumpMoreBytes', { count: bytes.length - maxBytes }))
   }
   return lines.join('\n')
 }
@@ -455,13 +456,13 @@ export function envColorHex(envColor?: string): string {
 export function envColorLabel(envColor?: string): string {
   switch (envColor) {
     case 'red':
-      return '生产'
+      return t('wb.format.envProd')
     case 'amber':
-      return '预发'
+      return t('wb.format.envStaging')
     case 'green':
-      return '开发'
+      return t('wb.format.envDev')
     default:
-      return '默认'
+      return t('wb.format.envDefault')
   }
 }
 
@@ -494,7 +495,7 @@ export function connectionEndpointSummary(conn: {
   params: { host?: string; port?: number; filePath?: string; defaultDatabase?: string }
 }): string {
   if (conn.driver === 'sqlite') {
-    return fileBaseName(conn.params.filePath) || conn.params.filePath || 'SQLite 文件'
+    return fileBaseName(conn.params.filePath) || conn.params.filePath || t('wb.format.sqliteFile')
   }
   const host = conn.params.host || '127.0.0.1'
   const port = conn.params.port || defaultPortForEngine(conn.driver)

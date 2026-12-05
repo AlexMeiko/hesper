@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { computed, markRaw, reactive, ref } from 'vue'
+import { computed, markRaw, reactive, ref, toRaw, watch } from 'vue'
 import { api, parseAppError } from '@/api/client'
 import {
   CleanupAction,
@@ -28,6 +28,24 @@ import { useSchemaStore, type SchemaRefreshResult } from './schema'
 import { useSettingsStore } from './settings'
 import { useTransferStore } from './transfer'
 import { useUiStore, type ConfirmBatchStatementItem, type ConfirmContextInfo } from './ui'
+import { t, type MessageKey, type MessageParams } from '@/i18n'
+
+export interface TabTitleI18n {
+  key: MessageKey
+  params?: MessageParams
+  paramKeys?: Record<string, MessageKey>
+}
+
+function formatTabI18n(spec: TabTitleI18n): string {
+  if (!spec.paramKeys) {
+    return t(spec.key, spec.params)
+  }
+  const merged: MessageParams = { ...(spec.params ?? {}) }
+  for (const [paramName, msgKey] of Object.entries(spec.paramKeys)) {
+    merged[paramName] = t(msgKey)
+  }
+  return t(spec.key, merged)
+}
 
 export interface BrowseTab {
   id: string
@@ -61,6 +79,7 @@ export interface OverviewTab {
   id: string
   kind: 'overview'
   title: string
+  titleI18n?: TabTitleI18n
   connectionId: string
   database: string
   /** Latest schema confirmed in a fresh schema list; empty until confirmed (gates object loading and cleanup). */
@@ -83,6 +102,7 @@ export interface QueryTab {
   id: string
   kind: 'query'
   title: string
+  titleI18n?: TabTitleI18n
   connectionId: string
   database: string
   schema: string
@@ -131,6 +151,7 @@ export interface DesignerTab {
   kind: 'designer'
   mode: TableDesignMode
   title: string
+  titleI18n?: TabTitleI18n
   connectionId: string
   database: string
   schema: string
@@ -147,6 +168,7 @@ export interface SchemaDiffTab {
   id: string
   kind: 'schema_diff'
   title: string
+  titleI18n?: TabTitleI18n
   connectionId: string
   database: string
   schema: string
@@ -162,6 +184,7 @@ export interface ERTab {
   id: string
   kind: 'er'
   title: string
+  titleI18n?: TabTitleI18n
   connectionId: string
   database: string
   schema: string
@@ -191,12 +214,131 @@ function isSessionLevelError(err: AppError | null | undefined): boolean {
 }
 
 export const useWorkspaceStore = defineStore('workspace', () => {
+  const settingsStore = useSettingsStore()
   const tabs = ref<WorkspaceTab[]>([])
   const activeTabId = ref<string>('')
   let querySeq = 1
   const browseLoadSeq: Record<string, number> = {}
   const queryExecSeq: Record<string, number> = {}
   const queryExplainSeq: Record<string, number> = {}
+  const syntheticBannerErrors = new WeakMap<AppError, TabTitleI18n>()
+  const syntheticQueryNotices = new WeakMap<QueryTab, { spec: TabTitleI18n; rendered: string }>()
+  const syntheticBrowseStaleNotices = new WeakMap<BrowseTab, { spec: TabTitleI18n; rendered: string }>()
+  const syntheticBrowseDroppedNotices = new WeakMap<BrowseTab, { spec: TabTitleI18n; rendered: string }>()
+  const syntheticDesignerStaleNotices = new WeakMap<DesignerTab, { spec: TabTitleI18n; rendered: string }>()
+
+  function makeSyntheticBannerError(base: Omit<AppError, 'message'>, spec: TabTitleI18n): AppError {
+    const err: AppError = { ...base, message: formatTabI18n(spec) }
+    syntheticBannerErrors.set(err, spec)
+    return err
+  }
+
+  function cloneBannerErrorWithState(err: AppError, sessionState: SessionState): AppError {
+    const raw = toRaw(err)
+    const cloned: AppError = { ...raw, sessionState }
+    const spec = syntheticBannerErrors.get(raw)
+    if (spec) {
+      syntheticBannerErrors.set(cloned, spec)
+    }
+    return cloned
+  }
+
+  function setSyntheticQueryNotice(tab: QueryTab, spec: TabTitleI18n) {
+    const rendered = formatTabI18n(spec)
+    syntheticQueryNotices.set(toRaw(tab), { spec, rendered })
+    tab.noticeMessage = rendered
+  }
+
+  function clearOrSetRawQueryNotice(tab: QueryTab, message: string) {
+    syntheticQueryNotices.delete(toRaw(tab))
+    tab.noticeMessage = message
+  }
+
+  function setBrowseStaleNotice(tab: BrowseTab, notice: string, noticeI18n?: TabTitleI18n) {
+    const raw = toRaw(tab)
+    if (noticeI18n) {
+      const rendered = formatTabI18n(noticeI18n)
+      syntheticBrowseStaleNotices.set(raw, { spec: noticeI18n, rendered })
+      tab.staleConnectionNotice = rendered
+    } else {
+      syntheticBrowseStaleNotices.delete(raw)
+      tab.staleConnectionNotice = notice
+    }
+  }
+
+  function setBrowseDroppedNotice(tab: BrowseTab, notice: string, noticeI18n?: TabTitleI18n) {
+    const raw = toRaw(tab)
+    if (noticeI18n) {
+      const rendered = formatTabI18n(noticeI18n)
+      syntheticBrowseDroppedNotices.set(raw, { spec: noticeI18n, rendered })
+      tab.droppedNotice = rendered
+    } else {
+      syntheticBrowseDroppedNotices.delete(raw)
+      tab.droppedNotice = notice
+    }
+  }
+
+  function setDesignerStaleNotice(tab: DesignerTab, notice: string, noticeI18n?: TabTitleI18n) {
+    const raw = toRaw(tab)
+    if (noticeI18n) {
+      const rendered = formatTabI18n(noticeI18n)
+      syntheticDesignerStaleNotices.set(raw, { spec: noticeI18n, rendered })
+      tab.staleNotice = rendered
+    } else {
+      syntheticDesignerStaleNotices.delete(raw)
+      tab.staleNotice = notice
+    }
+  }
+
+  watch(
+    () => settingsStore.locale,
+    () => {
+      for (const tab of tabs.value) {
+        if ('titleI18n' in tab && tab.titleI18n) {
+          tab.title = formatTabI18n(tab.titleI18n)
+        }
+        if (tab.kind === 'query') {
+          if (tab.bannerError) {
+            const rawErr = toRaw(tab.bannerError)
+            const spec = syntheticBannerErrors.get(rawErr)
+            if (spec) {
+              const nextErr: AppError = { ...rawErr, message: formatTabI18n(spec) }
+              syntheticBannerErrors.set(nextErr, spec)
+              tab.bannerError = nextErr
+            }
+          }
+          const noticeMeta = syntheticQueryNotices.get(toRaw(tab))
+          if (noticeMeta && tab.noticeMessage === noticeMeta.rendered) {
+            const nextNotice = formatTabI18n(noticeMeta.spec)
+            noticeMeta.rendered = nextNotice
+            tab.noticeMessage = nextNotice
+          }
+        } else if (tab.kind === 'browse') {
+          const rawBrowse = toRaw(tab)
+          const staleMeta = syntheticBrowseStaleNotices.get(rawBrowse)
+          if (staleMeta && tab.staleConnectionNotice === staleMeta.rendered) {
+            const nextStale = formatTabI18n(staleMeta.spec)
+            staleMeta.rendered = nextStale
+            tab.staleConnectionNotice = nextStale
+          }
+          const droppedMeta = syntheticBrowseDroppedNotices.get(rawBrowse)
+          if (droppedMeta && tab.droppedNotice === droppedMeta.rendered) {
+            const nextDropped = formatTabI18n(droppedMeta.spec)
+            droppedMeta.rendered = nextDropped
+            tab.droppedNotice = nextDropped
+          }
+        } else if (tab.kind === 'designer') {
+          const staleMeta = syntheticDesignerStaleNotices.get(toRaw(tab))
+          if (staleMeta && tab.staleNotice === staleMeta.rendered) {
+            const nextStale = formatTabI18n(staleMeta.spec)
+            staleMeta.rendered = nextStale
+            tab.staleNotice = nextStale
+          }
+        }
+      }
+    },
+    { flush: 'sync' },
+  )
 
   const activeTab = computed<WorkspaceTab | null>(() => {
     return tabs.value.find((t) => t.id === activeTabId.value) ?? null
@@ -258,21 +400,25 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     if (!tab) return
     let banner: AppError | null = null
     if (evt.sessionState === SessionState.SessionCommitUnknown) {
-      banner = {
-        code: ErrorCode.ErrCommitOutcomeUnknown,
-        message: '写入或提交已发出，但在收到数据库确认前连接中断，结果未知。请先核对数据库实际数据，切勿直接重试。',
-        retrySafe: false,
-        sessionState: SessionState.SessionCommitUnknown,
-        sessionEpoch: evt.sessionEpoch,
-      }
+      banner = makeSyntheticBannerError(
+        {
+          code: ErrorCode.ErrCommitOutcomeUnknown,
+          retrySafe: false,
+          sessionState: SessionState.SessionCommitUnknown,
+          sessionEpoch: evt.sessionEpoch,
+        },
+        { key: 'wb.workspace.eventCommitUnknown' },
+      )
     } else if (evt.sessionState === SessionState.SessionLost) {
-      banner = {
-        code: ErrorCode.ErrSessionLost,
-        message: '后台检测到数据库连接或 SSH 隧道已断开 (原会话未提交事务与临时表已失效)，请点击重新连接建立新会话。',
-        retrySafe: false,
-        sessionState: SessionState.SessionLost,
-        sessionEpoch: evt.sessionEpoch,
-      }
+      banner = makeSyntheticBannerError(
+        {
+          code: ErrorCode.ErrSessionLost,
+          retrySafe: false,
+          sessionState: SessionState.SessionLost,
+          sessionEpoch: evt.sessionEpoch,
+        },
+        { key: 'wb.workspace.eventSessionLost' },
+      )
     }
     applySessionState(tab, evt.sessionState, evt.sessionEpoch, {
       sessionBannerError: banner,
@@ -416,23 +562,23 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   function invalidateBrowseTabsForConnection(connectionId: string) {
     const gridEdit = useGridEditStore()
     const uiStore = useUiStore()
-    for (const t of tabs.value) {
-      if (t.connectionId !== connectionId) continue
-      if (t.kind === 'designer') {
-        t.staleNotice = '连接配置已更新，旧预览已失效，请重新加载结构或重新预览后再应用'
+    for (const tab of tabs.value) {
+      if (tab.connectionId !== connectionId) continue
+      if (tab.kind === 'designer') {
+        setDesignerStaleNotice(tab, '', { key: 'wb.workspace.connUpdatedDesignerStale' })
         continue
       }
-      if (t.kind !== 'browse') continue
+      if (tab.kind !== 'browse') continue
       // Cancel any in-flight browse load started before config update so it cannot resurrect old data
-      browseLoadSeq[t.id] = (browseLoadSeq[t.id] ?? 0) + 1
-      t.loading = false
-      gridEdit.closeCellEditor(t.id)
-      if (uiStore.changePlanTabId === t.id && !gridEdit.isSubmitting(t.id)) {
+      browseLoadSeq[tab.id] = (browseLoadSeq[tab.id] ?? 0) + 1
+      tab.loading = false
+      gridEdit.closeCellEditor(tab.id)
+      if (uiStore.changePlanTabId === tab.id && !gridEdit.isSubmitting(tab.id)) {
         uiStore.closeChangePlanModal()
       }
-      t.staleConnectionNotice = '连接配置已更新，当前浏览页数据与旧草稿已失效，请重新读取表数据后再编辑'
-      if (!gridEdit.isCommitUnknown(t.id) && !gridEdit.isSubmitting(t.id)) {
-        gridEdit.discardDrafts(t.id, { allowWhenPostCommitError: true })
+      setBrowseStaleNotice(tab, '', { key: 'wb.workspace.connUpdatedBrowseStale' })
+      if (!gridEdit.isCommitUnknown(tab.id) && !gridEdit.isSubmitting(tab.id)) {
+        gridEdit.discardDrafts(tab.id, { allowWhenPostCommitError: true })
       }
     }
   }
@@ -442,12 +588,16 @@ export const useWorkspaceStore = defineStore('workspace', () => {
    * must explicitly reload fresh table rows before editing (e.g. after resolving an
    * unknown batch without a completed same-target readback).
    */
-  function markBrowseTabStale(tabId: string, notice: string) {
+  function markBrowseTabStale(tabId: string, notice: string, noticeI18n?: TabTitleI18n) {
     const tab = findBrowseTab(tabId)
     if (!tab) return
     browseLoadSeq[tabId] = (browseLoadSeq[tabId] ?? 0) + 1
     tab.loading = false
-    tab.staleConnectionNotice = notice
+    let resolvedI18n = noticeI18n
+    if (!resolvedI18n && notice === t('tools.dataImport.browseTabStaleAfterImport', { table: tab.table })) {
+      resolvedI18n = { key: 'tools.dataImport.browseTabStaleAfterImport', params: { table: tab.table } }
+    }
+    setBrowseStaleNotice(tab, notice, resolvedI18n)
     useGridEditStore().closeCellEditor(tabId)
   }
 
@@ -458,15 +608,19 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const tab = findBrowseTab(tabId)
     const uiStore = useUiStore()
     const parts: string[] = []
-    if (counts.insertCount > 0) parts.push(`新增 ${counts.insertCount} 行`)
-    if (counts.updateCount > 0) parts.push(`修改 ${counts.updateCount} 行`)
-    if (counts.deleteCount > 0) parts.push(`删除 ${counts.deleteCount} 行`)
+    if (counts.insertCount > 0) parts.push(t('wb.common.rowCountInsert', { count: counts.insertCount }))
+    if (counts.updateCount > 0) parts.push(t('wb.common.rowCountUpdate', { count: counts.updateCount }))
+    if (counts.deleteCount > 0) parts.push(t('wb.common.rowCountDelete', { count: counts.deleteCount }))
     return uiStore.requestConfirm({
-      title: '放弃未提交的表格草稿',
-      message: `表「${tab?.title ?? tabId}」当前有未提交的本地草稿 (${parts.join(' · ')})。继续${actionLabel}将清空这些草稿，确认放弃吗？`,
+      title: t('wb.workspace.discardDraftsTitle'),
+      message: t('wb.workspace.discardDraftsMsg', {
+        title: tab?.title ?? tabId,
+        summary: parts.join(' · '),
+        action: actionLabel,
+      }),
       tone: 'warning',
-      confirmLabel: '放弃草稿并继续',
-      cancelLabel: '保留草稿',
+      confirmLabel: t('wb.workspace.discardAndContinueBtn'),
+      cancelLabel: t('wb.workspace.keepDraftsBtn'),
     })
   }
 
@@ -584,17 +738,17 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const uiStore = useUiStore()
 
     if (gridEdit.isSubmitting(tabId)) {
-      uiStore.notify('warning', '当前变更正在提交中', '请等待本次提交结果返回后再刷新或切换页码')
+      uiStore.notify('warning', t('wb.workspace.submittingNoticeTitle'), t('wb.workspace.submittingNoticeDetail'))
       return false
     }
 
     if (gridEdit.isCommitUnknown(tabId)) {
       if (!opts?.forUnknownVerify) {
-        uiStore.notify('warning', '上一批提交结果未知', '请先在顶部横幅刷新核对并显式确认结束该批草稿')
+        uiStore.notify('warning', t('wb.workspace.unknownNoticeTitle'), t('wb.workspace.unknownNoticeDetail'))
         return false
       }
       if (connStore.isSavingConnection(initialTab.connectionId)) {
-        uiStore.notify('warning', '连接配置正在保存中', '请等待连接配置保存完成后再核对当前表')
+        uiStore.notify('warning', t('wb.workspace.savingConnTitle'), t('wb.workspace.savingConnDetail'))
         return false
       }
       const unknownCtx = gridEdit.getDraft(tabId)?.commitUnknown
@@ -606,8 +760,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       ) {
         uiStore.notify(
           'warning',
-          unknownCtx.targetInvalidatedReason || '连接状态已变化，无法自动确认仍是原目标',
-          '请先在原目标核实变更，再手动结束该批草稿',
+          unknownCtx.targetInvalidatedReason || t('wb.changePlan.unknownConnChangedDefault'),
+          t('wb.workspace.verifyOriginalFirstDetail'),
         )
         return false
       }
@@ -620,7 +774,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     if (!callerTargetValid(initialTab.connectionId)) return false
 
     if (!opts?.force && !opts?.forUnknownVerify) {
-      const ok = await confirmDiscardBrowseDrafts(tabId, opts?.actionLabel ?? '刷新当前表')
+      const ok = await confirmDiscardBrowseDrafts(tabId, opts?.actionLabel ?? t('wb.workspace.actionRefreshTable'))
       if (!ok) return false
     }
 
@@ -731,10 +885,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
           ((isPostgres && (!isCompleteId(expectedId) || !isCompleteId(liveId) || !matchesId(expectedId, liveId))) ||
             (!isPostgres && expectedId && !matchesId(expectedId, liveId)))
         ) {
-          const reason =
-            '当前同名表物理对象标识缺失或已与提交前不一致，已拒绝将新表数据标为原目标刷新，请在原目标核对后再决定是否结束这批草稿'
+          const reason = t('wb.workspace.unknownIdentityMismatch')
           gridEdit.invalidateCommitUnknownTarget(tabId, reason)
-          markBrowseTabStale(tabId, reason)
+          markBrowseTabStale(tabId, reason, { key: 'wb.workspace.unknownIdentityMismatch' })
           return false
         }
       }
@@ -760,8 +913,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       curTab.response = browseRes.value ? markRaw(browseRes.value) : null
       curTab.loadedConnEpoch = reqConnEpoch
       curTab.error = null
-      curTab.droppedNotice = ''
-      curTab.staleConnectionNotice = ''
+      setBrowseDroppedNotice(curTab, '')
+      setBrowseStaleNotice(curTab, '')
 
       if (opts?.forUnknownVerify) {
         // Keep commit-unknown lock & frozen summary; only record that same-target data was refreshed for comparison
@@ -802,7 +955,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     await loadBrowsePage(
       tabId,
       { page: 1, filterWhere: tab.filterInput },
-      { actionLabel: '应用筛选条件' },
+      { actionLabel: t('wb.workspace.actionApplyFilter') },
     )
   }
 
@@ -814,19 +967,19 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       tab.filterInput = ''
       return
     }
-    await loadBrowsePage(tabId, { page: 1, filterWhere: '' }, { actionLabel: '清除筛选条件' })
+    await loadBrowsePage(tabId, { page: 1, filterWhere: '' }, { actionLabel: t('wb.workspace.actionClearFilter') })
   }
 
   async function setBrowsePage(tabId: string, page: number) {
     const tab = findBrowseTab(tabId)
     if (!tab || page < 1) return
-    await loadBrowsePage(tabId, { page }, { actionLabel: '翻页' })
+    await loadBrowsePage(tabId, { page }, { actionLabel: t('wb.workspace.actionChangePage') })
   }
 
   async function setBrowsePageSize(tabId: string, pageSize: number) {
     const tab = findBrowseTab(tabId)
     if (!tab || pageSize <= 0) return
-    await loadBrowsePage(tabId, { page: 1, pageSize }, { actionLabel: '切换每页行数' })
+    await loadBrowsePage(tabId, { page: 1, pageSize }, { actionLabel: t('wb.workspace.actionChangePageSize') })
   }
 
   async function toggleBrowseSort(tabId: string, colName: string) {
@@ -840,7 +993,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       sortColumn = ''
       sortDir = ''
     }
-    await loadBrowsePage(tabId, { page: 1, sortColumn, sortDir }, { actionLabel: '切换排序' })
+    await loadBrowsePage(tabId, { page: 1, sortColumn, sortDir }, { actionLabel: t('wb.workspace.actionChangeSort') })
   }
 
   function toggleBrowseExecutedSql(tabId: string) {
@@ -953,7 +1106,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     schema = '',
     initialSql = '',
     customTitle = '',
-    opts?: { explicitSchema?: boolean },
+    opts?: { explicitSchema?: boolean; titleI18n?: TabTitleI18n },
   ): Promise<QueryTab | null> {
     const connStore = useConnectionsStore()
     const schemaStore = useSchemaStore()
@@ -969,7 +1122,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
 
     if (active.capabilities.viewDefinitionsOnly) {
-      useUiStore().notify('info', '请在对象树中选择视图以查看声明')
+      useUiStore().notify('info', t('wb.workspace.selectViewInTreeHint'))
       return null
     }
     const connEpoch = connStore.getConnectionEpoch(connectionId)
@@ -983,10 +1136,16 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
     const id = makeId('query')
     const hasSchemasInitial = Boolean(active.capabilities.hasSchemas)
+    const titleI18n: TabTitleI18n | undefined = opts?.titleI18n
+      ? opts.titleI18n
+      : customTitle
+        ? undefined
+        : { key: 'wb.workspace.defaultQueryTitle', params: { seq: querySeq++ } }
     const tab: QueryTab = reactive({
       id,
       kind: 'query',
-      title: customTitle || `查询 ${querySeq++}`,
+      title: titleI18n ? formatTabI18n(titleI18n) : customTitle,
+      titleI18n,
       connectionId,
       database: targetDb,
       schema: targetSchema,
@@ -1041,7 +1200,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         tab.schema = ''
       }
       applySessionState(tab, SessionState.SessionLost, tab.sessionEpoch || undefined, {
-        sessionBannerError: { ...appErr, sessionState: SessionState.SessionLost },
+        sessionBannerError: cloneBannerErrorWithState(appErr, SessionState.SessionLost),
       })
     }
 
@@ -1093,13 +1252,22 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         ) {
           await api.closeTab(tab.id).catch(() => {})
           tab.sessionEstablished = false
-          const mismatchErr: AppError = {
-            code: ErrorCode.ErrSchemaChanged,
-            message: `物理会话实际解析为「${info.currentSchema || '空'}」，目标 Schema「${targetSchema}」可能不存在或缺少 USAGE 权限`,
-            retrySafe: false,
-            sessionState: SessionState.SessionLost,
-          }
-          useUiStore().notify('error', `无法在 Schema「${targetSchema}」上新建查询`, mismatchErr.message)
+          const mismatchErr = makeSyntheticBannerError(
+            {
+              code: ErrorCode.ErrSchemaChanged,
+              retrySafe: false,
+              sessionState: SessionState.SessionLost,
+            },
+            {
+              key: 'wb.workspace.openSchemaMismatchMsg',
+              params: {
+                target: targetSchema,
+                ...(info.currentSchema ? { actual: info.currentSchema } : {}),
+              },
+              paramKeys: info.currentSchema ? undefined : { actual: 'wb.common.emptyValue' },
+            },
+          )
+          useUiStore().notify('error', t('wb.workspace.openSchemaFailedTitle', { schema: targetSchema }), mismatchErr.message)
           if (tab.sql !== tab.cleanSql) {
             keepDisconnectedEditedTab(mismatchErr)
             return tab
@@ -1153,7 +1321,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
           }
           useUiStore().notify(
             'error',
-            `无法在 Schema「${targetSchema}」上新建查询`,
+            t('wb.workspace.openSchemaFailedTitle', { schema: targetSchema }),
             openOutcome.error.message,
           )
           if (tab.sql !== tab.cleanSql) {
@@ -1165,12 +1333,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         }
         if (openOutcome.canceled) {
           applySessionState(tab, SessionState.SessionLost, tab.sessionEpoch || undefined, {
-            sessionBannerError: {
-              code: ErrorCode.ErrSessionLost,
-              message: '已取消 SSH 验证，请点击重新连接建立会话',
-              retrySafe: false,
-              sessionState: SessionState.SessionLost,
-            },
+            sessionBannerError: makeSyntheticBannerError(
+              {
+                code: ErrorCode.ErrSessionLost,
+                retrySafe: false,
+                sessionState: SessionState.SessionLost,
+              },
+              { key: 'wb.workspace.sshAuthCanceled' },
+            ),
           })
         } else if (openOutcome.error) {
           const appErr = openOutcome.error
@@ -1237,20 +1407,20 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       const droppedSet = new Set(droppedDbs)
       const gridEdit = useGridEditStore()
       const uiStore = useUiStore()
-      for (const t of tabs.value) {
-        if (t.kind === 'browse' && t.connectionId === connectionId && droppedSet.has(t.database)) {
-          t.droppedNotice = `所属数据库「${t.database}」已被删除，当前保留的是历史缓存数据。`
-          if (gridEdit.isCommitUnknown(t.id)) {
+      for (const tab of tabs.value) {
+        if (tab.kind === 'browse' && tab.connectionId === connectionId && droppedSet.has(tab.database)) {
+          setBrowseDroppedNotice(tab, '', { key: 'wb.workspace.droppedDbNotice', params: { db: tab.database } })
+          if (gridEdit.isCommitUnknown(tab.id)) {
             gridEdit.invalidateCommitUnknownTarget(
-              t.id,
-              `原目标数据库「${t.database}」已被删除，无法自动确认当前连接指向的仍是原目标`,
+              tab.id,
+              t('wb.changePlan.droppedDbUnknownReason', { db: tab.database }),
             )
           }
           // Invalidate any in-flight browse load started before DROP DATABASE so its response cannot clear droppedNotice
-          browseLoadSeq[t.id] = (browseLoadSeq[t.id] ?? 0) + 1
-          t.loading = false
-          gridEdit.closeCellEditor(t.id)
-          if (uiStore.changePlanTabId === t.id && !gridEdit.isSubmitting(t.id)) {
+          browseLoadSeq[tab.id] = (browseLoadSeq[tab.id] ?? 0) + 1
+          tab.loading = false
+          gridEdit.closeCellEditor(tab.id)
+          if (uiStore.changePlanTabId === tab.id && !gridEdit.isSubmitting(tab.id)) {
             uiStore.closeChangePlanModal()
           }
         }
@@ -1366,7 +1536,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       if (!isTerminalSessionState(tab.sessionState)) {
         tab.bannerError = null
       }
-      tab.noticeMessage = ''
+      clearOrSetRawQueryNotice(tab, '')
 
       const ownsExecution = () =>
         findQueryTab(tabId) === tab &&
@@ -1533,20 +1703,20 @@ export const useWorkspaceStore = defineStore('workspace', () => {
           : resp.highRiskStatements.map((r) => r.sql).join(';\n')
         : undefined
       const confirmed = await uiStore.requestConfirm({
-        title: '生产环境高危 SQL 执行确认',
-        message: `当前连接「${conn?.name ?? tab.connectionId}」已标记为生产环境，检测到以下高危语句，确认仍要继续执行吗？`,
+        title: t('wb.workspace.prodSqlConfirmTitle'),
+        message: t('wb.workspace.prodSqlConfirmMsg', { name: conn?.name ?? tab.connectionId }),
         tone: 'danger',
         contextInfo,
         bullets: Array.from(new Set(resp.highRiskStatements.map((r) => r.label))),
         ...(singlePreview ? { codePreview: singlePreview } : {}),
         ...(batchStatements ? { batchStatements } : {}),
-        confirmLabel: '确认在生产环境执行',
-        cancelLabel: '取消执行',
+        confirmLabel: t('wb.workspace.prodSqlConfirmBtn'),
+        cancelLabel: t('wb.workspace.prodSqlCancelBtn'),
       })
       const liveTab = findQueryTab(tabId)
       if (!liveTab) return
       if (!confirmed) {
-        liveTab.noticeMessage = '已取消生产环境高危 SQL 执行'
+        setSyntheticQueryNotice(liveTab, { key: 'wb.workspace.prodSqlCanceledNotice' })
         return
       }
       // Abort if the tab switched DB/Schema, reconnected, or started another op while the confirm dialog was open.
@@ -1559,7 +1729,11 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         (confirmCtxVer > 0 && liveTab.contextVersion !== confirmCtxVer) ||
         (confirmEpoch > 0 && liveTab.sessionEpoch !== confirmEpoch)
       ) {
-        uiStore.notify('warning', '目标上下文已变化', '确认期间当前标签页已切换数据库或 Schema，已取消本次高危 SQL 执行')
+        uiStore.notify(
+          'warning',
+          t('wb.workspace.prodSqlContextChangedTitle'),
+          t('wb.workspace.prodSqlContextChangedDetail'),
+        )
         return
       }
       const confirmedOutcome = await runRequest(confirmDb, confirmSchema, confirmCtxVer, resp.confirmToken)
@@ -1603,7 +1777,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     if (explainUnsupported) {
       const err: AppError = {
         code: ErrorCode.ErrUnsupported,
-        message: 'Oracle EXPLAIN PLAN 可能写入 PLAN_TABLE，受限查询模式已禁用',
+        message: t('wb.common.oracleExplainDisabled'),
         retrySafe: false,
       }
       tab.explainError = err
@@ -1720,17 +1894,19 @@ export const useWorkspaceStore = defineStore('workspace', () => {
           return
         }
         const isUnknown = res.sessionState === SessionState.SessionCommitUnknown
-        const banner: AppError = {
+        const bannerBase = {
           code: isUnknown ? ErrorCode.ErrCommitOutcomeUnknown : ErrorCode.ErrSessionLost,
-          message:
-            res.message ||
-            (supportsGracefulCancel
-              ? '取消未获确认，原会话已标记结束，请重新连接'
-              : '已中断当前语句并断开该标签物理会话，请显式重新连接'),
           retrySafe: false,
           sessionState: res.sessionState || SessionState.SessionLost,
           sessionEpoch: res.sessionEpoch,
         }
+        const banner: AppError = res.message
+          ? { ...bannerBase, message: res.message }
+          : makeSyntheticBannerError(bannerBase, {
+              key: supportsGracefulCancel
+                ? 'wb.workspace.cancelUnconfirmedLost'
+                : 'wb.workspace.interruptDisconnected',
+            })
         const accepted = applySessionState(tab, res.sessionState || SessionState.SessionLost, res.sessionEpoch, {
           sessionBannerError: banner,
         })
@@ -1747,14 +1923,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             tab.running = false
             tab.activeExecId = ''
             tab.cancelPending = false
-            tab.noticeMessage = ''
+            clearOrSetRawQueryNotice(tab, '')
           } else if (!tab.activeExecId) {
             tab.cancelPending = false
           }
         }
         uiStore.notify(
           'warning',
-          supportsGracefulCancel ? '取消未获确认，原会话已标记结束' : '已中断查询并断开该标签会话',
+          supportsGracefulCancel ? t('wb.workspace.cancelUnconfirmedTitle') : t('wb.workspace.interruptDisconnectedTitle'),
           res.message,
         )
         return
@@ -1765,7 +1941,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       if (tab.activeExecId !== targetExecId || (queryExecSeq[tab.id] ?? 0) !== targetSeq) {
         return
       }
-      tab.noticeMessage = res.message
+      clearOrSetRawQueryNotice(tab, res.message)
       if (res.status === 'noop') {
         tab.cancelPending = false
       }
@@ -1775,7 +1951,11 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       }
       const appErr = parseAppError(err)
       tab.cancelPending = false
-      uiStore.notify('error', supportsGracefulCancel ? '发送取消指令失败' : '中断查询失败', appErr.message)
+      uiStore.notify(
+        'error',
+        supportsGracefulCancel ? t('wb.workspace.cancelFailedTitle') : t('wb.workspace.interruptFailedTitle'),
+        appErr.message,
+      )
     }
   }
 
@@ -1796,20 +1976,24 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       if (findQueryTab(tabId) !== tab) return
       const isUnknown = info.sessionState === SessionState.SessionCommitUnknown
       const banner: AppError = isUnknown
-        ? {
-            code: ErrorCode.ErrCommitOutcomeUnknown,
-            message: '写入或提交结果仍未知，请先核对数据库实际数据并显式重新连接，切勿直接重试',
-            retrySafe: false,
-            sessionState: SessionState.SessionCommitUnknown,
-            sessionEpoch: info.sessionEpoch,
-          }
-        : {
-            code: ErrorCode.ErrSessionLost,
-            message: '已强制中断当前物理连接，原会话的未提交事务与临时表已失效',
-            retrySafe: false,
-            sessionState: SessionState.SessionLost,
-            sessionEpoch: info.sessionEpoch,
-          }
+        ? makeSyntheticBannerError(
+            {
+              code: ErrorCode.ErrCommitOutcomeUnknown,
+              retrySafe: false,
+              sessionState: SessionState.SessionCommitUnknown,
+              sessionEpoch: info.sessionEpoch,
+            },
+            { key: 'wb.workspace.forceAbortUnknown' },
+          )
+        : makeSyntheticBannerError(
+            {
+              code: ErrorCode.ErrSessionLost,
+              retrySafe: false,
+              sessionState: SessionState.SessionLost,
+              sessionEpoch: info.sessionEpoch,
+            },
+            { key: 'wb.workspace.forceAbortLost' },
+          )
       const accepted = applySessionState(tab, info.sessionState, info.sessionEpoch, { sessionBannerError: banner })
       if (!accepted) {
         return
@@ -1831,7 +2015,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       } else if (accepted) {
         tab.bannerError = appErr
       }
-      uiStore.notify('error', '强制中断会话失败', appErr.message)
+      uiStore.notify('error', t('wb.workspace.forceAbortFailedTitle'), appErr.message)
     } finally {
       if (findQueryTab(tabId) === tab && (!tab.running || isStillTarget())) {
         tab.cancelPending = false
@@ -1905,16 +2089,25 @@ export const useWorkspaceStore = defineStore('workspace', () => {
           tab.desiredSchema = requestedSchema
           tab.schema = ''
           tab.schemaKnown = false
-          const mismatchErr: AppError = {
-            code: ErrorCode.ErrSchemaChanged,
-            message: `重连后未能进入 Schema「${requestedSchema}」(会话实际解析为「${info.currentSchema || '空'}」)`,
-            retrySafe: false,
-            sessionState: SessionState.SessionLost,
-          }
+          const mismatchErr = makeSyntheticBannerError(
+            {
+              code: ErrorCode.ErrSchemaChanged,
+              retrySafe: false,
+              sessionState: SessionState.SessionLost,
+            },
+            {
+              key: 'wb.workspace.reconnectSchemaMismatch',
+              params: {
+                target: requestedSchema,
+                ...(info.currentSchema ? { actual: info.currentSchema } : {}),
+              },
+              paramKeys: info.currentSchema ? undefined : { actual: 'wb.common.emptyValue' },
+            },
+          )
           applySessionState(tab, SessionState.SessionLost, info.sessionEpoch || tab.sessionEpoch || undefined, {
             sessionBannerError: mismatchErr,
           })
-          uiStore.notify('error', '重新连接失败', mismatchErr.message)
+          uiStore.notify('error', t('wb.workspace.reconnectFailedTitle'), mismatchErr.message)
           return
         }
         if (!applySessionState(tab, info.sessionState, info.sessionEpoch, { clearBanner: true })) {
@@ -1938,7 +2131,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         tab.serverService = info.serverService || active?.serverService || ''
         tab.serverPdb = info.serverPdb || active?.serverPdb || ''
         tab.transportMode = info.transportMode || active?.transportMode || ''
-        tab.noticeMessage = '已建立全新物理会话'
+        setSyntheticQueryNotice(tab, { key: 'wb.workspace.reconnectedNotice' })
         if (hasSchemas && tab.database) {
           void loadSchemaOptionsForTab(tab, hasSchemas, connEpoch)
         }
@@ -1949,7 +2142,11 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             }
           }
         }
-        uiStore.notify('success', '已建立新会话', info.serverConnId ? `连接 ID: #${info.serverConnId}` : undefined)
+        uiStore.notify(
+          'success',
+          t('wb.workspace.reconnectedTitle'),
+          info.serverConnId ? t('wb.workspace.reconnectedConnId', { id: info.serverConnId }) : undefined,
+        )
         return
       }
       if (outcome.canceled || outcome.aborted) {
@@ -1968,7 +2165,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             tab.bannerError = appErr
           }
         }
-        uiStore.notify('error', '重新连接失败', appErr.message)
+        uiStore.notify('error', t('wb.workspace.reconnectFailedTitle'), appErr.message)
       }
     } finally {
       if (tab.pendingOp === 'reconnecting') {
@@ -2043,7 +2240,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
           tab.database = ''
         }
       }
-      uiStore.notify('warning', '切换数据库失败', appErr.message)
+      uiStore.notify('warning', t('wb.workspace.switchDbFailedTitle'), appErr.message)
     } finally {
       if (tab.pendingOp === 'switching_db') {
         tab.pendingOp = ''
@@ -2074,13 +2271,22 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       }
       if (hasSchemas && info.currentSchema !== targetSchema) {
         applyQuerySchemaFromInfo(tab, hasSchemas, info.currentSchema, info.currentSchemaKnown)
-        const mismatchErr: AppError = {
-          code: ErrorCode.ErrSchemaChanged,
-          message: `未能切换至 Schema「${targetSchema}」(会话实际解析为「${info.currentSchema || '空'}」)`,
-          retrySafe: false,
-        }
+        const mismatchErr = makeSyntheticBannerError(
+          {
+            code: ErrorCode.ErrSchemaChanged,
+            retrySafe: false,
+          },
+          {
+            key: 'wb.workspace.switchSchemaMismatch',
+            params: {
+              target: targetSchema,
+              ...(info.currentSchema ? { actual: info.currentSchema } : {}),
+            },
+            paramKeys: info.currentSchema ? undefined : { actual: 'wb.common.emptyValue' },
+          },
+        )
         tab.bannerError = mismatchErr
-        uiStore.notify('warning', '切换 Schema 失败', mismatchErr.message)
+        uiStore.notify('warning', t('wb.workspace.switchSchemaFailedTitle'), mismatchErr.message)
         return
       }
       if (!applySessionState(tab, info.sessionState, info.sessionEpoch, { clearBanner: true })) {
@@ -2108,7 +2314,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       } else if (accepted) {
         tab.bannerError = appErr
       }
-      uiStore.notify('warning', '切换 Schema 失败', appErr.message)
+      uiStore.notify('warning', t('wb.workspace.switchSchemaFailedTitle'), appErr.message)
     } finally {
       if (tab.pendingOp === 'switching_schema') {
         tab.pendingOp = ''
@@ -2134,37 +2340,41 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const uiStore = useUiStore()
 
     if (tab.kind === 'browse' && gridEdit.isSubmitting(tab.id)) {
-      uiStore.notify('warning', '该表有变更正在提交中', '请等待当前提交结果返回后再关闭标签页')
+      uiStore.notify('warning', t('wb.workspace.closeTabSubmittingTitle'), t('wb.workspace.closeTabSubmittingDetail'))
       return
     }
     if (tab.kind === 'designer' && tab.applying) {
-      uiStore.notify('warning', '表结构变更正在执行中', '请等待当前迁移执行结果返回后再关闭标签页')
+      uiStore.notify(
+        'warning',
+        t('wb.workspace.closeDesignerApplyingTitle'),
+        t('wb.workspace.closeDesignerApplyingDetail'),
+      )
       return
     }
 
     if (opts?.confirmDirty && tab.kind === 'query' && isQueryTabDirty(tab)) {
       const msg = tab.running
-        ? `标签「${tab.title}」正在执行查询，关闭将立即释放物理连接并中止执行，确认关闭吗？`
-        : `标签「${tab.title}」包含尚未执行的修改内容，关闭将同步释放其物理连接与结果快照，确认关闭吗？`
+        ? t('wb.workspace.closeRunningQueryMsg', { title: tab.title })
+        : t('wb.workspace.closeDirtyQueryMsg', { title: tab.title })
       const ok = await uiStore.requestConfirm({
-        title: '关闭查询标签',
+        title: t('wb.workspace.closeQueryTabTitle'),
         message: msg,
         tone: tab.running ? 'danger' : 'warning',
-        confirmLabel: '关闭标签',
-        cancelLabel: '保留',
+        confirmLabel: t('wb.common.closeTab'),
+        cancelLabel: t('wb.common.keep'),
       })
       if (!ok) return
     } else if (opts?.confirmDirty && tab.kind === 'browse' && gridEdit.isCommitUnknown(tab.id)) {
       const ok = await uiStore.requestConfirm({
-        title: '关闭待核对的表格标签',
-        message: `表「${tab.title}」上一批提交结果未知且尚未确认核对。关闭标签将清除此页的冻结变更摘要 (不会改变数据库实际结果)，确认关闭吗？`,
+        title: t('wb.workspace.closeUnknownBrowseTitle'),
+        message: t('wb.workspace.closeUnknownBrowseMsg', { title: tab.title }),
         tone: 'danger',
-        confirmLabel: '仍要关闭',
-        cancelLabel: '保留核对',
+        confirmLabel: t('wb.workspace.closeAnywayBtn'),
+        cancelLabel: t('wb.workspace.keepVerifyBtn'),
       })
       if (!ok) return
     } else if (opts?.confirmDirty && tab.kind === 'browse' && gridEdit.hasChanges(tab.id)) {
-      const ok = await confirmDiscardBrowseDrafts(tab.id, '关闭标签页')
+      const ok = await confirmDiscardBrowseDrafts(tab.id, t('wb.workspace.actionCloseTab'))
       if (!ok) return
     } else if (
       opts?.confirmDirty &&
@@ -2172,29 +2382,29 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       useTransferStore().hasActiveTransfersForScope(tab.connectionId, tab.database)
     ) {
       const ok = await uiStore.requestConfirm({
-        title: '关闭含运行中 SQL 传输的库总览标签',
-        message: `当前数据库「${tab.title}」仍有运行中的 SQL 导入或导出任务，关闭总览标签不会自动中止传输任务，确认关闭标签页吗？`,
+        title: t('wb.workspace.closeTransferOverviewTitle'),
+        message: t('wb.workspace.closeTransferOverviewMsg', { title: tab.title }),
         tone: 'warning',
-        confirmLabel: '关闭标签',
-        cancelLabel: '保留',
+        confirmLabel: t('wb.common.closeTab'),
+        cancelLabel: t('wb.common.keep'),
       })
       if (!ok) return
     } else if (opts?.confirmDirty && tab.kind === 'designer' && tab.hasUnknownOutcome) {
       const ok = await uiStore.requestConfirm({
-        title: '关闭含结果未知变更的表设计标签',
-        message: `表设计标签「${tab.title}」存在结果未知的结构变更尚未完成核实。关闭标签将丢失本地保留的草稿、执行报告与同端点核实入口 (不会改变数据库实际结果)，确认关闭吗？`,
+        title: t('wb.workspace.closeUnknownDesignerTitle'),
+        message: t('wb.workspace.closeUnknownDesignerMsg', { title: tab.title }),
         tone: 'danger',
-        confirmLabel: '仍要关闭',
-        cancelLabel: '保留核实',
+        confirmLabel: t('wb.workspace.closeAnywayBtn'),
+        cancelLabel: t('wb.workspace.keepVerifyDesignerBtn'),
       })
       if (!ok) return
     } else if (opts?.confirmDirty && tab.kind === 'designer' && tab.dirty) {
       const ok = await uiStore.requestConfirm({
-        title: '关闭未保存的表设计标签',
-        message: `表设计标签「${tab.title}」存在尚未应用的结构修改草稿，关闭后草稿将丢失，确认关闭吗？`,
+        title: t('wb.workspace.closeDirtyDesignerTitle'),
+        message: t('wb.workspace.closeDirtyDesignerMsg', { title: tab.title }),
         tone: 'warning',
-        confirmLabel: '放弃草稿并关闭',
-        cancelLabel: '保留',
+        confirmLabel: t('wb.workspace.discardAndCloseBtn'),
+        cancelLabel: t('wb.common.keep'),
       })
       if (!ok) return
     }
@@ -2234,17 +2444,33 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   // --- Database Management Overview Tab (PR #10) ---
 
-  function computeOverviewTitle(connectionId: string, database: string, schema: string): string {
+  function computeOverviewTitleSpec(
+    connectionId: string,
+    database: string,
+    schema: string,
+  ): { title: string; titleI18n?: TabTitleI18n } {
     const connStore = useConnectionsStore()
     const active = connStore.getActive(connectionId)
     const conn = connStore.getConnection(connectionId)
     if (active && !active.capabilities.hasDatabases) {
-      return conn?.name || database || '数据库总览'
+      const explicit = conn?.name || database
+      return explicit
+        ? { title: explicit }
+        : { title: t('wb.workspace.defaultOverviewTitle'), titleI18n: { key: 'wb.workspace.defaultOverviewTitle' } }
     }
     if (active?.capabilities.hasSchemas && schema) {
-      return `${database}.${schema}`
+      return { title: `${database}.${schema}` }
     }
-    return database || conn?.name || '数据库总览'
+    const explicit = database || conn?.name
+    return explicit
+      ? { title: explicit }
+      : { title: t('wb.workspace.defaultOverviewTitle'), titleI18n: { key: 'wb.workspace.defaultOverviewTitle' } }
+  }
+
+  function applyOverviewTitle(tab: OverviewTab, connectionId: string, database: string, schema: string) {
+    const spec = computeOverviewTitleSpec(connectionId, database, schema)
+    tab.title = spec.title
+    tab.titleI18n = spec.titleI18n
   }
 
   // How many loads of one schema list an overview open waits for when SQL DDL keeps superseding them.
@@ -2361,7 +2587,13 @@ export const useWorkspaceStore = defineStore('workspace', () => {
    * - Any BrowseTab with an active commit-unknown batch keeps its frozen summary and marks the
    *   original target invalidated so automatic same-target verification is disabled.
    */
-  function handleInvalidatedSchemas(connId: string, db: string, invalidatedSchemas: Set<string>, reason: string) {
+  function handleInvalidatedSchemas(
+    connId: string,
+    db: string,
+    invalidatedSchemas: Set<string>,
+    reason: string,
+    reasonI18n?: TabTitleI18n,
+  ) {
     if (invalidatedSchemas.size === 0) return
     const gridEdit = useGridEditStore()
     for (const tab of tabs.value) {
@@ -2372,11 +2604,11 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             tab.desiredSchema = tab.schema
           }
           tab.schema = ''
-          tab.title = computeOverviewTitle(connId, db, '')
+          applyOverviewTitle(tab, connId, db, '')
         }
       } else if (tab.kind === 'browse') {
         if (tab.schema && invalidatedSchemas.has(tab.schema)) {
-          markBrowseTabStale(tab.id, reason)
+          markBrowseTabStale(tab.id, reason, reasonI18n)
           if (gridEdit.isCommitUnknown(tab.id)) {
             gridEdit.invalidateCommitUnknownTarget(tab.id, reason)
           }
@@ -2393,7 +2625,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   function reconcileOverviewTabsForSchemas(connId: string, db: string, validSchemas: string[]) {
     const validSet = new Set(validSchemas)
     const gridEdit = useGridEditStore()
-    const absentReason = '目录已确认所属 Schema 不再存在，原页数据与未提交草稿需重新核对后读取'
+    const absentReason = t('wb.schema.schemaRemovedStale')
     for (const tab of tabs.value) {
       if (tab.connectionId !== connId || tab.database !== db) continue
       if (tab.kind === 'overview') {
@@ -2402,12 +2634,12 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             tab.desiredSchema = tab.schema
           }
           tab.schema = ''
-          tab.title = computeOverviewTitle(connId, db, '')
+          applyOverviewTitle(tab, connId, db, '')
         }
       } else if (tab.kind === 'browse') {
         if (tab.schema && !validSet.has(tab.schema)) {
           if (!tab.staleConnectionNotice) {
-            markBrowseTabStale(tab.id, absentReason)
+            markBrowseTabStale(tab.id, absentReason, { key: 'wb.schema.schemaRemovedStale' })
           }
           if (gridEdit.isCommitUnknown(tab.id)) {
             gridEdit.invalidateCommitUnknownTarget(tab.id, absentReason)
@@ -2451,8 +2683,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   function notifySchemaReselectRequired(detail?: string) {
     useUiStore().notify(
       'warning',
-      '请先重新选择有效的 Schema',
-      detail || '当前库的 Schema 列表尚未确认或原 Schema 已失效，请先重新选择 Schema 后再新建查询',
+      t('wb.workspace.reselectSchemaTitle'),
+      detail || t('wb.workspace.reselectSchemaDetail'),
     )
   }
 
@@ -2477,7 +2709,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
 
     if (active.capabilities.viewDefinitionsOnly) {
-      useUiStore().notify('info', '请在对象树中选择视图以查看声明')
+      useUiStore().notify('info', t('wb.workspace.selectViewInTreeHint'))
       return null
     }
     const connEpoch = connStore.getConnectionEpoch(connectionId)
@@ -2503,7 +2735,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       existingBefore.desiredSchema = schema
       if (existingBefore.schema !== schema) {
         existingBefore.schema = ''
-        existingBefore.title = computeOverviewTitle(connectionId, existingBefore.database, '')
+        applyOverviewTitle(existingBefore, connectionId, existingBefore.database, '')
       }
     }
 
@@ -2548,7 +2780,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
           : ''
         existing.desiredSchema = desired || nextSchema
         existing.schema = nextSchema
-        existing.title = computeOverviewTitle(connectionId, existing.database, nextSchema)
+        applyOverviewTitle(existing, connectionId, existing.database, nextSchema)
       }
       // Only steal focus if the user has not explicitly navigated to another tab while schemas were loading.
       if (isLatestSelection()) {
@@ -2575,10 +2807,12 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         : ''
       : ''
 
+    const overviewTitleSpec = computeOverviewTitleSpec(connectionId, targetDb, targetSchema)
     const tab: OverviewTab = reactive({
       id: makeId('overview'),
       kind: 'overview',
-      title: computeOverviewTitle(connectionId, targetDb, targetSchema),
+      title: overviewTitleSpec.title,
+      titleI18n: overviewTitleSpec.titleI18n,
       connectionId,
       database: targetDb,
       schema: targetSchema,
@@ -2637,13 +2871,13 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       if (!settled.ok) {
         live.desiredSchema = desired
         live.schema = ''
-        live.title = computeOverviewTitle(connId, db, '')
+        applyOverviewTitle(live, connId, db, '')
         return false
       }
       const confirmed = resolveConfirmedSchema(settled.schemas, desired, schemaStore)
       live.desiredSchema = desired || confirmed
       live.schema = confirmed
-      live.title = computeOverviewTitle(connId, db, confirmed)
+      applyOverviewTitle(live, connId, db, confirmed)
       if (!confirmed) return false
       await schemaStore.loadObjects(connId, db, confirmed, true).catch(() => {})
       return isStillValid()
@@ -2667,7 +2901,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     nextOverviewOpSeq(tabId)
     tab.desiredSchema = schema
     tab.schema = schema
-    tab.title = computeOverviewTitle(tab.connectionId, tab.database, tab.schema)
+    applyOverviewTitle(tab, tab.connectionId, tab.database, tab.schema)
     const oKey = schemaStore.objKey(tab.connectionId, tab.database, tab.schema)
     if (!schemaStore.objectsMap[oKey]?.loaded) {
       void schemaStore.loadObjects(tab.connectionId, tab.database, tab.schema).catch(() => {})
@@ -2780,14 +3014,16 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             if (report.action === CleanupAction.CleanupActionDrop) {
               markBrowseTabStale(
                 tab.id,
-                `「${targetName}」的原对象已在步骤 ${step.index + 1} 删除，当前对象需重新读取，已保留本地草稿。`,
+                t('wb.workspace.cleanupDroppedStep', { name: targetName, step: step.index + 1 }),
+                { key: 'wb.workspace.cleanupDroppedStep', params: { name: targetName, step: step.index + 1 } },
               )
             } else {
               // Mark stale BEFORE auto-refreshing so if reload fails, stale rows remain locked from editing
               // until a fresh readback succeeds (which clears staleConnectionNotice atomically).
               markBrowseTabStale(
                 tab.id,
-                `表「${targetName}」已被清空，当前页数据已过期，请重新读取表数据后再编辑。`,
+                t('wb.workspace.cleanupTruncated', { name: targetName }),
+                { key: 'wb.workspace.cleanupTruncated', params: { name: targetName } },
               )
               if (!gridEdit.hasChanges(tab.id) && !gridEdit.isCommitUnknown(tab.id) && !gridEdit.isSubmitting(tab.id)) {
                 void refreshBrowseTab(tab.id, { force: true, reloadDetail: false })
@@ -2802,7 +3038,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             handledTabIds.add(tab.id)
             markBrowseTabStale(
               tab.id,
-              `对「${targetName}」的清理操作结果未知，本地草稿已保留，请先核对数据库现状，切勿直接重试。`,
+              t('wb.workspace.cleanupUnknown', { name: targetName }),
+              { key: 'wb.workspace.cleanupUnknown', params: { name: targetName } },
             )
           }
         }
@@ -2816,7 +3053,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             handledTabIds.add(tab.id)
             markBrowseTabStale(
               tab.id,
-              `清理时未能确认「${targetName}」仍是本次清理开始时的对象，当前对象需重新读取，已保留本地草稿。`,
+              t('wb.workspace.cleanupUnconfirmedTarget', { name: targetName }),
+              { key: 'wb.workspace.cleanupUnconfirmedTarget', params: { name: targetName } },
             )
           }
         }
@@ -2826,7 +3064,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
           handledTabIds.add(tab.id)
           markBrowseTabStale(
             tab.id,
-            `「${targetName}」的原对象已随步骤 ${byStep + 1} 删除，当前对象需重新读取，已保留本地草稿。`,
+            t('wb.workspace.cleanupCascadedStep', { name: targetName, step: byStep + 1 }),
+            { key: 'wb.workspace.cleanupCascadedStep', params: { name: targetName, step: byStep + 1 } },
           )
         }
       }
@@ -2837,10 +3076,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         if (tab.kind !== 'browse') continue
         if (!isSameDatabaseBrowseTab(tab, connectionId, database)) continue
         if (handledTabIds.has(tab.id) || tab.droppedNotice) continue
-        markBrowseTabStale(
-          tab.id,
-          '同库执行了可能波及其他表的清理操作，当前页数据可能已变化，已保留本地草稿，请重新读取表数据。',
-        )
+        markBrowseTabStale(tab.id, t('wb.cleanup.otherSchemaAppliedStale'), {
+          key: 'wb.cleanup.otherSchemaAppliedStale',
+        })
       }
     }
 
@@ -2877,7 +3115,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         handledTabIds.add(tab.id)
         markBrowseTabStale(
           tab.id,
-          `对「${tab.table}」的清理操作可能已派发但结果未知，本地草稿已保留，请先核对数据库现状，切勿直接重试。`,
+          t('wb.workspace.cleanupUncertainDispatch', { name: tab.table }),
+          { key: 'wb.workspace.cleanupUncertainDispatch', params: { name: tab.table } },
         )
       }
     }
@@ -2886,10 +3125,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         if (tab.kind !== 'browse') continue
         if (!isSameDatabaseBrowseTab(tab, connectionId, database)) continue
         if (handledTabIds.has(tab.id) || tab.droppedNotice) continue
-        markBrowseTabStale(
-          tab.id,
-          '同库执行了可能波及其他表的清理操作且未收到明确报告，当前页数据可能已变化，已保留本地草稿，请重新读取表数据。',
-        )
+        markBrowseTabStale(tab.id, t('wb.cleanup.otherSchemaUncertainStale'), {
+          key: 'wb.cleanup.otherSchemaUncertainStale',
+        })
       }
     }
   }
@@ -2905,13 +3143,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     database: string,
     excludeSchema: string,
     notice: string,
+    noticeI18n?: TabTitleI18n,
   ) {
     if (!connectionId || !excludeSchema) return
     for (const tab of tabs.value) {
       if (tab.kind !== 'browse') continue
       if (!isSameDatabaseBrowseTab(tab, connectionId, database)) continue
       if (tab.schema === excludeSchema || tab.droppedNotice) continue
-      markBrowseTabStale(tab.id, notice)
+      markBrowseTabStale(tab.id, notice, noticeI18n)
     }
   }
 
@@ -2939,7 +3178,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       active = connected
     }
     if (active.capabilities.viewDefinitionsOnly) {
-      uiStore.notify('info', '当前连接仅支持只读视图声明，不支持表设计器')
+      uiStore.notify('info', t('wb.workspace.designerUnsupportedHint'))
       return null
     }
     const effectiveDb = schemaStore.resolveEffectiveDatabase(connectionId, database)
@@ -2967,7 +3206,11 @@ export const useWorkspaceStore = defineStore('workspace', () => {
               return null
             }
             const appErr = parseAppError(err)
-            uiStore.notify('warning', '请先选择有效的 Schema', appErr.message || '加载目标库 Schema 列表失败')
+            uiStore.notify(
+              'warning',
+              t('wb.workspace.selectValidSchemaTitle'),
+              appErr.message || t('wb.workspace.loadTargetSchemasFailed'),
+            )
             return null
           }
         }
@@ -2975,8 +3218,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         if (!effectiveSchema) {
           uiStore.notify(
             'warning',
-            '请先选择有效的 Schema',
-            '目标库未返回可用的默认 Schema，请展开数据库并选择具体 Schema 后再新建表',
+            t('wb.workspace.selectValidSchemaTitle'),
+            t('wb.workspace.noDefaultSchemaDetail'),
           )
           return null
         }
@@ -3003,11 +3246,16 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     if (connStore.isPendingTeardown(connectionId)) {
       return null
     }
+    const designerTitleI18n: TabTitleI18n =
+      mode === 'create'
+        ? { key: 'wb.common.newTable' }
+        : { key: 'wb.workspace.designerTabTitle', params: { table: targetTable } }
     const tab: DesignerTab = reactive({
       id: makeId('designer'),
       kind: 'designer',
       mode,
-      title: mode === 'create' ? '新建表' : `设计表: ${targetTable}`,
+      title: formatTabI18n(designerTitleI18n),
+      titleI18n: designerTitleI18n,
       connectionId,
       database: effectiveDb,
       schema: effectiveSchema,
@@ -3029,20 +3277,45 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     patch: Partial<
       Pick<
         DesignerTab,
-        'mode' | 'title' | 'table' | 'activeSection' | 'dirty' | 'applying' | 'hasUnknownOutcome' | 'staleNotice' | 'loadedConnEpoch'
+        | 'mode'
+        | 'title'
+        | 'titleI18n'
+        | 'table'
+        | 'activeSection'
+        | 'dirty'
+        | 'applying'
+        | 'hasUnknownOutcome'
+        | 'staleNotice'
+        | 'loadedConnEpoch'
       >
     >,
   ) {
     const tab = findDesignerTab(tabId)
     if (!tab) return
     if (patch.mode !== undefined) tab.mode = patch.mode
-    if (patch.title !== undefined) tab.title = patch.title
     if (patch.table !== undefined) tab.table = patch.table
+    if (patch.titleI18n !== undefined) {
+      tab.titleI18n = patch.titleI18n
+      tab.title = patch.title ?? formatTabI18n(patch.titleI18n)
+    } else if (patch.title !== undefined) {
+      if (
+        tab.table &&
+        (patch.title === t('tools.designer.tabTitleAlter', { table: tab.table }) ||
+          patch.title === t('wb.workspace.designerTabTitle', { table: tab.table }))
+      ) {
+        tab.titleI18n = { key: 'wb.workspace.designerTabTitle', params: { table: tab.table } }
+      } else if (patch.title === t('wb.common.newTable')) {
+        tab.titleI18n = { key: 'wb.common.newTable' }
+      } else {
+        tab.titleI18n = undefined
+      }
+      tab.title = patch.title
+    }
     if (patch.activeSection !== undefined) tab.activeSection = patch.activeSection
     if (patch.dirty !== undefined) tab.dirty = patch.dirty
     if (patch.applying !== undefined) tab.applying = patch.applying
     if (patch.hasUnknownOutcome !== undefined) tab.hasUnknownOutcome = patch.hasUnknownOutcome
-    if (patch.staleNotice !== undefined) tab.staleNotice = patch.staleNotice
+    if (patch.staleNotice !== undefined) setDesignerStaleNotice(tab, patch.staleNotice)
     if (patch.loadedConnEpoch !== undefined) tab.loadedConnEpoch = patch.loadedConnEpoch
   }
 
@@ -3080,26 +3353,30 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const isUnknown = report.overallStatus === 'outcome_unknown' || report.requireInspectDdl
     const renamed = Boolean(originalTable && newTable && originalTable !== newTable)
 
-    for (const t of tabs.value) {
-      if (t.kind !== 'browse') continue
-      if (!isSameDatabaseBrowseTab(t, connectionId, database)) continue
-      const isDirectTarget = t.schema === schema && targetNames.has(t.table)
+    for (const tab of tabs.value) {
+      if (tab.kind !== 'browse') continue
+      if (!isSameDatabaseBrowseTab(tab, connectionId, database)) continue
+      const isDirectTarget = tab.schema === schema && targetNames.has(tab.table)
       if (!isDirectTarget && !report.mayAffectOtherTables) continue
       if (isUnknown) {
+        markBrowseTabStale(tab.id, t('wb.workspace.designerUnknownBrowseStale', { table: tab.table }), {
+          key: 'wb.workspace.designerUnknownBrowseStale',
+          params: { table: tab.table },
+        })
+      } else if (renamed && tab.table === originalTable) {
         markBrowseTabStale(
-          t.id,
-          `表「${t.table}」结构变更结果未知，本地草稿已保留，请先核对数据库现状后重新读取表数据。`,
-        )
-      } else if (renamed && t.table === originalTable) {
-        markBrowseTabStale(
-          t.id,
-          `表「${originalTable}」已通过表设计器重命名为「${newTable}」，当前浏览页数据已过期，请重新读取或打开新表。`,
+          tab.id,
+          t('wb.workspace.designerRenamedBrowseStale', { oldTable: originalTable, newTable }),
+          {
+            key: 'wb.workspace.designerRenamedBrowseStale',
+            params: { oldTable: originalTable, newTable },
+          },
         )
       } else {
-        markBrowseTabStale(
-          t.id,
-          `表「${t.table}」结构已通过表设计器更新，当前浏览页数据已过期，请重新读取表数据后再编辑。`,
-        )
+        markBrowseTabStale(tab.id, t('wb.workspace.designerUpdatedBrowseStale', { table: tab.table }), {
+          key: 'wb.workspace.designerUpdatedBrowseStale',
+          params: { table: tab.table },
+        })
       }
     }
 
@@ -3142,10 +3419,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
     const srcConn = srcConnId ? connStore.getConnection(srcConnId) : undefined
     const scopeLabel = [srcDb || srcConn?.name || '', srcSchema].filter(Boolean).join('.')
+    const diffTitleI18n: TabTitleI18n = scopeLabel
+      ? { key: 'wb.workspace.schemaDiffTabTitle', params: { scope: scopeLabel } }
+      : { key: 'wb.common.schemaDiff' }
     const tab: SchemaDiffTab = reactive({
       id: makeId('schemadiff'),
       kind: 'schema_diff',
-      title: scopeLabel ? `结构对比 · ${scopeLabel}` : '结构对比',
+      title: formatTabI18n(diffTitleI18n),
+      titleI18n: diffTitleI18n,
       connectionId: srcConnId,
       database: srcDb,
       schema: srcSchema,
@@ -3167,6 +3448,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       Pick<
         SchemaDiffTab,
         | 'title'
+        | 'titleI18n'
         | 'connectionId'
         | 'sourceConnectionId'
         | 'sourceDatabase'
@@ -3179,7 +3461,6 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   ) {
     const tab = findSchemaDiffTab(tabId)
     if (!tab) return
-    if (patch.title !== undefined) tab.title = patch.title
     if (patch.connectionId !== undefined) tab.connectionId = patch.connectionId
     if (patch.sourceConnectionId !== undefined) {
       tab.sourceConnectionId = patch.sourceConnectionId
@@ -3196,6 +3477,30 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     if (patch.targetConnectionId !== undefined) tab.targetConnectionId = patch.targetConnectionId
     if (patch.targetDatabase !== undefined) tab.targetDatabase = patch.targetDatabase
     if (patch.targetSchema !== undefined) tab.targetSchema = patch.targetSchema
+    if (patch.titleI18n !== undefined) {
+      tab.titleI18n = patch.titleI18n
+      tab.title = patch.title ?? formatTabI18n(patch.titleI18n)
+    } else if (patch.title !== undefined) {
+      const connStore = useConnectionsStore()
+      const srcConn = tab.sourceConnectionId ? connStore.getConnection(tab.sourceConnectionId) : undefined
+      const tgtConn = tab.targetConnectionId ? connStore.getConnection(tab.targetConnectionId) : undefined
+      const srcLabel = [tab.sourceDatabase || srcConn?.name || '', tab.sourceSchema].filter(Boolean).join('.')
+      const tgtLabel = [tab.targetDatabase || tgtConn?.name || '', tab.targetSchema].filter(Boolean).join('.')
+      if (srcLabel && tgtLabel && patch.title === t('tools.schemaDiff.tabTitlePair', { src: srcLabel, tgt: tgtLabel })) {
+        tab.titleI18n = { key: 'tools.schemaDiff.tabTitlePair', params: { src: srcLabel, tgt: tgtLabel } }
+      } else if (
+        srcLabel &&
+        (patch.title === t('tools.schemaDiff.tabTitleSourceOnly', { src: srcLabel }) ||
+          patch.title === t('wb.workspace.schemaDiffTabTitle', { scope: srcLabel }))
+      ) {
+        tab.titleI18n = { key: 'wb.workspace.schemaDiffTabTitle', params: { scope: srcLabel } }
+      } else if (patch.title === t('tools.schemaDiff.tabTitleDefault') || patch.title === t('wb.common.schemaDiff')) {
+        tab.titleI18n = { key: 'wb.common.schemaDiff' }
+      } else {
+        tab.titleI18n = undefined
+      }
+      tab.title = patch.title
+    }
   }
 
   /**
@@ -3235,10 +3540,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
 
     const scopeLabel = [effectiveDb || conn?.name || '', effectiveSchema].filter(Boolean).join('.')
+    const erTitleI18n: TabTitleI18n = scopeLabel
+      ? { key: 'wb.workspace.erDiagramTabTitle', params: { scope: scopeLabel } }
+      : { key: 'wb.common.erDiagram' }
     const tab: ERTab = reactive({
       id: makeId('er'),
       kind: 'er',
-      title: scopeLabel ? `ER 图 · ${scopeLabel}` : 'ER 图',
+      title: formatTabI18n(erTitleI18n),
+      titleI18n: erTitleI18n,
       connectionId,
       database: effectiveDb,
       schema: effectiveSchema,
@@ -3250,13 +3559,31 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   function setERTabState(
     tabId: string,
-    patch: Partial<Pick<ERTab, 'title' | 'database' | 'schema'>>,
+    patch: Partial<Pick<ERTab, 'title' | 'titleI18n' | 'database' | 'schema'>>,
   ) {
     const tab = findERTab(tabId)
     if (!tab) return
-    if (patch.title !== undefined) tab.title = patch.title
     if (patch.database !== undefined) tab.database = patch.database
     if (patch.schema !== undefined) tab.schema = patch.schema
+    if (patch.titleI18n !== undefined) {
+      tab.titleI18n = patch.titleI18n
+      tab.title = patch.title ?? formatTabI18n(patch.titleI18n)
+    } else if (patch.title !== undefined) {
+      const conn = useConnectionsStore().getConnection(tab.connectionId)
+      const scopeLabel = [tab.database || conn?.name || '', tab.schema].filter(Boolean).join('.')
+      if (
+        scopeLabel &&
+        (patch.title === t('tools.er.tabTitleWithScope', { scope: scopeLabel }) ||
+          patch.title === t('wb.workspace.erDiagramTabTitle', { scope: scopeLabel }))
+      ) {
+        tab.titleI18n = { key: 'wb.workspace.erDiagramTabTitle', params: { scope: scopeLabel } }
+      } else if (patch.title === t('tools.er.tabTitle') || patch.title === t('wb.common.erDiagram')) {
+        tab.titleI18n = { key: 'wb.common.erDiagram' }
+      } else {
+        tab.titleI18n = undefined
+      }
+      tab.title = patch.title
+    }
   }
 
   async function closeTabsByConnection(
@@ -3303,7 +3630,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
           liveTab.database,
           requestedSchema,
           objectName ? buildQuickSelectSQL(requestedSchema, objectName, dialect) : '',
-          objectName ? `查询 ${objectName}` : '',
+          objectName ? t('wb.common.queryObjectTitle', { name: objectName }) : '',
+          objectName ? { titleI18n: { key: 'wb.common.queryObjectTitle', params: { name: objectName } } } : undefined,
         )
       }
     }
@@ -3320,8 +3648,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         target.database,
         target.schema,
         buildQuickSelectSQL(target.schema, objectName, dialect),
-        `查询 ${objectName}`,
-        { explicitSchema },
+        t('wb.common.queryObjectTitle', { name: objectName }),
+        { explicitSchema, titleI18n: { key: 'wb.common.queryObjectTitle', params: { name: objectName } } },
       )
     }
     return openQueryTab(tab.connectionId, target.database, target.schema, '', '', { explicitSchema })
@@ -3338,6 +3666,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     schema: string,
     initialSql = '',
     customTitle = '',
+    opts?: { titleI18n?: TabTitleI18n },
   ): Promise<QueryTab | null> {
     const connStore = useConnectionsStore()
     const schemaStore = useSchemaStore()
@@ -3369,9 +3698,12 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         notifySchemaReselectRequired()
         return null
       }
-      return openQueryTab(connectionId, effectiveDb, schema, initialSql, customTitle, { explicitSchema: true })
+      return openQueryTab(connectionId, effectiveDb, schema, initialSql, customTitle, {
+        explicitSchema: true,
+        titleI18n: opts?.titleI18n,
+      })
     }
-    return openQueryTab(connectionId, effectiveDb, '', initialSql, customTitle)
+    return openQueryTab(connectionId, effectiveDb, '', initialSql, customTitle, { titleI18n: opts?.titleI18n })
   }
 
   /**
@@ -3457,7 +3789,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       return
     }
     if (connStore.connections.length) {
-      uiStore.notify('info', '请在对象树中选择视图以查看声明')
+      uiStore.notify('info', t('wb.workspace.selectViewInTreeHint'))
       return
     }
     uiStore.openNewConnectionModal()

@@ -4,6 +4,7 @@ import { Database, FilePlus2, GitCompareArrows, Loader2, Network, Plus, Table2, 
 import { api } from '@/api/client'
 import { useDragResize } from '@/composables/useDragResize'
 import { useShortcuts } from '@/composables/useShortcuts'
+import { useI18n } from '@/i18n'
 import { useConnectionsStore } from '@/stores/connections'
 import { useSettingsStore } from '@/stores/settings'
 import { useTransferStore } from '@/stores/transfer'
@@ -42,6 +43,7 @@ const settings = useSettingsStore()
 const transferStore = useTransferStore()
 const uiStore = useUiStore()
 const updaterStore = useUpdaterStore()
+const { t } = useI18n()
 const firstQueryConnection = computed(() =>
   connStore.connections.find((conn) => !connStore.getActive(conn.id)?.capabilities.viewDefinitionsOnly),
 )
@@ -70,25 +72,29 @@ function tabTooltip(tab: WorkspaceTab): string {
   }
   if (tab.kind === 'overview') {
     const c = connStore.getConnection(tab.connectionId)
-    return `库管理总览 · ${c?.name || tab.connectionId} · ${tab.title}`
+    return t('core.app.tooltipOverview', { conn: c?.name || tab.connectionId, title: tab.title })
   }
   if (tab.kind === 'designer') {
     const active = connStore.getActive(tab.connectionId)
     const target = formatTablePath(
       tab.database,
       tab.schema,
-      tab.table || '新建表',
+      tab.table || t('core.app.tooltipNewTable'),
       active?.capabilities.hasDatabases !== false,
     )
-    return `${tab.mode === 'create' ? '新建表' : '表设计器'} · ${target}`
+    const mode = tab.mode === 'create' ? t('core.app.tooltipNewTable') : t('core.app.tooltipTableDesigner')
+    return t('core.app.tooltipDesigner', { mode, target })
   }
   if (tab.kind === 'schema_diff') {
-    return `只读结构对比 · ${tab.title}`
+    return t('core.app.tooltipSchemaDiff', { title: tab.title })
   }
   if (tab.kind === 'er') {
     const c = connStore.getConnection(tab.connectionId)
     const scope = [tab.database, tab.schema].filter(Boolean).join('.')
-    return `ER 关系图 · ${c?.name || tab.connectionId}${scope ? ` · ${scope}` : ''}`
+    const conn = c?.name || tab.connectionId
+    return scope
+      ? t('core.app.tooltipERWithScope', { conn, scope })
+      : t('core.app.tooltipER', { conn })
   }
   return tab.title
 }
@@ -139,7 +145,7 @@ onUnmounted(() => {
       <div
         class="splitter-v"
         :class="draggingSidebar ? 'dragging' : ''"
-        title="拖动调整侧边栏宽度"
+        :title="t('core.app.resizeSidebar')"
         @mousedown="startSidebarResize"
       />
 
@@ -149,7 +155,7 @@ onUnmounted(() => {
         <div
           v-if="wsStore.tabs.length > 0"
           role="tablist"
-          aria-label="工作区标签页"
+          :aria-label="t('core.app.workspaceTabs')"
           class="h-10 px-2 border-b border-border bg-surface flex items-center gap-1 overflow-x-auto shrink-0 select-none"
         >
           <div
@@ -193,21 +199,21 @@ onUnmounted(() => {
                 v-if="tab.kind === 'browse' && wsStore.isBrowseTabDirty(tab)"
                 data-testid="browse-tab-dirty-dot"
                 class="w-2 h-2 rounded-full bg-warning shrink-0"
-                title="存在未提交或待核对的表格草稿"
+                :title="t('core.app.browseDirtyTitle')"
               />
               <span
                 v-else-if="tab.kind === 'designer' && tab.dirty"
                 data-testid="designer-tab-dirty-dot"
                 class="w-2 h-2 rounded-full bg-warning shrink-0"
-                title="表结构设计存在未应用的修改"
+                :title="t('core.app.designerDirtyTitle')"
               />
             </button>
 
             <button
               type="button"
               class="w-4 h-4 rounded flex items-center justify-center border-0 bg-transparent text-ink-secondary cursor-pointer opacity-60 hover:opacity-100 hover:bg-hover shrink-0"
-              :aria-label="`关闭标签页 ${tab.title}`"
-              title="关闭标签页 (同步释放该标签物理连接与快照缓存)"
+              :aria-label="t('core.app.closeTabAria', { title: tab.title })"
+              :title="t('core.app.closeTabTitle')"
               @click.stop="wsStore.closeTab(tab.id, { confirmDirty: true })"
             >
               <X class="w-3 h-3" />
@@ -245,17 +251,17 @@ onUnmounted(() => {
                     <Database class="w-6 h-6" />
                   </div>
                   <h1 class="text-lg font-semibold m-0 text-ink">
-                    欢迎使用 Hesper
+                    {{ t('core.app.welcomeTitle') }}
                   </h1>
                   <p class="text-xs m-0 leading-relaxed text-ink-muted">
-                    长夜有星，数据有序。
+                    {{ t('core.app.welcomeSubtitle') }}
                   </p>
                 </div>
 
                 <div class="flex items-center justify-center gap-2.5">
                   <button type="button" class="btn btn-primary h-9 px-4" @click="uiStore.openNewConnectionModal()">
                     <Plus class="w-4 h-4" />
-                    新建数据库连接
+                    {{ t('core.app.newDbConnection') }}
                   </button>
                   <button
                     v-if="firstQueryConnection"
@@ -264,7 +270,7 @@ onUnmounted(() => {
                     @click="wsStore.openQueryTab(firstQueryConnection.id)"
                   >
                     <FilePlus2 class="w-4 h-4" />
-                    在「{{ firstQueryConnection.name }}」新建查询
+                    {{ t('core.app.newQueryInConn', { name: firstQueryConnection.name }) }}
                   </button>
                 </div>
               </div>

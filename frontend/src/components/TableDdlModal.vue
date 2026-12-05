@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { Copy, KeyRound, Loader2 } from 'lucide-vue-next'
 import { api, parseAppError } from '@/api/client'
 import type { TableDetail } from '@/api/types'
+import { useI18n } from '@/i18n'
 import { useConnectionsStore } from '@/stores/connections'
 import { useSchemaStore } from '@/stores/schema'
 import { useUiStore } from '@/stores/ui'
@@ -13,6 +14,7 @@ import BaseModal from './BaseModal.vue'
 const connStore = useConnectionsStore()
 const schemaStore = useSchemaStore()
 const uiStore = useUiStore()
+const { t } = useI18n()
 
 const activeSection = ref<'columns' | 'indexes' | 'ddl'>('columns')
 const loading = ref(false)
@@ -28,7 +30,7 @@ const isMatView = computed(() => {
   const objs = schemaStore.objectsMap[schemaStore.objKey(t.connectionId, effectiveDb, t.schema)]
   return Boolean(objs?.views.some((v) => v.name === t.table && v.kind === 'matview'))
 })
-const viewLabel = computed(() => (isMatView.value ? '物化视图声明' : '视图声明'))
+const viewLabel = computed(() => (isMatView.value ? t('wb.tableDdl.matViewDefinition') : t('wb.tableDdl.viewDefinition')))
 const definitionKind = ref<'ddl' | 'query_text'>('ddl')
 
 watch(
@@ -75,7 +77,7 @@ watch(
       if (target.kind === 'view') {
         const result = await api.getViewDefinition(target.connectionId, target.database, target.schema, target.table)
         if (!current) return
-        if (result.kind !== 'ddl' && result.kind !== 'query_text') throw new Error('未识别的视图声明类型')
+        if (result.kind !== 'ddl' && result.kind !== 'query_text') throw new Error(t('wb.tableDdl.unknownViewDefKind'))
         definitionKind.value = result.kind
         ddl.value = result.text
         return
@@ -114,7 +116,11 @@ async function copyDdl() {
   if (await copyToClipboard(ddl.value)) {
     uiStore.notify(
       'success',
-      isView.value ? (definitionKind.value === 'ddl' ? `已复制${viewLabel.value}` : '已复制查询正文') : '已复制对象 DDL',
+      isView.value
+        ? definitionKind.value === 'ddl'
+          ? t('wb.tableDdl.copiedViewDef', { label: viewLabel.value })
+          : t('wb.tableDdl.copiedQueryText')
+        : t('wb.tableDdl.copiedObjectDdl'),
     )
   }
 }
@@ -123,7 +129,7 @@ async function copyDdl() {
 <template>
   <BaseModal
     :open="Boolean(uiStore.ddlTarget)"
-    :title="`${isView ? viewLabel : '表结构与 DDL'} · ${displayTargetPath}`"
+    :title="`${isView ? viewLabel : t('wb.tableDdl.tableStructureAndDdl')} · ${displayTargetPath}`"
     :subtitle="editabilitySummary"
     max-width-class="max-w-3xl"
     max-height-class="max-h-[85vh]"
@@ -133,7 +139,7 @@ async function copyDdl() {
     <template #toolbar>
       <div class="px-5 py-2 border-b border-border bg-surface flex items-center justify-between gap-2 shrink-0">
         <div v-if="isView" class="text-xs text-ink-secondary">
-          {{ !ddl ? '' : definitionKind === 'ddl' ? '完整 DDL' : '查询正文 (当前账号无法读取完整 DDL)' }}
+          {{ !ddl ? '' : definitionKind === 'ddl' ? t('wb.tableDdl.fullDdl') : t('wb.tableDdl.queryTextOnly') }}
         </div>
         <div v-else class="flex items-center gap-1.5">
           <button
@@ -142,7 +148,7 @@ async function copyDdl() {
             :class="activeSection === 'columns' ? 'btn-active' : 'btn-ghost'"
             @click="activeSection = 'columns'"
           >
-            列定义 ({{ detail?.columns?.length ?? 0 }})
+            {{ t('wb.tableDdl.columnsTab', { count: detail?.columns?.length ?? 0 }) }}
           </button>
           <button
             type="button"
@@ -150,7 +156,7 @@ async function copyDdl() {
             :class="activeSection === 'indexes' ? 'btn-active' : 'btn-ghost'"
             @click="activeSection = 'indexes'"
           >
-            索引 ({{ detail?.indexes?.length ?? 0 }})
+            {{ t('wb.tableDdl.indexesTab', { count: detail?.indexes?.length ?? 0 }) }}
           </button>
           <button
             type="button"
@@ -158,13 +164,13 @@ async function copyDdl() {
             :class="activeSection === 'ddl' ? 'btn-active' : 'btn-ghost'"
             @click="activeSection = 'ddl'"
           >
-            DDL 源码
+            {{ t('wb.tableDdl.ddlTab') }}
           </button>
         </div>
 
         <button v-if="activeSection === 'ddl' && ddl" type="button" class="btn btn-sm" @click="copyDdl">
           <Copy class="w-3.5 h-3.5" />
-          {{ isView && definitionKind === 'query_text' ? '复制查询正文' : '复制 DDL' }}
+          {{ isView && definitionKind === 'query_text' ? t('wb.tableDdl.copyQueryText') : t('wb.tableDdl.copyDdl') }}
         </button>
       </div>
     </template>
@@ -173,7 +179,7 @@ async function copyDdl() {
     <div class="flex-1 min-h-0 overflow-auto p-4">
       <div v-if="loading" class="py-16 flex items-center justify-center gap-2 text-xs text-ink-muted">
         <Loader2 class="w-4 h-4 animate-spin" />
-        {{ isView ? `正在读取${viewLabel}...` : '正在读取表元数据...' }}
+        {{ isView ? t('wb.tableDdl.loadingViewDef', { label: viewLabel }) : t('wb.tableDdl.loadingTableMeta') }}
       </div>
 
       <div v-else-if="errorMsg" class="rounded-lg border border-danger bg-danger-soft text-danger p-3 text-xs">
@@ -185,11 +191,11 @@ async function copyDdl() {
         <thead>
           <tr class="border-b border-border text-left text-ink-muted">
             <th class="py-1.5 px-2 font-medium">#</th>
-            <th class="py-1.5 px-2 font-medium">列名</th>
-            <th class="py-1.5 px-2 font-medium">类型</th>
-            <th class="py-1.5 px-2 font-medium">允许 NULL</th>
-            <th class="py-1.5 px-2 font-medium">默认值</th>
-            <th class="py-1.5 px-2 font-medium">备注</th>
+            <th class="py-1.5 px-2 font-medium">{{ t('wb.tableDdl.colName') }}</th>
+            <th class="py-1.5 px-2 font-medium">{{ t('wb.tableDdl.colType') }}</th>
+            <th class="py-1.5 px-2 font-medium">{{ t('wb.tableDdl.colNullable') }}</th>
+            <th class="py-1.5 px-2 font-medium">{{ t('wb.tableDdl.colDefault') }}</th>
+            <th class="py-1.5 px-2 font-medium">{{ t('wb.tableDdl.colComment') }}</th>
           </tr>
         </thead>
         <tbody>
@@ -219,10 +225,10 @@ async function copyDdl() {
       <table v-else-if="activeSection === 'indexes' && detail" class="w-full text-xs border-collapse">
         <thead>
           <tr class="border-b border-border text-left text-ink-muted">
-            <th class="py-1.5 px-2 font-medium">索引名</th>
-            <th class="py-1.5 px-2 font-medium">包含列</th>
-            <th class="py-1.5 px-2 font-medium">属性</th>
-            <th class="py-1.5 px-2 font-medium">类型</th>
+            <th class="py-1.5 px-2 font-medium">{{ t('wb.tableDdl.idxName') }}</th>
+            <th class="py-1.5 px-2 font-medium">{{ t('wb.tableDdl.idxColumns') }}</th>
+            <th class="py-1.5 px-2 font-medium">{{ t('wb.tableDdl.idxAttribute') }}</th>
+            <th class="py-1.5 px-2 font-medium">{{ t('wb.tableDdl.idxType') }}</th>
           </tr>
         </thead>
         <tbody>
@@ -255,7 +261,7 @@ async function copyDdl() {
         v-else-if="activeSection === 'ddl'"
         class="m-0 p-3 rounded-lg border border-border bg-canvas text-ink font-mono-tabular whitespace-pre-wrap break-all select-text leading-relaxed"
         style="font-size: var(--editor-font-size)"
-      >{{ ddl || '-- 无 DDL 信息' }}</pre>
+      >{{ ddl || t('wb.tableDdl.noDdl') }}</pre>
     </div>
   </BaseModal>
 </template>

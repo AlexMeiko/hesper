@@ -34,6 +34,7 @@ import {
   type ERGraphResult,
   type ERTableNode,
 } from '@/api/types'
+import { useI18n, type MessageKey } from '@/i18n'
 import { useConnectionsStore } from '@/stores/connections'
 import { useSchemaStore } from '@/stores/schema'
 import { useSettingsStore } from '@/stores/settings'
@@ -78,6 +79,7 @@ const props = withDefaults(
   },
 )
 
+const { t, locale } = useI18n()
 const connStore = useConnectionsStore()
 const schemaStore = useSchemaStore()
 const settingsStore = useSettingsStore()
@@ -89,6 +91,10 @@ const selectedDb = ref(props.tab.database)
 const selectedSchema = ref(props.tab.schema)
 const loading = ref(false)
 const error = ref<AppError | null>(null)
+const errorMessageKey = ref<MessageKey | null>(null)
+const errorMessageText = computed(() =>
+  errorMessageKey.value ? t(errorMessageKey.value) : (error.value?.message ?? ''),
+)
 const graph = ref<ERGraphResult | null>(null)
 const positions = shallowRef<ERPositionMap>(createPositionMap())
 const configChangedStale = ref(false)
@@ -264,7 +270,7 @@ function syncTabMetadata(db: string, schema: string) {
   wsStore.setERTabState(props.tab.id, {
     database: db,
     schema,
-    title: scopeLabel ? `ER 图 · ${scopeLabel}` : 'ER 图',
+    title: scopeLabel ? t('tools.er.tabTitleWithScope', { scope: scopeLabel }) : t('tools.er.tabTitle'),
   })
 }
 
@@ -511,9 +517,13 @@ async function copyMermaid() {
     copiedMermaidTimer = setTimeout(() => {
       copiedMermaid.value = false
     }, 1800)
-    uiStore.notify('success', '已复制 Mermaid ER 代码', `${tables.value.length} 张表 · ${edges.value.length} 条外键关系`)
+    uiStore.notify(
+      'success',
+      t('tools.er.copiedMermaidTitle'),
+      t('tools.er.copiedMermaidDetail', { tables: tables.value.length, edges: edges.value.length }),
+    )
   } else {
-    uiStore.notify('error', '复制 Mermaid 失败')
+    uiStore.notify('error', t('tools.er.copyMermaidFailed'))
   }
 }
 
@@ -540,9 +550,9 @@ async function copySvgSource() {
     copiedSvgTimer = setTimeout(() => {
       copiedSvg.value = false
     }, 1800)
-    uiStore.notify('success', '已复制 SVG 源码')
+    uiStore.notify('success', t('tools.er.copiedSvgTitle'))
   } else {
-    uiStore.notify('error', '复制 SVG 源码失败')
+    uiStore.notify('error', t('tools.er.copySvgFailed'))
   }
 }
 
@@ -584,7 +594,7 @@ async function exportSvgFile() {
     exportedSvgTimer = setTimeout(() => {
       exportedSvg.value = false
     }, 1800)
-    uiStore.notify('success', '已导出 SVG 图像', filename)
+    uiStore.notify('success', t('tools.er.exportedSvgTitle'), filename)
     return
   }
 
@@ -595,9 +605,9 @@ async function exportSvgFile() {
     exportedSvgTimer = setTimeout(() => {
       exportedSvg.value = false
     }, 1800)
-    uiStore.notify('info', '已将 SVG 源码复制到剪贴板', '当前运行环境不支持直接触发文件下载')
+    uiStore.notify('info', t('tools.er.copiedSvgFallbackTitle'), t('tools.er.copiedSvgFallbackDetail'))
   } else {
-    uiStore.notify('error', '导出 SVG 失败')
+    uiStore.notify('error', t('tools.er.exportSvgFailed'))
   }
 }
 
@@ -608,6 +618,7 @@ async function loadERGraph(opts?: { overrideSchema?: string; preservePositions?:
   const seq = ++loadSeq
   loading.value = true
   error.value = null
+  errorMessageKey.value = null
   configChangedStale.value = false
 
   let startEpoch = connStore.getConnectionEpoch(connId)
@@ -632,9 +643,10 @@ async function loadERGraph(opts?: { overrideSchema?: string; preservePositions?:
       startEpoch = connStore.getConnectionEpoch(connId)
     }
     if (!active) {
+      errorMessageKey.value = 'tools.er.errConnectFailed'
       error.value = {
         code: ErrorCode.ErrConnectionFailed,
-        message: '未能建立数据库连接',
+        message: t('tools.er.errConnectFailed'),
         retrySafe: true,
       }
       return
@@ -701,9 +713,10 @@ async function loadERGraph(opts?: { overrideSchema?: string; preservePositions?:
       graph.value = null
       positions.value = createPositionMap()
       clearSelection()
+      errorMessageKey.value = 'tools.er.errNoSchema'
       error.value = {
         code: ErrorCode.ErrInvalidArgument,
-        message: '未能确定当前 Schema，请在上方选择或刷新后重试',
+        message: t('tools.er.errNoSchema'),
         retrySafe: true,
       }
       return
@@ -755,6 +768,7 @@ async function loadERGraph(opts?: { overrideSchema?: string; preservePositions?:
     }
   } catch (err) {
     if (!isCurrent()) return
+    errorMessageKey.value = null
     error.value = parseAppError(err)
   } finally {
     if (seq === loadSeq) {
@@ -793,6 +807,7 @@ watch(
     positions.value = createPositionMap()
     clearSelection()
     error.value = null
+    errorMessageKey.value = null
     configChangedStale.value = true
     if (isFixedDatabase.value) {
       const updatedDb = conn.value?.params.defaultDatabase || activeConn.value?.currentDb || ''
@@ -816,6 +831,12 @@ watch(
     fitToCanvas()
   },
 )
+
+watch(locale, () => {
+  const db = graph.value?.database || selectedDb.value || props.tab.database
+  const schema = hasSchemas.value ? (graph.value?.schema ?? selectedSchema.value) : ''
+  syncTabMetadata(db, schema)
+})
 
 onMounted(() => {
   void loadERGraph()
@@ -864,11 +885,11 @@ onBeforeUnmount(() => {
             data-testid="er-schema-select"
             :value="selectedSchema"
             class="input-field select-xs min-w-[116px] max-w-[180px]"
-            aria-label="选择 Schema"
+            :aria-label="t('tools.er.selectSchemaAria')"
             :disabled="loading"
             @change="onSchemaChange(($event.target as HTMLSelectElement).value)"
           >
-            <option v-if="availableSchemas.length === 0" value="">暂无可用 Schema</option>
+            <option v-if="availableSchemas.length === 0" value="">{{ t('tools.er.noSchemaOption') }}</option>
             <option v-for="sch in availableSchemas" :key="sch" :value="sch">
               {{ sch }}
             </option>
@@ -880,7 +901,7 @@ onBeforeUnmount(() => {
           data-testid="er-stats-badge"
           class="px-2 py-0.5 rounded-full bg-subtle text-[11px] font-mono-tabular text-ink-secondary shrink-0"
         >
-          {{ tables.length }} 表 · {{ edges.length }} 关系 · {{ formatDuration(graph.durationMs) }}
+          {{ t('tools.er.statsBadge', { tables: tables.length, edges: edges.length, duration: formatDuration(graph.durationMs) }) }}
         </span>
       </div>
 
@@ -894,14 +915,14 @@ onBeforeUnmount(() => {
             data-testid="er-search-input"
             type="text"
             class="input-field input-field-sm !h-7 !pl-7 !pr-6 w-40 text-xs"
-            placeholder="搜索表或列..."
+            :placeholder="t('tools.er.searchPlaceholder')"
           />
           <button
             v-if="searchQuery"
             type="button"
             data-testid="er-search-clear-btn"
             class="absolute right-1.5 p-0.5 border-0 bg-transparent text-ink-muted hover:text-ink cursor-pointer"
-            title="清空搜索"
+            :title="t('tools.er.clearSearchTitle')"
             @click="searchQuery = ''"
           >
             <X class="w-3 h-3" />
@@ -912,7 +933,7 @@ onBeforeUnmount(() => {
           data-testid="er-search-match-count"
           class="text-[11px] font-mono-tabular text-accent-text bg-accent-soft px-1.5 py-0.5 rounded"
         >
-          匹配 {{ highlights.matchedTables.size }}/{{ tables.length }}
+          {{ t('tools.er.searchMatchCount', { matched: highlights.matchedTables.size, total: tables.length }) }}
         </span>
 
         <!-- Display Toggles -->
@@ -921,21 +942,21 @@ onBeforeUnmount(() => {
           data-testid="er-toggle-types-btn"
           class="btn btn-xs"
           :class="showTypes ? 'btn-active' : ''"
-          title="切换是否显示列数据类型"
+          :title="t('tools.er.showTypesTitle')"
           @click="showTypes = !showTypes"
         >
-          显示类型
+          {{ t('tools.er.showTypesBtn') }}
         </button>
         <button
           type="button"
           data-testid="er-toggle-keys-btn"
           class="btn btn-xs"
           :class="keysOnly ? 'btn-active' : ''"
-          title="仅显示主键 (PK)、外键 (FK) 与唯一键 (UK) 列"
+          :title="t('tools.er.keysOnlyTitle')"
           @click="keysOnly = !keysOnly"
         >
           <KeyRound class="w-3 h-3" />
-          仅显示键列
+          {{ t('tools.er.keysOnlyBtn') }}
         </button>
 
         <span class="w-px h-4 bg-border mx-0.5" />
@@ -946,11 +967,11 @@ onBeforeUnmount(() => {
           data-testid="er-auto-layout-btn"
           class="btn btn-xs"
           :disabled="!graph || tables.length === 0"
-          title="按外键层级重新自动排布所有表并适配画布"
+          :title="t('tools.er.autoLayoutTitle')"
           @click="applyAutoLayout(true)"
         >
           <LayoutGrid class="w-3.5 h-3.5" />
-          自动布局
+          {{ t('tools.er.autoLayoutBtn') }}
         </button>
 
         <div class="inline-flex items-center rounded-md border border-border bg-elevated overflow-hidden">
@@ -959,7 +980,7 @@ onBeforeUnmount(() => {
             data-testid="er-zoom-out-btn"
             class="h-6 w-6 flex items-center justify-center border-0 bg-transparent text-ink-secondary hover:bg-subtle cursor-pointer disabled:opacity-40"
             :disabled="zoom <= MIN_ZOOM"
-            title="缩小画布"
+            :title="t('tools.er.zoomOutTitle')"
             @click="zoomBy(-ZOOM_STEP)"
           >
             <ZoomOut class="w-3.5 h-3.5" />
@@ -975,7 +996,7 @@ onBeforeUnmount(() => {
             data-testid="er-zoom-in-btn"
             class="h-6 w-6 flex items-center justify-center border-0 bg-transparent text-ink-secondary hover:bg-subtle cursor-pointer disabled:opacity-40"
             :disabled="zoom >= MAX_ZOOM"
-            title="放大画布"
+            :title="t('tools.er.zoomInTitle')"
             @click="zoomBy(ZOOM_STEP)"
           >
             <ZoomIn class="w-3.5 h-3.5" />
@@ -987,11 +1008,11 @@ onBeforeUnmount(() => {
           data-testid="er-fit-canvas-btn"
           class="btn btn-xs"
           :disabled="!graph || tables.length === 0"
-          title="缩放并居中适配全部表卡片"
+          :title="t('tools.er.fitCanvasTitle')"
           @click="fitToCanvas"
         >
           <Maximize2 class="w-3 h-3" />
-          适配画布
+          {{ t('tools.er.fitCanvasBtn') }}
         </button>
 
         <span class="w-px h-4 bg-border mx-0.5" />
@@ -1002,31 +1023,31 @@ onBeforeUnmount(() => {
           data-testid="er-copy-mermaid-btn"
           class="btn btn-xs"
           :disabled="!graph || tables.length === 0"
-          title="复制 Mermaid erDiagram 源码到剪贴板"
+          :title="t('tools.er.copyMermaidTitle')"
           @click="copyMermaid"
         >
           <Check v-if="copiedMermaid" class="w-3.5 h-3.5 text-success" />
           <Code2 v-else class="w-3.5 h-3.5" />
-          复制 Mermaid
+          {{ t('tools.er.copyMermaidBtn') }}
         </button>
         <button
           type="button"
           data-testid="er-export-svg-btn"
           class="btn btn-xs"
           :disabled="!graph || tables.length === 0"
-          title="导出当前布局为独立自包含 .svg 矢量图文件"
+          :title="t('tools.er.exportSvgTitle')"
           @click="exportSvgFile"
         >
           <Check v-if="exportedSvg" class="w-3.5 h-3.5 text-success" />
           <Download v-else class="w-3.5 h-3.5" />
-          导出 SVG
+          {{ t('tools.er.exportSvgBtn') }}
         </button>
         <button
           type="button"
           data-testid="er-copy-svg-btn"
           class="btn btn-xs btn-icon-xs"
           :disabled="!graph || tables.length === 0"
-          title="复制 SVG 源码到剪贴板"
+          :title="t('tools.er.copySvgTitle')"
           @click="copySvgSource"
         >
           <Check v-if="copiedSvg" class="w-3 h-3 text-success" />
@@ -1037,11 +1058,11 @@ onBeforeUnmount(() => {
           data-testid="er-refresh-btn"
           class="btn btn-xs"
           :disabled="loading"
-          title="重新从数据库读取只读表结构与外键关系"
+          :title="t('tools.er.refreshTitle')"
           @click="loadERGraph({ preservePositions: true })"
         >
           <RefreshCw class="w-3.5 h-3.5" :class="loading ? 'animate-spin' : ''" />
-          刷新
+          {{ t('tools.common.refresh') }}
         </button>
       </div>
     </div>
@@ -1054,8 +1075,7 @@ onBeforeUnmount(() => {
     >
       <AlertTriangle class="w-3.5 h-3.5 shrink-0" />
       <span>
-        当前库/Schema 共有 <strong>{{ graph.totalTables }}</strong> 张表，已按上限截断展示前
-        <strong>{{ tables.length }}</strong> 张表；指向未加载表的外键将标记为外部目标。
+        {{ t('tools.er.truncatedPrefix') }}<strong>{{ graph.totalTables }}</strong>{{ t('tools.er.truncatedMid') }}<strong>{{ tables.length }}</strong>{{ t('tools.er.truncatedSuffix') }}
       </span>
     </div>
 
@@ -1079,7 +1099,7 @@ onBeforeUnmount(() => {
           class="btn btn-xs btn-ghost shrink-0"
           @click="warningsExpanded = !warningsExpanded"
         >
-          {{ warningsExpanded ? '收起' : `展开全部 (${warnings.length})` }}
+          {{ warningsExpanded ? t('tools.er.collapse') : t('tools.er.expandAll', { count: warnings.length }) }}
         </button>
       </div>
     </div>
@@ -1090,7 +1110,7 @@ onBeforeUnmount(() => {
       class="px-3.5 py-1.5 border-b border-border bg-surface/80 text-xs text-ink-secondary flex flex-wrap items-center gap-1.5 shrink-0 max-h-24 overflow-y-auto"
     >
       <ExternalLink class="w-3.5 h-3.5 text-accent shrink-0" />
-      <span>检测到 {{ externalEdges.length }} 条跨 Schema 或外部表外键:</span>
+      <span>{{ t('tools.er.externalFkBannerLabel', { count: externalEdges.length }) }}</span>
       <button
         v-for="ext in externalEdgesExpanded ? externalEdges : externalEdges.slice(0, 6)"
         :key="ext.id"
@@ -1113,7 +1133,7 @@ onBeforeUnmount(() => {
         class="btn btn-xs btn-ghost shrink-0"
         @click="externalEdgesExpanded = !externalEdgesExpanded"
       >
-        {{ externalEdgesExpanded ? '收起' : `展开全部 (${externalEdges.length})` }}
+        {{ externalEdgesExpanded ? t('tools.er.collapse') : t('tools.er.expandAll', { count: externalEdges.length }) }}
       </button>
     </div>
 
@@ -1129,9 +1149,9 @@ onBeforeUnmount(() => {
           <div class="flex items-start gap-2.5">
             <AlertTriangle class="w-5 h-5 text-warning shrink-0 mt-0.5" />
             <div class="min-w-0 space-y-1">
-              <div class="text-sm font-semibold text-ink">连接配置已更新，请重新加载 ER 图</div>
+              <div class="text-sm font-semibold text-ink">{{ t('tools.er.staleTitle') }}</div>
               <div class="text-xs text-ink-muted">
-                当前连接配置或会话代次已发生变化，已清空旧版 ER 图缓存以避免跨目标误读。
+                {{ t('tools.er.staleDesc') }}
               </div>
             </div>
           </div>
@@ -1143,7 +1163,7 @@ onBeforeUnmount(() => {
               @click="loadERGraph({ preservePositions: false })"
             >
               <RefreshCw class="w-3.5 h-3.5" />
-              重新加载
+              {{ t('tools.common.reload') }}
             </button>
           </div>
         </div>
@@ -1156,7 +1176,7 @@ onBeforeUnmount(() => {
         class="flex-1 flex flex-col items-center justify-center gap-2.5 text-ink-muted"
       >
         <Loader2 class="w-6 h-6 animate-spin text-accent" />
-        <span class="text-xs">正在只读探测表结构与外键关系...</span>
+        <span class="text-xs">{{ t('tools.er.loadingText') }}</span>
       </div>
 
       <!-- Error State (also shown when refreshing an empty schema fails) -->
@@ -1169,8 +1189,8 @@ onBeforeUnmount(() => {
           <div class="flex items-start gap-2.5">
             <AlertTriangle class="w-5 h-5 text-danger shrink-0 mt-0.5" />
             <div class="min-w-0 space-y-1">
-              <div class="text-sm font-semibold text-ink">加载 ER 图失败</div>
-              <div class="text-xs text-danger break-words">{{ error.message }}</div>
+              <div class="text-sm font-semibold text-ink">{{ t('tools.er.errorTitle') }}</div>
+              <div class="text-xs text-danger break-words">{{ errorMessageText }}</div>
               <div v-if="error.detail" class="text-[11px] text-ink-muted font-mono-tabular break-words">
                 {{ error.detail }}
               </div>
@@ -1179,7 +1199,7 @@ onBeforeUnmount(() => {
           <div class="flex justify-end">
             <button type="button" class="btn btn-sm btn-primary" @click="loadERGraph()">
               <RefreshCw class="w-3.5 h-3.5" />
-              重试
+              {{ t('tools.common.retry') }}
             </button>
           </div>
         </div>
@@ -1195,15 +1215,15 @@ onBeforeUnmount(() => {
           <Network class="w-6 h-6" />
         </div>
         <div class="space-y-1">
-          <div class="text-sm font-semibold text-ink">当前范围内暂无数据表</div>
+          <div class="text-sm font-semibold text-ink">{{ t('tools.er.emptyTitle') }}</div>
           <div class="text-xs text-ink-muted">
-            {{ hasSchemas && selectedSchema ? `Schema「${selectedSchema}」下未发现可见普通表。` : '当前数据库下未发现可见普通表。' }}
+            {{ hasSchemas && selectedSchema ? t('tools.er.emptySchemaDesc', { schema: selectedSchema }) : t('tools.er.emptyDbDesc') }}
           </div>
         </div>
         <div class="flex items-center gap-2">
           <button type="button" class="btn btn-sm" @click="loadERGraph()">
             <RefreshCw class="w-3.5 h-3.5" />
-            刷新
+            {{ t('tools.common.refresh') }}
           </button>
           <button
             v-if="!conn?.readOnly && !caps?.viewDefinitionsOnly"
@@ -1211,7 +1231,7 @@ onBeforeUnmount(() => {
             class="btn btn-sm btn-primary"
             @click="openNewTableDesigner"
           >
-            新建表
+            {{ t('tools.designer.modeCreate') }}
           </button>
         </div>
       </div>
@@ -1233,7 +1253,7 @@ onBeforeUnmount(() => {
           class="absolute top-3 right-3 z-20 px-2.5 py-1 rounded-full bg-elevated border border-border-strong shadow text-xs text-ink-secondary flex items-center gap-1.5 pointer-events-none"
         >
           <Loader2 class="w-3.5 h-3.5 animate-spin text-accent" />
-          正在刷新...
+          {{ t('tools.er.reloadingPill') }}
         </div>
 
         <!-- Inline Error Toast Banner if Refresh Failed Over Existing Graph -->
@@ -1243,11 +1263,11 @@ onBeforeUnmount(() => {
           class="absolute top-3 left-3 z-20 max-w-md px-3 py-2 rounded-lg border border-danger/40 bg-elevated shadow text-xs text-danger flex items-center gap-2"
         >
           <AlertTriangle class="w-3.5 h-3.5 shrink-0" />
-          <span class="truncate">{{ error.message }}</span>
+          <span class="truncate">{{ errorMessageText }}</span>
           <button
             type="button"
             class="border-0 bg-transparent text-ink-muted hover:text-ink cursor-pointer p-0.5"
-            @click="error = null"
+            @click="error = null; errorMessageKey = null"
           >
             <X class="w-3 h-3" />
           </button>
@@ -1349,89 +1369,89 @@ onBeforeUnmount(() => {
 
           <!-- Draggable Table Cards Layer -->
           <div
-            v-for="t in tables"
-            :key="t.name"
+            v-for="tbl in tables"
+            :key="tbl.name"
             data-testid="er-table-card"
-            :data-table-name="t.name"
-            :data-dimmed="isTableDimmed(t.name) ? 'true' : 'false'"
-            :data-selected="selectedTableName === t.name ? 'true' : 'false'"
+            :data-table-name="tbl.name"
+            :data-dimmed="isTableDimmed(tbl.name) ? 'true' : 'false'"
+            :data-selected="selectedTableName === tbl.name ? 'true' : 'false'"
             data-er-interactive="true"
             class="absolute rounded-lg border bg-elevated shadow-sm transition-opacity duration-150 overflow-hidden"
             :class="[
-              selectedTableName === t.name
+              selectedTableName === tbl.name
                 ? 'border-accent ring-2 ring-accent/25 shadow-md z-10'
-                : highlights.active && highlights.highlightedTables.has(t.name)
+                : highlights.active && highlights.highlightedTables.has(tbl.name)
                   ? 'border-accent/60 shadow-sm z-[5]'
                   : 'border-border-strong z-[1]',
-              isTableDimmed(t.name) ? 'opacity-30' : 'opacity-100',
+              isTableDimmed(tbl.name) ? 'opacity-30' : 'opacity-100',
             ]"
-            :style="tableCardStyle(t.name)"
-            @click.stop="onCardClick(t.name)"
+            :style="tableCardStyle(tbl.name)"
+            @click.stop="onCardClick(tbl.name)"
           >
             <!-- Card Header (Drag Handle + Quick Actions) -->
             <div
               data-testid="er-table-card-header"
               class="px-2.5 border-b border-border bg-subtle/80 flex items-center justify-between gap-1.5 box-border"
-              :class="draggingTable === t.name ? 'cursor-grabbing' : 'cursor-grab'"
+              :class="draggingTable === tbl.name ? 'cursor-grabbing' : 'cursor-grab'"
               :style="{ height: `${ER_CARD_HEADER_HEIGHT}px` }"
-              :title="t.comment ? `${t.name} - ${t.comment}` : t.name"
-              @pointerdown.stop="onCardPointerDown($event, t.name)"
+              :title="tbl.comment ? `${tbl.name} - ${tbl.comment}` : tbl.name"
+              @pointerdown.stop="onCardPointerDown($event, tbl.name)"
             >
               <div class="flex items-center gap-1.5 min-w-0 flex-1">
                 <button
                   type="button"
                   data-testid="er-card-select-btn"
                   class="flex items-center gap-1.5 min-w-0 flex-1 border-0 bg-transparent p-0 text-left text-inherit cursor-pointer rounded focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent"
-                  :aria-label="`查看表 ${t.name} 详情`"
-                  @click.stop="onCardClick(t.name)"
+                  :aria-label="t('tools.er.cardSelectAria', { table: tbl.name })"
+                  @click.stop="onCardClick(tbl.name)"
                 >
                   <Table2 class="w-3.5 h-3.5 text-accent shrink-0" />
-                  <span class="text-xs font-semibold text-ink truncate">{{ t.name }}</span>
+                  <span class="text-xs font-semibold text-ink truncate">{{ tbl.name }}</span>
                 </button>
                 <span
-                  v-if="externalEdgesByTable.get(t.name)?.length"
+                  v-if="externalEdgesByTable.get(tbl.name)?.length"
                   class="px-1 rounded bg-accent-soft text-accent-text text-[9px] font-mono-tabular shrink-0"
-                  :title="`包含 ${externalEdgesByTable.get(t.name)?.length} 条外部/跨 Schema 外键`"
+                  :title="t('tools.er.cardExternalFkTitle', { count: externalEdgesByTable.get(tbl.name)?.length ?? 0 })"
                 >
                   EXT
                 </span>
                 <AlertTriangle
-                  v-if="t.unsupportedReasons?.length"
+                  v-if="tbl.unsupportedReasons?.length"
                   class="w-3 h-3 text-warning shrink-0"
-                  :title="t.unsupportedReasons.join('; ')"
+                  :title="tbl.unsupportedReasons.join('; ')"
                 />
               </div>
 
-              <!-- Quick Action Buttons: [浏览] and [设计] -->
+              <!-- Quick Action Buttons: Browse and Design -->
               <div class="flex items-center gap-0.5 shrink-0" @pointerdown.stop>
                 <button
                   type="button"
                   data-testid="er-card-browse-btn"
                   class="px-1.5 py-0.5 rounded text-[10px] font-medium border border-border bg-elevated text-ink-secondary hover:text-ink hover:bg-hover cursor-pointer inline-flex items-center gap-0.5"
-                  :title="`浏览表 ${t.name} 数据`"
-                  @click.stop="openBrowse(t.name)"
+                  :title="t('tools.er.cardBrowseTitle', { table: tbl.name })"
+                  @click.stop="openBrowse(tbl.name)"
                 >
                   <Eye class="w-2.5 h-2.5" />
-                  浏览
+                  {{ t('tools.er.browseBtn') }}
                 </button>
                 <button
                   type="button"
                   data-testid="er-card-design-btn"
                   class="px-1.5 py-0.5 rounded text-[10px] font-medium border border-border bg-elevated text-ink-secondary hover:text-ink hover:bg-hover cursor-pointer inline-flex items-center gap-0.5"
-                  :title="`在表设计器中打开 ${t.name}`"
-                  @click.stop="openDesigner(t.name)"
+                  :title="t('tools.er.cardDesignTitle', { table: tbl.name })"
+                  @click.stop="openDesigner(tbl.name)"
                 >
                   <Wrench class="w-2.5 h-2.5" />
-                  设计
+                  {{ t('tools.er.designBtn') }}
                 </button>
               </div>
             </div>
 
             <!-- Column Rows (exact height matching ER_CARD_ROW_HEIGHT for pixel-accurate FK anchors) -->
             <div :style="{ paddingBottom: `${ER_CARD_FOOTER_HEIGHT}px` }">
-              <template v-if="getVisibleColumns(t, keysOnly).length > 0">
+              <template v-if="getVisibleColumns(tbl, keysOnly).length > 0">
                 <div
-                  v-for="col in getVisibleColumns(t, keysOnly)"
+                  v-for="col in getVisibleColumns(tbl, keysOnly)"
                   :key="col.name"
                   data-testid="er-column-row"
                   class="px-2.5 flex items-center justify-between gap-1.5 box-border text-[11.5px] hover:bg-subtle/50"
@@ -1478,7 +1498,7 @@ onBeforeUnmount(() => {
                 class="px-2.5 flex items-center text-[11px] text-ink-faint italic box-border"
                 :style="{ height: `${ER_CARD_EMPTY_BODY_HEIGHT}px` }"
               >
-                {{ keysOnly ? '无键列' : '无列元数据' }}
+                {{ keysOnly ? t('tools.er.noKeyColumns') : t('tools.er.noColumnMeta') }}
               </div>
             </div>
           </div>
@@ -1489,7 +1509,7 @@ onBeforeUnmount(() => {
           v-if="!selectedTable && !selectedEdge"
           class="absolute bottom-2.5 right-3 z-10 px-2.5 py-1 rounded-md bg-elevated/90 border border-border text-[11px] text-ink-muted pointer-events-none"
         >
-          拖动空白处平移 · 滚轮缩放 · 拖动表头调整卡片位置 · 点击表或连线查看详情
+          {{ t('tools.er.canvasHint') }}
         </div>
       </div>
 
@@ -1505,7 +1525,7 @@ onBeforeUnmount(() => {
             <div class="flex flex-wrap items-center gap-2 min-w-0">
               <Link2 class="w-4 h-4 text-accent shrink-0" />
               <span class="text-xs font-semibold text-ink font-mono-tabular">
-                {{ selectedEdge.name || '(未命名外键)' }}
+                {{ selectedEdge.name || t('tools.er.unnamedFk') }}
               </span>
               <span class="px-1.5 py-0.5 rounded bg-accent-soft text-accent-text text-[11px] font-semibold font-mono-tabular">
                 {{ normalizeCardinality(selectedEdge.cardinality) }}
@@ -1515,20 +1535,20 @@ onBeforeUnmount(() => {
                 data-testid="er-edge-cross-schema-badge"
                 class="px-1.5 py-0.5 rounded bg-warning-soft text-warning text-[11px] font-medium"
               >
-                跨 Schema
+                {{ t('tools.er.crossSchemaBadge') }}
               </span>
               <span
                 v-if="selectedEdge.externalTarget"
                 data-testid="er-edge-external-badge"
                 class="px-1.5 py-0.5 rounded bg-subtle border border-border-strong text-ink-secondary text-[11px] font-medium"
               >
-                外部目标
+                {{ t('tools.er.externalTargetBadge') }}
               </span>
               <span
                 v-if="selectedEdge.sourceTable === selectedEdge.targetTable && !selectedEdge.externalTarget"
                 class="px-1.5 py-0.5 rounded bg-subtle text-ink-secondary text-[11px]"
               >
-                自引用
+                {{ t('tools.er.selfRefBadge') }}
               </span>
             </div>
 
@@ -1536,7 +1556,7 @@ onBeforeUnmount(() => {
               type="button"
               data-testid="er-inspector-close-btn"
               class="btn btn-xs btn-ghost btn-icon-xs"
-              title="关闭详情栏"
+              :title="t('tools.er.closeInspectorTitle')"
               @click="clearSelection"
             >
               <X class="w-3.5 h-3.5" />
@@ -1587,7 +1607,7 @@ onBeforeUnmount(() => {
                 {{ selectedTable.schema ? `${selectedTable.schema}.${selectedTable.name}` : selectedTable.name }}
               </span>
               <span class="text-[11px] text-ink-muted font-mono-tabular">
-                {{ selectedTable.columns.length }} 列 · 约 {{ selectedTable.estimatedRows }} 行
+                {{ t('tools.er.tableMetaSummary', { cols: selectedTable.columns.length, rows: selectedTable.estimatedRows }) }}
               </span>
               <span v-if="selectedTable.primaryKeys.length > 0" class="text-[11px] text-warning font-mono-tabular">
                 PK: {{ selectedTable.primaryKeys.join(', ') }}
@@ -1605,7 +1625,7 @@ onBeforeUnmount(() => {
                 @click="openBrowse(selectedTable.name)"
               >
                 <Eye class="w-3 h-3" />
-                浏览
+                {{ t('tools.er.browseBtn') }}
               </button>
               <button
                 type="button"
@@ -1614,13 +1634,13 @@ onBeforeUnmount(() => {
                 @click="openDesigner(selectedTable.name)"
               >
                 <Wrench class="w-3 h-3" />
-                设计
+                {{ t('tools.er.designBtn') }}
               </button>
               <button
                 type="button"
                 data-testid="er-inspector-close-btn"
                 class="btn btn-xs btn-ghost btn-icon-xs"
-                title="关闭详情栏"
+                :title="t('tools.er.closeInspectorTitle')"
                 @click="clearSelection"
               >
                 <X class="w-3.5 h-3.5" />
@@ -1638,7 +1658,7 @@ onBeforeUnmount(() => {
 
           <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
             <template v-if="selectedTableOutgoingEdges.length > 0">
-              <span class="text-ink-muted">引用外键 ({{ selectedTableOutgoingEdges.length }}):</span>
+              <span class="text-ink-muted">{{ t('tools.er.outgoingFksLabel', { count: selectedTableOutgoingEdges.length }) }}</span>
               <button
                 v-for="e in selectedTableOutgoingEdges"
                 :key="e.id"
@@ -1648,12 +1668,12 @@ onBeforeUnmount(() => {
               >
                 <span>{{ e.name || 'FK' }}: ({{ e.sourceColumns.join(', ') }}) -&gt; {{ formatEdgeTarget(e) }}({{ e.targetColumns.join(', ') }})</span>
                 <span class="text-accent-text font-semibold">{{ normalizeCardinality(e.cardinality) }}</span>
-                <span v-if="e.externalTarget" class="px-1 rounded bg-warning-soft text-warning text-[10px]">外部</span>
+                <span v-if="e.externalTarget" class="px-1 rounded bg-warning-soft text-warning text-[10px]">{{ t('tools.er.externalShortBadge') }}</span>
               </button>
             </template>
 
             <template v-if="selectedTableIncomingEdges.length > 0">
-              <span class="text-ink-muted ml-2">被引用 ({{ selectedTableIncomingEdges.length }}):</span>
+              <span class="text-ink-muted ml-2">{{ t('tools.er.incomingFksLabel', { count: selectedTableIncomingEdges.length }) }}</span>
               <button
                 v-for="e in selectedTableIncomingEdges"
                 :key="e.id"
@@ -1670,7 +1690,7 @@ onBeforeUnmount(() => {
               v-if="selectedTableOutgoingEdges.length === 0 && selectedTableIncomingEdges.length === 0"
               class="text-ink-faint"
             >
-              该表当前无关联外键关系
+              {{ t('tools.er.noRelatedFks') }}
             </span>
           </div>
         </div>

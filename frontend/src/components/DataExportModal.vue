@@ -24,6 +24,7 @@ import {
   type ExportDataPreview,
   type TransferResult,
 } from '@/api/types'
+import { useI18n, type MessageKey, type MessageParams } from '@/i18n'
 import { useConnectionsStore } from '@/stores/connections'
 import { useTransferStore } from '@/stores/transfer'
 import { useUiStore } from '@/stores/ui'
@@ -31,6 +32,7 @@ import { envColorHex, formatBytes, formatDuration } from '@/utils/format'
 import { runWithSSHChallenges } from '@/utils/sshChallenge'
 import BaseModal from './BaseModal.vue'
 
+const { t } = useI18n()
 const uiStore = useUiStore()
 const connStore = useConnectionsStore()
 const transferStore = useTransferStore()
@@ -50,15 +52,28 @@ const prettyJson = ref(false)
 const selectedColumns = ref<string[]>([])
 const filePath = ref('')
 
+type LocalizedNotice =
+  | { kind: 'i18n'; key: MessageKey; params?: MessageParams }
+  | { kind: 'raw'; text: string }
+
 const preview = ref<ExportDataPreview | null>(null)
 const previewLoading = ref(false)
 const previewError = ref<AppError | null>(null)
-const invalidatedNotice = ref('')
+const invalidatedNoticeState = ref<LocalizedNotice | null>(null)
+const invalidatedNotice = computed(() => {
+  const state = invalidatedNoticeState.value
+  if (!state) return ''
+  return state.kind === 'i18n' ? t(state.key, state.params) : state.text
+})
 const pickingPath = ref(false)
 
 const activeTaskId = ref('')
 const result = ref<TransferResult | null>(null)
 const runError = ref<AppError | null>(null)
+const runErrorFallbackKey = ref<MessageKey | null>(null)
+const runErrorMessage = computed(() =>
+  runErrorFallbackKey.value ? t(runErrorFallbackKey.value) : (runError.value?.message ?? ''),
+)
 
 let previewSeq = 0
 let pickSeq = 0
@@ -110,11 +125,11 @@ const canStartExport = computed(() => {
 const resultBadge = computed(() => {
   switch (result.value?.status) {
     case TransferStatus.TransferStatusSucceeded:
-      return { label: '导出完成', cls: 'bg-success-soft text-success', icon: CheckCircle2 }
+      return { label: t('tools.sqlExport.statusSucceeded'), cls: 'bg-success-soft text-success', icon: CheckCircle2 }
     case TransferStatus.TransferStatusCanceled:
-      return { label: '已取消', cls: 'bg-warning-soft text-warning', icon: AlertTriangle }
+      return { label: t('tools.common.canceled'), cls: 'bg-warning-soft text-warning', icon: AlertTriangle }
     default:
-      return { label: '导出失败', cls: 'bg-danger-soft text-danger', icon: XCircle }
+      return { label: t('tools.sqlExport.statusFailed'), cls: 'bg-danger-soft text-danger', icon: XCircle }
   }
 })
 
@@ -145,6 +160,7 @@ function setFormat(nextFmt: DataFileFormat) {
   filePath.value = ''
   result.value = null
   runError.value = null
+  runErrorFallbackKey.value = null
 }
 
 async function pickSavePath() {
@@ -164,7 +180,7 @@ async function pickSavePath() {
   } catch (err) {
     if (seq !== pickSeq || req.value !== pickedReq) return
     const appErr = parseAppError(err)
-    uiStore.notify('warning', '选择导出路径失败', appErr.message)
+    uiStore.notify('warning', t('tools.sqlExport.pickPathFailed'), appErr.message)
   } finally {
     if (seq === pickSeq) {
       pickingPath.value = false
@@ -176,7 +192,7 @@ async function loadPreview(preserveSelection = false) {
   const curReq = req.value
   if (!curReq) return
   const seq = ++previewSeq
-  invalidatedNotice.value = ''
+  invalidatedNoticeState.value = null
   previewError.value = null
   previewLoading.value = true
 
@@ -214,7 +230,7 @@ async function loadPreview(preserveSelection = false) {
       selectedColumns.value = cols
     }
     if (connStore.getConnectionEpoch(curReq.connectionId) !== capturedConnEpoch) {
-      invalidatedNotice.value = '连接配置或连接状态已变化，旧导出预览已失效，请重新预览确认后再执行。'
+      invalidatedNoticeState.value = { kind: 'i18n', key: 'tools.sqlExport.previewInvalidated' }
     }
     return
   }
@@ -233,9 +249,10 @@ watch(
     pickingPath.value = false
     preview.value = null
     previewError.value = null
-    invalidatedNotice.value = ''
+    invalidatedNoticeState.value = null
     result.value = null
     runError.value = null
+    runErrorFallbackKey.value = null
     activeTaskId.value = ''
     filePath.value = ''
     format.value = DataFileFormat.DataFormatCSV
@@ -259,7 +276,7 @@ watch(
   (nextEpoch) => {
     if (!req.value || isRunning.value || !preview.value) return
     if (nextEpoch !== modalConnEpoch) {
-      invalidatedNotice.value = '连接配置或连接状态已变化，旧导出预览已失效，请重新预览确认后再执行。'
+      invalidatedNoticeState.value = { kind: 'i18n', key: 'tools.sqlExport.previewInvalidated' }
     }
   },
 )
@@ -273,7 +290,8 @@ async function handleStartExport() {
   activeTaskId.value = taskId
   result.value = null
   runError.value = null
-  invalidatedNotice.value = ''
+  runErrorFallbackKey.value = null
+  invalidatedNoticeState.value = null
 
   const isCsv = format.value === DataFileFormat.DataFormatCSV
   const isJsonArray = format.value === DataFileFormat.DataFormatJSONArray
@@ -327,26 +345,37 @@ async function handleStartExport() {
     if (outcome.value.status === TransferStatus.TransferStatusSucceeded) {
       uiStore.notify(
         'success',
-        '数据导出完成',
-        `${curReq.table} · ${(outcome.value.rowsExported ?? 0).toLocaleString()} 行`,
+        t('tools.dataExport.notifySucceededTitle'),
+        t('tools.dataExport.notifySucceededDetail', {
+          table: curReq.table,
+          rows: (outcome.value.rowsExported ?? 0).toLocaleString(),
+        }),
       )
     } else if (outcome.value.status === TransferStatus.TransferStatusCanceled) {
-      uiStore.notify('info', '数据导出已取消', '未替换目标文件，临时文件已清理')
+      uiStore.notify('info', t('tools.dataExport.notifyCanceledTitle'), t('tools.sqlExport.notifyCanceledDetail'))
     }
     return
   }
 
+  const fallbackKey: MessageKey | null = outcome.error
+    ? null
+    : outcome.canceled
+      ? 'tools.sqlExport.errCanceled'
+      : 'tools.sqlExport.errAborted'
   const err: AppError = outcome.error ?? {
     code: ErrorCode.ErrStatementCanceled,
-    message: outcome.canceled ? '已取消导出' : '导出任务已中止',
+    message: t(fallbackKey!),
     retrySafe: false,
   }
   transferStore.failTask(taskId, err)
   if (activeTaskId.value !== taskId) return
   if (err.code === ErrorCode.ErrPlanInvalidated) {
-    invalidatedNotice.value = err.message || '连接配置或目标表在预览后已变化，请重新预览确认后再导出。'
+    invalidatedNoticeState.value = err.message
+      ? { kind: 'raw', text: err.message }
+      : { kind: 'i18n', key: 'tools.dataExport.planInvalidatedFallback' }
     preview.value = null
   } else {
+    runErrorFallbackKey.value = fallbackKey
     runError.value = err
   }
 }
@@ -378,7 +407,7 @@ function handleClose() {
           :style="{ background: envColorHex(conn?.envColor) }"
         />
         <FileSpreadsheet class="w-4 h-4 shrink-0 text-accent" />
-        <span class="font-semibold text-sm text-ink truncate">导出数据 (CSV / JSON)</span>
+        <span class="font-semibold text-sm text-ink truncate">{{ t('tools.dataExport.title') }}</span>
       </div>
     </template>
 
@@ -386,11 +415,11 @@ function handleClose() {
       <!-- Target Table Summary -->
       <div class="rounded-lg border border-border bg-subtle px-3 py-2 flex flex-wrap items-center justify-between gap-2">
         <div class="min-w-0">
-          <span class="text-ink-muted">导出源表：</span>
+          <span class="text-ink-muted">{{ t('tools.dataExport.sourceTableLabel') }}</span>
           <span class="font-medium text-ink">{{ conn?.name || req.connectionId }}</span>
           <span class="font-mono-tabular text-ink-secondary"> · {{ targetSummary }}</span>
         </div>
-        <span class="text-[11px] text-ink-muted">单连接一致性读快照流式导出</span>
+        <span class="text-[11px] text-ink-muted">{{ t('tools.dataExport.subtitle') }}</span>
       </div>
 
       <!-- Precision & Snapshot Notice -->
@@ -401,7 +430,7 @@ function handleClose() {
       >
         <Info class="w-4 h-4 shrink-0 mt-0.5 text-accent" />
         <span>
-          Oracle 流式导出采用 <code class="font-mono-tabular">SET TRANSACTION READ ONLY</code> 一致性读快照，完整保留 38 位 <code class="font-mono-tabular">NUMBER</code> 与日期时间文本，不消耗序列值。
+          {{ t('tools.dataExport.oracleNoticePrefix') }}<code class="font-mono-tabular">SET TRANSACTION READ ONLY</code>{{ t('tools.dataExport.oracleNoticeMid') }}<code class="font-mono-tabular">NUMBER</code>{{ t('tools.dataExport.oracleNoticeSuffix') }}
         </span>
       </div>
 
@@ -423,13 +452,13 @@ function handleClose() {
           @click="loadPreview(true)"
         >
           <RefreshCw class="w-3 h-3" />
-          重新预览
+          {{ t('tools.common.repreview') }}
         </button>
       </div>
 
       <!-- Format Selector -->
       <div class="space-y-1.5">
-        <span class="font-medium text-ink block">导出格式</span>
+        <span class="font-medium text-ink block">{{ t('tools.dataExport.formatLabel') }}</span>
         <div class="grid grid-cols-3 gap-2">
           <button
             type="button"
@@ -444,7 +473,7 @@ function handleClose() {
             @click="setFormat(DataFileFormat.DataFormatCSV)"
           >
             <div class="text-xs font-semibold">CSV</div>
-            <div class="text-[11px] opacity-80">RFC 4180 表格文本 (.csv)</div>
+            <div class="text-[11px] opacity-80">{{ t('tools.dataExport.csvDesc') }}</div>
           </button>
           <button
             type="button"
@@ -459,7 +488,7 @@ function handleClose() {
             @click="setFormat(DataFileFormat.DataFormatJSONArray)"
           >
             <div class="text-xs font-semibold">JSON Array</div>
-            <div class="text-[11px] opacity-80">流式对象数组 (.json)</div>
+            <div class="text-[11px] opacity-80">{{ t('tools.dataExport.jsonArrayDesc') }}</div>
           </button>
           <button
             type="button"
@@ -474,7 +503,7 @@ function handleClose() {
             @click="setFormat(DataFileFormat.DataFormatNDJSON)"
           >
             <div class="text-xs font-semibold">NDJSON</div>
-            <div class="text-[11px] opacity-80">每行一条 JSON (.ndjson)</div>
+            <div class="text-[11px] opacity-80">{{ t('tools.dataExport.ndjsonDesc') }}</div>
           </button>
         </div>
       </div>
@@ -484,33 +513,33 @@ function handleClose() {
         <template v-if="format === DataFileFormat.DataFormatCSV">
           <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <label class="space-y-1 text-ink-secondary">
-              <span class="block text-[11px] font-medium text-ink">分隔符</span>
+              <span class="block text-[11px] font-medium text-ink">{{ t('tools.dataExport.delimiterLabel') }}</span>
               <select
                 v-model="delimiter"
                 data-testid="data-export-csv-delimiter"
                 class="input-field input-field-sm w-full font-mono-tabular"
                 :disabled="isRunning"
               >
-                <option value=",">逗号 (,)</option>
-                <option value=";">分号 (;)</option>
-                <option :value="'\t'">制表符 (Tab)</option>
+                <option value=",">{{ t('tools.common.delimComma') }}</option>
+                <option value=";">{{ t('tools.common.delimSemicolon') }}</option>
+                <option :value="'\t'">{{ t('tools.common.delimTab') }}</option>
               </select>
             </label>
 
             <label class="space-y-1 text-ink-secondary">
-              <span class="block text-[11px] font-medium text-ink">NULL 表示值</span>
+              <span class="block text-[11px] font-medium text-ink">{{ t('tools.dataExport.nullTokenLabel') }}</span>
               <input
                 v-model="nullToken"
                 data-testid="data-export-csv-null-token"
                 type="text"
                 class="input-field input-field-sm w-full font-mono-tabular"
-                placeholder="默认为空，可填 \N 或 NULL"
+                :placeholder="t('tools.dataExport.nullTokenPlaceholder')"
                 :disabled="isRunning"
               />
             </label>
 
             <label class="space-y-1 text-ink-secondary">
-              <span class="block text-[11px] font-medium text-ink">换行符</span>
+              <span class="block text-[11px] font-medium text-ink">{{ t('tools.dataExport.lineEndingLabel') }}</span>
               <select
                 v-model="lineEnding"
                 data-testid="data-export-line-ending"
@@ -531,7 +560,7 @@ function handleClose() {
                 type="checkbox"
                 :disabled="isRunning"
               />
-              <span>首行输出列名 (Header)</span>
+              <span>{{ t('tools.dataExport.includeHeader') }}</span>
             </label>
             <label class="inline-flex items-center gap-1.5 cursor-pointer select-none text-ink">
               <input
@@ -540,7 +569,7 @@ function handleClose() {
                 type="checkbox"
                 :disabled="isRunning"
               />
-              <span>写入 UTF-8 BOM (方便 Excel 识别中文)</span>
+              <span>{{ t('tools.dataExport.includeBom') }}</span>
             </label>
           </div>
         </template>
@@ -554,17 +583,17 @@ function handleClose() {
                 type="checkbox"
                 :disabled="isRunning"
               />
-              <span>格式化缩进输出 (Pretty JSON)</span>
+              <span>{{ t('tools.dataExport.prettyJson') }}</span>
             </label>
-            <span class="text-[11px] text-ink-muted">大整数与高精度小数无损输出，不经过 float64</span>
+            <span class="text-[11px] text-ink-muted">{{ t('tools.dataExport.jsonLosslessNote') }}</span>
           </div>
         </template>
 
         <template v-else>
           <div class="flex flex-wrap items-center justify-between gap-3">
-            <span class="text-ink-secondary">每行输出一个独立 JSON 对象，适合大表流式处理与再次导入。</span>
+            <span class="text-ink-secondary">{{ t('tools.dataExport.ndjsonNote') }}</span>
             <label class="inline-flex items-center gap-1.5 text-ink-secondary shrink-0">
-              <span class="text-[11px]">换行符:</span>
+              <span class="text-[11px]">{{ t('tools.dataExport.lineEndingColon') }}</span>
               <select
                 v-model="lineEnding"
                 data-testid="data-export-line-ending"
@@ -586,7 +615,7 @@ function handleClose() {
         class="rounded-lg border border-border bg-subtle px-3 py-2.5 flex items-center gap-2 text-ink-muted"
       >
         <Loader2 class="w-3.5 h-3.5 animate-spin" />
-        <span>正在检查目标表列元数据与一致性快照边界...</span>
+        <span>{{ t('tools.dataExport.previewLoading') }}</span>
       </div>
 
       <div
@@ -597,11 +626,11 @@ function handleClose() {
         <div class="flex items-start gap-2 min-w-0">
           <AlertOctagon class="w-4 h-4 shrink-0 mt-0.5" />
           <div class="min-w-0">
-            <div class="font-semibold">导出预检失败 ({{ previewError.code }})</div>
+            <div class="font-semibold">{{ t('tools.sqlExport.previewErrorTitle', { code: previewError.code }) }}</div>
             <div class="mt-0.5 break-all">{{ previewError.message }}</div>
           </div>
         </div>
-        <button type="button" class="btn btn-xs shrink-0" @click="loadPreview(true)">重试</button>
+        <button type="button" class="btn btn-xs shrink-0" @click="loadPreview(true)">{{ t('tools.common.retry') }}</button>
       </div>
 
       <!-- Preview Findings & Selectable Column Checklist -->
@@ -613,7 +642,7 @@ function handleClose() {
         >
           <div class="font-semibold flex items-center gap-1.5">
             <AlertOctagon class="w-4 h-4 shrink-0" />
-            当前表存在暂不支持导出的特性，已阻断导出：
+            {{ t('tools.dataExport.unsupportedTitle') }}
           </div>
           <ul class="m-0 pl-5 space-y-1">
             <li v-for="(reason, idx) in unsupportedReasons" :key="idx">{{ reason }}</li>
@@ -634,7 +663,7 @@ function handleClose() {
         <div class="space-y-1.5">
           <div class="flex items-center justify-between gap-2">
             <span class="font-medium text-ink">
-              选择导出列 (已选 <span class="font-mono-tabular text-accent-text">{{ selectedColumns.length }}</span> / {{ availableColumns.length }})
+              {{ t('tools.dataExport.selectColsPrefix') }}<span class="font-mono-tabular text-accent-text">{{ selectedColumns.length }}</span>{{ t('tools.sqlExport.selectCountSuffix', { total: availableColumns.length }) }}
             </span>
             <div class="flex items-center gap-1.5">
               <button
@@ -644,7 +673,7 @@ function handleClose() {
                 :disabled="isRunning"
                 @click="selectAllColumns"
               >
-                全选
+                {{ t('tools.common.selectAll') }}
               </button>
               <button
                 type="button"
@@ -653,7 +682,7 @@ function handleClose() {
                 :disabled="isRunning"
                 @click="clearAllColumns"
               >
-                清空
+                {{ t('tools.common.clear') }}
               </button>
             </div>
           </div>
@@ -681,25 +710,25 @@ function handleClose() {
               <span class="text-[10px] opacity-75 font-mono-tabular">{{ col.dataType }}</span>
             </label>
             <span v-if="availableColumns.length === 0" class="text-ink-muted px-1 py-1">
-              未检测到可导出的列
+              {{ t('tools.dataExport.noColumns') }}
             </span>
           </div>
           <div v-if="availableColumns.length > 0 && selectedColumns.length === 0" class="text-danger text-[11px]">
-            请至少勾选一列再开始导出。
+            {{ t('tools.dataExport.requireOneColumn') }}
           </div>
         </div>
       </template>
 
       <!-- Target File Path -->
       <div class="space-y-1.5">
-        <label class="font-medium text-ink block">导出文件路径 ({{ formatLabel }})</label>
+        <label class="font-medium text-ink block">{{ t('tools.dataExport.filePathLabel', { format: formatLabel }) }}</label>
         <div class="flex items-center gap-2">
           <input
             v-model="filePath"
             data-testid="data-export-file-path-input"
             type="text"
             class="input-field input-field-sm flex-1 font-mono-tabular"
-            :placeholder="`请选择或输入目标 .${formatExtension} 文件绝对路径...`"
+            :placeholder="t('tools.dataExport.filePathPlaceholder', { ext: formatExtension })"
             :disabled="isRunning"
           />
           <button
@@ -711,7 +740,7 @@ function handleClose() {
           >
             <Loader2 v-if="pickingPath" class="w-3.5 h-3.5 animate-spin" />
             <FolderOpen v-else class="w-3.5 h-3.5" />
-            选择保存路径
+            {{ t('tools.common.chooseSavePath') }}
           </button>
         </div>
       </div>
@@ -726,7 +755,7 @@ function handleClose() {
           <div class="flex items-center gap-2 font-medium text-ink">
             <Loader2 class="w-4 h-4 animate-spin text-accent shrink-0" />
             <span>
-              正在流式导出
+              {{ t('tools.dataExport.exportingPrefix') }}
               <span class="font-mono-tabular text-accent-text">{{ activeTask.progress.currentObject || req.table }}</span>
               ...
             </span>
@@ -738,7 +767,7 @@ function handleClose() {
             :disabled="activeTask.cancelRequested"
             @click="handleCancelTransfer"
           >
-            {{ activeTask.cancelRequested ? '正在取消...' : '取消' }}
+            {{ activeTask.cancelRequested ? t('tools.common.canceling') : t('tools.common.cancel') }}
           </button>
         </div>
         <div class="w-full h-1.5 rounded-full bg-subtle overflow-hidden">
@@ -746,10 +775,10 @@ function handleClose() {
         </div>
         <div class="flex flex-wrap items-center gap-4 text-[11px] font-mono-tabular text-ink-secondary">
           <span data-testid="data-export-progress-rows">
-            已处理行: {{ (activeTask.progress.rowsProcessed ?? 0).toLocaleString() }}
+            {{ t('tools.common.progressRows', { rows: (activeTask.progress.rowsProcessed ?? 0).toLocaleString() }) }}
           </span>
           <span data-testid="data-export-progress-bytes">
-            已写入: {{ formatBytes(activeTask.progress.bytesProcessed) }}
+            {{ t('tools.common.progressBytesWritten', { bytes: formatBytes(activeTask.progress.bytesProcessed) }) }}
           </span>
         </div>
       </div>
@@ -762,9 +791,9 @@ function handleClose() {
       >
         <div class="font-semibold flex items-center gap-1.5">
           <XCircle class="w-4 h-4 shrink-0" />
-          导出失败 ({{ runError.code }})
+          {{ t('tools.sqlExport.runErrorTitle', { code: runError.code }) }}
         </div>
-        <p class="m-0 break-all">{{ runError.message }}</p>
+        <p class="m-0 break-all">{{ runErrorMessage }}</p>
         <p v-if="runError.detail" class="m-0 text-[11px] font-mono-tabular opacity-85 break-all">
           {{ runError.detail }}
         </p>
@@ -782,15 +811,15 @@ function handleClose() {
             {{ resultBadge.label }}
           </span>
           <span class="text-[11px] font-mono-tabular text-ink-muted">
-            耗时 {{ formatDuration(result.durationMs) }}
+            {{ t('tools.common.elapsed', { duration: formatDuration(result.durationMs) }) }}
           </span>
         </div>
         <div class="font-mono-tabular text-[11px] text-ink-secondary break-all">
-          文件：{{ result.filePath }}
+          {{ t('tools.common.fileWithColon', { path: result.filePath }) }}
         </div>
         <div class="flex flex-wrap items-center gap-4 font-mono-tabular text-[11px] text-ink">
-          <span>导出行数: {{ (result.rowsExported ?? 0).toLocaleString() }}</span>
-          <span>文件大小: {{ formatBytes(result.bytesWritten) }}</span>
+          <span>{{ t('tools.common.resultRowsExported', { rows: (result.rowsExported ?? 0).toLocaleString() }) }}</span>
+          <span>{{ t('tools.common.resultFileSize', { size: formatBytes(result.bytesWritten) }) }}</span>
         </div>
       </div>
     </div>
@@ -798,7 +827,7 @@ function handleClose() {
     <template #footer>
       <div class="flex items-center justify-between gap-2 w-full">
         <span class="text-[11px] text-ink-muted">
-          先写目标目录唯一临时文件，全部落盘并 Sync 后原子替换原文件
+          {{ t('tools.common.atomicWriteHint') }}
         </span>
         <div class="flex items-center gap-2 shrink-0">
           <button
@@ -808,7 +837,7 @@ function handleClose() {
             :disabled="isRunning"
             @click="handleClose"
           >
-            {{ result ? '关闭' : '取消' }}
+            {{ result ? t('tools.common.close') : t('tools.common.cancel') }}
           </button>
           <button
             type="button"
@@ -819,7 +848,7 @@ function handleClose() {
           >
             <Loader2 v-if="isRunning" class="w-3.5 h-3.5 animate-spin" />
             <Download v-else class="w-3.5 h-3.5" />
-            {{ isRunning ? '导出中...' : '开始导出' }}
+            {{ isRunning ? t('tools.common.exporting') : t('tools.common.startExport') }}
           </button>
         </div>
       </div>

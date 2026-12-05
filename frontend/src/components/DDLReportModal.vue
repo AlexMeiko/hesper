@@ -27,6 +27,7 @@ import {
   type MigrationStepResult,
 } from '@/api/types'
 import { useConnectionsStore } from '@/stores/connections'
+import { useI18n } from '@/i18n'
 import { useUiStore, type DDLReportModalState } from '@/stores/ui'
 import { describeRemoval, describeStepCompletion } from '@/utils/cleanupReport'
 import { runWithSSHChallenges } from '@/utils/sshChallenge'
@@ -34,6 +35,7 @@ import BaseModal from './BaseModal.vue'
 
 const uiStore = useUiStore()
 const connStore = useConnectionsStore()
+const { t } = useI18n()
 
 const state = computed(() => uiStore.ddlReportModal)
 const report = computed(() => state.value?.report ?? null)
@@ -73,35 +75,35 @@ const displayTargetSummary = computed(() => {
 })
 
 const modalTitle = computed(() => {
-  if (!report.value) return '执行报告'
-  if (report.value.action === CleanupAction.CleanupActionTruncate) return '清空表执行报告'
-  if (report.value.action === CleanupAction.CleanupActionDrop) return '删除对象执行报告'
-  return '表结构变更执行报告'
+  if (!report.value) return t('wb.ddlReport.titleDefault')
+  if (report.value.action === CleanupAction.CleanupActionTruncate) return t('wb.ddlReport.titleTruncate')
+  if (report.value.action === CleanupAction.CleanupActionDrop) return t('wb.ddlReport.titleDrop')
+  return t('wb.ddlReport.titleDesigner')
 })
 
 const overallBadge = computed(() => {
   switch (report.value?.overallStatus) {
     case 'succeeded':
-      return { label: '全部生效', cls: 'bg-success-soft text-success' }
+      return { label: t('wb.ddlReport.statusSucceeded'), cls: 'bg-success-soft text-success' }
     case 'rolled_back':
-      return { label: '已全部回滚', cls: 'bg-subtle text-ink-secondary' }
+      return { label: t('wb.ddlReport.statusRolledBack'), cls: 'bg-subtle text-ink-secondary' }
     case 'partial_applied':
-      return { label: '部分已生效', cls: 'bg-warning-soft text-warning' }
+      return { label: t('wb.ddlReport.statusPartial'), cls: 'bg-warning-soft text-warning' }
     case 'outcome_unknown':
-      return { label: '存在结果未知步骤', cls: 'bg-danger-soft text-danger' }
+      return { label: t('wb.ddlReport.statusUnknown'), cls: 'bg-danger-soft text-danger' }
     default:
-      return { label: '执行失败', cls: 'bg-danger-soft text-danger' }
+      return { label: t('wb.ddlReport.statusFailed'), cls: 'bg-danger-soft text-danger' }
   }
 })
 
 const atomicityLabel = computed(() => {
   switch (report.value?.planAtomicity) {
     case DDLAtomicity.AtomicityTransactional:
-      return '事务执行'
+      return t('wb.ddlReport.atomicityTransactional')
     case DDLAtomicity.AtomicitySingleStmt:
-      return '单语句执行'
+      return t('wb.ddlReport.atomicitySingleStmt')
     case DDLAtomicity.AtomicityNonAtomic:
-      return '非原子逐项执行'
+      return t('wb.ddlReport.atomicityNonAtomic')
     default:
       return ''
   }
@@ -138,15 +140,15 @@ const verifyActionKind = computed<'verify_table_data' | 'verify_object_exists' |
 function stepBadge(outcome: StepOutcome) {
   switch (outcome) {
     case StepOutcome.StepApplied:
-      return { label: '已生效', cls: 'bg-success-soft text-success', icon: CheckCircle2 }
+      return { label: t('wb.ddlReport.stepApplied'), cls: 'bg-success-soft text-success', icon: CheckCircle2 }
     case StepOutcome.StepRolledBack:
-      return { label: '已回滚', cls: 'bg-subtle text-ink-secondary', icon: RotateCcw }
+      return { label: t('wb.ddlReport.stepRolledBack'), cls: 'bg-subtle text-ink-secondary', icon: RotateCcw }
     case StepOutcome.StepFailed:
-      return { label: '失败', cls: 'bg-danger-soft text-danger', icon: XCircle }
+      return { label: t('wb.ddlReport.stepFailed'), cls: 'bg-danger-soft text-danger', icon: XCircle }
     case StepOutcome.StepNotRun:
-      return { label: '未执行', cls: 'bg-subtle text-ink-muted', icon: CircleSlash }
+      return { label: t('wb.ddlReport.stepNotRun'), cls: 'bg-subtle text-ink-muted', icon: CircleSlash }
     case StepOutcome.StepOutcomeUnknown:
-      return { label: '结果未知', cls: 'bg-danger text-white', icon: HelpCircle }
+      return { label: t('wb.ddlReport.stepUnknown'), cls: 'bg-danger text-white', icon: HelpCircle }
     default:
       return { label: String(outcome), cls: 'bg-subtle text-ink-muted', icon: HelpCircle }
   }
@@ -179,15 +181,17 @@ function collectUnknownVerifyTargets(): string[] {
 function dropCheckLabel(r: DropVerifyTargetResult): string {
   switch (r.status) {
     case DropVerifyStatus.DropVerifyVisible:
-      return `同名对象当前可见 (${(r.actualKind && kindLabels[r.actualKind]) || '其他类型'})`
+      return t('wb.ddlReport.dropVerifyVisible', {
+        kind: (r.actualKind && getKindLabel(r.actualKind)) || t('wb.ddlReport.kindOtherShort'),
+      })
     case DropVerifyStatus.DropVerifyNotFound:
-      return '当前账号目录中未见'
+      return t('wb.ddlReport.dropVerifyNotFound')
     case DropVerifyStatus.DropVerifyNoPrivilege:
-      return '无法核对：当前账号无权核对该目标'
+      return t('wb.ddlReport.verifyNoPrivilege')
     case DropVerifyStatus.DropVerifyNotChecked:
-      return r.disconnected ? '未核对：连接已断开，本对象未核对' : '未核对：核对已中止，本对象未核对'
+      return r.disconnected ? t('wb.ddlReport.dropVerifyDisconnected') : t('wb.ddlReport.dropVerifyAborted')
     default:
-      return '无法核对：目录读取失败'
+      return t('wb.ddlReport.dropVerifyReadFailed')
   }
 }
 
@@ -203,8 +207,8 @@ async function handleVerifyObjectExists() {
   if (targets.length === 0 || !snapshot) {
     const error =
       targets.length === 0
-        ? '报告中没有结果未知的目标对象'
-        : '报告缺少原执行目标信息，无法核对，请手动连接原目标核实'
+        ? t('wb.ddlReport.noUnknownObjects')
+        : t('wb.ddlReport.missingSnapshotDrop')
     dropCheck.value = { for: cur, results: [], error, batchWarning: '', checkedAt: null }
     return
   }
@@ -235,7 +239,7 @@ async function handleVerifyObjectExists() {
       dropCheck.value = {
         for: cur,
         results: [],
-        error: outcome.error?.message || '目录核对请求失败，请手动连接原目标核实',
+        error: outcome.error?.message || t('wb.ddlReport.dropVerifyRequestFailed'),
         batchWarning: '',
         checkedAt: null,
       }
@@ -265,37 +269,47 @@ const shownTableCheck = computed(() =>
   tableCheck.value && tableCheck.value.for === state.value ? tableCheck.value : null,
 )
 
-const kindLabels: Partial<Record<ObjectKind, string>> = {
-  [ObjectKind.ObjectTable]: '表',
-  [ObjectKind.ObjectView]: '视图',
-  [ObjectKind.ObjectMatView]: '物化视图',
-  [ObjectKind.ObjectSequence]: '序列',
+function getKindLabel(kind: ObjectKind): string | undefined {
+  switch (kind) {
+    case ObjectKind.ObjectTable:
+      return t('wb.ddlReport.kindTable')
+    case ObjectKind.ObjectView:
+      return t('wb.ddlReport.kindView')
+    case ObjectKind.ObjectMatView:
+      return t('wb.ddlReport.kindMatView')
+    case ObjectKind.ObjectSequence:
+      return t('wb.ddlReport.kindSequence')
+    default:
+      return undefined
+  }
 }
 
 // Each label says only what the check saw: rows written or deleted by other sessions look the same as a TRUNCATE
 // that did or did not take effect, so none of them claims the outcome of the step. Only the two "rows" labels
-// come from a read, and only of an object the check confirmed to be a table; "未读取" appears only where no row of
+// come from a read, and only of an object the check confirmed to be a table; "not read" appears only where no row of
 // the object was read. A table left unchecked names a lost connection only when the check confirmed it.
 function tableCheckLabel(r: CleanupVerifyTargetResult): string {
   switch (r.status) {
     case CleanupVerifyStatus.VerifyHasVisibleRows:
-      return '核对时有可见行 (当前账号可见)'
+      return t('wb.ddlReport.tableVerifyHasRows')
     case CleanupVerifyStatus.VerifyNoVisibleRows:
-      return '核对时无可见行 (仅限当前账号可见的范围)'
+      return t('wb.ddlReport.tableVerifyNoRows')
     case CleanupVerifyStatus.VerifyTargetMissing:
-      return '无法核对：原名称下未找到该表'
+      return t('wb.ddlReport.tableVerifyMissing')
     case CleanupVerifyStatus.VerifyKindChanged:
-      return `无法核对：该名称现在是${(r.actualKind && kindLabels[r.actualKind]) || '其他类型的对象'}，未读取`
+      return t('wb.ddlReport.tableVerifyKindChanged', {
+        kind: (r.actualKind && getKindLabel(r.actualKind)) || t('wb.ddlReport.kindOtherObject'),
+      })
     case CleanupVerifyStatus.VerifyKindUnconfirmed:
-      return '无法核对：目录中查不到该名称 (可能已不存在，或当前账号无权查看)，无法确认它是表，未读取'
+      return t('wb.ddlReport.tableVerifyKindUnconfirmed')
     case CleanupVerifyStatus.VerifySchemaChanged:
-      return '无法核对：核对期间所属 Schema 被改名或替换，无法确认核对的是原表，未读取'
+      return t('wb.ddlReport.tableVerifySchemaChanged')
     case CleanupVerifyStatus.VerifyNoPrivilege:
-      return '无法核对：当前账号无权核对该目标'
+      return t('wb.ddlReport.verifyNoPrivilege')
     case CleanupVerifyStatus.VerifyNotChecked:
-      return r.disconnected ? '未核对：连接已断开，本表未核对' : '未核对：核对已中止，本表未核对'
+      return r.disconnected ? t('wb.ddlReport.tableVerifyDisconnected') : t('wb.ddlReport.tableVerifyAborted')
     default:
-      return '无法核对：读取失败'
+      return t('wb.ddlReport.tableVerifyReadFailed')
   }
 }
 
@@ -313,7 +327,7 @@ async function handleVerifyTableData() {
   const targets = collectUnknownVerifyTargets()
   const snapshot = cur.targetSnapshot
   if (targets.length === 0 || !snapshot) {
-    const error = targets.length === 0 ? '报告中没有结果未知的目标表' : '报告缺少原执行目标信息，无法核对'
+    const error = targets.length === 0 ? t('wb.ddlReport.noUnknownTables') : t('wb.ddlReport.missingSnapshotTable')
     tableCheck.value = { for: cur, results: [], error, checkedAt: null }
     return
   }
@@ -344,7 +358,7 @@ async function handleVerifyTableData() {
       tableCheck.value = {
         for: cur,
         results: [],
-        error: outcome.error?.message || '核对请求失败',
+        error: outcome.error?.message || t('wb.ddlReport.tableVerifyRequestFailed'),
         checkedAt: null,
       }
       return
@@ -397,44 +411,44 @@ async function handleVerifyTableData() {
         <div class="flex items-start gap-2">
           <AlertOctagon class="w-4 h-4 shrink-0 mt-0.5" />
           <div class="space-y-1 min-w-0">
-            <div class="font-semibold text-[13px]">存在结果未知步骤，请先核对数据库现状，切勿直接重试</div>
+            <div class="font-semibold text-[13px]">{{ t('wb.ddlReport.unknownBannerTitle') }}</div>
             <p class="m-0 leading-relaxed">
-              对应语句已发送至数据库，但在收到最终确认前连接中断或发生未知传输异常，因此无法确认该步骤是否已经生效。
+              {{ t('wb.ddlReport.unknownBannerBody') }}
             </p>
             <p
               v-if="displayTargetSummary"
               data-testid="ddl-report-target-summary"
               class="m-0 font-mono-tabular text-[11px] opacity-90 break-all"
             >
-              原执行目标：{{ displayTargetSummary }}
+              {{ t('wb.ddlReport.originalTarget', { target: displayTargetSummary }) }}
             </p>
             <p
               v-if="isTargetChanged"
               data-testid="ddl-report-target-changed-notice"
               class="m-0 font-semibold"
             >
-              原连接配置或状态已变化，已停用自动核对以避免误读其他目标。请手动连接上述原目标核实现状。
+              {{ t('wb.ddlReport.targetChangedNotice') }}
             </p>
             <p
               v-else-if="verifyActionKind === 'verify_object_exists'"
               data-testid="ddl-verify-drop-note"
               class="m-0 font-medium"
             >
-              点击核对后，将按原执行目标快照在只读连接上查询本次待核对对象是否在目录中可见及其类型；即使看见同名对象也可能是事后重建的，原报告仍保留结果未知状态。
+              {{ t('wb.ddlReport.verifyDropNote') }}
             </p>
             <p
               v-else-if="verifyActionKind === 'verify_table_data'"
               data-testid="ddl-verify-table-note"
               class="m-0 font-medium"
             >
-              点击核对后，将在原执行目标上逐表只读检查是否还有当前账号可见的行：先确认该名称仍是一张表，再从这张表最多读取一行常量，不读取业务列，也不改动已打开的标签、筛选和草稿。
+              {{ t('wb.ddlReport.verifyTableNote') }}
             </p>
             <p
               v-else-if="verifyActionKind === 'verify_table_ddl'"
               data-testid="ddl-verify-designer-note"
               class="m-0 font-medium"
             >
-              请在表设计器中点击「重新加载」或通过「结构 / DDL」核实目标表的当前列、索引、约束与触发器现状，确认实际生效状态后再决定后续操作，切勿直接重试。
+              {{ t('wb.ddlReport.verifyDesignerNote') }}
             </p>
           </div>
         </div>
@@ -453,7 +467,7 @@ async function handleVerifyTableData() {
           >
             <Loader2 v-if="verifying" class="w-3.5 h-3.5 animate-spin" />
             <RefreshCw v-else class="w-3.5 h-3.5" />
-            核对原目标对象是否存在
+            {{ t('wb.ddlReport.verifyObjectsBtn') }}
           </button>
 
           <button
@@ -466,7 +480,7 @@ async function handleVerifyTableData() {
           >
             <Loader2 v-if="verifying" class="w-3.5 h-3.5 animate-spin" />
             <Database v-else class="w-3.5 h-3.5" />
-            只读核对目标表现状
+            {{ t('wb.ddlReport.verifyTableDataBtn') }}
           </button>
         </div>
 
@@ -476,13 +490,13 @@ async function handleVerifyTableData() {
           class="rounded border border-danger/40 bg-surface text-ink p-2.5 space-y-1.5"
         >
           <div class="flex flex-wrap items-baseline justify-between gap-2">
-            <span class="font-semibold">只读目录核对结果</span>
+            <span class="font-semibold">{{ t('wb.ddlReport.dropCheckResultsTitle') }}</span>
             <span
               v-if="!shownDropCheck.error && shownDropCheck.checkedAt && shownDropCheck.results.length > 0"
               data-testid="ddl-verify-drop-time"
               class="text-[11px] text-ink-muted"
             >
-              本批核对完成于 {{ formatCheckTime(shownDropCheck.checkedAt) }}，即使同名对象当前可见也可能是事后重建的，不能证明删除是否生效
+              {{ t('wb.ddlReport.dropCheckCompletedAt', { time: formatCheckTime(shownDropCheck.checkedAt) }) }}
             </span>
           </div>
           <p
@@ -490,7 +504,7 @@ async function handleVerifyTableData() {
             data-testid="ddl-verify-drop-error"
             class="m-0 text-danger break-all"
           >
-            核对未完成：{{ shownDropCheck.error }}
+            {{ t('wb.ddlReport.verifyIncomplete', { error: shownDropCheck.error }) }}
           </p>
           <template v-else>
             <p
@@ -528,13 +542,13 @@ async function handleVerifyTableData() {
           class="rounded border border-danger/40 bg-surface text-ink p-2.5 space-y-1.5"
         >
           <div class="flex flex-wrap items-baseline justify-between gap-2">
-            <span class="font-semibold">只读核对结果</span>
+            <span class="font-semibold">{{ t('wb.ddlReport.tableCheckResultsTitle') }}</span>
             <span
               v-if="!shownTableCheck.error && shownTableCheck.checkedAt && shownTableCheck.results.length > 0"
               data-testid="ddl-verify-table-time"
               class="text-[11px] text-ink-muted"
             >
-              本批核对完成于 {{ formatCheckTime(shownTableCheck.checkedAt) }}，各表结果仅说明各自读取当时的现状，不能证明清空是否生效
+              {{ t('wb.ddlReport.tableCheckCompletedAt', { time: formatCheckTime(shownTableCheck.checkedAt) }) }}
             </span>
           </div>
           <p
@@ -542,7 +556,7 @@ async function handleVerifyTableData() {
             data-testid="ddl-verify-table-error"
             class="m-0 text-danger break-all"
           >
-            核对未完成：{{ shownTableCheck.error }}
+            {{ t('wb.ddlReport.verifyIncomplete', { error: shownTableCheck.error }) }}
           </p>
           <ul v-else class="m-0 p-0 list-none space-y-1">
             <li
@@ -574,7 +588,7 @@ async function handleVerifyTableData() {
       >
         <AlertTriangle class="w-4 h-4 shrink-0 mt-0.5" />
         <div class="space-y-0.5 min-w-0">
-          <div class="font-semibold">执行告警 / 恢复提示</div>
+          <div class="font-semibold">{{ t('wb.ddlReport.saveWarningTitle') }}</div>
           <p class="m-0 leading-relaxed whitespace-pre-wrap break-all select-text">
             {{ report.saveWarning }}
           </p>
@@ -583,15 +597,15 @@ async function handleVerifyTableData() {
 
       <!-- Summary Counters -->
       <div class="rounded-lg border border-border bg-subtle px-3 py-2 flex flex-wrap items-center gap-4 text-ink-secondary">
-        <span>已生效：<strong class="text-success">{{ report.succeededCount }}</strong></span>
+        <span>{{ t('wb.ddlReport.summaryApplied') }}<strong class="text-success">{{ report.succeededCount }}</strong></span>
         <span
           v-if="(report.stepResults ?? []).some((s) => s.outcome === StepOutcome.StepRolledBack)"
         >
-          已回滚：<strong class="text-ink">{{ (report.stepResults ?? []).filter((s) => s.outcome === StepOutcome.StepRolledBack).length }}</strong>
+          {{ t('wb.ddlReport.summaryRolledBack') }}<strong class="text-ink">{{ (report.stepResults ?? []).filter((s) => s.outcome === StepOutcome.StepRolledBack).length }}</strong>
         </span>
-        <span>失败：<strong class="text-danger">{{ report.failedCount }}</strong></span>
-        <span>结果未知：<strong class="text-danger">{{ report.unknownCount }}</strong></span>
-        <span>总步数：<strong class="text-ink">{{ (report.stepResults ?? []).length }}</strong></span>
+        <span>{{ t('wb.ddlReport.summaryFailed') }}<strong class="text-danger">{{ report.failedCount }}</strong></span>
+        <span>{{ t('wb.ddlReport.summaryUnknown') }}<strong class="text-danger">{{ report.unknownCount }}</strong></span>
+        <span>{{ t('wb.ddlReport.summaryTotal') }}<strong class="text-ink">{{ (report.stepResults ?? []).length }}</strong></span>
       </div>
       <p v-if="completionSummary" data-testid="ddl-report-completion-summary" class="m-0 text-ink-secondary">
         {{ completionSummary }}
@@ -622,7 +636,7 @@ async function handleVerifyTableData() {
                 <component :is="stepBadge(step.outcome).icon" class="w-3 h-3" />
                 {{ stepBadge(step.outcome).label }}
               </span>
-              <span class="font-medium text-ink truncate">步骤 {{ step.index + 1 }} · {{ step.title }}</span>
+              <span class="font-medium text-ink truncate">{{ t('wb.common.stepTitle', { index: step.index + 1, title: step.title }) }}</span>
             </div>
 
             <div class="flex flex-wrap items-center gap-1">
@@ -668,7 +682,7 @@ async function handleVerifyTableData() {
           class="btn btn-primary"
           @click="uiStore.closeDdlReportModal()"
         >
-          关闭
+          {{ t('wb.common.close') }}
         </button>
       </div>
     </template>

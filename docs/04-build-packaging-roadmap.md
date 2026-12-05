@@ -29,6 +29,14 @@ GitHub Actions 工作流 `Build Desktop Clients` (`.github/workflows/go.yml`) �
 2. **严格主机白名单与重定向校验**：API 元数据拉取 (`<= 2 MiB`)、校验清单拉取 (`<= 256 KiB`)、安装包流式下载 (`<= 512 MiB`) 及所有 HTTP 重定向 (`CheckRedirect`) 均强制校验 HTTPS 与官方 GitHub 域名白名单；浏览器打开外部发布页 (`OpenReleaseURL`) 仅允许 `https://github.com/AlexMeiko/hesper/...`。
 3. **强制 SHA-256 校验与原子落盘**：仅当当前平台资产在发布页 `SHA256SUMS` / `SHA256SUMS-windows.txt` 中匹配到合法 64 位 SHA-256 摘要时才开放直连下载；下载流先写入目标目录唯一临时文件并实时计算摘要，核对一致且 `Sync` 后原子替换目标路径，若校验失败、取消或发生 I/O 错误则立即删除临时文件且不覆写已有文件。Hesper **绝不自动执行**下载的安装包，由用户按平台手动解压或替换运行；Linux 下载的 `.AppImage` 默认不附加可执行权限，启动前需按实际保存路径手动赋予执行权限，例如 `chmod u+x -- "Hesper-0.6.0-x86_64.AppImage"`。
 
+### 1.4 跨平台系统语言检测与多语言支持 (纯 Go，零 CGO)
+
+应用支持 `zh-CN` (简体中文) 与 `en-US` (English) 双语界面，默认在首次启动时自动跟随操作系统语言，并可在「偏好设置 -> 语言 / Language」手动切换并持久化于 `localStorage` (`sqlm:locale`)：
+
+1. **Windows (`internal/platform/locale_windows.go`)**：以纯 Go `CGO_ENABLED=0` 方式懒加载 `kernel32.dll`，优先通过 `GetUserPreferredUILanguages` 读取用户首选 UI 显示语言，回退 `GetUserDefaultLocaleName` 及 POSIX 环境变量 (`LC_ALL`/`LC_MESSAGES`/`LANG`/`LANGUAGE`)，并与 `internal/platform/locale_common.go` 共用归一化逻辑，无需额外 CGO 依赖。
+2. **Linux / Unix (`internal/platform/locale_unix.go`)**：按 POSIX 优先级依次读取 `LC_ALL` → `LC_MESSAGES` → `LANG` → `LANGUAGE`，将 `zh_CN.UTF-8` 等标签归一化为 BCP-47 形式 (`zh-CN`)，并安全忽略 `C` / `POSIX` / `C.UTF-8`。
+3. **前端回退与响应式切换**：后端在 `UpdaterService.GetAppInfo` 中通过 `AppInfo.systemLocale` 下发操作系统语言，前端 `useSettingsStore` 结合浏览器/WebView `navigator.languages` 与 `languagechange` 事件在 `system` 模式下实时解析有效界面语言 (`zh*` → `zh-CN`，其余 → `en-US`)。
+
 ---
 
 ## 2. Linux 桌面兼容防护 (Ubuntu / Debian / CachyOS)

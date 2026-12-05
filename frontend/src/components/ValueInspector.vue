@@ -2,6 +2,7 @@
 import { computed, nextTick, ref, watch } from 'vue'
 import { AlertTriangle, Braces, Check, Copy, Download, Pilcrow } from 'lucide-vue-next'
 import { CellInputMode, streamUrl, ValueKind } from '@/api/types'
+import { useI18n } from '@/i18n'
 import { useGridEditStore } from '@/stores/gridEdit'
 import { useSettingsStore } from '@/stores/settings'
 import { useUiStore } from '@/stores/ui'
@@ -14,6 +15,7 @@ import CellText from './CellText.vue'
 const settings = useSettingsStore()
 const uiStore = useUiStore()
 const gridEdit = useGridEditStore()
+const { t } = useI18n()
 
 // Shared editable cell buffer opened in full-size modal surface
 const activeModalEditor = computed(() => {
@@ -75,7 +77,7 @@ watch(
       try {
         const res = await fetch(streamUrl(cell.streamRef))
         if (!res.ok) {
-          streamError.value = `按需读取大对象失败 (HTTP ${res.status})，可能已随快照释放`
+          streamError.value = t('wb.valueInspector.streamHttpError', { status: res.status })
           return
         }
         if (cell.kind === ValueKind.KindBinary) {
@@ -86,7 +88,7 @@ watch(
           fullText.value = await res.text()
         }
       } catch (err) {
-        streamError.value = `加载流式内容失败: ${String(err)}`
+        streamError.value = t('wb.valueInspector.streamLoadError', { error: String(err) })
       } finally {
         streamLoading.value = false
       }
@@ -123,7 +125,9 @@ const lengthSummary = computed(() => {
     const text = dv.text ?? ''
     const len = text.length
     const bytes = new TextEncoder().encode(text).length
-    return bytes !== len ? `${len} 字符 · ${formatBytes(bytes)}` : `${len} 字符`
+    return bytes !== len
+      ? t('wb.valueInspector.charAndBytes', { count: len, bytes: formatBytes(bytes) })
+      : t('wb.valueInspector.charCount', { count: len })
   }
   if (!readOnlyItem.value) return ''
   const { cell } = readOnlyItem.value
@@ -133,22 +137,28 @@ const lengthSummary = computed(() => {
   }
   const len = rawText.value.length
   const bytes = new TextEncoder().encode(rawText.value).length
-  return bytes !== len ? `${len} 字符 · ${formatBytes(bytes)}` : `${len} 字符`
+  return bytes !== len
+    ? t('wb.valueInspector.charAndBytes', { count: len, bytes: formatBytes(bytes) })
+    : t('wb.valueInspector.charCount', { count: len })
 })
 
 const modalTitle = computed(() => {
-  if (activeModalEditor.value) return `${activeModalEditor.value.column.name} · 编辑单元格`
+  if (activeModalEditor.value) {
+    return t('wb.valueInspector.editCellTitle', { column: activeModalEditor.value.column.name })
+  }
   return readOnlyItem.value?.column.name ?? ''
 })
 
 const modalSubtitle = computed(() => {
   if (activeModalEditor.value) {
     const ed = activeModalEditor.value
-    return `行 ${ed.rowLabel} · ${ed.typeLabel} · ${lengthSummary.value}`
+    return `${t('wb.valueInspector.rowLabel', { row: ed.rowLabel })} · ${ed.typeLabel} · ${lengthSummary.value}`
   }
   if (!readOnlyItem.value) return ''
   const col = readOnlyItem.value.column
-  const rowText = readOnlyItem.value.rowLabel ? `行 ${readOnlyItem.value.rowLabel}` : `第 ${readOnlyItem.value.rowIndex + 1} 行`
+  const rowText = readOnlyItem.value.rowLabel
+    ? t('wb.valueInspector.rowLabel', { row: readOnlyItem.value.rowLabel })
+    : t('wb.valueInspector.rowNumber', { row: readOnlyItem.value.rowIndex + 1 })
   return `${rowText} · ${col.databaseType || col.kind} · ${lengthSummary.value}`
 })
 
@@ -162,7 +172,7 @@ async function copyContent() {
           ? 'DEFAULT'
           : dv.text ?? ''
     if (await copyToClipboard(textToCopy)) {
-      uiStore.notify('success', '已复制当前编辑原文')
+      uiStore.notify('success', t('wb.valueInspector.copiedDraft'))
     }
     return
   }
@@ -171,7 +181,7 @@ async function copyContent() {
     const isPreviewOnly = Boolean(readOnlyItem.value.cell.truncated && !fullText.value)
     uiStore.notify(
       isPreviewOnly ? 'warning' : 'success',
-      isPreviewOnly ? '已复制预览文本 (后端截断)' : '已复制完整原文',
+      isPreviewOnly ? t('wb.valueInspector.copiedTruncatedPreview') : t('wb.valueInspector.copiedFullText'),
     )
   }
 }
@@ -266,7 +276,7 @@ function onEditorKeydown(ev: KeyboardEvent) {
               :class="activeModalEditor.draftValue.mode === CellInputMode.CellInputLiteral ? 'btn-active' : ''"
               @click="setModeLiteral"
             >
-              文本
+              {{ t('wb.common.text') }}
             </button>
             <button
               v-if="activeModalEditor.allowNull"
@@ -290,10 +300,14 @@ function onEditorKeydown(ev: KeyboardEvent) {
             </button>
           </template>
           <template v-else-if="readOnlyItem">
-            <span>只读预览</span>
-            <span v-if="isEmptyStringCell(readOnlyItem.cell)">· 空字符串 (长度 0，非 NULL)</span>
+            <span>{{ t('wb.valueInspector.readOnlyPreview') }}</span>
+            <span v-if="isEmptyStringCell(readOnlyItem.cell)">{{ t('wb.valueInspector.emptyStringBadge') }}</span>
             <span v-else-if="readOnlyItem.cell.truncated && !fullText" class="text-warning">
-              · 当前仅展示截断预览{{ readOnlyItem.cell.streamRef ? '' : ' (无流式原文句柄)' }}
+              {{
+                readOnlyItem.cell.streamRef
+                  ? t('wb.valueInspector.truncatedPreviewOnly')
+                  : t('wb.valueInspector.truncatedPreviewNoStream')
+              }}
             </span>
           </template>
         </div>
@@ -305,11 +319,11 @@ function onEditorKeydown(ev: KeyboardEvent) {
               type="button"
               data-testid="inspector-format-json-btn"
               class="btn btn-xs"
-              title="无损格式化 JSON (保持大整数、转义与键顺序不变)"
+              :title="t('wb.valueInspector.formatJsonTitle')"
               @click="formatEditorJson"
             >
               <Braces class="w-3 h-3" />
-              格式化 JSON
+              {{ t('wb.valueInspector.formatJson') }}
             </button>
             <button
               v-if="activeModalEditor.isJson && activeModalEditor.draftValue.mode === CellInputMode.CellInputLiteral"
@@ -318,7 +332,7 @@ function onEditorKeydown(ev: KeyboardEvent) {
               class="btn btn-xs"
               @click="minifyEditorJson"
             >
-              压缩
+              {{ t('wb.valueInspector.minify') }}
             </button>
           </template>
           <template v-else-if="readOnlyItem">
@@ -330,7 +344,7 @@ function onEditorKeydown(ev: KeyboardEvent) {
               @click="prettyJson = !prettyJson"
             >
               <Braces class="w-3 h-3" />
-              {{ prettyJson ? '已格式化' : '原始 JSON' }}
+              {{ prettyJson ? t('wb.valueInspector.formattedJson') : t('wb.valueInspector.rawJson') }}
             </button>
 
             <button
@@ -338,17 +352,17 @@ function onEditorKeydown(ev: KeyboardEvent) {
               type="button"
               class="btn btn-xs"
               :class="settings.showWhitespace ? 'btn-active' : ''"
-              title="显示/隐藏空格、制表符、换行与零宽字符"
+              :title="t('wb.valueInspector.whitespaceTitle')"
               @click="settings.toggleWhitespace()"
             >
               <Pilcrow class="w-3 h-3" />
-              空白符
+              {{ t('wb.common.whitespace') }}
             </button>
           </template>
 
           <button type="button" class="btn btn-xs" @click="copyContent">
             <Copy class="w-3 h-3" />
-            复制原文
+            {{ t('wb.valueInspector.copyRaw') }}
           </button>
 
           <a
@@ -358,7 +372,7 @@ function onEditorKeydown(ev: KeyboardEvent) {
             class="btn btn-xs no-underline"
           >
             <Download class="w-3 h-3" />
-            下载
+            {{ t('wb.common.download') }}
           </a>
         </div>
       </div>
@@ -375,10 +389,10 @@ function onEditorKeydown(ev: KeyboardEvent) {
         style="font-size: var(--editor-font-size)"
         :placeholder="
           activeModalEditor.draftValue.mode === CellInputMode.CellInputNull
-            ? '当前已选 NULL (直接输入可切回文本，Ctrl+Enter 应用到草稿)'
+            ? t('wb.valueInspector.placeholderNull')
             : activeModalEditor.draftValue.mode === CellInputMode.CellInputDefault
-              ? '当前已选 DEFAULT (直接输入可切回文本，Ctrl+Enter 应用到草稿)'
-              : '输入单元格内容 (Ctrl+Enter 应用到草稿)'
+              ? t('wb.valueInspector.placeholderDefault')
+              : t('wb.valueInspector.placeholderText')
         "
         @keydown="onEditorKeydown"
       />
@@ -395,11 +409,11 @@ function onEditorKeydown(ev: KeyboardEvent) {
         class="flex items-start gap-2 rounded-lg border border-warning bg-warning-soft text-warning px-3 py-2 text-xs"
       >
         <AlertTriangle class="w-4 h-4 shrink-0 mt-0.5" />
-        <span>只读原因：{{ readOnlyItem.readOnlyReason }}</span>
+        <span>{{ t('wb.valueInspector.readOnlyReason', { reason: readOnlyItem.readOnlyReason }) }}</span>
       </div>
 
       <div v-if="streamLoading" class="text-xs py-10 text-center text-ink-muted">
-        正在通过 /stream 按需加载完整数据...
+        {{ t('wb.valueInspector.loadingStream') }}
       </div>
 
       <div v-else-if="streamError" class="rounded-md p-3 text-xs bg-danger-soft text-danger">
@@ -414,7 +428,7 @@ function onEditorKeydown(ev: KeyboardEvent) {
         v-else-if="isEmptyStringCell(readOnlyItem.cell)"
         class="py-8 text-center font-mono-tabular text-xs text-ink-faint"
       >
-        "" (空字符串，长度为 0，与 NULL 不同)
+        {{ t('wb.valueInspector.emptyStringDetail') }}
       </div>
 
       <pre
@@ -435,12 +449,12 @@ function onEditorKeydown(ev: KeyboardEvent) {
     <template v-if="isEditable && activeModalEditor" #footer>
       <div class="flex flex-wrap items-center justify-between gap-2 w-full">
         <span class="text-xs text-ink-muted font-mono-tabular">
-          <template v-if="activeModalEditor.draftValue.mode === CellInputMode.CellInputNull">将设为 SQL NULL</template>
-          <template v-else-if="activeModalEditor.draftValue.mode === CellInputMode.CellInputDefault">将恢复数据库 DEFAULT</template>
-          <template v-else>文本原文 ({{ (activeModalEditor.draftValue.text ?? '').length }} 字符)</template>
+          <template v-if="activeModalEditor.draftValue.mode === CellInputMode.CellInputNull">{{ t('wb.valueInspector.willSetSqlNull') }}</template>
+          <template v-else-if="activeModalEditor.draftValue.mode === CellInputMode.CellInputDefault">{{ t('wb.valueInspector.willUseDbDefault') }}</template>
+          <template v-else>{{ t('wb.valueInspector.rawTextLength', { count: (activeModalEditor.draftValue.text ?? '').length }) }}</template>
         </span>
         <div class="flex items-center gap-2 ml-auto">
-          <button type="button" class="btn btn-sm" @click="handleClose">取消</button>
+          <button type="button" class="btn btn-sm" @click="handleClose">{{ t('wb.common.cancel') }}</button>
           <button
             type="button"
             data-testid="value-inspector-save-btn"
@@ -448,7 +462,7 @@ function onEditorKeydown(ev: KeyboardEvent) {
             @click="commitEdit"
           >
             <Check class="w-3.5 h-3.5" />
-            应用到草稿 (Ctrl+Enter)
+            {{ t('wb.valueInspector.applyToDraft') }}
           </button>
         </div>
       </div>

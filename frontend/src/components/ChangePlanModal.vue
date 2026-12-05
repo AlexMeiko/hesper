@@ -24,6 +24,7 @@ import {
   type TableIdentity,
 } from '@/api/types'
 import { useConnectionsStore } from '@/stores/connections'
+import { useI18n } from '@/i18n'
 import { useGridEditStore, type CommitUnknownContext } from '@/stores/gridEdit'
 import { useUiStore } from '@/stores/ui'
 import { useWorkspaceStore } from '@/stores/workspace'
@@ -38,6 +39,7 @@ const uiStore = useUiStore()
 const wsStore = useWorkspaceStore()
 const connStore = useConnectionsStore()
 const gridEdit = useGridEditStore()
+const { t } = useI18n()
 
 const tabId = computed(() => uiStore.changePlanTabId)
 const tab = computed(() => (tabId.value ? wsStore.findBrowseTab(tabId.value) ?? null : null))
@@ -150,7 +152,7 @@ async function loadPreview(activeTabId: string, seq: number) {
   if (connStore.isSavingConnection(curTab.connectionId)) {
     previewError.value = {
       code: ErrorCode.ErrInvalidArgument,
-      message: '连接配置正在保存中，请等待保存完成后再重新预览',
+      message: t('wb.changePlan.savingConnPreviewErr'),
       retrySafe: false,
     }
     return
@@ -159,7 +161,7 @@ async function loadPreview(activeTabId: string, seq: number) {
   if (gridEdit.hasPostCommitRefreshError(activeTabId)) {
     previewError.value = {
       code: ErrorCode.ErrInvalidArgument,
-      message: '上一批变更已提交但刷新表数据失败，请先重新读取表数据',
+      message: t('wb.changePlan.postCommitRefreshErr'),
       retrySafe: false,
     }
     return
@@ -167,7 +169,7 @@ async function loadPreview(activeTabId: string, seq: number) {
 
   if (wsStore.isBrowseTabStale(curTab)) {
     previewStaleReason.value =
-      curTab.droppedNotice || curTab.staleConnectionNotice || '连接状态已变更，当前页草稿已失效，请重新读取表数据后再预览'
+      curTab.droppedNotice || curTab.staleConnectionNotice || t('wb.changePlan.staleOnOpen')
     return
   }
 
@@ -230,7 +232,7 @@ async function loadPreview(activeTabId: string, seq: number) {
     previewStaleReason.value =
       latestTab?.droppedNotice ||
       latestTab?.staleConnectionNotice ||
-      '预览期间草稿或连接状态已变化，当前预览已失效'
+      t('wb.changePlan.staleDuringPreview')
     return
   }
 
@@ -294,9 +296,9 @@ watch(
       connStore.getConnectionEpoch(tab.value.connectionId) !== previewConnEpoch.value
     ) {
       previewStaleReason.value =
-        tab.value.staleConnectionNotice || '连接状态已变化，旧变更计划已失效，请重新读取表数据'
+        tab.value.staleConnectionNotice || t('wb.changePlan.connChangedStale')
     } else if (gridEdit.getDraftVersion(tab.value.id) !== previewDraftVersion.value) {
-      previewStaleReason.value = '草稿内容已变化，旧变更计划已失效，请重新生成预览'
+      previewStaleReason.value = t('wb.changePlan.draftChangedStale')
     }
   },
 )
@@ -369,7 +371,7 @@ function buildUnknownSnapshot(
     stepsPreview: [...frozen.stepsPreview],
     refreshedOnSameTarget: false,
     targetInvalidatedReason: liveTab?.droppedNotice
-      ? `原目标数据库「${frozen.database}」已被删除，无法自动确认当前连接指向的仍是原目标`
+      ? t('wb.changePlan.droppedDbUnknownReason', { db: frozen.database })
       : liveTab?.staleConnectionNotice || undefined,
   }
 }
@@ -383,7 +385,7 @@ watch(isTabStale, (stale) => {
   previewStaleReason.value =
     tab.value.droppedNotice ||
     tab.value.staleConnectionNotice ||
-    '目标表或所属 Schema 已发生变化，当前预览已失效，请重新读取表数据后再预览'
+    t('wb.changePlan.schemaOrTableChanged')
 })
 
 async function submitPlan() {
@@ -471,13 +473,13 @@ async function submitPlan() {
         previewStaleReason.value =
           liveTab?.droppedNotice ||
           liveTab?.staleConnectionNotice ||
-          '连接状态或原目标库已变化，已中止 SSH 重试，请重新读取表数据'
+          t('wb.changePlan.sshRetryAborted')
       }
       return
     }
     const err: AppError = outcome.error ?? {
       code: ErrorCode.ErrCommitOutcomeUnknown,
-      message: '提交请求已发出，但未收到数据库可信回执，结果未知。',
+      message: t('wb.changePlan.applyNoReceipt'),
       retrySafe: false,
     }
 
@@ -538,7 +540,7 @@ async function submitPlan() {
         ? err
         : {
             code: ErrorCode.ErrCommitOutcomeUnknown,
-            message: '提交请求已发出，但未收到数据库可信回执，无法确认是否已提交。请先核对数据库数据，切勿重试。',
+            message: t('wb.changePlan.applyNoReceiptVerify'),
             detail: `${err.code}: ${err.message}${err.detail ? ` (${err.detail})` : ''}`,
             retrySafe: false,
           }
@@ -559,10 +561,14 @@ async function submitPlan() {
       uiStore.closeChangePlanModal()
     }
     const parts: string[] = []
-    if (resp.deleteCount > 0) parts.push(`删除 ${resp.deleteCount} 行`)
-    if (resp.updateCount > 0) parts.push(`修改 ${resp.updateCount} 行`)
-    if (resp.insertCount > 0) parts.push(`新增 ${resp.insertCount} 行`)
-    uiStore.notify('success', '事务提交成功', parts.join(' · ') || `共生效 ${resp.appliedCount} 步`)
+    if (resp.deleteCount > 0) parts.push(t('wb.common.rowCountDelete', { count: resp.deleteCount }))
+    if (resp.updateCount > 0) parts.push(t('wb.common.rowCountUpdate', { count: resp.updateCount }))
+    if (resp.insertCount > 0) parts.push(t('wb.common.rowCountInsert', { count: resp.insertCount }))
+    uiStore.notify(
+      'success',
+      t('wb.changePlan.commitSuccessTitle'),
+      parts.join(' · ') || t('wb.changePlan.appliedStepsFallback', { count: resp.appliedCount }),
+    )
     // If the browse tab target became stale/dropped while Apply was in flight, honor the committed
     // receipt & clear drafts, but skip auto-refresh so a recreated or switched table is not silently
     // presented as the result of this commit (leaving the manual reload button intact).
@@ -576,7 +582,7 @@ async function submitPlan() {
   if (resp.outcome === GridApplyOutcome.GridApplyUnknown) {
     const unknownErr: AppError = resp.error ?? {
       code: ErrorCode.ErrCommitOutcomeUnknown,
-      message: '事务 COMMIT 已发出，但在收到数据库确认前连接中断，结果未知。请先核对数据库实际数据，切勿重试。',
+      message: t('wb.changePlan.commitUnknownDefault'),
       retrySafe: false,
     }
     gridEdit.setCommitUnknown(activeTabId, buildUnknownSnapshot(frozenTarget, wsStore.findBrowseTab(activeTabId), unknownErr))
@@ -591,7 +597,7 @@ async function submitPlan() {
   gridEdit.finishSubmittingIdle(activeTabId)
   const err: AppError = resp.error ?? {
     code: ErrorCode.ErrInternal,
-    message: '事务未能提交并已回滚，本地草稿已保留',
+    message: t('wb.changePlan.notCommittedDefault'),
     retrySafe: false,
   }
   const cKey = resp.conflictRowKey || err.conflictRowKey || ''
@@ -636,20 +642,24 @@ async function copyAllPreviewSql() {
   if (steps.length === 0) return
   const text = steps.map((s) => `${s.previewSql.replace(/;\s*$/, '')};`).join('\n')
   if (await copyToClipboard(text)) {
-    uiStore.notify('success', '已复制全部预览 SQL')
+    uiStore.notify('success', t('wb.changePlan.copiedAllSql'))
   }
 }
 
 async function copySingleSql(sql: string) {
   if (await copyToClipboard(sql)) {
-    uiStore.notify('success', '已复制该步 SQL')
+    uiStore.notify('success', t('wb.changePlan.copiedSingleSql'))
   }
 }
 
 function closeAndLocateConflict() {
   const curTab = tab.value
   if (curTab && conflictRowKey.value) {
-    gridEdit.setConflict(curTab.id, conflictRowKey.value, applyError.value?.message ?? '检测到并发修改冲突')
+    gridEdit.setConflict(
+      curTab.id,
+      conflictRowKey.value,
+      applyError.value?.message ?? t('wb.changePlan.conflictDefault'),
+    )
   }
   uiStore.closeChangePlanModal()
 }
@@ -675,13 +685,13 @@ async function confirmResolveUnknown() {
     Boolean(curTab.droppedNotice) ||
     capturedConnEpoch !== ctx.connEpoch
   const ok = await uiStore.requestConfirm({
-    title: '确认已核对并结束未知批次',
+    title: t('wb.changePlan.resolveUnknownTitle'),
     message: wasConnChanged
-      ? `请确认你已在原目标 (${ctx.targetSummary}) 核实该批变更的实际结果。确认后将清除冻结摘要、旧草稿与旧计划并解除锁定。`
-      : `请确认你已对照当前表数据核实该批变更的实际结果 (注意新增行可能不在当前页、已改行可能不满足当前筛选)。确认后将清除冻结摘要与旧草稿并解除锁定。`,
+      ? t('wb.changePlan.resolveUnknownChangedMsg', { target: ctx.targetSummary })
+      : t('wb.changePlan.resolveUnknownSameTargetMsg'),
     tone: 'warning',
-    confirmLabel: '确认已核对，结束这批草稿',
-    cancelLabel: '继续核对',
+    confirmLabel: t('wb.changePlan.resolveUnknownConfirmLabel'),
+    cancelLabel: t('wb.changePlan.resolveUnknownCancelLabel'),
   })
   if (!ok) return
   const latestTab = wsStore.findBrowseTab(capturedTabId)
@@ -700,13 +710,15 @@ async function confirmResolveUnknown() {
     latestConnEpoch !== capturedConnEpoch ||
     latestConnChanged !== wasConnChanged
   ) {
-    uiStore.notify('warning', '核对期间目标状态已变化，请按最新提示重新确认')
+    uiStore.notify('warning', t('wb.changePlan.resolveUnknownStateChanged'))
     return
   }
   const needsReload = !latestCtx.refreshedOnSameTarget
   gridEdit.resolveCommitUnknown(capturedTabId)
   if (needsReload && !wsStore.isBrowseTabStale(latestTab)) {
-    wsStore.markBrowseTabStale(capturedTabId, '未知批次已结束，当前页仍为提交前旧视图，请重新读取表数据后再编辑')
+    wsStore.markBrowseTabStale(capturedTabId, t('wb.changePlan.resolveUnknownReloadNotice'), {
+      key: 'wb.changePlan.resolveUnknownReloadNotice',
+    })
   }
   if (uiStore.changePlanTabId === capturedTabId) {
     uiStore.closeChangePlanModal()
@@ -718,7 +730,7 @@ async function discardAndRefresh() {
   if (!activeId || gridEdit.isCommitUnknown(activeId) || gridEdit.isSubmitting(activeId)) return
   const ok = await wsStore.refreshBrowseTab(activeId, {
     reloadDetail: true,
-    actionLabel: '放弃未提交草稿并重新读取表数据',
+    actionLabel: t('wb.changePlan.discardAndReloadAction'),
   })
   if (ok && uiStore.changePlanTabId === activeId) {
     uiStore.closeChangePlanModal()
@@ -744,7 +756,7 @@ function handleClose() {
       <div class="flex items-center gap-2 min-w-0">
         <span class="w-2 h-4 rounded-full shrink-0" :style="{ background: envHex }" />
         <div class="min-w-0">
-          <div class="font-semibold text-sm text-ink truncate">预览并提交表格变更</div>
+          <div class="font-semibold text-sm text-ink truncate">{{ t('wb.changePlan.title') }}</div>
           <div class="text-[11px] font-mono-tabular text-ink-muted truncate mt-0.5">
             {{ conn?.name }} · {{ targetPath }}
           </div>
@@ -762,14 +774,14 @@ function handleClose() {
         <div class="flex items-center gap-2 font-semibold text-[13px]">
           <AlertOctagon class="w-4 h-4 shrink-0" />
           <span>
-            {{ applyInFlightConflict ? '该变更计划可能仍在执行中 (已禁止重复提交)' : '提交结果未知 (严禁直接重试)' }}
+            {{ applyInFlightConflict ? t('wb.changePlan.unknownInFlightTitle') : t('wb.changePlan.unknownTitle') }}
           </span>
         </div>
         <p class="m-0 leading-relaxed">
           {{
             unknownCtx?.error.message ||
             applyError?.message ||
-            '事务提交已发出，但在收到数据库可信回执前中断。请先核对数据库实际结果，切勿直接重试以免重复写入。'
+            t('wb.changePlan.unknownBodyDefault')
           }}
         </p>
         <p
@@ -780,14 +792,23 @@ function handleClose() {
         </p>
         <div v-if="unknownCtx" class="rounded-md border border-danger/40 bg-canvas/85 text-ink p-3 space-y-1.5">
           <div class="font-medium text-xs">
-            原提交目标：<span class="font-mono-tabular">{{ unknownCtx.targetSummary }}</span>
+            {{ t('wb.changePlan.originalTargetLabel') }}<span class="font-mono-tabular">{{ unknownCtx.targetSummary }}</span>
           </div>
           <div v-if="isUnknownConnChanged" class="text-danger font-medium">
-            {{ unknownCtx.targetInvalidatedReason || '连接状态已变化，无法自动确认仍是原目标' }}。请前往上述原目标核实后再手动结束这批草稿。
+            {{
+              t('wb.changePlan.unknownConnChangedGuide', {
+                reason: unknownCtx.targetInvalidatedReason || t('wb.changePlan.unknownConnChangedDefault'),
+              })
+            }}
           </div>
           <div class="text-[11px] text-ink-secondary">
-            冻结变更摘要：删除 {{ unknownCtx.deleteCount }} 行 · 修改 {{ unknownCtx.updateCount }} 行 · 新增
-            {{ unknownCtx.insertCount }} 行
+            {{
+              t('wb.changePlan.frozenSummary', {
+                deletes: unknownCtx.deleteCount,
+                updates: unknownCtx.updateCount,
+                inserts: unknownCtx.insertCount,
+              })
+            }}
           </div>
           <pre
             v-if="unknownCtx.stepsPreview.length > 0"
@@ -804,10 +825,10 @@ function handleClose() {
       >
         <div class="flex items-center gap-2 font-semibold text-[13px]">
           <AlertTriangle class="w-4 h-4 shrink-0" />
-          <span>当前页面或变更计划已失效</span>
+          <span>{{ t('wb.changePlan.staleBannerTitle') }}</span>
         </div>
         <p class="m-0 leading-relaxed">
-          {{ previewStaleReason || tab?.staleConnectionNotice || '连接状态已变化，旧草稿无法提交，请重新读取表数据。' }}
+          {{ previewStaleReason || tab?.staleConnectionNotice || t('wb.changePlan.staleBannerDefault') }}
         </p>
       </div>
 
@@ -818,7 +839,7 @@ function handleClose() {
         class="py-12 flex flex-col items-center justify-center gap-2.5 text-ink-muted"
       >
         <Loader2 class="w-5 h-5 animate-spin text-accent" />
-        <span>正在向后端校验结构并生成事务变更计划...</span>
+        <span>{{ t('wb.changePlan.loadingPreview') }}</span>
       </div>
 
       <!-- Preview Error -->
@@ -829,7 +850,7 @@ function handleClose() {
       >
         <div class="flex items-center gap-2 font-semibold text-[13px]">
           <AlertTriangle class="w-4 h-4 shrink-0" />
-          <span>无法生成变更计划 ({{ previewError.code }})</span>
+          <span>{{ t('wb.changePlan.previewErrorTitle', { code: previewError.code }) }}</span>
         </div>
         <p class="m-0 leading-relaxed">{{ previewError.message }}</p>
         <p v-if="previewError.detail" class="m-0 font-mono-tabular text-[11px] opacity-85 break-all">
@@ -843,8 +864,8 @@ function handleClose() {
         data-testid="change-plan-empty"
         class="py-10 text-center space-y-1.5 text-ink-muted"
       >
-        <div class="font-medium text-sm text-ink">没有实际变更</div>
-        <p class="m-0 text-xs">后端比对后未发现需要执行的写入语句，无需提交。</p>
+        <div class="font-medium text-sm text-ink">{{ t('wb.changePlan.noChangesTitle') }}</div>
+        <p class="m-0 text-xs">{{ t('wb.changePlan.noChangesDesc') }}</p>
       </div>
 
       <!-- Loaded Plan -->
@@ -860,21 +881,21 @@ function handleClose() {
             <span>
               {{
                 applyError.code === ErrorCode.ErrConcurrencyConflict
-                  ? '检测到并发修改冲突，事务已安全回滚'
+                  ? t('wb.changePlan.errConflictTitle')
                   : isPlanExpired
-                    ? '变更计划已过期，事务未开始执行'
+                    ? t('wb.changePlan.errPlanExpiredTitle')
                     : applyFailedTrustHostKey
-                      ? '保存 SSH 主机指纹失败 (事务未开始，可用原计划重试)'
+                      ? t('wb.changePlan.errTrustHostKeyTitle')
                       : canRetrySamePlan
-                        ? '建立提交连接失败 (事务未开始，可用原计划重试)'
-                        : '变更未提交，事务已安全回滚'
+                        ? t('wb.changePlan.errConnectRetryTitle')
+                        : t('wb.changePlan.errRolledBackTitle')
               }}
               ({{ applyError.code }})
             </span>
           </div>
           <p class="m-0 leading-relaxed">{{ applyError.message }}</p>
           <p v-if="conflictRowKey" class="m-0 font-mono-tabular text-[11px]">
-            冲突行标识：{{ conflictRowKey }} (你的全部本地草稿均已保留)
+            {{ t('wb.changePlan.conflictRowKeyNotice', { rowKey: conflictRowKey }) }}
           </p>
           <p v-if="applyError.detail" class="m-0 font-mono-tabular text-[11px] opacity-85 break-all">
             {{ applyError.detail }}
@@ -889,9 +910,9 @@ function handleClose() {
         >
           <ShieldAlert class="w-4 h-4 shrink-0 mt-0.5" />
           <div class="space-y-0.5">
-            <div class="font-semibold">生产环境连接警示</div>
+            <div class="font-semibold">{{ t('wb.changePlan.prodWarningTitle') }}</div>
             <p class="m-0 leading-relaxed opacity-95">
-              当前连接标记为生产环境 (红标)。提交将在单个数据库事务内按顺序执行下方全部变更，请逐条核对后再确认。
+              {{ t('wb.changePlan.prodWarningBody') }}
             </p>
           </div>
         </div>
@@ -902,30 +923,30 @@ function handleClose() {
           data-testid="change-plan-oracle-notice"
           class="rounded-lg border border-border bg-subtle px-3 py-2 text-[11px] text-ink-secondary leading-relaxed"
         >
-          Oracle 事务写入提示：本次提交在单事务内先取得表锁并复核物理对象 ID 与结构指纹，按 :1/:2 参数化绑定顺序执行；字符列空字符串 "" 在 Oracle 服务端等价于 NULL，需显式选择 NULL 模式。
+          {{ t('wb.changePlan.oracleNotice') }}
         </div>
 
         <!-- Summary Bar -->
         <div class="flex flex-wrap items-center justify-between gap-2 pb-1">
           <div class="flex flex-wrap items-center gap-2">
-            <span class="text-ink-secondary font-medium">共 {{ (plan.steps ?? []).length }} 步事务变更：</span>
+            <span class="text-ink-secondary font-medium">{{ t('wb.changePlan.totalSteps', { count: (plan.steps ?? []).length }) }}</span>
             <span
               v-if="plan.deleteCount > 0"
               class="px-2 py-0.5 rounded-full font-medium bg-danger-soft text-danger"
             >
-              删除 {{ plan.deleteCount }} 行
+              {{ t('wb.common.rowCountDelete', { count: plan.deleteCount }) }}
             </span>
             <span
               v-if="plan.updateCount > 0"
               class="px-2 py-0.5 rounded-full font-medium bg-warning-soft text-warning"
             >
-              修改 {{ plan.updateCount }} 行
+              {{ t('wb.common.rowCountUpdate', { count: plan.updateCount }) }}
             </span>
             <span
               v-if="plan.insertCount > 0"
               class="px-2 py-0.5 rounded-full font-medium bg-success-soft text-success"
             >
-              新增 {{ plan.insertCount }} 行
+              {{ t('wb.common.rowCountInsert', { count: plan.insertCount }) }}
             </span>
           </div>
 
@@ -936,7 +957,7 @@ function handleClose() {
             @click="copyAllPreviewSql"
           >
             <Copy class="w-3 h-3" />
-            复制全部预览 SQL
+            {{ t('wb.changePlan.copyAllSqlBtn') }}
           </button>
         </div>
 
@@ -963,7 +984,7 @@ function handleClose() {
                   v-if="conflictRowKey && conflictRowKey === step.rowKey"
                   class="px-1.5 py-0.5 rounded text-[11px] font-medium bg-danger-soft text-danger"
                 >
-                  冲突行
+                  {{ t('wb.changePlan.conflictBadge') }}
                 </span>
               </div>
 
@@ -976,12 +997,12 @@ function handleClose() {
                 >
                   <ChevronDown v-if="expandedSteps[step.index]" class="w-3 h-3" />
                   <ChevronRight v-else class="w-3 h-3" />
-                  参数 ({{ (step.params ?? []).length }})
+                  {{ t('wb.changePlan.paramsCount', { count: (step.params ?? []).length }) }}
                 </button>
                 <button
                   type="button"
                   class="btn btn-ghost btn-xs"
-                  title="复制该步预览 SQL"
+                  :title="t('wb.changePlan.copyStepSqlTitle')"
                   @click="copySingleSql(step.previewSql)"
                 >
                   <Copy class="w-3 h-3" />
@@ -999,12 +1020,12 @@ function handleClose() {
               data-testid="change-plan-step-params"
               class="px-3 py-2 border-t border-border bg-subtle/40 space-y-1.5"
             >
-              <div class="text-[11px] text-ink-muted">参数化模板：</div>
+              <div class="text-[11px] text-ink-muted">{{ t('wb.changePlan.paramTemplate') }}</div>
               <pre
                 class="m-0 p-2 rounded border border-border bg-canvas font-mono-tabular text-[11px] text-ink-secondary whitespace-pre-wrap break-all select-text"
               >{{ step.sql }}</pre>
               <div v-if="(step.params ?? []).length > 0" class="space-y-1">
-                <div class="text-[11px] text-ink-muted">绑定参数：</div>
+                <div class="text-[11px] text-ink-muted">{{ t('wb.changePlan.boundParams') }}</div>
                 <div class="flex flex-wrap gap-1.5">
                   <span
                     v-for="(p, pIdx) in step.params ?? []"
@@ -1015,7 +1036,7 @@ function handleClose() {
                   </span>
                 </div>
               </div>
-              <div v-else class="text-[11px] text-ink-muted">无绑定参数</div>
+              <div v-else class="text-[11px] text-ink-muted">{{ t('wb.changePlan.noBoundParams') }}</div>
             </div>
           </div>
         </div>
@@ -1026,10 +1047,10 @@ function handleClose() {
       <div class="flex items-center justify-between gap-2 w-full">
         <span class="text-[11px] text-ink-muted truncate">
           <template v-if="isCommitUnknown">
-            请先核对数据库实际状态，切勿重复提交
+            {{ t('wb.changePlan.footerUnknownHint') }}
           </template>
           <template v-else-if="plan && !isZeroSteps">
-            执行计划由后端一次性冻结生成，预览与执行 100% 同源
+            {{ t('wb.changePlan.footerFrozenHint') }}
           </template>
         </span>
 
@@ -1042,7 +1063,7 @@ function handleClose() {
               class="btn"
               @click="handleClose"
             >
-              关闭
+              {{ t('wb.common.close') }}
             </button>
             <button
               v-if="!isUnknownConnChanged"
@@ -1053,7 +1074,7 @@ function handleClose() {
               @click="refreshForUnknownVerify"
             >
               <RefreshCw class="w-3.5 h-3.5" :class="tab?.loading ? 'animate-spin' : ''" />
-              刷新当前表以便核对
+              {{ t('wb.changePlan.refreshForVerifyBtn') }}
             </button>
             <button
               type="button"
@@ -1062,13 +1083,13 @@ function handleClose() {
               :disabled="Boolean(tab?.loading)"
               @click="confirmResolveUnknown"
             >
-              {{ isUnknownConnChanged ? '我已在原目标核对，结束这批草稿' : '已核对，结束这批草稿' }}
+              {{ isUnknownConnChanged ? t('wb.changePlan.ackUnknownChangedBtn') : t('wb.changePlan.ackUnknownBtn') }}
             </button>
           </template>
 
           <!-- Stale Connection / Plan -->
           <template v-else-if="previewStaleReason || isTabStale">
-            <button type="button" class="btn" @click="handleClose">关闭</button>
+            <button type="button" class="btn" @click="handleClose">{{ t('wb.common.close') }}</button>
             <button
               type="button"
               data-testid="change-plan-reload-table-btn"
@@ -1076,13 +1097,13 @@ function handleClose() {
               @click="discardAndRefresh"
             >
               <RefreshCw class="w-3.5 h-3.5" />
-              重新读取表数据
+              {{ t('wb.common.reloadTableData') }}
             </button>
           </template>
 
           <!-- Zero steps -->
           <template v-else-if="plan && isZeroSteps">
-            <button type="button" class="btn btn-primary" @click="handleClose">返回</button>
+            <button type="button" class="btn btn-primary" @click="handleClose">{{ t('wb.common.back') }}</button>
           </template>
 
           <!-- Conflict / Expired Plan / Not Committed (non-retryable same plan) / Preview Error -->
@@ -1095,7 +1116,7 @@ function handleClose() {
               @click="discardAndRefresh"
             >
               <Trash2 class="w-3.5 h-3.5" />
-              放弃草稿并刷新表
+              {{ t('wb.changePlan.discardAndRefreshBtn') }}
             </button>
             <button
               v-if="isPlanExpired"
@@ -1105,7 +1126,7 @@ function handleClose() {
               @click="regeneratePreview"
             >
               <RotateCcw class="w-3.5 h-3.5" />
-              重新生成预览
+              {{ t('wb.changePlan.regenerateBtn') }}
             </button>
             <button
               v-else-if="conflictRowKey"
@@ -1115,7 +1136,7 @@ function handleClose() {
               @click="closeAndLocateConflict"
             >
               <MapPin class="w-3.5 h-3.5" />
-              返回并定位冲突行
+              {{ t('wb.changePlan.locateConflictBtn') }}
             </button>
             <button
               type="button"
@@ -1123,7 +1144,7 @@ function handleClose() {
               :class="isPlanExpired || conflictRowKey ? 'btn' : 'btn btn-primary'"
               @click="handleClose"
             >
-              返回修改
+              {{ t('wb.changePlan.backToEditBtn') }}
             </button>
           </template>
 
@@ -1138,7 +1159,7 @@ function handleClose() {
               :disabled="isSubmitting"
               @click="handleClose"
             >
-              取消
+              {{ t('wb.common.cancel') }}
             </button>
             <button
               type="button"
@@ -1152,12 +1173,12 @@ function handleClose() {
               <CheckCircle2 v-else class="w-3.5 h-3.5" />
               {{
                 isSubmitting
-                  ? '正在提交事务...'
+                  ? t('wb.changePlan.submittingBtn')
                   : canRetrySamePlan
-                    ? '使用原计划重试提交'
+                    ? t('wb.changePlan.retrySamePlanBtn')
                     : plan?.isProduction
-                      ? '确认提交至生产库'
-                      : '确认提交事务'
+                      ? t('wb.changePlan.commitProdBtn')
+                      : t('wb.changePlan.commitBtn')
               }}
             </button>
           </template>

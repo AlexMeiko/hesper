@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Compartment, EditorState } from '@codemirror/state'
 import { EditorView, highlightActiveLine, highlightActiveLineGutter, keymap, lineNumbers, placeholder } from '@codemirror/view'
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands'
@@ -9,7 +9,10 @@ import { searchKeymap, highlightSelectionMatches } from '@codemirror/search'
 import { MariaSQL, MySQL, PLSQL, PostgreSQL, SQLite, sql, type SQLNamespace } from '@codemirror/lang-sql'
 import { tags } from '@lezer/highlight'
 import { EngineType, type CompletionCatalog } from '@/api/types'
+import { useI18n } from '@/i18n'
 import type { ThemeMode } from '@/stores/settings'
+
+const { t } = useI18n()
 
 const props = withDefaults(
   defineProps<{
@@ -23,9 +26,11 @@ const props = withDefaults(
   {
     catalog: null,
     active: true,
-    placeholderText: '-- 输入 SQL，按 Ctrl+Enter 运行光标所在语句或选中片段，Ctrl+Shift+Enter 运行全部...',
+    placeholderText: undefined,
   },
 )
+
+const effectivePlaceholder = computed(() => props.placeholderText ?? t('wb.sqlEditor.defaultPlaceholder'))
 
 const emit = defineEmits<{
   (e: 'update:modelValue', value: string): void
@@ -146,7 +151,7 @@ onMounted(() => {
       bracketMatching(),
       highlightSelectionMatches(),
       autocompletion(),
-      placeholderCompartment.of(placeholder(props.placeholderText)),
+      placeholderCompartment.of(placeholder(effectivePlaceholder.value)),
       languageCompartment.of(buildSqlExtension()),
       themeCompartment.of(buildThemeExtension()),
       keymap.of([
@@ -238,7 +243,7 @@ watch(
 )
 
 watch(
-  () => props.placeholderText,
+  effectivePlaceholder,
   (next) => {
     if (!view) return
     view.dispatch({

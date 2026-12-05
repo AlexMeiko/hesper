@@ -8,6 +8,7 @@ import {
   type TransferProgressEvent,
   type TransferResult,
 } from '@/api/types'
+import { t } from '@/i18n'
 import { useUiStore } from './ui'
 
 export interface ActiveTransferTask {
@@ -234,7 +235,7 @@ export const useTransferStore = defineStore('transfer', () => {
         task.cancelRequested = false
       }
       const appErr = parseAppError(err)
-      useUiStore().notify('warning', '取消传输任务失败', appErr.message)
+      useUiStore().notify('warning', t('tools.transfer.cancelFailed'), appErr.message)
       return false
     }
   }

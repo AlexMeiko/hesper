@@ -36,6 +36,7 @@ import {
   type TableSummary,
 } from '@/api/types'
 import { useConnectionsStore } from '@/stores/connections'
+import { useI18n } from '@/i18n'
 import { useSchemaStore } from '@/stores/schema'
 import { useSettingsStore } from '@/stores/settings'
 import { useTransferStore } from '@/stores/transfer'
@@ -51,6 +52,7 @@ const transferStore = useTransferStore()
 const wsStore = useWorkspaceStore()
 const uiStore = useUiStore()
 const settings = useSettingsStore()
+const { t } = useI18n()
 
 const treeScrollRef = ref<HTMLElement | null>(null)
 const filterText = ref('')
@@ -131,7 +133,7 @@ function formatActiveEndpointTooltip(conn: ConnectionDTO, active?: ConnectResult
   if (active.serverPdb) parts.push(`PDB: ${active.serverPdb}`)
   if (active.serverService) parts.push(`Service: ${active.serverService}`)
   if (active.currentSchema) parts.push(`Owner: ${active.currentSchema}`)
-  if (active.transportMode) parts.push(`传输: ${active.transportMode}`)
+  if (active.transportMode) parts.push(t('wb.common.transportLabel', { mode: active.transportMode }))
   return parts.join(' · ')
 }
 
@@ -162,7 +164,7 @@ function pushObjectNodes(
   const objs = schemaStore.objectsMap[key]
 
   if (objs?.loading) {
-    nodes.push({ kind: 'loading', key: `loading::${key}`, depth, label: '加载中...' })
+    nodes.push({ kind: 'loading', key: `loading::${key}`, depth, label: t('wb.explorer.loading') })
     return
   }
 
@@ -192,7 +194,7 @@ function pushObjectNodes(
       kind: 'empty',
       key: `empty::${key}`,
       depth,
-      label: viewDefinitionsOnly(connId) ? '暂无可见视图' : '暂无用户表、视图或序列',
+      label: viewDefinitionsOnly(connId) ? t('wb.explorer.emptyViews') : t('wb.explorer.emptyObjects'),
     })
   }
 }
@@ -536,7 +538,7 @@ async function openSchemaNode(connId: string, dbName: string, schemaName: string
 function refreshConnectionDatabases(connId: string) {
   void schemaStore.loadDatabases(connId, true).catch((err) => {
     const e = parseAppError(err)
-    uiStore.notify('error', '刷新数据库列表失败', e.message)
+    uiStore.notify('error', t('wb.explorer.refreshDbsFailed'), e.message)
   })
 }
 
@@ -620,27 +622,34 @@ watch(
 
 async function onDisconnect(connId: string) {
   if (wsStore.hasSubmittingTabs(connId)) {
-    uiStore.notify('warning', '该连接有表格变更正在提交中', '请等待当前提交结果返回后再断开连接')
+    uiStore.notify(
+      'warning',
+      t('wb.explorer.disconnectSubmittingTitle'),
+      t('wb.explorer.disconnectSubmittingDetail'),
+    )
     return
   }
   const hasUnknown = wsStore.hasCommitUnknownTabs(connId)
   const hasActiveTransfer = transferStore.hasActiveTransfers(connId)
   if (hasUnknown || hasActiveTransfer || wsStore.hasDirtyOrRunningTabs(connId)) {
     const conn = connStore.getConnection(connId)
+    const connName = conn?.name ?? connId
     const confirmed = await uiStore.requestConfirm({
       title: hasUnknown
-        ? '断开含待核对批次的连接'
+        ? t('wb.explorer.disconnectUnknownTitle')
         : hasActiveTransfer
-          ? '断开含运行中 SQL 传输的连接'
-          : '断开数据库连接',
+          ? t('wb.explorer.disconnectTransferTitle')
+          : t('wb.explorer.disconnectTitle'),
       message: hasUnknown
-        ? `连接「${conn?.name ?? connId}」存在提交结果未知的待核对批次，数据库可能已提交，断开并关闭标签后将丢失本地冻结的核对摘要 (未提交草稿、运行中查询与传输任务也会一并关闭/中止)，确认断开吗？`
+        ? t('wb.explorer.disconnectUnknownMsg', { name: connName })
         : hasActiveTransfer
-          ? `连接「${conn?.name ?? connId}」存在正在执行的 SQL 导出或导入任务，断开连接将请求取消并中断传输 (未提交草稿与运行中查询也会一并关闭)，确认断开吗？`
-          : `连接「${conn?.name ?? connId}」下仍有运行中查询或未提交的编辑草稿，断开将立即关闭这些标签并放弃未提交草稿，确认断开吗？`,
+          ? t('wb.explorer.disconnectTransferMsg', { name: connName })
+          : t('wb.explorer.disconnectDirtyMsg', { name: connName }),
       tone: hasUnknown || hasActiveTransfer ? 'danger' : 'warning',
-      confirmLabel: hasActiveTransfer ? '取消传输并断开' : '确认断开',
-      cancelLabel: '保留连接',
+      confirmLabel: hasActiveTransfer
+        ? t('wb.explorer.disconnectCancelTransferBtn')
+        : t('wb.explorer.disconnectConfirmBtn'),
+      cancelLabel: t('wb.explorer.keepConnectedBtn'),
     })
     if (!confirmed) return
   }
@@ -650,14 +659,22 @@ async function onDisconnect(connId: string) {
       // Runs AFTER pendingTeardown is set (preventing new TableDesigner Apply from starting):
       // check submitting/applying tabs BEFORE canceling any transfer or closing any tab!
       if (wsStore.hasSubmittingTabs(connId)) {
-        uiStore.notify('warning', '该连接有变更正在提交中', '请等待当前提交结果返回后再断开连接')
+        uiStore.notify(
+          'warning',
+          t('wb.explorer.disconnectChangesSubmittingTitle'),
+          t('wb.explorer.disconnectSubmittingDetail'),
+        )
         return false
       }
       if (hasActiveTransfer || transferStore.hasActiveTransfers(connId)) {
         await transferStore.cancelActiveTransfers(connId)
       }
       if (wsStore.hasSubmittingTabs(connId)) {
-        uiStore.notify('warning', '该连接有变更正在提交中', '请等待当前提交结果返回后再断开连接')
+        uiStore.notify(
+          'warning',
+          t('wb.explorer.disconnectChangesSubmittingTitle'),
+          t('wb.explorer.disconnectSubmittingDetail'),
+        )
         return false
       }
       return wsStore.closeTabsByConnection(connId, { keepUnresolvedDesigner: true })
@@ -670,7 +687,7 @@ async function onDisconnect(connId: string) {
 
 async function onDelete(conn: ConnectionDTO) {
   if (wsStore.hasSubmittingTabs(conn.id)) {
-    uiStore.notify('warning', '该连接有表格变更正在提交中', '请等待当前提交结果返回后再删除连接')
+    uiStore.notify('warning', t('wb.explorer.disconnectSubmittingTitle'), t('wb.explorer.deleteSubmittingDetail'))
     return
   }
   const hasUnknown = wsStore.hasCommitUnknownTabs(conn.id)
@@ -680,43 +697,51 @@ async function onDelete(conn: ConnectionDTO) {
   const confirmed = await uiStore.requestConfirm({
     title:
       hasUnknown && hasUnresolvedDesigner
-        ? '删除含待核对批次与未知表变更的连接'
+        ? t('wb.explorer.deleteBothUnknownTitle')
         : hasUnknown
-          ? '删除含待核对批次的连接'
+          ? t('wb.explorer.deleteUnknownTitle')
           : hasUnresolvedDesigner
-            ? '删除含结果未知表设计变更的连接'
+            ? t('wb.explorer.deleteDesignerUnknownTitle')
             : hasActiveTransfer
-              ? '删除含运行中 SQL 传输的连接'
-              : '删除连接配置',
+              ? t('wb.explorer.deleteTransferTitle')
+              : t('wb.explorer.deleteConfigTitle'),
     message:
       hasUnknown && hasUnresolvedDesigner
-        ? `确定删除连接「${conn.name}」吗？该连接同时存在提交结果未知的网格待核对批次与表设计器未知变更，删除并关闭全部标签后将丢失本地冻结的网格核对摘要，以及表设计器迁移报告与同端点核实恢复入口 (不会影响目标数据库数据)。`
+        ? t('wb.explorer.deleteBothUnknownMsg', { name: conn.name })
         : hasUnknown
-          ? `确定删除连接「${conn.name}」吗？该连接存在提交结果未知的待核对批次，数据库可能已提交，删除并关闭标签后将丢失本地冻结的核对摘要 (不会影响目标数据库数据)。`
+          ? t('wb.explorer.deleteUnknownMsg', { name: conn.name })
           : hasUnresolvedDesigner
-            ? `确定删除连接「${conn.name}」吗？该连接存在尚未完成核实的表设计器结果未知变更，删除并关闭标签后将丢弃表设计器迁移报告、草稿与同端点核实恢复入口 (不会影响目标数据库数据)。`
+            ? t('wb.explorer.deleteDesignerUnknownMsg', { name: conn.name })
             : hasActiveTransfer
-              ? `确定删除连接「${conn.name}」吗？该连接存在正在进行的 SQL 导出或导入任务，删除前将请求取消并中断传输 (不会影响已写入的目标数据库数据)。`
+              ? t('wb.explorer.deleteTransferMsg', { name: conn.name })
               : hasDirty
-                ? `确定删除连接「${conn.name}」吗？该连接下仍有运行中查询或未提交的编辑草稿将被一并关闭 (不会影响目标数据库数据)。`
-                : `确定删除连接「${conn.name}」吗？ (仅删除本地配置，不会影响目标数据库数据)`,
+                ? t('wb.explorer.deleteDirtyMsg', { name: conn.name })
+                : t('wb.explorer.deletePlainMsg', { name: conn.name }),
     tone: 'danger',
-    confirmLabel: '删除连接',
-    cancelLabel: '取消',
+    confirmLabel: t('wb.explorer.deleteConnBtn'),
+    cancelLabel: t('wb.common.cancel'),
   })
   if (!confirmed) return
   const deleted = await connStore.deleteConnection(conn.id, {
     canProceed: () => !wsStore.hasSubmittingTabs(conn.id),
     beforeDelete: async () => {
       if (wsStore.hasSubmittingTabs(conn.id)) {
-        uiStore.notify('warning', '该连接有变更正在提交中', '请等待当前提交结果返回后再删除连接')
+        uiStore.notify(
+          'warning',
+          t('wb.explorer.disconnectChangesSubmittingTitle'),
+          t('wb.explorer.deleteSubmittingDetail'),
+        )
         return false
       }
       if (hasActiveTransfer || transferStore.hasActiveTransfers(conn.id)) {
         await transferStore.cancelActiveTransfers(conn.id)
       }
       if (wsStore.hasSubmittingTabs(conn.id)) {
-        uiStore.notify('warning', '该连接有变更正在提交中', '请等待当前提交结果返回后再删除连接')
+        uiStore.notify(
+          'warning',
+          t('wb.explorer.disconnectChangesSubmittingTitle'),
+          t('wb.explorer.deleteSubmittingDetail'),
+        )
         return false
       }
       return wsStore.closeTabsByConnection(conn.id)
@@ -803,14 +828,21 @@ function openQuickQueryFromMenu() {
   if (!ctxMenu.value) return
   const { connId, db, schema, table } = ctxMenu.value
   const dialect = connStore.getActive(connId)?.detectedType ?? connStore.getConnection(connId)?.driver
-  void wsStore.openSchemaQuery(connId, db, schema, buildQuickSelectSQL(schema, table, dialect), `查询 ${table}`)
+  void wsStore.openSchemaQuery(
+    connId,
+    db,
+    schema,
+    buildQuickSelectSQL(schema, table, dialect),
+    t('wb.common.queryObjectTitle', { name: table }),
+    { titleI18n: { key: 'wb.common.queryObjectTitle', params: { name: table } } },
+  )
   closeContextMenu()
 }
 
 async function copyTableName(schema: string, table: string) {
   const full = schema ? `${schema}.${table}` : table
   if (await copyToClipboard(full)) {
-    uiStore.notify('success', `已复制表名 ${full}`)
+    uiStore.notify('success', t('wb.explorer.copiedTableName', { name: full }))
   }
   closeContextMenu()
 }
@@ -818,7 +850,7 @@ async function copyTableName(schema: string, table: string) {
 async function copySequenceName(schema: string, sequence: string) {
   const full = schema ? `${schema}.${sequence}` : sequence
   if (await copyToClipboard(full)) {
-    uiStore.notify('success', `已复制序列名 ${full}`)
+    uiStore.notify('success', t('wb.explorer.copiedSequenceName', { name: full }))
   }
 }
 
@@ -838,13 +870,13 @@ const ctxMenuImportDisabled = computed(
 )
 
 const ctxMenuImportTitle = computed(() => {
-  if (ctxMenuReadOnly.value) return '当前连接处于只读模式，已禁用 CSV/JSON 数据导入'
+  if (ctxMenuReadOnly.value) return t('wb.common.readOnlyDataImportDisabled')
   const ev = ctxMenuTargetEval.value
   if (ev && ev.status !== 'valid') {
-    if (ev.status === 'refreshing') return '目录正在刷新中，请等待刷新完成后再导入'
-    return ev.reason || '目标表目录状态已失效，请刷新对象列表后再导入'
+    if (ev.status === 'refreshing') return t('wb.explorer.importRefreshingTitle')
+    return ev.reason || t('wb.explorer.importInvalidatedTitle')
   }
-  return '从本地 CSV / JSON / NDJSON 文件导入数据到该表'
+  return t('wb.common.importDataIntoTableTitle')
 })
 
 function openExportSqlFromMenu() {
@@ -878,11 +910,11 @@ function openImportDataFromMenu() {
   if (evalRes.status !== 'valid') {
     const title =
       evalRes.status === 'refreshing'
-        ? '目录正在刷新中'
+        ? t('wb.explorer.catalogRefreshingTitle')
         : evalRes.status === 'failed'
-          ? '目录加载失败'
-          : '目标对象已失效'
-    uiStore.notify('warning', title, evalRes.reason || '请等待或刷新最新对象列表后重新选择')
+          ? t('wb.explorer.catalogFailedTitle')
+          : t('wb.explorer.targetInvalidatedTitle')
+    uiStore.notify('warning', title, evalRes.reason || t('wb.explorer.waitOrRefreshHint'))
     closeContextMenu()
     return
   }
@@ -913,11 +945,11 @@ function openCleanupFromMenu(action: CleanupAction) {
   if (evalRes.status !== 'valid') {
     const title =
       evalRes.status === 'refreshing'
-        ? '目录正在刷新中'
+        ? t('wb.explorer.catalogRefreshingTitle')
         : evalRes.status === 'failed'
-          ? '目录加载失败'
-          : '目标对象已失效'
-    uiStore.notify('warning', title, evalRes.reason || '请等待或刷新最新对象列表后重新选择')
+          ? t('wb.explorer.catalogFailedTitle')
+          : t('wb.explorer.targetInvalidatedTitle')
+    uiStore.notify('warning', title, evalRes.reason || t('wb.explorer.waitOrRefreshHint'))
     closeContextMenu()
     return
   }
@@ -950,21 +982,21 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
     <!-- Header & Search Filter -->
     <div class="p-2.5 border-b border-border space-y-2 shrink-0">
       <div class="flex items-center justify-between gap-2">
-        <span class="text-[13px] font-semibold tracking-wide text-ink-secondary">对象浏览器</span>
+        <span class="text-[13px] font-semibold tracking-wide text-ink-secondary">{{ t('wb.explorer.title') }}</span>
         <div class="flex items-center gap-1">
           <button
             type="button"
             class="btn btn-ghost btn-sm"
             :class="showSystemDbs ? 'text-accent-text' : ''"
-            title="显示/隐藏系统库"
+            :title="t('wb.explorer.toggleSystemDbsTitle')"
             @click="showSystemDbs = !showSystemDbs"
           >
-            {{ showSystemDbs ? '含系统库' : '隐藏系统库' }}
+            {{ showSystemDbs ? t('wb.explorer.showSystemDbs') : t('wb.explorer.hideSystemDbs') }}
           </button>
           <button
             type="button"
             class="btn btn-ghost btn-icon-sm"
-            title="新建数据库连接"
+            :title="t('wb.explorer.newConnectionTitle')"
             @click="uiStore.openNewConnectionModal()"
           >
             <Plus class="w-4 h-4" />
@@ -978,7 +1010,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
           v-model="filterText"
           type="text"
           class="input-field input-field-sm w-full pl-8"
-          placeholder="过滤表 / 视图 / 序列名称..."
+          :placeholder="t('wb.explorer.filterPlaceholder')"
         />
       </div>
     </div>
@@ -990,10 +1022,10 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
       style="font-size: var(--tree-font-size)"
     >
       <div v-if="connStore.connections.length === 0" class="px-3 py-8 text-center space-y-3">
-        <div class="text-xs text-ink-muted">尚未保存任何数据库连接</div>
+        <div class="text-xs text-ink-muted">{{ t('wb.explorer.noConnections') }}</div>
         <button type="button" class="btn btn-primary w-full" @click="uiStore.openNewConnectionModal()">
           <Plus class="w-3.5 h-3.5" />
-          新建第一个连接
+          {{ t('wb.explorer.createFirstConnection') }}
         </button>
       </div>
 
@@ -1029,7 +1061,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
               type="button"
               data-testid="explorer-conn-chevron"
               class="w-4 h-4 -ml-0.5 flex items-center justify-center rounded border-0 bg-transparent text-ink-muted hover:bg-hover cursor-pointer shrink-0"
-              title="展开 / 折叠节点"
+              :title="t('wb.explorer.toggleNodeTitle')"
               :aria-expanded="Boolean(expandedConns[node.conn.id])"
               @click.stop="toggleConnExpandOnly(node.conn.id)"
             >
@@ -1052,10 +1084,10 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
                   class="w-3.5 h-3.5 shrink-0 text-warning"
                   :title="
                     node.conn.driver === 'sqlite'
-                      ? 'SQLite 引擎级只读模式 (mode=ro)'
+                      ? t('wb.explorer.roSqliteTitle')
                       : node.conn.driver === 'oracle'
-                        ? 'Oracle 只读连接 (已拦截网格写入与对象清理，数据库权限由账号决定)'
-                        : '已开启客户端只读保护'
+                        ? t('wb.explorer.roOracleTitle')
+                        : t('wb.explorer.roClientTitle')
                   "
                 />
               </div>
@@ -1066,7 +1098,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
                 {{ engineLabel(node.conn.driver) }} · {{ connectionEndpointSummary(node.conn) }}
                 <template v-if="node.active">
                   <template v-if="node.active.transportMode"> · {{ node.active.transportMode }}</template>
-                  · <span class="text-success">已连接</span>
+                  · <span class="text-success">{{ t('wb.explorer.connected') }}</span>
                 </template>
               </div>
             </button>
@@ -1081,7 +1113,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
                 type="button"
                 data-testid="explorer-conn-new-table-btn"
                 class="btn btn-ghost btn-icon-xs focus-visible:opacity-100"
-                title="新建表"
+                :title="t('wb.common.newTable')"
                 @click="wsStore.openTableDesigner(node.conn.id, schemaStore.resolveEffectiveDatabase(node.conn.id), '', '')"
               >
                 <Plus class="w-3 h-3" />
@@ -1090,7 +1122,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
                 v-if="!viewDefinitionsOnly(node.conn.id)"
                 type="button"
                 class="btn btn-ghost btn-icon-xs"
-                title="新建 SQL 查询"
+                :title="t('wb.explorer.newSqlQueryTitle')"
                 @click="wsStore.openQueryTab(node.conn.id)"
               >
                 <Play class="w-3 h-3" />
@@ -1100,7 +1132,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
                 type="button"
                 data-testid="refresh-conn-btn"
                 class="btn btn-ghost btn-icon-xs"
-                :title="node.active.capabilities.hasDatabases ? '刷新数据库列表' : '刷新表与视图'"
+                :title="node.active.capabilities.hasDatabases ? t('wb.explorer.refreshDbListTitle') : t('wb.explorer.refreshTablesViewsTitle')"
                 @click="
                   node.active.capabilities.hasDatabases
                     ? refreshConnectionDatabases(node.conn.id)
@@ -1112,7 +1144,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
               <button
                 type="button"
                 class="btn btn-ghost btn-icon-xs"
-                title="编辑连接"
+                :title="t('wb.explorer.editConnTitle')"
                 @click="uiStore.openEditConnectionModal(node.conn)"
               >
                 <Edit3 class="w-3 h-3" />
@@ -1121,7 +1153,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
                 v-if="node.active"
                 type="button"
                 class="btn btn-ghost btn-icon-xs"
-                title="断开连接"
+                :title="t('wb.explorer.disconnectConnTitle')"
                 @click="onDisconnect(node.conn.id)"
               >
                 <PowerOff class="w-3 h-3" />
@@ -1130,7 +1162,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
                 v-else
                 type="button"
                 class="btn btn-ghost btn-icon-xs"
-                title="删除连接"
+                :title="t('wb.explorer.deleteConnBtn')"
                 @click="onDelete(node.conn)"
               >
                 <Trash2 class="w-3 h-3" />
@@ -1153,7 +1185,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
               type="button"
               data-testid="explorer-db-chevron"
               class="w-4 h-4 -ml-0.5 flex items-center justify-center rounded border-0 bg-transparent text-ink-muted hover:bg-hover cursor-pointer shrink-0"
-              title="展开 / 折叠数据库节点"
+              :title="t('wb.explorer.toggleDbNodeTitle')"
               :aria-expanded="Boolean(expandedDbs[schemaStore.dbKey(node.connId, node.db.name)])"
               @click.stop="toggleDatabase(node.connId, node.db.name)"
             >
@@ -1166,7 +1198,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
             <button
               type="button"
               class="min-w-0 flex-1 h-full flex items-center gap-1.5 text-left border-0 bg-transparent p-0 cursor-pointer"
-              :title="isFixedDatabase(node.connId) ? `固定 Oracle Service: ${node.db.name} (不可切换，如需切换请新建连接)` : node.db.name"
+              :title="isFixedDatabase(node.connId) ? t('wb.explorer.fixedOracleServiceTitle', { name: node.db.name }) : node.db.name"
               @click.stop="openDatabaseNode(node.connId, node.db.name)"
             >
               <Database class="w-3.5 h-3.5 shrink-0 text-accent" />
@@ -1192,7 +1224,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
                 type="button"
                 data-testid="explorer-db-new-table-btn"
                 class="btn btn-ghost btn-icon-xs focus-visible:opacity-100"
-                title="在此库新建表"
+                :title="t('wb.explorer.newTableInDbTitle')"
                 @click="wsStore.openTableDesigner(node.connId, node.db.name, '', '')"
               >
                 <Plus class="w-3 h-3" />
@@ -1202,7 +1234,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
                 type="button"
                 data-testid="explorer-db-new-query-btn"
                 class="btn btn-ghost btn-icon-xs"
-                title="在此库新建查询"
+                :title="t('wb.explorer.newQueryInDbTitle')"
                 @click="wsStore.openDatabaseQuery(node.connId, node.db.name)"
               >
                 <Play class="w-3 h-3" />
@@ -1211,7 +1243,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
                 type="button"
                 data-testid="explorer-db-refresh-btn"
                 class="btn btn-ghost btn-icon-xs"
-                title="刷新对象列表"
+                :title="t('wb.common.refreshObjectList')"
                 @click="refreshDatabase(node.connId, node.db.name)"
               >
                 <RefreshCw class="w-3 h-3" />
@@ -1234,7 +1266,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
               type="button"
               data-testid="explorer-schema-chevron"
               class="w-4 h-4 -ml-0.5 flex items-center justify-center rounded border-0 bg-transparent text-ink-muted hover:bg-hover cursor-pointer shrink-0"
-              title="展开 / 折叠 Schema 节点"
+              :title="t('wb.explorer.toggleSchemaNodeTitle')"
               :aria-expanded="Boolean(expandedSchemas[schemaStore.objKey(node.connId, node.db, node.schema)])"
               @click.stop="toggleSchema(node.connId, node.db, node.schema)"
             >
@@ -1266,7 +1298,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
                 type="button"
                 data-testid="explorer-schema-new-table-btn"
                 class="btn btn-ghost btn-icon-xs focus-visible:opacity-100"
-                title="在此 Schema 新建表"
+                :title="t('wb.explorer.newTableInSchemaTitle')"
                 @click="wsStore.openTableDesigner(node.connId, node.db, node.schema, '')"
               >
                 <Plus class="w-3 h-3" />
@@ -1276,7 +1308,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
                 type="button"
                 data-testid="explorer-schema-new-query-btn"
                 class="btn btn-ghost btn-icon-xs"
-                title="在此 Schema 新建查询"
+                :title="t('wb.explorer.newQueryInSchemaTitle')"
                 @click="wsStore.openSchemaQuery(node.connId, node.db, node.schema)"
               >
                 <Play class="w-3 h-3" />
@@ -1284,7 +1316,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
               <button
                 type="button"
                 class="btn btn-ghost btn-icon-xs"
-                title="刷新对象列表"
+                :title="t('wb.common.refreshObjectList')"
                 @click="refreshSchema(node.connId, node.db, node.schema)"
               >
                 <RefreshCw class="w-3 h-3" />
@@ -1299,7 +1331,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
             class="group w-full h-full flex items-center gap-1.5 pr-2 rounded-md cursor-pointer transition-colors"
             :class="isActiveBrowseNode(node) ? 'bg-accent-soft text-accent-text font-medium' : 'hover:bg-subtle'"
             :style="{ paddingLeft: `${indentPx(node.depth)}px` }"
-            :title="`${node.table.name} - 双击实时浏览表数据，右键查看更多操作`"
+            :title="t('wb.explorer.tableNodeTitle', { name: node.table.name })"
             @dblclick="wsStore.openTableBrowse(node.connId, node.db, node.schema, node.table.name, 'table')"
             @contextmenu="openTableContextMenu($event, node.connId, node.db, node.schema, node.table.name)"
           >
@@ -1320,7 +1352,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
               type="button"
               data-testid="explorer-table-design-btn"
               class="inline-flex opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus:opacity-100 focus-visible:opacity-100 transition-opacity btn btn-ghost btn-icon-xs shrink-0"
-              title="设计表"
+              :title="t('wb.common.designTable')"
               @click.stop="wsStore.openTableDesigner(node.connId, node.db, node.schema, node.table.name)"
             >
               <Wrench class="w-3 h-3" />
@@ -1328,7 +1360,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
             <button
               type="button"
               class="inline-flex opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus:opacity-100 focus-visible:opacity-100 transition-opacity btn btn-ghost btn-icon-xs shrink-0"
-              title="查看结构与 DDL"
+              :title="t('wb.explorer.viewStructureDdlTitle')"
               @click.stop="
                 uiStore.openTableDdl({
                   connectionId: node.connId,
@@ -1353,11 +1385,11 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
             :title="
               viewsDefinitionOnly(node.connId)
                 ? node.view.kind === 'matview'
-                  ? `${node.view.name} - 双击查看物化视图声明`
-                  : `${node.view.name} - 双击查看视图声明`
+                  ? t('wb.explorer.matViewDefTitle', { name: node.view.name })
+                  : t('wb.explorer.viewDefTitle', { name: node.view.name })
                 : node.view.kind === 'matview'
-                  ? `${node.view.name} - 双击实时浏览物化视图`
-                  : `${node.view.name} - 双击实时浏览视图`
+                  ? t('wb.explorer.matViewBrowseTitle', { name: node.view.name })
+                  : t('wb.explorer.viewBrowseTitle', { name: node.view.name })
             "
             @dblclick="openView(node)"
           >
@@ -1370,13 +1402,13 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
               data-testid="explorer-matview-badge"
               class="text-[10px] px-1 rounded bg-accent-soft text-accent-text shrink-0"
             >
-              物化
+              {{ t('wb.explorer.matViewBadge') }}
             </span>
             <button
               v-if="viewsDefinitionOnly(node.connId)"
               type="button"
               class="btn btn-ghost btn-icon-xs shrink-0"
-              :title="node.view.kind === 'matview' ? '查看物化视图声明' : '查看视图声明'"
+              :title="node.view.kind === 'matview' ? t('wb.explorer.viewMatViewDefBtnTitle') : t('wb.explorer.viewViewDefBtnTitle')"
               @click.stop="openView(node)"
             >
               <FileCode2 class="w-3 h-3" />
@@ -1393,7 +1425,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
             :title="
               node.sequence.comment
                 ? `${node.sequence.name} · ${node.sequence.comment}`
-                : `${node.sequence.name} · 序列 (SEQUENCE)`
+                : t('wb.explorer.sequenceTitle', { name: node.sequence.name })
             "
           >
             <Hash class="w-3.5 h-3.5 shrink-0" />
@@ -1401,7 +1433,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
             <button
               type="button"
               class="inline-flex opacity-0 group-hover:opacity-100 focus:opacity-100 focus-visible:opacity-100 transition-opacity btn btn-ghost btn-icon-xs shrink-0"
-              title="复制序列名"
+              :title="t('wb.explorer.copySequenceNameTitle')"
               @click.stop="copySequenceName(node.schema, node.sequence.name)"
             >
               <Copy class="w-3 h-3" />
@@ -1437,7 +1469,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
         @click="openSchemaDiffFromScopeMenu"
       >
         <GitCompareArrows class="w-3.5 h-3.5 text-accent shrink-0" />
-        结构对比
+        {{ t('wb.common.schemaDiff') }}
       </button>
       <button
         v-if="!viewDefinitionsOnly(scopeCtxMenu.connId)"
@@ -1447,7 +1479,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
         @click="openERDiagramFromScopeMenu"
       >
         <Network class="w-3.5 h-3.5 text-accent shrink-0" />
-        查看 ER 图
+        {{ t('wb.explorer.viewErDiagram') }}
       </button>
       <div class="my-1 border-t border-border" />
       <button
@@ -1463,7 +1495,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
           closeContextMenu()
         "
       >
-        {{ scopeCtxMenu.scope === 'schema' ? '打开 Schema 总览' : '打开库总览' }}
+        {{ scopeCtxMenu.scope === 'schema' ? t('wb.explorer.openSchemaOverview') : t('wb.explorer.openDbOverview') }}
       </button>
       <button
         v-if="!viewDefinitionsOnly(scopeCtxMenu.connId)"
@@ -1478,7 +1510,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
           closeContextMenu()
         "
       >
-        新建查询
+        {{ t('wb.common.newQuery') }}
       </button>
       <button
         v-if="!viewDefinitionsOnly(scopeCtxMenu.connId) && !(scopeCtxMenu.scope === 'database' && scopeHasSchemas(scopeCtxMenu.connId))"
@@ -1490,7 +1522,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
           closeContextMenu()
         "
       >
-        新建表
+        {{ t('wb.common.newTable') }}
       </button>
       <div class="my-1 border-t border-border" />
       <button
@@ -1505,7 +1537,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
           closeContextMenu()
         "
       >
-        刷新对象列表
+        {{ t('wb.common.refreshObjectList') }}
       </button>
     </div>
 
@@ -1522,7 +1554,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
         class="w-full text-left px-3 py-1.5 text-xs text-ink hover:bg-subtle border-0 bg-transparent cursor-pointer"
         @click="wsStore.openTableBrowse(ctxMenu.connId, ctxMenu.db, ctxMenu.schema, ctxMenu.table, 'table'); closeContextMenu()"
       >
-        实时浏览数据
+        {{ t('wb.explorer.liveBrowseData') }}
       </button>
       <button
         type="button"
@@ -1530,7 +1562,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
         class="w-full text-left px-3 py-1.5 text-xs text-ink hover:bg-subtle border-0 bg-transparent cursor-pointer"
         @click="wsStore.openTableDesigner(ctxMenu.connId, ctxMenu.db, ctxMenu.schema, ctxMenu.table); closeContextMenu()"
       >
-        设计表
+        {{ t('wb.common.designTable') }}
       </button>
       <button
         type="button"
@@ -1545,14 +1577,14 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
           closeContextMenu()
         "
       >
-        查看表结构与 DDL
+        {{ t('wb.explorer.viewTableDdl') }}
       </button>
       <button
         type="button"
         class="w-full text-left px-3 py-1.5 text-xs text-ink hover:bg-subtle border-0 bg-transparent cursor-pointer"
         @click="openQuickQueryFromMenu"
       >
-        以此表新建查询
+        {{ t('wb.explorer.newQueryFromTable') }}
       </button>
       <div class="my-1 border-t border-border" />
       <button
@@ -1560,25 +1592,25 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
         class="w-full text-left px-3 py-1.5 text-xs text-ink-secondary hover:bg-subtle border-0 bg-transparent cursor-pointer"
         @click="copyTableName(ctxMenu.schema, ctxMenu.table)"
       >
-        复制表名
+        {{ t('wb.explorer.copyTableName') }}
       </button>
       <button
         type="button"
         data-testid="explorer-ctx-export-sql"
         class="w-full text-left px-3 py-1.5 text-xs text-ink hover:bg-subtle border-0 bg-transparent cursor-pointer"
-        title="导出该表为 .sql 文件"
+        :title="t('wb.explorer.exportTableSqlTitle')"
         @click="openExportSqlFromMenu"
       >
-        导出 SQL 文件
+        {{ t('wb.common.exportSqlFile') }}
       </button>
       <button
         type="button"
         data-testid="explorer-ctx-export-data"
         class="w-full text-left px-3 py-1.5 text-xs text-ink hover:bg-subtle border-0 bg-transparent cursor-pointer"
-        title="导出该表数据为 CSV / JSON / NDJSON"
+        :title="t('wb.common.exportTableDataTitle')"
         @click="openExportDataFromMenu"
       >
-        导出 CSV/JSON
+        {{ t('wb.common.exportCsvJson') }}
       </button>
       <button
         type="button"
@@ -1589,7 +1621,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
         :title="ctxMenuImportTitle"
         @click="openImportDataFromMenu"
       >
-        导入 CSV/JSON
+        {{ t('wb.common.importCsvJson') }}
       </button>
       <div class="my-1 border-t border-border" />
       <button
@@ -1597,20 +1629,20 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
         class="w-full text-left px-3 py-1.5 text-xs border-0 bg-transparent"
         :class="ctxMenuReadOnly ? 'text-ink-faint cursor-not-allowed' : 'text-danger hover:bg-danger-soft cursor-pointer'"
         :disabled="ctxMenuReadOnly"
-        :title="ctxMenuReadOnly ? '当前连接处于只读模式，已禁用破坏性操作' : ''"
+        :title="ctxMenuReadOnly ? t('wb.common.readOnlyDestructiveDisabled') : ''"
         @click="openCleanupFromMenu(CleanupAction.CleanupActionTruncate)"
       >
-        清空表
+        {{ t('wb.common.truncateTable') }}
       </button>
       <button
         type="button"
         class="w-full text-left px-3 py-1.5 text-xs border-0 bg-transparent"
         :class="ctxMenuReadOnly ? 'text-ink-faint cursor-not-allowed' : 'text-danger hover:bg-danger-soft cursor-pointer'"
         :disabled="ctxMenuReadOnly"
-        :title="ctxMenuReadOnly ? '当前连接处于只读模式，已禁用破坏性操作' : ''"
+        :title="ctxMenuReadOnly ? t('wb.common.readOnlyDestructiveDisabled') : ''"
         @click="openCleanupFromMenu(CleanupAction.CleanupActionDrop)"
       >
-        删除表
+        {{ t('wb.explorer.dropTable') }}
       </button>
     </div>
   </aside>

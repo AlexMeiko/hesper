@@ -28,6 +28,7 @@ import {
   type ImportDataPreview,
   type TransferResult,
 } from '@/api/types'
+import { useI18n, type MessageKey, type MessageParams } from '@/i18n'
 import { useConnectionsStore } from '@/stores/connections'
 import { useGridEditStore } from '@/stores/gridEdit'
 import { useSchemaStore } from '@/stores/schema'
@@ -52,6 +53,7 @@ interface ImportPreviewParseKey {
   hasHeader: boolean
 }
 
+const { t } = useI18n()
 const uiStore = useUiStore()
 const connStore = useConnectionsStore()
 const schemaStore = useSchemaStore()
@@ -78,18 +80,31 @@ const batchRows = ref(500)
 const continueOnError = ref(false)
 const mappings = ref<DataColumnMapping[]>([])
 
+type LocalizedNotice =
+  | { kind: 'i18n'; key: MessageKey; params?: MessageParams }
+  | { kind: 'raw'; text: string }
+
 const preview = ref<ImportDataPreview | null>(null)
 const previewedKey = ref<ImportPreviewParseKey | null>(null)
 const previewLoading = ref(false)
 const previewError = ref<AppError | null>(null)
 const typedConfirm = ref('')
 const outcomeUnknownAck = ref(false)
-const invalidatedNotice = ref('')
+const invalidatedNoticeState = ref<LocalizedNotice | null>(null)
+const invalidatedNotice = computed(() => {
+  const state = invalidatedNoticeState.value
+  if (!state) return ''
+  return state.kind === 'i18n' ? t(state.key, state.params) : state.text
+})
 const pickingFile = ref(false)
 
 const activeTaskId = ref('')
 const result = ref<TransferResult | null>(null)
 const runError = ref<AppError | null>(null)
+const runErrorFallbackKey = ref<MessageKey | null>(null)
+const runErrorMessage = computed(() =>
+  runErrorFallbackKey.value ? t(runErrorFallbackKey.value) : (runError.value?.message ?? ''),
+)
 
 let previewSeq = 0
 let modalConnEpoch = 0
@@ -138,22 +153,22 @@ function getColumnGuard(col: ColumnDetail): TargetColumnGuard {
   if (col.generatedKind === 'virtual' || col.generatedKind === 'stored') {
     return {
       blocked: true,
-      badge: col.generatedKind === 'virtual' ? 'VIRTUAL 生成列' : 'STORED 生成列',
-      reason: col.readOnlyReason || '生成列不可直接写入',
+      badge: col.generatedKind === 'virtual' ? t('tools.dataImport.virtualGenCol') : t('tools.dataImport.storedGenCol'),
+      reason: col.readOnlyReason || t('tools.dataImport.genColReadOnlyReason'),
     }
   }
   if (col.identityKind === 'always') {
     return {
       blocked: true,
       badge: 'GENERATED ALWAYS',
-      reason: col.readOnlyReason || 'GENERATED ALWAYS 身份列不可直接写入',
+      reason: col.readOnlyReason || t('tools.dataImport.identityAlwaysReadOnlyReason'),
     }
   }
   if (col.insertable === false) {
     return {
       blocked: true,
-      badge: '只读列',
-      reason: col.readOnlyReason || '该列不可写入',
+      badge: t('tools.dataImport.readOnlyColBadge'),
+      reason: col.readOnlyReason || t('tools.dataImport.readOnlyColReason'),
     }
   }
   return { blocked: false, badge: '', reason: '' }
@@ -178,7 +193,7 @@ const mappingValidationErrors = computed<string[]>(() => {
   const errors: string[] = []
   const active = mappings.value.filter((m) => !m.skip)
   if (active.length === 0) {
-    errors.push('请至少映射一个未跳过的目标列后再开始导入。')
+    errors.push(t('tools.dataImport.errRequireMapping'))
     return errors
   }
 
@@ -187,19 +202,19 @@ const mappingValidationErrors = computed<string[]>(() => {
   for (const m of active) {
     const target = hasMetadata ? m.targetColumn : m.targetColumn.trim()
     if (target === '') {
-      errors.push(`源列「${m.sourceColumn}」尚未选择目标列 (可选择目标列或勾选跳过)。`)
+      errors.push(t('tools.dataImport.errMissingTarget', { source: m.sourceColumn }))
       continue
     }
     const colMeta = targetColumnMap.value.get(target)
     if (colMeta) {
       const guard = getColumnGuard(colMeta)
       if (guard.blocked) {
-        errors.push(`目标列「${target}」为 ${guard.badge}，不可导入写入，请更换映射或跳过该源列。`)
+        errors.push(t('tools.dataImport.errBlockedTarget', { target, badge: guard.badge }))
       }
     }
     const dupKey = hasMetadata ? target : target.toLowerCase()
     if (usedTargets.has(dupKey)) {
-      errors.push(`目标列「${target}」被多个源列重复映射，请调整映射关系。`)
+      errors.push(t('tools.dataImport.errDuplicateTarget', { target }))
     } else {
       usedTargets.add(dupKey)
     }
@@ -277,23 +292,23 @@ const formatDisplayLabel = computed(() => {
 })
 
 const delimiterDisplayLabel = computed(() => {
-  if (effectiveDelimiter.value === ';') return '分号 (;)'
-  if (effectiveDelimiter.value === '\t') return '制表符 (Tab)'
-  return '逗号 (,)'
+  if (effectiveDelimiter.value === ';') return t('tools.common.delimSemicolon')
+  if (effectiveDelimiter.value === '\t') return t('tools.common.delimTab')
+  return t('tools.common.delimComma')
 })
 
 const resultBadge = computed(() => {
   switch (result.value?.status) {
     case TransferStatus.TransferStatusSucceeded:
-      return { label: '导入完成', cls: 'bg-success-soft text-success', icon: CheckCircle2 }
+      return { label: t('tools.sqlImport.statusSucceeded'), cls: 'bg-success-soft text-success', icon: CheckCircle2 }
     case TransferStatus.TransferStatusPartialFailed:
-      return { label: '部分行失败', cls: 'bg-warning-soft text-warning', icon: AlertTriangle }
+      return { label: t('tools.dataImport.statusPartialFailed'), cls: 'bg-warning-soft text-warning', icon: AlertTriangle }
     case TransferStatus.TransferStatusCanceled:
-      return { label: '已取消', cls: 'bg-warning-soft text-warning', icon: AlertTriangle }
+      return { label: t('tools.common.canceled'), cls: 'bg-warning-soft text-warning', icon: AlertTriangle }
     case TransferStatus.TransferStatusOutcomeUnknown:
-      return { label: '存在最终结果未知写入', cls: 'bg-danger text-white', icon: HelpCircle }
+      return { label: t('tools.dataImport.statusOutcomeUnknown'), cls: 'bg-danger text-white', icon: HelpCircle }
     default:
-      return { label: '导入失败', cls: 'bg-danger-soft text-danger', icon: XCircle }
+      return { label: t('tools.sqlImport.statusFailed'), cls: 'bg-danger-soft text-danger', icon: XCircle }
   }
 })
 
@@ -344,14 +359,15 @@ async function pickImportFile() {
       filePath.value = picked.trim()
       result.value = null
       runError.value = null
-      invalidatedNotice.value = ''
+      runErrorFallbackKey.value = null
+      invalidatedNoticeState.value = null
       typedConfirm.value = ''
       outcomeUnknownAck.value = false
       await loadPreview()
     }
   } catch (err) {
     const appErr = parseAppError(err)
-    uiStore.notify('warning', '选择导入文件失败', appErr.message)
+    uiStore.notify('warning', t('tools.common.pickImportFileFailed'), appErr.message)
   } finally {
     pickingFile.value = false
   }
@@ -379,7 +395,7 @@ async function loadPreview() {
   previewLoading.value = true
   previewedKey.value = null
   previewError.value = null
-  invalidatedNotice.value = ''
+  invalidatedNoticeState.value = null
   typedConfirm.value = ''
   outcomeUnknownAck.value = false
   const capturedConnEpoch = connStore.getConnectionEpoch(curReq.connectionId)
@@ -420,7 +436,7 @@ async function loadPreview() {
     }
     mappings.value = buildInitialMappings(res)
     if (connStore.getConnectionEpoch(curReq.connectionId) !== capturedConnEpoch) {
-      invalidatedNotice.value = '连接配置或连接状态已变化，旧导入预览已失效，请重新预览确认后再执行。'
+      invalidatedNoticeState.value = { kind: 'i18n', key: 'tools.common.importPreviewInvalidated' }
     }
     if (isProduction.value) {
       await nextTick()
@@ -464,7 +480,7 @@ function refreshAfterImport(connectionId: string, database: string, schema: stri
     } else if (!gridEdit.isCommitUnknown(tab.id)) {
       wsStore.markBrowseTabStale(
         tab.id,
-        `表「${table}」已完成数据导入，当前页数据已过期，请重新读取表数据后再编辑。`,
+        t('tools.dataImport.browseTabStaleAfterImport', { table }),
       )
     }
   }
@@ -492,7 +508,8 @@ async function handleStartImport() {
   activeTaskId.value = taskId
   result.value = null
   runError.value = null
-  invalidatedNotice.value = ''
+  runErrorFallbackKey.value = null
+  invalidatedNoticeState.value = null
   outcomeUnknownAck.value = false
 
   const isCsv = effectiveFormat.value === DataFileFormat.DataFormatCSV
@@ -571,42 +588,57 @@ async function handleStartImport() {
     }
 
     if (outcome.value.status === TransferStatus.TransferStatusSucceeded) {
-      const fastLabel = outcome.value.usedFastCopy ? ' · pgx.CopyFrom 高速通道' : ''
+      const fastLabel = outcome.value.usedFastCopy ? t('tools.dataImport.fastCopySuffix') : ''
       uiStore.notify(
         'success',
-        '数据导入完成',
-        `${curReq.table} · 已导入 ${(outcome.value.rowsImported ?? 0).toLocaleString()} 行${fastLabel}`,
+        t('tools.dataImport.notifySucceededTitle'),
+        t('tools.dataImport.notifySucceededDetail', {
+          table: curReq.table,
+          rows: (outcome.value.rowsImported ?? 0).toLocaleString(),
+          fastLabel,
+        }),
       )
     } else if (outcome.value.status === TransferStatus.TransferStatusPartialFailed) {
       uiStore.notify(
         'warning',
-        '数据导入部分失败',
-        `已导入 ${(outcome.value.rowsImported ?? 0).toLocaleString()} 行 · 失败 ${(outcome.value.failedRows ?? 0).toLocaleString()} 行`,
+        t('tools.dataImport.notifyPartialTitle'),
+        t('tools.dataImport.notifyPartialDetail', {
+          imported: (outcome.value.rowsImported ?? 0).toLocaleString(),
+          failed: (outcome.value.failedRows ?? 0).toLocaleString(),
+        }),
         5500,
       )
     } else if (outcome.value.status === TransferStatus.TransferStatusOutcomeUnknown) {
       uiStore.notify(
         'error',
-        '数据导入存在最终结果未知写入',
-        '写入请求已发出但未收到服务端明确回执，请先核对目标表数据现状',
+        t('tools.dataImport.notifyUnknownTitle'),
+        t('tools.dataImport.notifyUnknownDetail'),
         6500,
       )
     }
     return
   }
 
+  const fallbackKey: MessageKey | null = outcome.error
+    ? null
+    : outcome.canceled
+      ? 'tools.common.errImportCanceled'
+      : 'tools.common.errImportAborted'
   const err: AppError = outcome.error ?? {
     code: ErrorCode.ErrStatementCanceled,
-    message: outcome.canceled ? '已取消导入' : '导入任务已中止',
+    message: t(fallbackKey!),
     retrySafe: false,
   }
   transferStore.failTask(taskId, err)
   if (activeTaskId.value !== taskId) return
   if (err.code === ErrorCode.ErrPlanInvalidated) {
-    invalidatedNotice.value = err.message || '连接配置、目标表或文件在预览后已变化，为防止误导入已拦截，请重新预览。'
+    invalidatedNoticeState.value = err.message
+      ? { kind: 'raw', text: err.message }
+      : { kind: 'i18n', key: 'tools.dataImport.planInvalidatedFallback' }
     preview.value = null
     previewedKey.value = null
   } else {
+    runErrorFallbackKey.value = fallbackKey
     runError.value = err
   }
 }
@@ -624,9 +656,7 @@ async function copyErrorDetails() {
     res?.status === TransferStatus.TransferStatusOutcomeUnknown ||
     res?.requireInspectDdl
   ) {
-    lines.push(
-      '[OUTCOME_UNKNOWN] 写入数据已发送到数据库，但在收到服务端明确回执前连接中断或被打断，请先人工核对目标表数据现状',
-    )
+    lines.push(t('tools.dataImport.copyUnknownLine'))
   }
   for (const item of res?.rowErrors ?? []) {
     lines.push(
@@ -636,9 +666,9 @@ async function copyErrorDetails() {
   const text = lines.join('\n')
   if (!text) return
   if (await copyToClipboard(text)) {
-    uiStore.notify('success', '已复制错误明细')
+    uiStore.notify('success', t('tools.common.copiedErrorDetails'))
   } else {
-    uiStore.notify('warning', '复制失败', '当前环境不支持剪贴板写入')
+    uiStore.notify('warning', t('tools.common.copyFailed'), t('tools.common.clipboardUnsupported'))
   }
 }
 
@@ -662,10 +692,11 @@ watch(
     previewError.value = null
     typedConfirm.value = ''
     outcomeUnknownAck.value = false
-    invalidatedNotice.value = ''
+    invalidatedNoticeState.value = null
     activeTaskId.value = ''
     result.value = null
     runError.value = null
+    runErrorFallbackKey.value = null
     if (nextReq) {
       modalConnEpoch = connStore.getConnectionEpoch(nextReq.connectionId)
     }
@@ -687,9 +718,10 @@ watch(filePath, (nextPath) => {
     previewError.value = null
     typedConfirm.value = ''
     outcomeUnknownAck.value = false
-    invalidatedNotice.value = ''
+    invalidatedNoticeState.value = null
     result.value = null
     runError.value = null
+    runErrorFallbackKey.value = null
   }
 })
 
@@ -704,6 +736,7 @@ watch([formatOverride, delimiterOverride, hasHeader], () => {
   previewError.value = null
   result.value = null
   runError.value = null
+  runErrorFallbackKey.value = null
   if (!filePath.value.trim()) {
     previewLoading.value = false
     previewingPath = ''
@@ -717,7 +750,7 @@ watch(
   (nextEpoch) => {
     if (!req.value || isRunning.value || !preview.value) return
     if (nextEpoch !== modalConnEpoch) {
-      invalidatedNotice.value = '连接配置或连接状态已变化，旧导入预览已失效，请重新预览确认后再执行。'
+      invalidatedNoticeState.value = { kind: 'i18n', key: 'tools.common.importPreviewInvalidated' }
     }
   },
 )
@@ -745,12 +778,12 @@ function handleClose() {
         />
         <AlertOctagon v-if="isProduction" class="w-4 h-4 shrink-0 text-danger" />
         <FileUp v-else class="w-4 h-4 shrink-0 text-accent" />
-        <span class="font-semibold text-sm text-ink truncate">导入数据 (CSV / JSON)</span>
+        <span class="font-semibold text-sm text-ink truncate">{{ t('tools.dataImport.title') }}</span>
         <span
           v-if="isProduction"
           class="px-1.5 py-0.5 rounded text-[11px] font-semibold bg-danger-soft text-danger shrink-0"
         >
-          生产环境
+          {{ t('tools.common.productionEnv') }}
         </span>
       </div>
     </template>
@@ -764,15 +797,15 @@ function handleClose() {
       >
         <ShieldAlert class="w-4 h-4 shrink-0 mt-0.5" />
         <div>
-          <div class="font-semibold">只读连接已拦截数据导入</div>
-          <p class="m-0 mt-0.5">当前连接处于只读模式，禁止执行 CSV/JSON 数据导入操作。</p>
+          <div class="font-semibold">{{ t('tools.dataImport.readOnlyTitle') }}</div>
+          <p class="m-0 mt-0.5">{{ t('tools.dataImport.readOnlyDesc') }}</p>
         </div>
       </div>
 
       <!-- Target Table Strip -->
       <div class="rounded-lg border border-border bg-subtle px-3 py-2 flex flex-wrap items-center justify-between gap-2">
         <div class="min-w-0">
-          <span class="text-ink-muted">目标表：</span>
+          <span class="text-ink-muted">{{ t('tools.dataImport.targetTableLabel') }}</span>
           <span class="font-medium text-ink">{{ conn?.name || req.connectionId }}</span>
           <span data-testid="data-import-target-summary" class="font-mono-tabular text-ink-secondary">
             · {{ targetSummary }}
@@ -784,7 +817,7 @@ function handleClose() {
           class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-accent-soft text-accent-text shrink-0"
         >
           <Zap class="w-3 h-3" />
-          PostgreSQL 将启用 pgx.CopyFrom 高速通道
+          {{ t('tools.dataImport.pgCopyHint') }}
         </span>
       </div>
 
@@ -796,7 +829,7 @@ function handleClose() {
       >
         <AlertTriangle class="w-4 h-4 shrink-0 mt-0.5 text-accent" />
         <span>
-          Oracle 数据导入在事务内先取得 <code class="font-mono-tabular">LOCK TABLE ... IN ROW SHARE MODE NOWAIT</code> 锁并采用顺序 <code class="font-mono-tabular">:1</code>/<code class="font-mono-tabular">:2</code> 参数化写入 (高精度 <code class="font-mono-tabular">NUMBER</code> 无损绑定)；字符列空字符串在 Oracle 服务端等价于 <code class="font-mono-tabular">NULL</code>。
+          {{ t('tools.dataImport.oracleNoticePrefix') }}<code class="font-mono-tabular">LOCK TABLE ... IN ROW SHARE MODE NOWAIT</code>{{ t('tools.dataImport.oracleNoticeMid1') }}<code class="font-mono-tabular">:1</code>/<code class="font-mono-tabular">:2</code>{{ t('tools.dataImport.oracleNoticeMid2') }}<code class="font-mono-tabular">NUMBER</code>{{ t('tools.dataImport.oracleNoticeMid3') }}<code class="font-mono-tabular">NULL</code>{{ t('tools.dataImport.oracleNoticeSuffix') }}
         </span>
       </div>
 
@@ -818,7 +851,7 @@ function handleClose() {
           @click="loadPreview"
         >
           <RefreshCw class="w-3 h-3" />
-          重新预览
+          {{ t('tools.common.repreview') }}
         </button>
       </div>
 
@@ -830,13 +863,13 @@ function handleClose() {
       >
         <div class="font-semibold flex items-center gap-1.5">
           <HelpCircle class="w-4 h-4 shrink-0" />
-          写入请求最终结果未知，请先人工核对目标表数据现状
+          {{ t('tools.dataImport.unknownBannerTitle') }}
         </div>
         <p class="m-0 leading-relaxed">
-          对当前目标表的上一次导入写入或提交请求已发送到数据库，但在收到服务端明确回执前连接中断或被强制打断。请先核对目标表真实行数与数据，切勿直接重复导入。
+          {{ t('tools.dataImport.unknownBannerDesc') }}
         </p>
         <p v-if="persistedOutcomeUnknown?.filePath" class="m-0 font-mono-tabular text-[11px] opacity-90 break-all">
-          上次未知文件：{{ persistedOutcomeUnknown.filePath }}
+          {{ t('tools.dataImport.unknownLastFile', { path: persistedOutcomeUnknown.filePath }) }}
         </p>
         <label class="inline-flex items-center gap-1.5 pt-1 cursor-pointer select-none font-medium text-danger">
           <input
@@ -845,20 +878,20 @@ function handleClose() {
             type="checkbox"
             :disabled="isRunning"
           />
-          <span>我已人工核对目标表数据现状，知晓重复导入风险</span>
+          <span>{{ t('tools.dataImport.unknownAckLabel') }}</span>
         </label>
       </div>
 
       <!-- File Picker -->
       <div class="space-y-1.5">
-        <label class="font-medium text-ink block">选择本地数据文件 (.csv / .json / .ndjson)</label>
+        <label class="font-medium text-ink block">{{ t('tools.dataImport.fileLabel') }}</label>
         <div class="flex items-center gap-2">
           <input
             v-model="filePath"
             data-testid="data-import-file-path-input"
             type="text"
             class="input-field input-field-sm flex-1 font-mono-tabular"
-            placeholder="请选择本地 CSV / JSON Array / NDJSON 文件..."
+            :placeholder="t('tools.dataImport.filePlaceholder')"
             :disabled="isRunning"
             @keyup.enter="loadPreview"
           />
@@ -870,7 +903,7 @@ function handleClose() {
             @click="loadPreview"
           >
             <RefreshCw class="w-3.5 h-3.5" />
-            加载预览
+            {{ t('tools.common.loadPreview') }}
           </button>
           <button
             type="button"
@@ -881,7 +914,7 @@ function handleClose() {
           >
             <Loader2 v-if="pickingFile" class="w-3.5 h-3.5 animate-spin" />
             <FolderOpen v-else class="w-3.5 h-3.5" />
-            选择文件
+            {{ t('tools.dataImport.pickFileBtn') }}
           </button>
         </div>
       </div>
@@ -890,14 +923,14 @@ function handleClose() {
       <div class="rounded-lg border border-border bg-canvas p-3 space-y-2.5">
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
           <label class="space-y-1 text-ink-secondary">
-            <span class="block text-[11px] font-medium text-ink">文件格式</span>
+            <span class="block text-[11px] font-medium text-ink">{{ t('tools.dataImport.formatLabel') }}</span>
             <select
               v-model="formatOverride"
               data-testid="data-import-format-select"
               class="input-field input-field-sm w-full"
               :disabled="isRunning"
             >
-              <option value="">自动检测</option>
+              <option value="">{{ t('tools.dataImport.autoDetect') }}</option>
               <option :value="DataFileFormat.DataFormatCSV">CSV (.csv)</option>
               <option :value="DataFileFormat.DataFormatJSONArray">JSON Array (.json)</option>
               <option :value="DataFileFormat.DataFormatNDJSON">NDJSON (.ndjson)</option>
@@ -905,28 +938,28 @@ function handleClose() {
           </label>
 
           <label v-if="showCsvOptions" class="space-y-1 text-ink-secondary">
-            <span class="block text-[11px] font-medium text-ink">CSV 分隔符</span>
+            <span class="block text-[11px] font-medium text-ink">{{ t('tools.dataImport.csvDelimiterLabel') }}</span>
             <select
               v-model="delimiterOverride"
               data-testid="data-import-delimiter-select"
               class="input-field input-field-sm w-full font-mono-tabular"
               :disabled="isRunning"
             >
-              <option value="">自动检测</option>
-              <option value=",">逗号 (,)</option>
-              <option value=";">分号 (;)</option>
-              <option :value="'\t'">制表符 (Tab)</option>
+              <option value="">{{ t('tools.dataImport.autoDetect') }}</option>
+              <option value=",">{{ t('tools.common.delimComma') }}</option>
+              <option value=";">{{ t('tools.common.delimSemicolon') }}</option>
+              <option :value="'\t'">{{ t('tools.common.delimTab') }}</option>
             </select>
           </label>
 
           <label v-if="showCsvOptions" class="space-y-1 text-ink-secondary">
-            <span class="block text-[11px] font-medium text-ink">NULL 识别标记</span>
+            <span class="block text-[11px] font-medium text-ink">{{ t('tools.dataImport.nullTokenLabel') }}</span>
             <input
               v-model="nullToken"
               data-testid="data-import-null-token"
               type="text"
               class="input-field input-field-sm w-full font-mono-tabular"
-              placeholder="可选，如 \N 或 NULL"
+              :placeholder="t('tools.dataImport.nullTokenPlaceholder')"
               :disabled="isRunning"
             />
           </label>
@@ -940,7 +973,7 @@ function handleClose() {
               type="checkbox"
               :disabled="isRunning"
             />
-            <span>首行包含列名 (Has Header)</span>
+            <span>{{ t('tools.dataImport.hasHeaderLabel') }}</span>
           </label>
           <label class="inline-flex items-center gap-1.5 cursor-pointer select-none text-ink">
             <input
@@ -949,7 +982,7 @@ function handleClose() {
               type="checkbox"
               :disabled="isRunning"
             />
-            <span>将空字符串 "" 解析为 SQL NULL</span>
+            <span>{{ t('tools.dataImport.emptyAsNullLabel') }}</span>
           </label>
         </div>
       </div>
@@ -961,7 +994,7 @@ function handleClose() {
         class="rounded-lg border border-border bg-subtle px-3 py-2.5 flex items-center gap-2 text-ink-muted"
       >
         <Loader2 class="w-3.5 h-3.5 animate-spin" />
-        <span>正在读取文件前段采样与目标表列映射 (绝不整文件载入内存)...</span>
+        <span>{{ t('tools.dataImport.previewLoading') }}</span>
       </div>
 
       <div
@@ -972,11 +1005,11 @@ function handleClose() {
         <div class="flex items-start gap-2 min-w-0">
           <AlertOctagon class="w-4 h-4 shrink-0 mt-0.5" />
           <div class="min-w-0">
-            <div class="font-semibold">读取导入预览失败 ({{ previewError.code }})</div>
+            <div class="font-semibold">{{ t('tools.common.importPreviewErrorTitle', { code: previewError.code }) }}</div>
             <div class="mt-0.5 break-all">{{ previewError.message }}</div>
           </div>
         </div>
-        <button type="button" class="btn btn-xs shrink-0" @click="loadPreview">重试</button>
+        <button type="button" class="btn btn-xs shrink-0" @click="loadPreview">{{ t('tools.common.retry') }}</button>
       </div>
 
       <!-- Preview Results: File Metadata, Sample Table, Interactive Column Mapping -->
@@ -1007,8 +1040,8 @@ function handleClose() {
           <!-- Bounded Sample Table (<= 20 rows) -->
           <div class="space-y-1">
             <div class="flex items-center justify-between text-[11px] text-ink-muted">
-              <span>前段数据采样预览 (最多 20 行 / 64 KiB，绝不整文件载入内存)</span>
-              <span v-if="preview.previewTruncated" class="text-warning">仅展示前段采样</span>
+              <span>{{ t('tools.dataImport.samplePreviewLabel') }}</span>
+              <span v-if="preview.previewTruncated" class="text-warning">{{ t('tools.dataImport.sampleTruncated') }}</span>
             </div>
             <div class="max-h-40 overflow-auto rounded border border-border bg-surface">
               <table
@@ -1045,7 +1078,7 @@ function handleClose() {
                   </tr>
                   <tr v-if="sampleRows.length === 0">
                     <td :colspan="detectedColumns.length + 1" class="px-2 py-2 text-center text-ink-muted">
-                      未读取到样例数据行
+                      {{ t('tools.dataImport.noSampleRows') }}
                     </td>
                   </tr>
                 </tbody>
@@ -1057,9 +1090,9 @@ function handleClose() {
         <!-- Interactive Column Mapping Table -->
         <div class="rounded-lg border border-border bg-canvas p-3 space-y-2">
           <div class="flex flex-wrap items-center justify-between gap-2">
-            <span class="font-medium text-ink">列映射配置 (源列 → 目标表列)</span>
+            <span class="font-medium text-ink">{{ t('tools.dataImport.mappingTitle') }}</span>
             <span v-if="targetColumns.length === 0" class="text-[11px] text-warning">
-              离线预览未获取到目标表列元数据，可手动核对目标列名，正式导入时将按实表校验
+              {{ t('tools.dataImport.offlineNoTargetMeta') }}
             </span>
           </div>
 
@@ -1069,7 +1102,7 @@ function handleClose() {
             data-testid="data-import-blocked-cols-notice"
             class="rounded border border-border bg-subtle px-2.5 py-1.5 flex flex-wrap items-center gap-1.5 text-[11px] text-ink-secondary"
           >
-            <span class="font-medium text-ink">已自动禁用不可写目标列：</span>
+            <span class="font-medium text-ink">{{ t('tools.dataImport.blockedColsLabel') }}</span>
             <span
               v-for="item in blockedTargetColumns"
               :key="item.col.name"
@@ -1086,9 +1119,9 @@ function handleClose() {
             <table data-testid="data-import-mapping-table" class="w-full border-collapse text-xs">
               <thead class="sticky top-0 bg-subtle text-ink-secondary text-[11px]">
                 <tr>
-                  <th class="px-2.5 py-1.5 text-left border-b border-border">源列 (文件)</th>
-                  <th class="px-2.5 py-1.5 text-left border-b border-border">目标表列 ({{ req.table }})</th>
-                  <th class="px-2.5 py-1.5 text-center border-b border-border w-20">跳过</th>
+                  <th class="px-2.5 py-1.5 text-left border-b border-border">{{ t('tools.dataImport.colHeaderSource') }}</th>
+                  <th class="px-2.5 py-1.5 text-left border-b border-border">{{ t('tools.dataImport.colHeaderTarget', { table: req.table }) }}</th>
+                  <th class="px-2.5 py-1.5 text-center border-b border-border w-20">{{ t('tools.dataImport.colHeaderSkip') }}</th>
                 </tr>
               </thead>
               <tbody>
@@ -1109,7 +1142,7 @@ function handleClose() {
                       class="input-field input-field-sm w-full font-mono-tabular"
                       :disabled="isRunning || isReadOnly || mapping.skip"
                     >
-                      <option value="">-- 请选择目标列 --</option>
+                      <option value="">{{ t('tools.dataImport.selectTargetPlaceholder') }}</option>
                       <option
                         v-for="col in targetColumns"
                         :key="col.name"
@@ -1125,7 +1158,7 @@ function handleClose() {
                       :data-testid="`data-import-map-target-${idx}`"
                       type="text"
                       class="input-field input-field-sm w-full font-mono-tabular"
-                      placeholder="输入目标列名"
+                      :placeholder="t('tools.dataImport.targetColInputPlaceholder')"
                       :disabled="isRunning || isReadOnly || mapping.skip"
                     />
                   </td>
@@ -1161,11 +1194,11 @@ function handleClose() {
                 type="checkbox"
                 :disabled="isRunning || isReadOnly"
               />
-              <span class="font-medium">遇错跳过坏行继续导入 (非原子模式)</span>
+              <span class="font-medium">{{ t('tools.dataImport.continueOnErrorLabel') }}</span>
             </label>
 
             <label class="inline-flex items-center gap-1.5 text-ink-secondary">
-              <span>每批行数 (1-2000):</span>
+              <span>{{ t('tools.dataImport.batchRowsLabel') }}</span>
               <input
                 v-model.number="batchRows"
                 data-testid="data-import-batch-rows"
@@ -1179,10 +1212,10 @@ function handleClose() {
           </div>
           <p class="m-0 text-[11px] text-ink-muted leading-relaxed">
             <template v-if="!continueOnError">
-              当前为<strong>单事务原子模式</strong>：任一行校验或约束失败即整体回滚，不会留下部分数据；PostgreSQL 下自动走 <code class="font-mono-tabular">pgx.CopyFrom</code> 协议级高速通道。
+              {{ t('tools.dataImport.atomicDescPrefix') }}<strong>{{ t('tools.dataImport.atomicDescStrong') }}</strong>{{ t('tools.dataImport.atomicDescMid') }}<code class="font-mono-tabular">pgx.CopyFrom</code>{{ t('tools.dataImport.atomicDescSuffix') }}
             </template>
             <template v-else>
-              当前为<strong>非原子逐行继续模式</strong>：跳过约束/数据类型失败行并记录精确行号明细 (前 200 条)，其余成功行会保留提交；PostgreSQL 下自动切换为 Savepoint 行隔离参数化 INSERT (不走 CopyFrom)。
+              {{ t('tools.dataImport.continueDescPrefix') }}<strong>{{ t('tools.dataImport.continueDescStrong') }}</strong>{{ t('tools.dataImport.continueDescSuffix') }}
             </template>
           </p>
         </div>
@@ -1194,7 +1227,7 @@ function handleClose() {
           class="rounded-lg border border-danger bg-danger-soft text-danger px-3 py-2.5 flex items-start gap-2"
         >
           <ShieldAlert class="w-4 h-4 shrink-0 mt-0.5" />
-          <span>生产环境预览未返回确认目标名，已安全拦截导入操作，请重新预览或核对连接配置。</span>
+          <span>{{ t('tools.common.prodMissingConfirmTarget') }}</span>
         </div>
 
         <!-- Production Environment Confirm Target Gate -->
@@ -1205,21 +1238,17 @@ function handleClose() {
         >
           <div class="font-semibold text-danger flex items-center gap-1.5">
             <ShieldAlert class="w-4 h-4 shrink-0" />
-            生产环境二次确认
+            {{ t('tools.common.prodConfirmTitle') }}
           </div>
           <p class="m-0 text-ink leading-relaxed">
-            当前连接标记为生产环境 (红标)。请准确输入目标名称
-            <code class="px-1.5 py-0.5 rounded bg-surface border border-border font-mono-tabular text-danger font-semibold">
-              {{ preview.confirmTarget }}
-            </code>
-            以解锁数据导入：
+            {{ t('tools.dataImport.prodConfirmPrefix') }}<code class="px-1.5 py-0.5 rounded bg-surface border border-border font-mono-tabular text-danger font-semibold">{{ preview.confirmTarget }}</code>{{ t('tools.dataImport.prodConfirmSuffix') }}
           </p>
           <input
             v-model="typedConfirm"
             data-testid="data-import-prod-confirm-input"
             type="text"
             class="input-field input-field-sm w-full font-mono-tabular"
-            :placeholder="`请输入 ${preview.confirmTarget}`"
+            :placeholder="t('tools.common.prodConfirmPlaceholder', { target: preview.confirmTarget })"
             :disabled="isRunning"
           />
         </div>
@@ -1235,8 +1264,7 @@ function handleClose() {
           <div class="flex items-center gap-2 font-medium text-ink">
             <Loader2 class="w-4 h-4 animate-spin text-accent shrink-0" />
             <span>
-              正在流式导入 {{ req.table }}
-              <template v-if="activeTask.progress.currentLine"> (第 {{ activeTask.progress.currentLine }} 行)</template>
+              {{ t('tools.dataImport.importingTable', { table: req.table }) }}<template v-if="activeTask.progress.currentLine">{{ t('tools.dataImport.importingLineSuffix', { line: activeTask.progress.currentLine }) }}</template>
               <template v-if="progressPercent !== null"> · {{ progressPercent }}%</template>
             </span>
           </div>
@@ -1247,7 +1275,7 @@ function handleClose() {
             :disabled="activeTask.cancelRequested"
             @click="handleCancelTransfer"
           >
-            {{ activeTask.cancelRequested ? '正在取消...' : '取消导入' }}
+            {{ activeTask.cancelRequested ? t('tools.common.canceling') : t('tools.common.cancelImport') }}
           </button>
         </div>
 
@@ -1257,16 +1285,16 @@ function handleClose() {
 
         <div class="flex flex-wrap items-center gap-4 text-[11px] font-mono-tabular text-ink-secondary">
           <span>
-            已读取: {{ formatBytes(activeTask.progress.bytesProcessed) }}
+            {{ t('tools.common.progressBytesRead', { bytes: formatBytes(activeTask.progress.bytesProcessed) }) }}
             <template v-if="activeTask.progress.totalBytes">
               / {{ formatBytes(activeTask.progress.totalBytes) }}
             </template>
           </span>
           <span data-testid="data-import-progress-rows">
-            已处理行: {{ (activeTask.progress.rowsProcessed ?? 0).toLocaleString() }}
+            {{ t('tools.common.progressRows', { rows: (activeTask.progress.rowsProcessed ?? 0).toLocaleString() }) }}
           </span>
           <span v-if="(activeTask.progress.failedRows ?? 0) > 0" class="text-danger">
-            失败行: {{ (activeTask.progress.failedRows ?? 0).toLocaleString() }}
+            {{ t('tools.dataImport.progressFailedRows', { rows: (activeTask.progress.failedRows ?? 0).toLocaleString() }) }}
           </span>
         </div>
       </div>
@@ -1279,9 +1307,9 @@ function handleClose() {
       >
         <div class="font-semibold flex items-center gap-1.5">
           <XCircle class="w-4 h-4 shrink-0" />
-          导入失败 ({{ runError.code }})
+          {{ t('tools.common.importRunErrorTitle', { code: runError.code }) }}
         </div>
-        <p class="m-0 break-all">{{ runError.message }}</p>
+        <p class="m-0 break-all">{{ runErrorMessage }}</p>
         <p v-if="runError.detail" class="m-0 text-[11px] font-mono-tabular opacity-85 break-all">
           {{ runError.detail }}
         </p>
@@ -1305,11 +1333,11 @@ function handleClose() {
               class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-accent-soft text-accent-text"
             >
               <Zap class="w-3 h-3" />
-              pgx.CopyFrom 高速通道
+              {{ t('tools.dataImport.fastCopyBadge') }}
             </span>
           </div>
           <span class="text-[11px] font-mono-tabular text-ink-muted">
-            耗时 {{ formatDuration(result.durationMs) }}
+            {{ t('tools.common.elapsed', { duration: formatDuration(result.durationMs) }) }}
           </span>
         </div>
 
@@ -1320,19 +1348,19 @@ function handleClose() {
           class="rounded-lg border border-border bg-subtle text-ink px-3 py-2 flex items-center gap-2"
         >
           <RotateCcw class="w-3.5 h-3.5 shrink-0 text-accent" />
-          <span>单事务内遇到错误，已整体回滚本次导入 (目标表未写入任何行)。</span>
+          <span>{{ t('tools.dataImport.txRolledBackNotice') }}</span>
         </div>
 
         <!-- Row Counters -->
         <div class="flex flex-wrap items-center gap-4 font-mono-tabular text-[11px] text-ink">
           <span data-testid="data-import-result-imported-rows" class="font-semibold text-success">
-            已导入行数: {{ (result.rowsImported ?? 0).toLocaleString() }}
+            {{ t('tools.dataImport.resultImportedRows', { rows: (result.rowsImported ?? 0).toLocaleString() }) }}
           </span>
           <span
             data-testid="data-import-result-failed-rows"
             :class="(result.failedRows ?? 0) > 0 ? 'font-semibold text-danger' : 'text-ink-secondary'"
           >
-            失败行数: {{ (result.failedRows ?? 0).toLocaleString() }}
+            {{ t('tools.dataImport.resultFailedRows', { rows: (result.failedRows ?? 0).toLocaleString() }) }}
           </span>
         </div>
 
@@ -1344,10 +1372,10 @@ function handleClose() {
           <div class="flex items-center justify-between gap-2">
             <span class="font-medium text-ink">
               <template v-if="(result.rowErrors ?? []).length > 0">
-                行级错误明细 (显示前 {{ (result.rowErrors ?? []).length }} 条)
+                {{ t('tools.dataImport.rowErrorsTitle', { count: (result.rowErrors ?? []).length }) }}
               </template>
               <template v-else>
-                异常详情
+                {{ t('tools.common.exceptionDetails') }}
               </template>
             </span>
             <button
@@ -1357,7 +1385,7 @@ function handleClose() {
               @click="copyErrorDetails"
             >
               <Copy class="w-3 h-3" />
-              复制错误明细
+              {{ t('tools.common.copyErrorDetails') }}
             </button>
           </div>
 
@@ -1368,10 +1396,10 @@ function handleClose() {
             <table data-testid="data-import-row-errors-table" class="w-full border-collapse text-[11px]">
               <thead class="sticky top-0 bg-subtle text-ink-secondary">
                 <tr>
-                  <th class="px-2 py-1 text-left border-b border-border whitespace-nowrap">数据行</th>
-                  <th class="px-2 py-1 text-left border-b border-border whitespace-nowrap">文件行号</th>
-                  <th class="px-2 py-1 text-left border-b border-border whitespace-nowrap">状态 / 错误码</th>
-                  <th class="px-2 py-1 text-left border-b border-border">错误信息</th>
+                  <th class="px-2 py-1 text-left border-b border-border whitespace-nowrap">{{ t('tools.dataImport.rowErrHeaderRow') }}</th>
+                  <th class="px-2 py-1 text-left border-b border-border whitespace-nowrap">{{ t('tools.dataImport.rowErrHeaderLine') }}</th>
+                  <th class="px-2 py-1 text-left border-b border-border whitespace-nowrap">{{ t('tools.dataImport.rowErrHeaderStatus') }}</th>
+                  <th class="px-2 py-1 text-left border-b border-border">{{ t('tools.dataImport.rowErrHeaderMessage') }}</th>
                 </tr>
               </thead>
               <tbody>
@@ -1384,7 +1412,7 @@ function handleClose() {
                     #{{ item.rowNumber }}
                   </td>
                   <td class="px-2 py-1 font-mono-tabular text-ink-secondary whitespace-nowrap">
-                    第 {{ item.line }} 行
+                    {{ t('tools.dataImport.lineNumberCell', { line: item.line }) }}
                   </td>
                   <td class="px-2 py-1 font-mono-tabular whitespace-nowrap">
                     <span class="px-1.5 py-0.5 rounded bg-subtle text-ink-secondary">{{ item.outcome }}</span>
@@ -1402,7 +1430,7 @@ function handleClose() {
     <template #footer>
       <div class="flex items-center justify-between gap-2 w-full">
         <span class="text-[11px] text-ink-muted">
-          流式解析并分批写入，支持点击「取消导入」即时中断任务
+          {{ t('tools.dataImport.footerHint') }}
         </span>
         <div class="flex items-center gap-2 shrink-0">
           <button
@@ -1414,7 +1442,7 @@ function handleClose() {
             :disabled="isRunning"
             @click="handleClose"
           >
-            {{ result ? '关闭' : '取消' }}
+            {{ result ? t('tools.common.close') : t('tools.common.cancel') }}
           </button>
           <button
             type="button"
@@ -1426,7 +1454,7 @@ function handleClose() {
           >
             <Loader2 v-if="isRunning" class="w-3.5 h-3.5 animate-spin" />
             <FileUp v-else class="w-3.5 h-3.5" />
-            {{ isRunning ? '导入中...' : '开始导入' }}
+            {{ isRunning ? t('tools.common.importing') : t('tools.common.startImport') }}
           </button>
         </div>
       </div>

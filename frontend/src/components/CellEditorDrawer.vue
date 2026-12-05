@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { AlertTriangle, Braces, Check, Copy, Maximize2, Minimize2, RotateCcw, X } from 'lucide-vue-next'
 import { CellInputMode, ValueKind, type CellValue, type ColumnMeta } from '@/api/types'
+import { useI18n } from '@/i18n'
 import { useGridEditStore } from '@/stores/gridEdit'
 import { useSettingsStore } from '@/stores/settings'
 import { useUiStore } from '@/stores/ui'
@@ -37,6 +38,7 @@ const emit = defineEmits<{
 const gridEdit = useGridEditStore()
 const settings = useSettingsStore()
 const uiStore = useUiStore()
+const { t } = useI18n()
 
 const editor = computed(() => {
   const ed = gridEdit.activeEditor
@@ -124,7 +126,7 @@ watch(
 const headerTitle = computed(() => {
   if (editor.value) return editor.value.column.name
   if (props.selectedCell) return props.selectedCell.column.name
-  return '单元格编辑面板'
+  return t('wb.cellDrawer.defaultTitle')
 })
 
 const headerRowLabel = computed(() => {
@@ -147,7 +149,9 @@ const lengthSummary = computed(() => {
     const text = dv.text ?? ''
     const len = text.length
     const bytes = new TextEncoder().encode(text).length
-    return bytes !== len ? `${len} 字符 · ${formatBytes(bytes)}` : `${len} 字符`
+    return bytes !== len
+      ? t('wb.valueInspector.charAndBytes', { count: len, bytes: formatBytes(bytes) })
+      : t('wb.valueInspector.charCount', { count: len })
   }
   const cell = props.selectedCell?.cell
   if (!cell) return ''
@@ -156,7 +160,9 @@ const lengthSummary = computed(() => {
   const text = cell.text ?? ''
   const len = text.length
   const bytes = new TextEncoder().encode(text).length
-  return bytes !== len ? `${len} 字符 · ${formatBytes(bytes)}` : `${len} 字符`
+  return bytes !== len
+    ? t('wb.valueInspector.charAndBytes', { count: len, bytes: formatBytes(bytes) })
+    : t('wb.valueInspector.charCount', { count: len })
 })
 
 const readonlyRawText = computed(() => {
@@ -180,7 +186,7 @@ const origPreviewLabel = computed(() => {
   if (!ed || ed.isInsertRow) return ''
   const orig = ed.origCell
   if (orig.kind === ValueKind.KindNull) return 'NULL'
-  if (isEmptyStringCell(orig)) return '"" (空字符串)'
+  if (isEmptyStringCell(orig)) return t('wb.cellDrawer.emptyString')
   const text = orig.text ?? ''
   return text.length > 120 ? `${text.slice(0, 120)}...` : text
 })
@@ -392,7 +398,7 @@ onBeforeUnmount(() => {
     <div
       data-testid="drawer-resize-handle"
       class="absolute left-0 top-0 bottom-0 w-1.5 -translate-x-1/2 cursor-col-resize hover:bg-accent/35 transition-colors z-10"
-      title="拖动调整编辑面板宽度"
+      :title="t('wb.cellDrawer.resizeTitle')"
       @mousedown="onResizeStart"
     />
 
@@ -407,26 +413,26 @@ onBeforeUnmount(() => {
             v-if="headerRowLabel"
             class="px-1.5 py-0.5 rounded bg-canvas border border-border text-[10px] font-mono-tabular text-ink-muted shrink-0"
           >
-            行 {{ headerRowLabel }}
+            {{ t('wb.valueInspector.rowLabel', { row: headerRowLabel }) }}
           </span>
           <span
             v-if="editor?.touched"
             data-testid="drawer-unsaved-badge"
             class="px-1.5 py-0.5 rounded bg-warning-soft text-warning text-[10px] font-medium shrink-0"
           >
-            未应用
+            {{ t('wb.cellDrawer.badgeUnsaved') }}
           </span>
           <span
             v-else-if="selectedCell?.isModified"
             class="px-1.5 py-0.5 rounded bg-warning-soft/80 text-warning text-[10px] font-medium shrink-0"
           >
-            已修改
+            {{ t('wb.cellDrawer.badgeModified') }}
           </span>
           <span
             v-else-if="!editor && selectedCell"
             class="px-1.5 py-0.5 rounded bg-canvas border border-border text-[10px] text-ink-muted shrink-0"
           >
-            只读
+            {{ t('wb.cellDrawer.badgeReadOnly') }}
           </span>
         </div>
         <div
@@ -443,7 +449,7 @@ onBeforeUnmount(() => {
           type="button"
           data-testid="drawer-expand-modal-btn"
           class="p-1 rounded hover:bg-subtle text-ink-muted hover:text-ink cursor-pointer border-0 bg-transparent"
-          title="在大窗口中查看/编辑 (Space)"
+          :title="t('wb.cellDrawer.expandTitle')"
           @click="expandToModal"
         >
           <Maximize2 class="w-3.5 h-3.5" />
@@ -452,7 +458,7 @@ onBeforeUnmount(() => {
           type="button"
           data-testid="drawer-close-btn"
           class="p-1 rounded hover:bg-subtle text-ink-muted hover:text-ink cursor-pointer border-0 bg-transparent"
-          title="关闭右侧面板 (双击单元格可重新显示)"
+          :title="t('wb.cellDrawer.closeTitle')"
           @click="emit('close')"
         >
           <X class="w-3.5 h-3.5" />
@@ -471,7 +477,7 @@ onBeforeUnmount(() => {
           :class="editor.draftValue.mode === CellInputMode.CellInputLiteral ? 'btn-active' : ''"
           @click="setModeLiteral"
         >
-          文本
+          {{ t('wb.common.text') }}
         </button>
         <button
           v-if="editor.allowNull"
@@ -500,18 +506,18 @@ onBeforeUnmount(() => {
             type="button"
             data-testid="drawer-format-json-btn"
             class="btn btn-sm"
-            title="无损词法格式化 JSON (保留 64 位整数与键序)"
+            :title="t('wb.cellDrawer.formatJsonTitle')"
             @click="formatJson"
           >
             <Braces class="w-3 h-3" />
-            美化
+            {{ t('wb.cellDrawer.prettify') }}
           </button>
           <button
             v-if="editor.isJson && editor.draftValue.mode === CellInputMode.CellInputLiteral"
             type="button"
             data-testid="drawer-minify-json-btn"
             class="btn btn-sm"
-            title="无损压缩 JSON"
+            :title="t('wb.cellDrawer.minifyJsonTitle')"
             @click="minifyJson"
           >
             <Minimize2 class="w-3 h-3" />
@@ -521,15 +527,15 @@ onBeforeUnmount(() => {
             type="button"
             data-testid="drawer-toggle-multiline-btn"
             class="btn btn-sm"
-            :title="useMultilineInput ? '切换为单行输入' : '切换为多行输入'"
+            :title="useMultilineInput ? t('wb.cellDrawer.switchToSingleTitle') : t('wb.cellDrawer.switchToMultiTitle')"
             @click="toggleMultiline"
           >
-            {{ useMultilineInput ? '单行' : '多行' }}
+            {{ useMultilineInput ? t('wb.cellDrawer.singleLine') : t('wb.cellDrawer.multiLine') }}
           </button>
           <button
             type="button"
             class="btn btn-sm"
-            title="复制当前内容"
+            :title="t('wb.cellDrawer.copyCurrentTitle')"
             @click="copyCurrentValue"
           >
             <Check v-if="copied" class="w-3 h-3 text-success" />
@@ -544,16 +550,16 @@ onBeforeUnmount(() => {
           v-if="editor.draftValue.mode === CellInputMode.CellInputNull"
           class="rounded-md border border-dashed border-border bg-subtle px-3 py-4 text-center space-y-1.5"
         >
-          <div class="text-xs italic font-medium text-ink-muted">将设为 NULL</div>
-          <div class="text-[11px] text-ink-faint">点击「应用」写入本地草稿，或切回「文本」输入字面值</div>
+          <div class="text-xs italic font-medium text-ink-muted">{{ t('wb.cellPopover.willSetNull') }}</div>
+          <div class="text-[11px] text-ink-faint">{{ t('wb.cellDrawer.nullHint') }}</div>
         </div>
 
         <div
           v-else-if="editor.draftValue.mode === CellInputMode.CellInputDefault"
           class="rounded-md border border-dashed border-border bg-subtle px-3 py-4 text-center space-y-1.5"
         >
-          <div class="text-xs italic font-medium text-ink-muted">将使用数据库默认值 (DEFAULT)</div>
-          <div class="text-[11px] text-ink-faint">提交新增行时自动省略此列，由数据库生成默认值</div>
+          <div class="text-xs italic font-medium text-ink-muted">{{ t('wb.cellDrawer.willUseDbDefault') }}</div>
+          <div class="text-[11px] text-ink-faint">{{ t('wb.cellDrawer.defaultHint') }}</div>
         </div>
 
         <template v-else>
@@ -564,7 +570,7 @@ onBeforeUnmount(() => {
             data-testid="drawer-textarea"
             spellcheck="false"
             class="input-field w-full flex-1 min-h-[180px] resize-none font-mono-tabular text-xs leading-relaxed"
-            placeholder="输入单元格文本 (留空即为空字符串 &quot;&quot;)"
+            :placeholder="t('wb.cellDrawer.textareaPlaceholder')"
             @keydown="onInputKeydown"
           />
           <input
@@ -575,7 +581,7 @@ onBeforeUnmount(() => {
             type="text"
             spellcheck="false"
             class="input-field w-full font-mono-tabular text-xs"
-            placeholder="输入单元格值 (留空即为空字符串 &quot;&quot;)"
+            :placeholder="t('wb.cellDrawer.inputPlaceholder')"
             @keydown="onInputKeydown"
           />
         </template>
@@ -585,7 +591,7 @@ onBeforeUnmount(() => {
           data-testid="drawer-json-error"
           class="rounded border border-danger/40 bg-danger-soft px-2.5 py-1.5 text-[11px] text-danger"
         >
-          JSON 语法错误，未修改原文：{{ jsonError }}
+          {{ t('wb.cellDrawer.jsonError', { error: jsonError }) }}
         </div>
 
         <!-- Original DB Value Reference -->
@@ -594,7 +600,7 @@ onBeforeUnmount(() => {
           class="rounded-md border border-border bg-canvas/70 px-2.5 py-2 space-y-1 shrink-0"
         >
           <div class="flex items-center justify-between gap-2 text-[11px] text-ink-muted">
-            <span>数据库原值</span>
+            <span>{{ t('wb.cellDrawer.origDbValue') }}</span>
             <button
               v-if="selectedCell?.isModified"
               type="button"
@@ -603,7 +609,7 @@ onBeforeUnmount(() => {
               @click="emit('revert-cell-draft')"
             >
               <RotateCcw class="w-3 h-3" />
-              撤销此格草稿
+              {{ t('wb.cellDrawer.revertCellDraft') }}
             </button>
           </div>
           <div class="text-xs font-mono-tabular text-ink-secondary break-all">
@@ -615,7 +621,7 @@ onBeforeUnmount(() => {
       <!-- Footer -->
       <div class="px-3 py-2 border-t border-border bg-subtle/40 flex items-center justify-between gap-2 shrink-0">
         <span class="text-[11px] text-ink-faint truncate">
-          {{ useMultilineInput ? 'Ctrl+Enter 应用 · Esc 取消' : 'Enter 应用 · Tab 下一列' }}
+          {{ useMultilineInput ? t('wb.cellDrawer.multiShortcutHint') : t('wb.cellDrawer.singleShortcutHint') }}
         </span>
         <div class="flex items-center gap-1.5 shrink-0">
           <button
@@ -625,7 +631,7 @@ onBeforeUnmount(() => {
             class="btn btn-sm"
             @click="emit('revert-input')"
           >
-            还原
+            {{ t('wb.cellDrawer.revert') }}
           </button>
           <button
             type="button"
@@ -633,7 +639,7 @@ onBeforeUnmount(() => {
             class="btn btn-primary btn-sm"
             @click="applyCurrent(undefined, false)"
           >
-            应用
+            {{ t('wb.common.apply') }}
           </button>
         </div>
       </div>
@@ -651,7 +657,7 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="px-3 pt-2.5 pb-1.5 flex items-center justify-between gap-2 shrink-0">
-        <span class="text-[11px] text-ink-muted">只读内容预览</span>
+        <span class="text-[11px] text-ink-muted">{{ t('wb.cellDrawer.readOnlyPreview') }}</span>
         <div class="flex items-center gap-1">
           <button
             v-if="selectedCell.cell.kind === ValueKind.KindJSON"
@@ -661,12 +667,12 @@ onBeforeUnmount(() => {
             @click="prettyReadonlyJson = !prettyReadonlyJson"
           >
             <Braces class="w-3 h-3" />
-            格式化
+            {{ t('wb.common.format') }}
           </button>
           <button type="button" class="btn btn-sm" @click="copyCurrentValue">
             <Check v-if="copied" class="w-3 h-3 text-success" />
             <Copy v-else class="w-3 h-3" />
-            {{ copied ? '已复制' : '复制' }}
+            {{ copied ? t('wb.common.copied') : t('wb.common.copy') }}
           </button>
         </div>
       </div>
@@ -684,7 +690,7 @@ onBeforeUnmount(() => {
           data-testid="drawer-readonly-content"
           class="rounded-md border border-border bg-canvas px-3 py-3 text-xs font-mono-tabular text-ink-faint"
         >
-          "" (空字符串)
+          {{ t('wb.cellDrawer.emptyString') }}
         </div>
         <pre
           v-else
@@ -700,9 +706,9 @@ onBeforeUnmount(() => {
       data-testid="drawer-empty-state"
       class="flex-1 flex flex-col items-center justify-center text-center px-5 gap-2 text-ink-muted"
     >
-      <div class="text-xs font-medium text-ink-secondary">未选中单元格</div>
+      <div class="text-xs font-medium text-ink-secondary">{{ t('wb.cellDrawer.emptyTitle') }}</div>
       <div class="text-[11px] leading-relaxed text-ink-faint">
-        单击表格任意单元格同步查看，双击或按 Enter / F2 进入编辑；点击右上角 × 可收起面板
+        {{ t('wb.cellDrawer.emptyHint') }}
       </div>
     </div>
   </aside>

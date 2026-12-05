@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { FilePlus2, GitCompareArrows, Moon, Network, Plug, Plus, Search, Settings, Sun, Table2 } from 'lucide-vue-next'
+import { useI18n } from '@/i18n'
 import { useConnectionsStore } from '@/stores/connections'
 import { useSchemaStore } from '@/stores/schema'
 import { useSettingsStore } from '@/stores/settings'
@@ -14,6 +15,7 @@ const schemaStore = useSchemaStore()
 const wsStore = useWorkspaceStore()
 const settings = useSettingsStore()
 const uiStore = useUiStore()
+const { t } = useI18n()
 
 const query = ref('')
 const selectedIdx = ref(0)
@@ -31,15 +33,15 @@ const entries = computed<PaletteEntry[]>(() => {
     {
       id: 'act-new-conn',
       kind: 'action',
-      label: '新建数据库连接',
-      sub: '配置 MySQL、PostgreSQL、MariaDB、SQLite 或 Oracle 连接',
+      label: t('core.palette.newConn'),
+      sub: t('core.palette.newConnSub'),
       run: () => uiStore.openNewConnectionModal(),
     },
     {
       id: 'act-schema-diff',
       kind: 'action',
-      label: '结构对比 (Schema Diff)',
-      sub: '只读对比两库或两 Schema 的表结构差异并预览同方言同步 DDL',
+      label: t('core.palette.schemaDiff'),
+      sub: t('core.palette.schemaDiffSub'),
       run: () => {
         const tab = wsStore.activeTab
         if (
@@ -65,8 +67,8 @@ const entries = computed<PaletteEntry[]>(() => {
     {
       id: 'act-er-diagram',
       kind: 'action',
-      label: '查看 ER 图 (ER Diagram)',
-      sub: '以只读交互画布可视化表结构与外键关系，支持导出 Mermaid 与 SVG',
+      label: t('core.palette.erDiagram'),
+      sub: t('core.palette.erDiagramSub'),
       run: () => {
         const tab = wsStore.activeTab
         if (tab && tab.kind === 'er') {
@@ -80,7 +82,7 @@ const entries = computed<PaletteEntry[]>(() => {
             ? Boolean(active.capabilities.hasSchemas)
             : conn?.driver === 'postgres' || conn?.driver === 'oracle'
           if (hasSchemas && !tab.schema) {
-            uiStore.notify('warning', '请先确认当前 Schema 后再查看 ER 图')
+            uiStore.notify('warning', t('core.palette.erConfirmSchema'))
             return
           }
           wsStore.openERDiagram(tab.connectionId, tab.database, hasSchemas ? tab.schema : '')
@@ -112,15 +114,15 @@ const entries = computed<PaletteEntry[]>(() => {
     {
       id: 'act-settings',
       kind: 'action',
-      label: '打开偏好设置',
-      sub: '调整亮暗色主题 (跟随系统/亮色/暗色) 与界面字号',
+      label: t('core.palette.openSettings'),
+      sub: t('core.palette.openSettingsSub'),
       run: () => uiStore.openSettingsModal(),
     },
     {
       id: 'act-theme',
       kind: 'action',
-      label: settings.theme === 'dark' ? '切换到亮色外观' : '切换到暗色外观',
-      sub: '立即切换工作台配色主题',
+      label: settings.theme === 'dark' ? t('core.palette.switchToLight') : t('core.palette.switchToDark'),
+      sub: t('core.palette.switchThemeSub'),
       run: () => settings.toggleTheme(),
     },
   ]
@@ -130,7 +132,7 @@ const entries = computed<PaletteEntry[]>(() => {
     list.push({
       id: `conn-query-${c.id}`,
       kind: 'connection',
-      label: `新建查询 · ${c.name}`,
+      label: t('core.palette.newQueryConn', { name: c.name }),
       sub: `${engineLabel(c.driver)} · ${connectionEndpointSummary(c)}`,
       run: () => void wsStore.openQueryTab(c.id),
     })
@@ -143,13 +145,13 @@ const entries = computed<PaletteEntry[]>(() => {
     const conn = connStore.getConnection(connId)
     const active = connStore.getActive(connId)
     const location = active?.capabilities.hasDatabases === false ? conn?.name ?? connId : `${conn?.name ?? connId} / ${db}`
-    for (const t of objs.tables) {
+    for (const tbl of objs.tables) {
       list.push({
-        id: `tbl-${key}-${t.name}`,
+        id: `tbl-${key}-${tbl.name}`,
         kind: 'table',
-        label: schema ? `${schema}.${t.name}` : t.name,
-        sub: `实时浏览表 · ${location}`,
-        run: () => void wsStore.openTableBrowse(connId, db, schema, t.name),
+        label: schema ? `${schema}.${tbl.name}` : tbl.name,
+        sub: t('core.palette.browseTableSub', { location }),
+        run: () => void wsStore.openTableBrowse(connId, db, schema, tbl.name),
       })
     }
   }
@@ -216,7 +218,7 @@ function onKeydown(ev: KeyboardEvent) {
           data-modal-initial-focus
           type="text"
           class="flex-1 bg-transparent border-0 outline-none text-sm text-ink"
-          placeholder="搜索已加载的表、新建查询或命令..."
+          :placeholder="t('core.palette.searchPlaceholder')"
         />
         <kbd class="px-1.5 py-0.5 rounded border border-border-strong text-[10px] font-mono-tabular text-ink-faint">
           ESC
@@ -225,7 +227,7 @@ function onKeydown(ev: KeyboardEvent) {
 
       <div class="max-h-80 overflow-y-auto p-1.5 space-y-0.5">
         <div v-if="entries.length === 0" class="py-8 text-center text-xs text-ink-muted">
-          未找到匹配的表或命令
+          {{ t('core.palette.empty') }}
         </div>
 
         <button

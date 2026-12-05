@@ -13,6 +13,7 @@ import {
   type TableEditability,
 } from '@/api/types'
 import { useDragResize } from '@/composables/useDragResize'
+import { useI18n } from '@/i18n'
 import { useGridEditStore, type DraftInsertRow } from '@/stores/gridEdit'
 import { useSettingsStore } from '@/stores/settings'
 import { useUiStore } from '@/stores/ui'
@@ -116,6 +117,7 @@ const settings = useSettingsStore()
 const uiStore = useUiStore()
 const gridEdit = useGridEditStore()
 const { startDrag } = useDragResize()
+const { t } = useI18n()
 
 const gridRootRef = ref<HTMLElement | null>(null)
 const scrollContainerRef = ref<HTMLElement | null>(null)
@@ -1268,22 +1270,22 @@ function copySelectedCell() {
     selRows.push(rowSlice)
     lines.push(vals.join('\t'))
   }
-  void writeClipboardWithFidelity(lines.join('\n'), '已复制选中单元格原文', selCols, selRows, 'raw')
+  void writeClipboardWithFidelity(lines.join('\n'), t('wb.grid.copiedCells'), selCols, selRows, 'raw')
 }
 
 function copyAsTSV() {
   const { cols, rows } = getTargetRowsAndCols()
-  void writeClipboardWithFidelity(rowsToTSV(cols, rows), '已复制为 TSV', cols, rows, 'tsv')
+  void writeClipboardWithFidelity(rowsToTSV(cols, rows), t('wb.grid.copiedTsv'), cols, rows, 'tsv')
 }
 
 function copyAsCSV() {
   const { cols, rows } = getTargetRowsAndCols()
-  void writeClipboardWithFidelity(rowsToCSV(cols, rows), '已复制为 CSV', cols, rows, 'csv')
+  void writeClipboardWithFidelity(rowsToCSV(cols, rows), t('wb.grid.copiedCsv'), cols, rows, 'csv')
 }
 
 function copyAsJSON() {
   const { cols, rows } = getTargetRowsAndCols()
-  void writeClipboardWithFidelity(rowsToJSON(cols, rows), '已复制为 JSON (大数保真)', cols, rows, 'json')
+  void writeClipboardWithFidelity(rowsToJSON(cols, rows), t('wb.grid.copiedJson'), cols, rows, 'json')
 }
 
 function copyAsInsert() {
@@ -1294,7 +1296,7 @@ function copyAsInsert() {
       omitMask: insertOmitMask,
       forceStringMask: insertForceStringMask,
     }),
-    '已复制为 INSERT SQL',
+    t('wb.grid.copiedInsert'),
     cols,
     fidelityRows,
     'sql',
@@ -1314,11 +1316,11 @@ function applyNullToCell(displayRowIdx: number, colIdx: number) {
   if (!dRow || !col) return
   const info = getGuardForCell(dRow, colIdx)
   if (!info || !info.guard.editable) {
-    uiStore.notify('warning', '无法设为 NULL', info?.guard.reason || '当前单元格不可编辑')
+    uiStore.notify('warning', t('wb.grid.cannotSetNull'), info?.guard.reason || t('wb.grid.cellNotEditable'))
     return
   }
   if (!info.guard.allowNull) {
-    uiStore.notify('warning', '无法设为 NULL', `列 ${col.name} 定义为 NOT NULL`)
+    uiStore.notify('warning', t('wb.grid.cannotSetNull'), t('wb.grid.columnNotNull', { column: col.name }))
     return
   }
   if (dRow.kind === 'insert') {
@@ -1425,8 +1427,8 @@ const ctxMenuInfo = computed(() => {
 function singleCellLengthLabel(cell: CellValue): string {
   if (cell.kind === ValueKind.KindNull) return 'NULL'
   if (cell.kind === ValueKind.KindBinary) return formatBytes(cell.byteLength)
-  const base = `${(cell.text ?? '').length} 字符`
-  return cell.truncated ? `${base} · 预览已截断` : base
+  const base = t('wb.valueInspector.charCount', { count: (cell.text ?? '').length })
+  return cell.truncated ? t('wb.grid.truncatedSuffix', { base }) : base
 }
 
 async function scrollToRowKey(rowKey: string) {
@@ -1468,7 +1470,7 @@ defineExpose({
     <!-- Virtual Scrollable Grid Viewport (row + column virtualization) -->
     <div ref="scrollContainerRef" class="flex-1 min-h-0 overflow-auto relative bg-canvas" @scroll="onViewportScroll">
       <div v-if="columns.length === 0 && !loading" class="h-full flex items-center justify-center text-xs text-ink-muted">
-        暂无可显示的结果列
+        {{ t('wb.grid.noColumns') }}
       </div>
 
       <div v-else :style="{ width: `${totalWidth}px`, minWidth: '100%' }">
@@ -1502,7 +1504,7 @@ defineExpose({
                 <KeyRound
                   v-if="columns[vCol.index].isPrimaryKey"
                   class="w-3.5 h-3.5 shrink-0 text-warning"
-                  title="主键列"
+                  :title="t('wb.grid.primaryKeyTitle')"
                 />
                 <span
                   class="font-medium truncate leading-snug text-ink"
@@ -1526,7 +1528,7 @@ defineExpose({
               <!-- Column Resize & Double-Click Auto-Fit Handle -->
               <div
                 class="absolute top-0 right-0 bottom-0 w-1.5 cursor-col-resize hover:bg-accent opacity-0 group-hover:opacity-60 transition-opacity"
-                title="拖动调宽 · 双击自动适配该列宽度"
+                :title="t('wb.grid.resizeColTitle')"
                 @mousedown="startColumnResize(vCol.index, $event)"
                 @dblclick.stop="autoFitColumn(vCol.index)"
                 @click.stop
@@ -1537,7 +1539,7 @@ defineExpose({
 
         <!-- Empty Rows Hint (only when both existing rows AND draft insert rows are empty!) -->
         <div v-if="displayRows.length === 0 && !loading" class="py-12 text-center text-sm text-ink-muted">
-          查询返回 0 行数据
+          {{ t('wb.grid.zeroRows') }}
         </div>
 
         <!-- Virtualized Rows Container (strictly single-line rows, virtualized columns) -->
@@ -1635,7 +1637,7 @@ defineExpose({
                     editAdapter &&
                     (lookupColumnDetail(editAdapter.caps.columnMap, columns[vCol.index]?.name ?? '')?.autoIncrement ||
                       lookupColumnDetail(editAdapter.caps.columnMap, columns[vCol.index]?.name ?? '')?.identityKind)
-                      ? 'DEFAULT (自增)'
+                      ? t('wb.grid.defaultAuto')
                       : 'DEFAULT'
                   }}
                 </span>
@@ -1675,14 +1677,14 @@ defineExpose({
           class="w-full text-left px-3 py-1.5 hover:bg-subtle cursor-pointer border-0 bg-transparent text-ink"
           @click="openCellEditorOrInspect(ctxMenuInfo.displayRowIdx, ctxMenuInfo.colIdx, preferredEditSurface()); closeCtxMenu()"
         >
-          编辑单元格 (Enter / 双击)
+          {{ t('wb.grid.ctxEditCell') }}
         </button>
         <button
           type="button"
           class="w-full text-left px-3 py-1.5 hover:bg-subtle cursor-pointer border-0 bg-transparent text-ink"
           @click="openCellEditorOrInspect(ctxMenuInfo.displayRowIdx, ctxMenuInfo.colIdx, 'modal'); closeCtxMenu()"
         >
-          {{ ctxMenuInfo.guard.editable ? '大窗编辑全文 (Space)' : '只读查看全文 (Space)' }}
+          {{ ctxMenuInfo.guard.editable ? t('wb.grid.ctxEditModal') : t('wb.grid.ctxInspectModal') }}
         </button>
         <button
           v-if="ctxMenuInfo.guard.editable && ctxMenuInfo.guard.allowNull"
@@ -1690,7 +1692,7 @@ defineExpose({
           class="w-full text-left px-3 py-1.5 hover:bg-subtle cursor-pointer border-0 bg-transparent text-ink"
           @click="applyNullToCell(ctxMenuInfo.displayRowIdx, ctxMenuInfo.colIdx); closeCtxMenu()"
         >
-          设为 NULL (Ctrl+Shift+N)
+          {{ t('wb.grid.ctxSetNull') }}
         </button>
         <button
           v-if="ctxMenuInfo.guard.editable && ctxMenuInfo.guard.allowDefault"
@@ -1698,7 +1700,7 @@ defineExpose({
           class="w-full text-left px-3 py-1.5 hover:bg-subtle cursor-pointer border-0 bg-transparent text-ink"
           @click="applyDefaultToCell(ctxMenuInfo.displayRowIdx, ctxMenuInfo.colIdx); closeCtxMenu()"
         >
-          恢复 DEFAULT
+          {{ t('wb.grid.ctxResetDefault') }}
         </button>
         <div
           v-if="ctxMenuInfo.dRow.kind === 'existing' && (ctxMenuInfo.eff.isModified || ctxMenuInfo.hasRowDraft)"
@@ -1710,7 +1712,7 @@ defineExpose({
           class="w-full text-left px-3 py-1.5 hover:bg-subtle cursor-pointer border-0 bg-transparent text-ink"
           @click="gridEdit.revertExistingCell(ctxMenuInfo.tabId, ctxMenuInfo.dRow.existingIdx, ctxMenuInfo.col.name); closeCtxMenu()"
         >
-          撤销此格修改
+          {{ t('wb.grid.ctxRevertCell') }}
         </button>
         <button
           v-if="ctxMenuInfo.dRow.kind === 'existing' && ctxMenuInfo.hasRowDraft"
@@ -1718,7 +1720,7 @@ defineExpose({
           class="w-full text-left px-3 py-1.5 hover:bg-subtle cursor-pointer border-0 bg-transparent text-ink"
           @click="gridEdit.revertExistingRow(ctxMenuInfo.tabId, ctxMenuInfo.dRow.existingIdx); closeCtxMenu()"
         >
-          撤销整行修改
+          {{ t('wb.grid.ctxRevertRow') }}
         </button>
         <div class="my-1 border-t border-border" />
         <button
@@ -1727,7 +1729,7 @@ defineExpose({
           class="w-full text-left px-3 py-1.5 hover:bg-subtle cursor-pointer border-0 bg-transparent text-danger"
           @click="gridEdit.removeInsertRow(ctxMenuInfo.tabId, ctxMenuInfo.dRow.rowKey); closeCtxMenu()"
         >
-          移除该新增行
+          {{ t('wb.grid.ctxRemoveInsertRow') }}
         </button>
         <button
           v-else-if="ctxMenuInfo.dRow.kind === 'existing' && ctxMenuInfo.rowGuard.canMutate"
@@ -1736,14 +1738,14 @@ defineExpose({
           :class="ctxMenuInfo.isDeleted ? 'text-ink' : 'text-danger'"
           @click="gridEdit.toggleDeleteExistingRow(ctxMenuInfo.tabId, ctxMenuInfo.dRow.existingIdx, ctxMenuInfo.dRow.rowKey); closeCtxMenu()"
         >
-          {{ ctxMenuInfo.isDeleted ? '取消删除标记' : '标记删除该行' }}
+          {{ ctxMenuInfo.isDeleted ? t('wb.grid.ctxUnmarkDelete') : t('wb.grid.ctxMarkDelete') }}
         </button>
         <button
           type="button"
           class="w-full text-left px-3 py-1.5 hover:bg-subtle cursor-pointer border-0 bg-transparent text-ink"
           @click="copySelectedCell(); closeCtxMenu()"
         >
-          复制单元格原文 (Ctrl+C)
+          {{ t('wb.grid.ctxCopyCell') }}
         </button>
       </div>
     </Teleport>
@@ -1789,14 +1791,18 @@ defineExpose({
         </template>
 
         <span v-else-if="selectionStats" class="flex items-center gap-2.5 font-mono-tabular truncate">
-          <span>已选 {{ selectionStats.count }} 格</span>
-          <span>非空 {{ selectionStats.nonNull }}</span>
+          <span>{{ t('wb.grid.selectedCells', { count: selectionStats.count }) }}</span>
+          <span>{{ t('wb.grid.nonNullCells', { count: selectionStats.nonNull }) }}</span>
           <span v-if="selectionStats.numericCount > 1">
-            合计 {{ Number(selectionStats.numericSum.toFixed(6)) }} · 均值
-            {{ Number((selectionStats.numericSum / selectionStats.numericCount).toFixed(6)) }}
+            {{
+              t('wb.grid.sumAndAvg', {
+                sum: Number(selectionStats.numericSum.toFixed(6)),
+                avg: Number((selectionStats.numericSum / selectionStats.numericCount).toFixed(6)),
+              })
+            }}
           </span>
           <span v-if="selectionStats.hasPrecisionWarning" class="text-warning">
-            (超高精度数已跳过浮点求和)
+            {{ t('wb.grid.precisionWarning') }}
           </span>
         </span>
 
@@ -1804,9 +1810,9 @@ defineExpose({
           {{
             editAdapter
               ? dialect === EngineType.EngineOracle && editAdapter.caps.canInsert
-                ? '双击可编辑单元格编辑 · Oracle 字符列 "" 等价于 NULL · Space 大窗查看/编辑'
-                : '双击可编辑单元格弹出贴附气泡 · Space 大窗查看/编辑 · 双击列分隔线自动适配列宽'
-              : '双击单元格弹出浮窗查看完整内容 · 双击列分隔线自动适配列宽'
+                ? t('wb.grid.hintEditableOracle')
+                : t('wb.grid.hintEditable')
+              : t('wb.grid.hintReadOnly')
           }}
         </span>
 
@@ -1814,9 +1820,9 @@ defineExpose({
           v-if="editAdapter && dialect === EngineType.EngineOracle && editAdapter.caps.canInsert && singleSelectedCell"
           data-testid="grid-oracle-empty-null-hint"
           class="shrink-0 px-1.5 py-0.5 rounded bg-subtle text-[11px] text-ink-secondary"
-          title="Oracle 中 VARCHAR2 / CHAR / NVARCHAR2 / NCHAR 的空字符串 &quot;&quot; 在数据库层等价于 NULL；为防静默转 NULL，预览阶段会拦截空串文本，请显式使用 NULL 模式。"
+          :title="t('wb.grid.oracleEmptyNullTitle')"
         >
-          Oracle: 字符列 "" 等价 NULL
+          {{ t('wb.grid.oracleEmptyNullBadge') }}
         </span>
       </div>
 
@@ -1827,33 +1833,33 @@ defineExpose({
           data-testid="toggle-whitespace-btn"
           class="btn btn-sm"
           :class="settings.showWhitespace ? 'btn-active' : 'btn-ghost'"
-          title="显示/隐藏不可见字符 (空格 · / 制表符 → / 换行 ↵ / 零宽字符)，不影响复制原文"
+          :title="t('wb.grid.whitespaceTitle')"
           @click="settings.toggleWhitespace()"
         >
           <Pilcrow class="w-3.5 h-3.5" />
-          空白符
+          {{ t('wb.common.whitespace') }}
         </button>
 
         <button
           v-if="selectionBounds"
           type="button"
           class="btn btn-ghost btn-sm"
-          title="浮窗查看/编辑完整内容 (Space)"
+          :title="t('wb.grid.inspectBtnTitle')"
           @click="inspectSelectedCell"
         >
           <Eye class="w-3.5 h-3.5" />
-          查看全文
+          {{ t('wb.grid.inspectBtn') }}
         </button>
 
         <button
           v-if="selectionBounds"
           type="button"
           class="btn btn-ghost btn-sm"
-          title="复制原始值 (Ctrl+C)"
+          :title="t('wb.grid.copyValTitle')"
           @click="copySelectedCell"
         >
           <Copy class="w-3.5 h-3.5" />
-          复制值
+          {{ t('wb.grid.copyValBtn') }}
         </button>
 
         <div class="relative">
@@ -1864,7 +1870,7 @@ defineExpose({
             :disabled="displayRows.length === 0"
             @click="copyMenuOpen = !copyMenuOpen"
           >
-            导出 / 复制 ▾
+            {{ t('wb.grid.exportCopyMenu') }}
           </button>
 
           <div
@@ -1877,21 +1883,21 @@ defineExpose({
               class="w-full text-left px-3 py-1.5 text-xs text-ink hover:bg-subtle cursor-pointer border-0 bg-transparent"
               @click="copyAsTSV"
             >
-              复制为 TSV (换行/制表符转空格)
+              {{ t('wb.grid.copyTsvOption') }}
             </button>
             <button
               type="button"
               class="w-full text-left px-3 py-1.5 text-xs text-ink hover:bg-subtle cursor-pointer border-0 bg-transparent"
               @click="copyAsCSV"
             >
-              复制为 CSV (NULL 与空串均为空)
+              {{ t('wb.grid.copyCsvOption') }}
             </button>
             <button
               type="button"
               class="w-full text-left px-3 py-1.5 text-xs text-ink hover:bg-subtle cursor-pointer border-0 bg-transparent"
               @click="copyAsJSON"
             >
-              复制为 JSON (大数保真)
+              {{ t('wb.grid.copyJsonOption') }}
             </button>
             <button
               type="button"
@@ -1899,10 +1905,10 @@ defineExpose({
               class="w-full text-left px-3 py-1.5 text-xs border-0 bg-transparent"
               :class="canCopyInsert ? 'text-ink hover:bg-subtle cursor-pointer' : 'text-ink-faint cursor-not-allowed'"
               :disabled="!canCopyInsert"
-              :title="canCopyInsert ? '' : 'Oracle 首版暂不提供方言 INSERT SQL 生成，请使用复制值 / TSV / CSV / JSON'"
+              :title="canCopyInsert ? '' : t('wb.grid.copyInsertOracleDisabled')"
               @click="copyAsInsert"
             >
-              复制为 INSERT SQL (按方言引用)
+              {{ t('wb.grid.copyInsertOption') }}
             </button>
           </div>
         </div>

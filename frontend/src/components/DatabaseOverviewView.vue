@@ -35,6 +35,7 @@ import {
   type TableSummary,
 } from '@/api/types'
 import { useConnectionsStore } from '@/stores/connections'
+import { useI18n } from '@/i18n'
 import { useSchemaStore } from '@/stores/schema'
 import { useUiStore } from '@/stores/ui'
 import { useWorkspaceStore, type OverviewTab } from '@/stores/workspace'
@@ -50,6 +51,7 @@ const connStore = useConnectionsStore()
 const schemaStore = useSchemaStore()
 const wsStore = useWorkspaceStore()
 const uiStore = useUiStore()
+const { t } = useI18n()
 
 const scrollRef = ref<HTMLElement | null>(null)
 const selectedSet = ref<Set<string>>(new Set())
@@ -75,36 +77,36 @@ const sqlImportDisabled = computed(() => isReadOnly.value || !isSchemaConfirmed.
 const newTableDisabled = computed(() => !isSchemaConfirmed.value || Boolean(caps.value?.viewDefinitionsOnly))
 const newTableDisabledTitle = computed(() =>
   !isSchemaConfirmed.value
-    ? '请先确认当前 Schema 后再新建表'
+    ? t('wb.overview.confirmSchemaBeforeCreate')
     : Boolean(caps.value?.viewDefinitionsOnly)
-      ? '当前连接仅支持只读视图声明'
+      ? t('wb.common.viewDefinitionsOnlyHint')
       : isReadOnly.value
-        ? '只读连接：可打开表设计器预览建表 SQL (已禁用应用变更)'
-        : '在当前库/Schema 打开表设计器新建表',
+        ? t('wb.overview.readOnlyNewTableTitle')
+        : t('wb.overview.newTableTitle'),
 )
 const sqlExportDisabledTitle = computed(() =>
   !isSchemaConfirmed.value
-    ? '请先确认当前 Schema 后再导出'
-    : '导出所选表为同方言 .sql 文件',
+    ? t('wb.overview.confirmSchemaBeforeExport')
+    : t('wb.overview.exportSqlTitle'),
 )
 const sqlImportDisabledTitle = computed(() =>
   isReadOnly.value
-    ? '当前连接处于只读模式，已禁用 SQL 文件导入'
+    ? t('wb.overview.readOnlySqlImportDisabled')
     : !isSchemaConfirmed.value
-      ? '请先确认当前 Schema 后再导入'
-      : '流式导入本地 .sql 文件',
+      ? t('wb.overview.confirmSchemaBeforeImport')
+      : t('wb.overview.importSqlTitle'),
 )
 const dataExportDisabledTitle = computed(() =>
   !isSchemaConfirmed.value
-    ? '请先确认当前 Schema 后再导出'
-    : '导出该表数据为 CSV / JSON / NDJSON',
+    ? t('wb.overview.confirmSchemaBeforeExport')
+    : t('wb.common.exportTableDataTitle'),
 )
 const dataImportDisabledTitle = computed(() =>
   isReadOnly.value
-    ? '当前连接处于只读模式，已禁用 CSV/JSON 数据导入'
+    ? t('wb.common.readOnlyDataImportDisabled')
     : !isSchemaConfirmed.value
-      ? '请先确认当前 Schema 后再导入'
-      : '从本地 CSV / JSON / NDJSON 文件导入数据到该表',
+      ? t('wb.overview.confirmSchemaBeforeImport')
+      : t('wb.common.importDataIntoTableTitle'),
 )
 const viewsDefinitionOnly = computed(() => Boolean(caps.value?.viewDefinitionsOnly || caps.value?.viewsDefinitionOnly))
 const isMultiDb = computed(() => caps.value?.hasDatabases !== false)
@@ -433,9 +435,14 @@ async function copyNames(names: string[]) {
   if (!isSchemaConfirmed.value || names.length === 0) return
   const formatted = names.map((n) => (props.tab.schema ? `${props.tab.schema}.${n}` : n)).join('\n')
   if (await copyToClipboard(formatted)) {
-    uiStore.notify('success', names.length > 1 ? `已复制 ${names.length} 个对象名` : `已复制 ${formatted}`)
+    uiStore.notify(
+      'success',
+      names.length > 1
+        ? t('wb.overview.copiedManyNames', { count: names.length })
+        : t('wb.overview.copiedOneName', { name: formatted }),
+    )
   } else {
-    uiStore.notify('warning', '复制失败', '当前环境不支持剪贴板写入')
+    uiStore.notify('warning', t('wb.overview.copyFailedTitle'), t('wb.overview.clipboardUnsupported'))
   }
 }
 
@@ -448,19 +455,19 @@ async function copyDdls(names: string[]) {
   const startEpoch = connStore.getConnectionEpoch(targetConnId)
   const targetNames = [...names]
   const useViewDefApi = props.tab.activeSection === 'views' && viewsDefinitionOnly.value
-  const label = useViewDefApi ? '视图声明' : 'DDL'
+  const label = useViewDefApi ? t('wb.tableDdl.viewDefinition') : 'DDL'
   try {
     const parts: string[] = []
     for (const name of targetNames) {
       if (connStore.getConnectionEpoch(targetConnId) !== startEpoch) {
-        uiStore.notify('warning', `连接状态已变化，已中止批量复制${label}`)
+        uiStore.notify('warning', t('wb.overview.batchCopyAborted', { label }))
         return
       }
       const ddl = useViewDefApi
         ? (await api.getViewDefinition(targetConnId, targetDb, targetSchema, name)).text
         : await api.getTableDDL(targetConnId, targetDb, targetSchema, name)
       if (connStore.getConnectionEpoch(targetConnId) !== startEpoch) {
-        uiStore.notify('warning', `连接状态已变化，已中止批量复制${label}`)
+        uiStore.notify('warning', t('wb.overview.batchCopyAborted', { label }))
         return
       }
       parts.push(ddl.trim())
@@ -471,21 +478,21 @@ async function copyDdls(names: string[]) {
         'success',
         useViewDefApi
           ? targetNames.length > 1
-            ? `已复制 ${targetNames.length} 个视图的声明`
-            : `已复制 ${targetNames[0]} 的视图声明`
+            ? t('wb.overview.copiedManyViewDefs', { count: targetNames.length })
+            : t('wb.overview.copiedOneViewDef', { name: targetNames[0] })
           : targetNames.length > 1
-            ? `已复制 ${targetNames.length} 个对象的 DDL`
-            : `已复制 ${targetNames[0]} 的 DDL`,
+            ? t('wb.overview.copiedManyDdls', { count: targetNames.length })
+            : t('wb.overview.copiedOneDdl', { name: targetNames[0] }),
       )
     } else {
-      uiStore.notify('warning', `未获取到可复制的${label}`)
+      uiStore.notify('warning', t('wb.overview.noCopyableOutput', { label }))
     }
   } catch (err) {
     if (connStore.getConnectionEpoch(targetConnId) !== startEpoch) {
       return
     }
     const appErr = parseAppError(err)
-    uiStore.notify('error', `获取${label}失败`, appErr.message)
+    uiStore.notify('error', t('wb.overview.fetchFailed', { label }), appErr.message)
   } finally {
     copyingDdl.value = false
   }
@@ -494,7 +501,7 @@ async function copyDdls(names: string[]) {
 function requestTruncate(tables: string[]) {
   if (!isSchemaConfirmed.value || tables.length === 0) return
   if (cleanupDisabled.value) {
-    uiStore.notify('warning', '只读连接已禁用清空表操作')
+    uiStore.notify('warning', t('wb.overview.roTruncateDisabled'))
     return
   }
   uiStore.openCleanupModal({
@@ -509,7 +516,7 @@ function requestTruncate(tables: string[]) {
 function requestDrop(objects: ObjectRef[]) {
   if (!isSchemaConfirmed.value || objects.length === 0) return
   if (cleanupDisabled.value) {
-    uiStore.notify('warning', '只读连接已禁用删除对象操作')
+    uiStore.notify('warning', t('wb.overview.roDropDisabled'))
     return
   }
   uiStore.openCleanupModal({
@@ -574,7 +581,7 @@ onBeforeUnmount(() => {
             @change="onSchemaChange"
           >
             <option v-if="!isSchemaConfirmed && availableSchemas.length > 0" value="" disabled>
-              请选择 Schema
+              {{ t('wb.overview.selectSchemaPlaceholder') }}
             </option>
             <option v-for="sch in availableSchemas" :key="sch" :value="sch">
               {{ sch }}
@@ -607,8 +614,8 @@ onBeforeUnmount(() => {
           :title="[
             activeConn.serverPdb ? `PDB: ${activeConn.serverPdb}` : '',
             activeConn.serverService ? `Service: ${activeConn.serverService}` : '',
-            activeConn.serverVersion ? `版本: ${activeConn.serverVersion}` : '',
-            activeConn.transportMode ? `传输: ${activeConn.transportMode}` : '',
+            activeConn.serverVersion ? t('wb.common.versionLabel', { version: activeConn.serverVersion }) : '',
+            activeConn.transportMode ? t('wb.common.transportLabel', { mode: activeConn.transportMode }) : '',
           ].filter(Boolean).join(' · ')"
         >
           {{ [activeConn.serverPdb ? `PDB ${activeConn.serverPdb}` : '', activeConn.transportMode || ''].filter(Boolean).join(' · ') }}
@@ -619,19 +626,19 @@ onBeforeUnmount(() => {
           v-if="cleanupDisabled"
           data-testid="overview-readonly-badge"
           class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-warning-soft text-warning shrink-0"
-          :title="isRestrictedReadOnly ? '只读连接：已禁用网格写入与对象清理，查询工作台为受限只读' : '只读连接'"
+          :title="isRestrictedReadOnly ? t('wb.overview.roRestrictedTitle') : t('wb.overview.readOnlyConn')"
         >
           <Shield class="w-3 h-3" />
-          {{ isRestrictedReadOnly ? '受限只读' : '只读连接' }}
+          {{ isRestrictedReadOnly ? t('wb.overview.restrictedReadOnly') : t('wb.overview.readOnlyConn') }}
         </span>
         <span
           v-else-if="isRestrictedReadOnly"
           data-testid="overview-writable-restricted-sql-badge"
           class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-subtle text-ink-secondary shrink-0"
-          title="已开放参数化网格编辑与对象清理 (受数据库账号权限决定)；SQL 查询工作台仍保持受限只读"
+          :title="t('wb.overview.writableRestrictedSqlTitle')"
         >
           <Shield class="w-3 h-3 text-accent" />
-          网格与清理可写 · 查询受限
+          {{ t('wb.overview.writableRestrictedSqlBadge') }}
         </span>
       </div>
 
@@ -645,7 +652,7 @@ onBeforeUnmount(() => {
           @click="openNewTableDesigner"
         >
           <Plus class="w-3.5 h-3.5" />
-          新建表
+          {{ t('wb.common.newTable') }}
         </button>
         <button
           type="button"
@@ -654,18 +661,18 @@ onBeforeUnmount(() => {
           @click="openQuickQuery()"
         >
           <Play class="w-3.5 h-3.5" />
-          新建查询
+          {{ t('wb.common.newQuery') }}
         </button>
         <button
           type="button"
           data-testid="overview-schema-diff-btn"
           class="btn btn-sm"
           :disabled="Boolean(caps?.viewDefinitionsOnly)"
-          :title="caps?.viewDefinitionsOnly ? '当前连接仅支持只读视图声明' : '以当前库/Schema 为源打开只读结构对比'"
+          :title="caps?.viewDefinitionsOnly ? t('wb.common.viewDefinitionsOnlyHint') : t('wb.overview.schemaDiffTitle')"
           @click="openSchemaDiff"
         >
           <GitCompareArrows class="w-3.5 h-3.5" />
-          结构对比
+          {{ t('wb.common.schemaDiff') }}
         </button>
         <button
           type="button"
@@ -674,15 +681,15 @@ onBeforeUnmount(() => {
           :disabled="Boolean(caps?.viewDefinitionsOnly) || !isSchemaConfirmed"
           :title="
             caps?.viewDefinitionsOnly
-              ? '当前连接仅支持只读视图声明'
+              ? t('wb.common.viewDefinitionsOnlyHint')
               : !isSchemaConfirmed
-                ? '请先确认当前 Schema 后再查看 ER 图'
-                : '查看当前库/Schema 的只读可视化 ER 关系图'
+                ? t('wb.overview.confirmSchemaBeforeEr')
+                : t('wb.overview.erDiagramTitle')
           "
           @click="openERDiagram"
         >
           <Network class="w-3.5 h-3.5" />
-          ER 图
+          {{ t('wb.common.erDiagram') }}
         </button>
         <button
           type="button"
@@ -693,7 +700,7 @@ onBeforeUnmount(() => {
           @click="openSqlExport()"
         >
           <Download class="w-3.5 h-3.5" />
-          导出 SQL
+          {{ t('wb.overview.exportSql') }}
         </button>
         <button
           type="button"
@@ -704,25 +711,25 @@ onBeforeUnmount(() => {
           @click="openSqlImport()"
         >
           <FileUp class="w-3.5 h-3.5" />
-          导入 SQL
+          {{ t('wb.overview.importSql') }}
         </button>
         <button
           type="button"
           data-testid="overview-refresh-btn"
           class="btn btn-sm"
           :disabled="isLoading"
-          title="刷新当前库对象列表 (F5)"
+          :title="t('wb.overview.refreshTitle')"
           @click="refreshObjects"
         >
           <RefreshCw class="w-3.5 h-3.5" :class="isLoading ? 'animate-spin' : ''" />
-          刷新
+          {{ t('wb.common.refresh') }}
         </button>
       </div>
     </div>
 
     <!-- Section Tabs & Search Toolbar -->
     <div class="px-4 py-2 border-b border-border bg-surface/60 flex flex-wrap items-center justify-between gap-2 shrink-0">
-      <div role="tablist" aria-label="数据库对象分类" class="flex items-center gap-1">
+      <div role="tablist" :aria-label="t('wb.overview.tablistAriaLabel')" class="flex items-center gap-1">
         <button
           :id="`overview-tab-tables-${tab.id}`"
           type="button"
@@ -739,7 +746,7 @@ onBeforeUnmount(() => {
           @click="wsStore.setOverviewSection(tab.id, 'tables')"
         >
           <Table2 class="w-3.5 h-3.5" />
-          <span>表</span>
+          <span>{{ t('wb.overview.tabTables') }}</span>
           <span class="font-mono-tabular text-[11px] opacity-80">{{ allTables.length }}</span>
         </button>
 
@@ -751,7 +758,7 @@ onBeforeUnmount(() => {
           :aria-selected="tab.activeSection === 'views'"
           :aria-controls="`overview-tabpanel-${tab.id}`"
           data-testid="overview-section-views"
-          :title="supportsMatViews ? '视图与物化视图' : '视图'"
+          :title="supportsMatViews ? t('wb.overview.tabViewsWithMatTitle') : t('wb.overview.tabViews')"
           class="px-3 py-1.5 rounded-md text-xs font-medium border-0 cursor-pointer transition-colors flex items-center gap-1.5"
           :class="
             tab.activeSection === 'views'
@@ -761,7 +768,7 @@ onBeforeUnmount(() => {
           @click="wsStore.setOverviewSection(tab.id, 'views')"
         >
           <Eye class="w-3.5 h-3.5" />
-          <span>视图</span>
+          <span>{{ t('wb.overview.tabViews') }}</span>
           <span class="font-mono-tabular text-[11px] opacity-80">{{ allViews.length }}</span>
         </button>
 
@@ -782,7 +789,7 @@ onBeforeUnmount(() => {
           @click="wsStore.setOverviewSection(tab.id, 'sequences')"
         >
           <Hash class="w-3.5 h-3.5" />
-          <span>序列</span>
+          <span>{{ t('wb.overview.tabSequences') }}</span>
           <span class="font-mono-tabular text-[11px] opacity-80">{{ allSequences.length }}</span>
         </button>
       </div>
@@ -795,14 +802,14 @@ onBeforeUnmount(() => {
           data-testid="overview-search-input"
           type="text"
           class="input-field input-field-sm w-full pl-8 pr-7"
-          placeholder="搜索名称或注释..."
+          :placeholder="t('wb.overview.searchPlaceholder')"
           @input="wsStore.setOverviewSearch(tab.id, ($event.target as HTMLInputElement).value)"
         />
         <button
           v-if="tab.searchQuery"
           type="button"
           class="absolute right-1.5 top-1/2 -translate-y-1/2 w-5 h-5 rounded flex items-center justify-center border-0 bg-transparent text-ink-muted hover:text-ink cursor-pointer"
-          title="清除搜索"
+          :title="t('wb.overview.clearSearchTitle')"
           @click="wsStore.setOverviewSearch(tab.id, '')"
         >
           <X class="w-3 h-3" />
@@ -822,12 +829,12 @@ onBeforeUnmount(() => {
           @change="toggleSelectAll"
         />
       </div>
-      <div class="w-60 min-w-[160px] shrink-0">名称</div>
-      <div v-if="tab.activeSection === 'tables'" class="w-24 shrink-0">引擎</div>
-      <div v-if="tab.activeSection === 'tables'" class="w-24 text-right shrink-0">估算行数</div>
-      <div v-if="tab.activeSection === 'views'" class="w-24 shrink-0">类型</div>
-      <div class="flex-1 min-w-0">{{ tab.activeSection === 'sequences' ? '元数据 / 注释' : '注释' }}</div>
-      <div class="w-56 text-right shrink-0">操作</div>
+      <div class="w-60 min-w-[160px] shrink-0">{{ t('wb.overview.colName') }}</div>
+      <div v-if="tab.activeSection === 'tables'" class="w-24 shrink-0">{{ t('wb.overview.colEngine') }}</div>
+      <div v-if="tab.activeSection === 'tables'" class="w-24 text-right shrink-0">{{ t('wb.overview.colEstRows') }}</div>
+      <div v-if="tab.activeSection === 'views'" class="w-24 shrink-0">{{ t('wb.overview.colType') }}</div>
+      <div class="flex-1 min-w-0">{{ tab.activeSection === 'sequences' ? t('wb.overview.colMetaComment') : t('wb.overview.colComment') }}</div>
+      <div class="w-56 text-right shrink-0">{{ t('wb.overview.colActions') }}</div>
     </div>
 
     <!-- Virtualized Object List Body -->
@@ -840,7 +847,7 @@ onBeforeUnmount(() => {
     >
       <div v-if="isLoading && activeRows.length === 0" class="py-16 flex items-center justify-center gap-2 text-xs text-ink-muted">
         <Loader2 class="w-4 h-4 animate-spin" />
-        <span>正在加载对象列表...</span>
+        <span>{{ t('wb.overview.loadingObjects') }}</span>
       </div>
 
       <div
@@ -850,16 +857,16 @@ onBeforeUnmount(() => {
         class="py-16 text-center text-xs text-ink-muted space-y-2.5"
       >
         <template v-if="unconfirmedSchemaState === 'empty_list'">
-          <div>当前库没有可用的 Schema</div>
+          <div>{{ t('wb.overview.noAvailableSchemas') }}</div>
         </template>
         <template v-else-if="unconfirmedSchemaState === 'desired_missing'">
-          <div>原选择的 Schema「{{ tab.desiredSchema }}」不在当前列表中，请从上方下拉框重新选择</div>
+          <div>{{ t('wb.overview.desiredSchemaMissing', { schema: tab.desiredSchema }) }}</div>
         </template>
         <template v-else-if="unconfirmedSchemaState === 'select_needed'">
-          <div>请从上方下拉框选择要查看的 Schema</div>
+          <div>{{ t('wb.overview.selectSchemaPrompt') }}</div>
         </template>
         <template v-else>
-          <div>未能加载当前库的 Schema 列表，未加载对象</div>
+          <div>{{ t('wb.overview.schemaListLoadFailed') }}</div>
           <button
             type="button"
             data-testid="overview-retry-schemas-btn"
@@ -868,7 +875,7 @@ onBeforeUnmount(() => {
             @click="refreshObjects"
           >
             <RefreshCw class="w-3.5 h-3.5" />
-            重新加载
+            {{ t('wb.common.reload') }}
           </button>
         </template>
       </div>
@@ -878,7 +885,7 @@ onBeforeUnmount(() => {
         data-testid="overview-objects-load-error"
         class="py-16 text-center text-xs text-ink-muted space-y-2.5"
       >
-        <div>加载对象列表失败：{{ objectsLoadError }}</div>
+        <div>{{ t('wb.overview.objectsLoadError', { error: objectsLoadError }) }}</div>
         <button
           type="button"
           data-testid="overview-retry-objects-btn"
@@ -887,12 +894,12 @@ onBeforeUnmount(() => {
           @click="refreshObjects"
         >
           <RefreshCw class="w-3.5 h-3.5" />
-          重新加载
+          {{ t('wb.common.reload') }}
         </button>
       </div>
 
       <div v-else-if="activeRows.length === 0" class="py-16 text-center text-xs text-ink-muted space-y-1">
-        <div>{{ tab.searchQuery ? '未找到匹配的对象' : '当前分类暂无对象' }}</div>
+        <div>{{ tab.searchQuery ? t('wb.overview.noMatchingObjects') : t('wb.overview.emptySection') }}</div>
       </div>
 
       <div v-else class="relative w-full" :style="{ height: `${totalRowsHeight}px` }">
@@ -941,7 +948,7 @@ onBeforeUnmount(() => {
                   : 'bg-subtle text-ink-secondary'
               "
             >
-              {{ row.kind === ObjectKind.ObjectMatView ? '物化视图' : '视图' }}
+              {{ row.kind === ObjectKind.ObjectMatView ? t('wb.ddlReport.kindMatView') : t('wb.ddlReport.kindView') }}
             </span>
           </div>
 
@@ -970,16 +977,16 @@ onBeforeUnmount(() => {
               type="button"
               :data-testid="`overview-row-view-def-${row.name}`"
               class="btn btn-ghost btn-xs"
-              :title="row.kind === ObjectKind.ObjectMatView ? '查看物化视图声明' : '查看视图声明'"
+              :title="row.kind === ObjectKind.ObjectMatView ? t('wb.explorer.viewMatViewDefBtnTitle') : t('wb.explorer.viewViewDefBtnTitle')"
               @click="openViewDef(row.name)"
             >
-              查看声明
+              {{ t('wb.overview.viewDefBtn') }}
             </button>
             <button
               v-if="row.section !== 'sequences' && !(row.section === 'views' && viewsDefinitionOnly)"
               type="button"
               class="btn btn-ghost btn-xs"
-              title="实时浏览数据"
+              :title="t('wb.explorer.liveBrowseData')"
               @click="
                 openBrowse(
                   row.name,
@@ -987,24 +994,24 @@ onBeforeUnmount(() => {
                 )
               "
             >
-              浏览
+              {{ t('wb.overview.browseBtn') }}
             </button>
             <button
               v-if="row.section === 'tables'"
               type="button"
               :data-testid="`overview-row-design-${row.name}`"
               class="btn btn-ghost btn-xs"
-              :title="isReadOnly ? '以只读检查模式打开表设计器' : '打开透明表设计器修改表结构'"
+              :title="isReadOnly ? t('wb.overview.roDesignTableTitle') : t('wb.overview.designTableTitle')"
               @click="openTableDesigner(row.name)"
             >
               <Wrench class="w-3 h-3" />
-              设计表
+              {{ t('wb.common.designTable') }}
             </button>
             <button
               v-if="row.section !== 'sequences' && !(row.section === 'views' && viewsDefinitionOnly)"
               type="button"
               class="btn btn-ghost btn-xs"
-              title="查看结构与 DDL"
+              :title="t('wb.explorer.viewStructureDdlTitle')"
               @click="openDdl(row.name)"
             >
               DDL
@@ -1014,20 +1021,20 @@ onBeforeUnmount(() => {
               type="button"
               :data-testid="`overview-row-query-${row.name}`"
               class="btn btn-ghost btn-xs"
-              title="以此表新建查询"
+              :title="t('wb.explorer.newQueryFromTable')"
               @click="openQuickQuery(row.name)"
             >
-              查询
+              {{ t('wb.overview.queryBtn') }}
             </button>
             <button
               v-if="row.section === 'sequences'"
               type="button"
               :data-testid="`overview-row-copy-seq-${row.name}`"
               class="btn btn-ghost btn-xs"
-              title="复制序列名"
+              :title="t('wb.explorer.copySequenceNameTitle')"
               @click="copyNames([row.name])"
             >
-              复制
+              {{ t('wb.common.copy') }}
             </button>
             <button
               v-if="row.section === 'sequences'"
@@ -1036,17 +1043,17 @@ onBeforeUnmount(() => {
               class="btn btn-ghost btn-xs"
               :class="cleanupDisabled ? 'text-ink-faint cursor-not-allowed' : 'text-danger'"
               :disabled="cleanupDisabled"
-              :title="cleanupDisabled ? '当前连接处于只读模式，已禁用破坏性操作' : '删除序列'"
+              :title="cleanupDisabled ? t('wb.common.readOnlyDestructiveDisabled') : t('wb.overview.dropSequenceTitle')"
               @click="!cleanupDisabled && requestDrop([{ kind: row.kind, name: row.name }])"
             >
-              删除
+              {{ t('wb.common.delete') }}
             </button>
             <button
               v-if="row.section !== 'sequences'"
               type="button"
               :data-testid="`overview-row-menu-btn-${row.name}`"
               class="btn btn-ghost btn-icon-xs"
-              title="更多操作"
+              :title="t('wb.overview.moreActionsTitle')"
               @click="openRowMenu($event, row)"
             >
               <MoreVertical class="w-3.5 h-3.5" />
@@ -1063,7 +1070,7 @@ onBeforeUnmount(() => {
       class="px-4 py-2 border-t border-border-strong bg-elevated flex flex-wrap items-center justify-between gap-2 text-xs shrink-0"
     >
       <div class="font-medium text-ink">
-        已选择 <span class="font-mono-tabular text-accent-text">{{ selectedRows.length }}</span> 项
+        {{ t('wb.overview.selectedPrefix') }}<span class="font-mono-tabular text-accent-text">{{ selectedRows.length }}</span>{{ t('wb.overview.selectedSuffix') }}
       </div>
 
       <div class="flex flex-wrap items-center gap-1.5">
@@ -1074,7 +1081,7 @@ onBeforeUnmount(() => {
           @click="copyNames(selectedRows.map((r) => r.name))"
         >
           <Copy class="w-3.5 h-3.5" />
-          复制名称
+          {{ t('wb.overview.copyNames') }}
         </button>
 
         <button
@@ -1087,7 +1094,7 @@ onBeforeUnmount(() => {
         >
           <Loader2 v-if="copyingDdl" class="w-3.5 h-3.5 animate-spin" />
           <FileCode2 v-else class="w-3.5 h-3.5" />
-          {{ tab.activeSection === 'views' && viewsDefinitionOnly ? '复制视图声明' : '复制 DDL' }}
+          {{ tab.activeSection === 'views' && viewsDefinitionOnly ? t('wb.overview.copyViewDefs') : t('wb.tableDdl.copyDdl') }}
         </button>
 
         <button
@@ -1100,7 +1107,7 @@ onBeforeUnmount(() => {
           @click="openSqlExport(selectedRows.map((r) => r.name))"
         >
           <Download class="w-3.5 h-3.5" />
-          导出 SQL 文件
+          {{ t('wb.common.exportSqlFile') }}
         </button>
 
         <button
@@ -1109,11 +1116,11 @@ onBeforeUnmount(() => {
           data-testid="overview-batch-truncate"
           class="btn btn-danger btn-sm"
           :disabled="cleanupDisabled"
-          :title="cleanupDisabled ? '当前连接处于只读模式，已禁用破坏性操作' : '清空所选表的数据'"
+          :title="cleanupDisabled ? t('wb.common.readOnlyDestructiveDisabled') : t('wb.overview.batchTruncateTitle')"
           @click="requestTruncate(selectedRows.map((r) => r.name))"
         >
           <Eraser class="w-3.5 h-3.5" />
-          批量清空
+          {{ t('wb.overview.batchTruncate') }}
         </button>
 
         <button
@@ -1121,11 +1128,11 @@ onBeforeUnmount(() => {
           data-testid="overview-batch-drop"
           class="btn btn-danger btn-sm"
           :disabled="cleanupDisabled"
-          :title="cleanupDisabled ? '当前连接处于只读模式，已禁用破坏性操作' : '删除所选对象'"
+          :title="cleanupDisabled ? t('wb.common.readOnlyDestructiveDisabled') : t('wb.overview.batchDropTitle')"
           @click="requestDrop(selectedRows.map((r) => ({ kind: r.kind, name: r.name })))"
         >
           <Trash2 class="w-3.5 h-3.5" />
-          批量删除
+          {{ t('wb.overview.batchDrop') }}
         </button>
 
         <button
@@ -1134,7 +1141,7 @@ onBeforeUnmount(() => {
           class="btn btn-ghost btn-sm"
           @click="clearSelection"
         >
-          取消选择
+          {{ t('wb.overview.clearSelection') }}
         </button>
       </div>
     </div>
@@ -1154,21 +1161,21 @@ onBeforeUnmount(() => {
         class="w-full text-left px-3 py-1.5 text-xs text-ink hover:bg-subtle border-0 bg-transparent cursor-pointer"
         @click="openTableDesigner(rowMenu.name); closeRowMenu()"
       >
-        设计表
+        {{ t('wb.common.designTable') }}
       </button>
       <button
         type="button"
         class="w-full text-left px-3 py-1.5 text-xs text-ink hover:bg-subtle border-0 bg-transparent cursor-pointer"
         @click="copyNames([rowMenu.name]); closeRowMenu()"
       >
-        复制名称
+        {{ t('wb.overview.copyNames') }}
       </button>
       <button
         type="button"
         class="w-full text-left px-3 py-1.5 text-xs text-ink hover:bg-subtle border-0 bg-transparent cursor-pointer"
         @click="copyDdls([rowMenu.name]); closeRowMenu()"
       >
-        {{ !rowMenu.isTable && viewsDefinitionOnly ? '复制视图声明' : '复制 DDL' }}
+        {{ !rowMenu.isTable && viewsDefinitionOnly ? t('wb.overview.copyViewDefs') : t('wb.tableDdl.copyDdl') }}
       </button>
       <button
         v-if="rowMenu.isTable"
@@ -1180,7 +1187,7 @@ onBeforeUnmount(() => {
         :title="sqlExportDisabledTitle"
         @click="!sqlTransferDisabled && (openSqlExport([rowMenu.name]), closeRowMenu())"
       >
-        导出 SQL 文件
+        {{ t('wb.common.exportSqlFile') }}
       </button>
       <button
         v-if="rowMenu.isTable"
@@ -1192,7 +1199,7 @@ onBeforeUnmount(() => {
         :title="dataExportDisabledTitle"
         @click="!sqlTransferDisabled && (openDataExport(rowMenu.name), closeRowMenu())"
       >
-        导出 CSV/JSON
+        {{ t('wb.common.exportCsvJson') }}
       </button>
       <button
         v-if="rowMenu.isTable"
@@ -1204,7 +1211,7 @@ onBeforeUnmount(() => {
         :title="dataImportDisabledTitle"
         @click="!sqlImportDisabled && (openDataImport(rowMenu.name), closeRowMenu())"
       >
-        导入 CSV/JSON
+        {{ t('wb.common.importCsvJson') }}
       </button>
       <div class="my-1 border-t border-border" />
       <button
@@ -1214,10 +1221,10 @@ onBeforeUnmount(() => {
         class="w-full text-left px-3 py-1.5 text-xs border-0 bg-transparent"
         :class="cleanupDisabled ? 'text-ink-faint cursor-not-allowed' : 'text-danger hover:bg-danger-soft cursor-pointer'"
         :disabled="cleanupDisabled"
-        :title="cleanupDisabled ? '当前连接处于只读模式，已禁用破坏性操作' : ''"
+        :title="cleanupDisabled ? t('wb.common.readOnlyDestructiveDisabled') : ''"
         @click="!cleanupDisabled && (requestTruncate([rowMenu.name]), closeRowMenu())"
       >
-        清空表
+        {{ t('wb.common.truncateTable') }}
       </button>
       <button
         type="button"
@@ -1225,10 +1232,16 @@ onBeforeUnmount(() => {
         class="w-full text-left px-3 py-1.5 text-xs border-0 bg-transparent"
         :class="cleanupDisabled ? 'text-ink-faint cursor-not-allowed' : 'text-danger hover:bg-danger-soft cursor-pointer'"
         :disabled="cleanupDisabled"
-        :title="cleanupDisabled ? '当前连接处于只读模式，已禁用破坏性操作' : ''"
+        :title="cleanupDisabled ? t('wb.common.readOnlyDestructiveDisabled') : ''"
         @click="!cleanupDisabled && (requestDrop([{ kind: rowMenu.kind, name: rowMenu.name }]), closeRowMenu())"
       >
-        删除{{ rowMenu.isTable ? '表' : rowMenu.kind === ObjectKind.ObjectMatView ? '物化视图' : '视图' }}
+        {{
+          rowMenu.isTable
+            ? t('wb.explorer.dropTable')
+            : rowMenu.kind === ObjectKind.ObjectMatView
+              ? t('wb.overview.dropMatView')
+              : t('wb.overview.dropView')
+        }}
       </button>
     </div>
   </div>

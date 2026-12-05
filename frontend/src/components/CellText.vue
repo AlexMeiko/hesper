@@ -1,7 +1,10 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { ValueKind, type CellValue } from '@/api/types'
+import { useI18n } from '@/i18n'
 import { formatBytes, isEmptyStringCell, tokenizeWhitespace } from '@/utils/format'
+
+const { t } = useI18n()
 
 const props = withDefaults(
   defineProps<{
@@ -46,7 +49,7 @@ const tokens = computed(() => {
     v-else-if="isEmpty"
     data-cell-kind="empty-string"
     class="font-mono-tabular select-none text-ink-faint"
-    title="空字符串 (长度 0，非 NULL)"
+    :title="t('wb.cellText.emptyStringTitle')"
   >""</span>
 
   <!-- 3. Binary / BLOB: muted size prefix + hex preview -->
@@ -55,7 +58,7 @@ const tokens = computed(() => {
     data-cell-kind="binary"
     class="inline-flex items-center gap-1.5 min-w-0 font-mono-tabular text-xs"
     :class="singleLine ? 'truncate' : ''"
-    title="双击弹出浮窗查看完整十六进制或下载"
+    :title="t('wb.cellText.binaryTitle')"
   >
     <span class="text-ink-muted shrink-0">BLOB {{ formatBytes(cell?.byteLength) }}</span>
     <span v-if="cell?.text" class="truncate text-ink">{{ cell.text }}</span>
@@ -88,7 +91,7 @@ const tokens = computed(() => {
       v-if="showTruncatedBadge && cell?.truncated"
       data-cell-truncated="true"
       class="ml-1.5 shrink-0 px-1 rounded text-[10px] font-mono-tabular bg-warning-soft text-warning"
-      title="该单元格内容已在预览中被后端截断，双击查看或下载完整原文"
-    >截断</span>
+      :title="t('wb.cellText.truncatedTitle')"
+    >{{ t('wb.cellText.truncatedBadge') }}</span>
   </span>
 </template>

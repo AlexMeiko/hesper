@@ -11,6 +11,7 @@ import {
   Copy,
   Download,
   ExternalLink,
+  Globe,
   Loader2,
   MessageSquareText,
   Monitor,
@@ -26,11 +27,13 @@ import {
 } from 'lucide-vue-next'
 import { api } from '@/api/client'
 import { UpdateDownloadStatus } from '@/api/types'
+import { useI18n } from '@/i18n'
 import {
   useSettingsStore,
   type DraftInsertPosition,
   type FontScale,
   type GridEditSurface,
+  type LocalePreference,
   type ThemePreference,
 } from '@/stores/settings'
 import { useUiStore } from '@/stores/ui'
@@ -42,6 +45,7 @@ import BaseModal from './BaseModal.vue'
 const settings = useSettingsStore()
 const uiStore = useUiStore()
 const updaterStore = useUpdaterStore()
+const { t } = useI18n()
 
 const releaseNotesExpanded = ref(true)
 const copiedSavedPath = ref(false)
@@ -73,9 +77,15 @@ const downloadPercentRounded = computed(() =>
 
 const downloadStatusLabel = computed(() =>
   updaterStore.downloadStatus === UpdateDownloadStatus.UpdateDownloadVerifying
-    ? '正在校验 SHA-256 摘要...'
-    : '正在下载安装包...',
+    ? t('core.settings.updates.verifyingSha')
+    : t('core.settings.updates.downloadingPkg'),
 )
+
+const detectedSystemLocaleLabel = computed(() => {
+  const name = settings.detectedSystemLocale === 'zh-CN' ? t('core.locale.zhCN') : t('core.locale.enUS')
+  const rawTag = settings.detectedSystemLocaleTag
+  return rawTag ? `${name} (${rawTag})` : name
+})
 
 watch(
   () => uiStore.settingsModalOpen,
@@ -107,58 +117,90 @@ async function copySavedPath() {
       copiedSavedPath.value = false
       copiedTimer = null
     }, 2000)
-    uiStore.notify('success', '已复制保存路径')
+    uiStore.notify('success', t('core.settings.updates.copiedPathToast'))
   } else {
-    uiStore.notify('error', '复制路径失败')
+    uiStore.notify('error', t('core.settings.updates.copyPathFailedToast'))
   }
 }
 
-const themeOptions: {
-  value: ThemePreference
-  label: string
-  desc: string
-}[] = [
-  { value: 'system', label: '跟随系统', desc: '自动同步操作系统外观' },
-  { value: 'light', label: '亮色', desc: '清爽高对比日间主题' },
-  { value: 'dark', label: '暗色', desc: '低眩光深色护眼主题' },
-]
+const localeOptions = computed<
+  {
+    value: LocalePreference
+    label: string
+    desc: string
+  }[]
+>(() => [
+  {
+    value: 'system',
+    label: t('core.settings.language.system'),
+    desc: t('core.settings.language.systemDesc'),
+  },
+  {
+    value: 'zh-CN',
+    label: '简体中文',
+    desc: t('core.settings.language.zhCNDesc'),
+  },
+  {
+    value: 'en-US',
+    label: 'English',
+    desc: t('core.settings.language.enUSDesc'),
+  },
+])
 
-const fontScaleOptions: {
-  value: FontScale
-  label: string
-  spec: string
-  samplePx: string
-}[] = [
-  { value: 'compact', label: '紧凑', spec: '12px · 行高 28px', samplePx: '12px' },
-  { value: 'standard', label: '标准', spec: '13px · 行高 31px', samplePx: '13px' },
-  { value: 'comfortable', label: '舒适', spec: '14px · 行高 34px', samplePx: '14px' },
-]
+const themeOptions = computed<
+  {
+    value: ThemePreference
+    label: string
+    desc: string
+  }[]
+>(() => [
+  { value: 'system', label: t('core.settings.theme.system'), desc: t('core.settings.theme.systemDesc') },
+  { value: 'light', label: t('core.settings.theme.light'), desc: t('core.settings.theme.lightDesc') },
+  { value: 'dark', label: t('core.settings.theme.dark'), desc: t('core.settings.theme.darkDesc') },
+])
 
-const editSurfaceOptions: {
-  value: GridEditSurface
-  label: string
-  desc: string
-}[] = [
+const fontScaleOptions = computed<
+  {
+    value: FontScale
+    label: string
+    spec: string
+    samplePx: string
+  }[]
+>(() => [
+  { value: 'compact', label: t('core.settings.fontScale.compact'), spec: t('core.settings.fontScale.compactSpec'), samplePx: '12px' },
+  { value: 'standard', label: t('core.settings.fontScale.standard'), spec: t('core.settings.fontScale.standardSpec'), samplePx: '13px' },
+  { value: 'comfortable', label: t('core.settings.fontScale.comfortable'), spec: t('core.settings.fontScale.comfortableSpec'), samplePx: '14px' },
+])
+
+const editSurfaceOptions = computed<
+  {
+    value: GridEditSurface
+    label: string
+    desc: string
+  }[]
+>(() => [
   {
     value: 'popover',
-    label: '贴附气泡 (默认)',
-    desc: '双击或按 Enter / F2 在单元格正下方弹出轻量编辑气泡，不占侧栏宽度',
+    label: t('core.settings.editSurface.popover'),
+    desc: t('core.settings.editSurface.popoverDesc'),
   },
   {
     value: 'drawer',
-    label: '右侧常驻面板',
-    desc: '在表格右侧展开可关闭编辑面板；单击同步查看，关闭后双击单元格自动重新显示',
+    label: t('core.settings.editSurface.drawer'),
+    desc: t('core.settings.editSurface.drawerDesc'),
   },
-]
+])
 
-const draftPositionOptions: {
-  value: DraftInsertPosition
-  label: string
-  desc: string
-}[] = [
-  { value: 'top', label: '置顶显示 (默认)', desc: '新草稿行固定显示在顶部 (+1)，无需翻到底部即可录入' },
-  { value: 'bottom', label: '表尾追加', desc: '新草稿行追加在本页数据末尾，贴近传统表格习惯' },
-]
+const draftPositionOptions = computed<
+  {
+    value: DraftInsertPosition
+    label: string
+    desc: string
+  }[]
+>(() => [
+  { value: 'top', label: t('core.settings.draftPos.top'), desc: t('core.settings.draftPos.topDesc') },
+  { value: 'bottom', label: t('core.settings.draftPos.bottom'), desc: t('core.settings.draftPos.bottomDesc') },
+])
 </script>
 
 <template>
@@ -171,7 +213,7 @@ const draftPositionOptions: {
     <template #header>
       <div class="flex items-center gap-2">
         <SlidersHorizontal class="w-4 h-4 text-accent" />
-        <span class="font-semibold text-sm text-ink">偏好设置</span>
+        <span class="font-semibold text-sm text-ink">{{ t('core.settings.title') }}</span>
       </div>
     </template>
 
@@ -182,10 +224,10 @@ const draftPositionOptions: {
         <div class="flex items-center justify-between gap-2">
           <div class="flex items-center gap-1.5 text-[13px] font-medium text-ink">
             <Sun class="w-4 h-4 text-ink-muted" />
-            <span>外观主题</span>
+            <span>{{ t('core.settings.theme.title') }}</span>
           </div>
           <span v-if="settings.themePreference === 'system'" class="text-xs text-ink-muted">
-            当前生效：{{ settings.theme === 'dark' ? '暗色' : '亮色' }}
+            {{ t('core.settings.theme.active', { mode: settings.theme === 'dark' ? t('core.settings.theme.dark') : t('core.settings.theme.light') }) }}
           </span>
         </div>
 
@@ -221,15 +263,68 @@ const draftPositionOptions: {
 
       <div class="border-t border-border" />
 
-      <!-- Section 2: Font Scale -->
+      <!-- Section 2: Interface Language -->
+      <section data-testid="settings-language-section" class="space-y-2.5">
+        <div class="flex items-center justify-between gap-2">
+          <div class="flex items-center gap-1.5 text-[13px] font-medium text-ink">
+            <Globe class="w-4 h-4 text-ink-muted" />
+            <span>{{ t('core.settings.language.title') }}</span>
+          </div>
+          <span data-testid="detected-system-locale" class="text-xs text-ink-muted">
+            {{ t('core.settings.language.detected', { locale: detectedSystemLocaleLabel }) }}
+          </span>
+        </div>
+
+        <div class="grid grid-cols-3 gap-2.5">
+          <button
+            v-for="opt in localeOptions"
+            :key="opt.value"
+            type="button"
+            :data-testid="`locale-option-${opt.value}`"
+            :aria-pressed="settings.localePreference === opt.value"
+            class="rounded-lg border p-3 text-left flex flex-col gap-1.5 cursor-pointer outline-none transition-colors"
+            :class="
+              settings.localePreference === opt.value
+                ? 'border-accent bg-accent-soft'
+                : 'border-border bg-canvas hover:bg-subtle'
+            "
+            @click="settings.setLocalePreference(opt.value)"
+          >
+            <div
+              class="flex items-center gap-1.5 text-[13px] font-medium"
+              :class="settings.localePreference === opt.value ? 'text-accent-text' : 'text-ink'"
+            >
+              <Monitor v-if="opt.value === 'system'" class="w-4 h-4 shrink-0" />
+              <Globe v-else class="w-4 h-4 shrink-0" />
+              <span>{{ opt.label }}</span>
+            </div>
+            <div class="text-[11px] leading-snug text-ink-muted">
+              {{ opt.desc }}
+            </div>
+          </button>
+        </div>
+
+        <div
+          v-if="settings.localeStorageFailed"
+          data-testid="locale-storage-warning"
+          class="rounded-md border border-warning/40 bg-warning-soft px-3 py-2 flex items-start gap-2 text-xs text-warning"
+        >
+          <AlertCircle class="w-4 h-4 shrink-0 mt-0.5" />
+          <span>{{ t('core.settings.language.storageWarning') }}</span>
+        </div>
+      </section>
+
+      <div class="border-t border-border" />
+
+      <!-- Section 3: Font Scale -->
       <section class="space-y-2.5">
         <div class="flex items-center justify-between gap-2">
           <div class="flex items-center gap-1.5 text-[13px] font-medium text-ink">
             <Type class="w-4 h-4 text-ink-muted" />
-            <span>界面字号与密度</span>
+            <span>{{ t('core.settings.fontScale.title') }}</span>
           </div>
           <span class="text-xs text-ink-muted">
-            同步调整对象树、结果网格与编辑器
+            {{ t('core.settings.fontScale.hint') }}
           </span>
         </div>
 
@@ -276,10 +371,10 @@ const draftPositionOptions: {
         <div class="flex items-center justify-between gap-2">
           <div class="flex items-center gap-1.5 text-[13px] font-medium text-ink">
             <PanelRight class="w-4 h-4 text-ink-muted" />
-            <span>单元格编辑方式</span>
+            <span>{{ t('core.settings.editSurface.title') }}</span>
           </div>
           <span class="text-xs text-ink-muted">
-            实时表浏览编辑单元格时的浮窗与面板形态
+            {{ t('core.settings.editSurface.hint') }}
           </span>
         </div>
 
@@ -320,10 +415,10 @@ const draftPositionOptions: {
         <div class="flex items-center justify-between gap-2">
           <div class="flex items-center gap-1.5 text-[13px] font-medium text-ink">
             <Table2 class="w-4 h-4 text-ink-muted" />
-            <span>新增草稿行位置</span>
+            <span>{{ t('core.settings.draftPos.title') }}</span>
           </div>
           <span class="text-xs text-ink-muted">
-            表浏览点击「+ 新增行」时的展示位置
+            {{ t('core.settings.draftPos.hint') }}
           </span>
         </div>
 
@@ -364,7 +459,7 @@ const draftPositionOptions: {
         <div class="flex items-center justify-between gap-2">
           <div class="flex items-center gap-1.5 text-[13px] font-medium text-ink">
             <Download class="w-4 h-4 text-ink-muted" />
-            <span>应用版本与更新</span>
+            <span>{{ t('core.settings.updates.title') }}</span>
           </div>
           <button
             type="button"
@@ -375,7 +470,7 @@ const draftPositionOptions: {
           >
             <Loader2 v-if="updaterStore.checking" class="w-3.5 h-3.5 animate-spin" />
             <RefreshCw v-else class="w-3.5 h-3.5" />
-            <span>{{ updaterStore.checking ? '检查中...' : '检查更新' }}</span>
+            <span>{{ updaterStore.checking ? t('core.settings.updates.checking') : t('core.settings.updates.checkBtn') }}</span>
           </button>
         </div>
 
@@ -383,7 +478,7 @@ const draftPositionOptions: {
         <div class="rounded-lg border border-border bg-canvas p-3 space-y-2.5">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div class="flex flex-wrap items-center gap-2 text-xs">
-              <span class="text-ink-muted">当前版本</span>
+              <span class="text-ink-muted">{{ t('core.settings.updates.currentVersion') }}</span>
               <span
                 data-testid="current-app-version"
                 class="font-mono-tabular font-semibold text-ink px-1.5 py-0.5 rounded bg-subtle"
@@ -408,8 +503,8 @@ const draftPositionOptions: {
 
           <label class="flex items-center justify-between gap-3 pt-2 border-t border-border cursor-pointer select-none">
             <div class="space-y-0.5">
-              <div class="text-xs font-medium text-ink">启动时自动检查更新</div>
-              <div class="text-[11px] text-ink-muted">仅静默查询 GitHub Releases，离线时不弹窗打扰</div>
+              <div class="text-xs font-medium text-ink">{{ t('core.settings.updates.autoCheck') }}</div>
+              <div class="text-[11px] text-ink-muted">{{ t('core.settings.updates.autoCheckDesc') }}</div>
             </div>
             <input
               type="checkbox"
@@ -425,7 +520,7 @@ const draftPositionOptions: {
             class="flex items-center justify-between gap-2 pt-2 border-t border-border text-xs text-ink-muted"
           >
             <span>
-              已忽略版本
+              {{ t('core.settings.updates.ignoredVersion') }}
               <span class="font-mono-tabular text-ink">{{ formatVersionTag(settings.ignoredUpdateVersion) }}</span>
             </span>
             <button
@@ -434,7 +529,7 @@ const draftPositionOptions: {
               class="btn btn-ghost btn-xs"
               @click="updaterStore.clearIgnoredVersion()"
             >
-              恢复提醒
+              {{ t('core.settings.updates.restoreReminder') }}
             </button>
           </div>
         </div>
@@ -464,7 +559,7 @@ const draftPositionOptions: {
             :disabled="updaterStore.checking"
             @click="updaterStore.checkForUpdates()"
           >
-            重试
+            {{ t('core.common.retry') }}
           </button>
         </div>
 
@@ -476,7 +571,7 @@ const draftPositionOptions: {
         >
           <div class="flex items-center gap-2">
             <CheckCircle2 class="w-4 h-4 shrink-0" />
-            <span class="font-medium">暂未发布正式版本</span>
+            <span class="font-medium">{{ t('core.settings.updates.noRelease') }}</span>
           </div>
           <button
             type="button"
@@ -485,7 +580,7 @@ const draftPositionOptions: {
             @click="updaterStore.openReleasePage()"
           >
             <ExternalLink class="w-3.5 h-3.5" />
-            <span>打开发布页</span>
+            <span>{{ t('core.settings.updates.openReleasePage') }}</span>
           </button>
         </div>
 
@@ -497,10 +592,10 @@ const draftPositionOptions: {
         >
           <div class="flex items-center gap-2">
             <CheckCircle2 class="w-4 h-4 shrink-0" />
-            <span class="font-medium">当前已是最新版本</span>
+            <span class="font-medium">{{ t('core.settings.updates.upToDate') }}</span>
           </div>
           <span v-if="updaterStore.latestVersionLabel" class="font-mono-tabular text-[11px] opacity-85">
-            最新 {{ updaterStore.latestVersionLabel }}
+            {{ t('core.settings.updates.latestTag', { version: updaterStore.latestVersionLabel }) }}
           </span>
         </div>
 
@@ -513,13 +608,13 @@ const draftPositionOptions: {
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div class="flex flex-wrap items-center gap-2">
               <span class="text-xs font-semibold text-accent-text">
-                发现新版本 {{ updaterStore.latestVersionLabel }}
+                {{ t('core.settings.updates.newVersionFound', { version: updaterStore.latestVersionLabel }) }}
               </span>
               <span
                 v-if="updaterStore.isCurrentUpdateIgnored"
                 class="text-[11px] px-1.5 py-0.5 rounded bg-subtle text-ink-muted"
               >
-                已忽略提醒
+                {{ t('core.settings.updates.reminderIgnored') }}
               </span>
             </div>
             <span v-if="formattedPublishedDate" class="font-mono-tabular text-[11px] text-ink-muted">
@@ -535,7 +630,7 @@ const draftPositionOptions: {
               class="w-full px-2.5 py-1.5 flex items-center justify-between text-[11px] font-medium text-ink-secondary bg-transparent border-0 cursor-pointer hover:text-ink"
               @click="releaseNotesExpanded = !releaseNotesExpanded"
             >
-              <span>更新说明</span>
+              <span>{{ t('core.settings.updates.releaseNotes') }}</span>
               <ChevronUp v-if="releaseNotesExpanded" class="w-3.5 h-3.5" />
               <ChevronDown v-else class="w-3.5 h-3.5" />
             </button>
@@ -545,7 +640,7 @@ const draftPositionOptions: {
                 class="m-0 pt-2 max-h-36 overflow-y-auto whitespace-pre-wrap break-words font-sans text-xs text-ink-secondary leading-relaxed"
               >{{ updaterStore.checkResult.releaseNotes }}</pre>
               <div v-if="updaterStore.checkResult.releaseNotesTruncated" class="mt-1.5 text-[11px] text-ink-muted">
-                说明内容较长已截断，请点击「打开发布页」查看完整更新日志
+                {{ t('core.settings.updates.releaseNotesTruncated') }}
               </div>
             </div>
           </div>
@@ -576,7 +671,7 @@ const draftPositionOptions: {
             v-if="!updaterStore.checkResult.supportedAutoDownload"
             class="text-[11px] text-ink-muted"
           >
-            当前平台安装包未匹配到可用直连校验清单，请前往 GitHub 发布页手动下载
+            {{ t('core.settings.updates.unsupportedAutoDownload') }}
           </div>
 
           <!-- Action buttons -->
@@ -589,7 +684,7 @@ const draftPositionOptions: {
               @click="updaterStore.downloadLatestUpdate()"
             >
               <Download class="w-3.5 h-3.5" />
-              <span>下载并校验安装包</span>
+              <span>{{ t('core.settings.updates.downloadBtn') }}</span>
             </button>
 
             <button
@@ -599,7 +694,7 @@ const draftPositionOptions: {
               @click="updaterStore.openReleasePage()"
             >
               <ExternalLink class="w-3.5 h-3.5" />
-              <span>打开发布页</span>
+              <span>{{ t('core.settings.updates.openReleasePage') }}</span>
             </button>
 
             <button
@@ -610,7 +705,7 @@ const draftPositionOptions: {
               :disabled="updaterStore.downloading"
               @click="updaterStore.ignoreCurrentUpdate()"
             >
-              忽略此版本
+              {{ t('core.settings.updates.ignoreBtn') }}
             </button>
             <button
               v-else
@@ -619,7 +714,7 @@ const draftPositionOptions: {
               class="btn btn-ghost btn-sm ml-auto"
               @click="updaterStore.clearIgnoredVersion()"
             >
-              取消忽略
+              {{ t('core.settings.updates.unignoreBtn') }}
             </button>
           </div>
         </div>
@@ -640,7 +735,7 @@ const draftPositionOptions: {
               {{
                 updaterStore.downloadProgress.totalBytes > 0
                   ? formatBytes(updaterStore.downloadProgress.totalBytes)
-                  : '计算中'
+                  : t('core.settings.updates.calculating')
               }}
               · {{ downloadPercentRounded }}%
             </div>
@@ -668,7 +763,7 @@ const draftPositionOptions: {
               @click="updaterStore.cancelDownload()"
             >
               <X class="w-3.5 h-3.5" />
-              <span>{{ updaterStore.cancelRequested ? '正在取消...' : '取消下载' }}</span>
+              <span>{{ updaterStore.cancelRequested ? t('core.settings.updates.canceling') : t('core.settings.updates.cancelDownload') }}</span>
             </button>
           </div>
         </div>
@@ -683,7 +778,7 @@ const draftPositionOptions: {
             <div class="flex items-center gap-1.5 text-xs font-semibold text-success">
               <ShieldCheck class="w-4 h-4 shrink-0" />
               <span>
-                SHA-256 校验通过<template v-if="updaterStore.downloadedReleaseLabel"> · {{ updaterStore.downloadedReleaseLabel }}</template>
+                {{ t('core.settings.updates.shaVerified') }}<template v-if="updaterStore.downloadedReleaseLabel"> · {{ updaterStore.downloadedReleaseLabel }}</template>
               </span>
             </div>
             <button
@@ -694,7 +789,7 @@ const draftPositionOptions: {
             >
               <Check v-if="copiedSavedPath" class="w-3.5 h-3.5 text-success" />
               <Copy v-else class="w-3.5 h-3.5" />
-              <span>{{ copiedSavedPath ? '已复制' : '复制路径' }}</span>
+              <span>{{ copiedSavedPath ? t('core.common.copied') : t('core.settings.updates.copyPath') }}</span>
             </button>
           </div>
           <div data-testid="update-saved-path" class="font-mono-tabular text-xs text-ink break-all">
@@ -704,7 +799,7 @@ const draftPositionOptions: {
             SHA-256: {{ updaterStore.downloadResult.verifiedSha256 }}
           </div>
           <div class="text-[11px] text-ink-muted">
-            安装包已安全保存至本地，Hesper 不会自动执行下载文件，请手动解压或替换运行
+            {{ t('core.settings.updates.manualInstallHint') }}
           </div>
         </div>
 
@@ -737,15 +832,15 @@ const draftPositionOptions: {
             :disabled="updaterStore.checking || updaterStore.downloading"
             @click="updaterStore.downloadLatestUpdate()"
           >
-            重试
+            {{ t('core.common.retry') }}
           </button>
         </div>
       </section>
     </div>
 
     <template #footer>
-      <span class="text-xs text-ink-muted">设置自动保存在本地并即时生效</span>
-      <button type="button" class="btn btn-primary" @click="uiStore.closeSettingsModal()">完成</button>
+      <span class="text-xs text-ink-muted">{{ t('core.settings.footerHint') }}</span>
+      <button type="button" class="btn btn-primary" @click="uiStore.closeSettingsModal()">{{ t('core.common.done') }}</button>
     </template>
   </BaseModal>
 </template>
