@@ -3359,6 +3359,7 @@ describe('Phase 4 Transparent Table Designer UI (Gate 4)', () => {
     const tab = await wsStore.openTableDesigner('mysql-combo', 'guchat', '', 'conversations')
     const wrapper = mount(TableDesignerView, {
       props: { tab: tab!, active: true },
+      attachTo: document.body,
       global: { stubs: { teleport: true } },
     })
     await flushPromises()
@@ -3401,37 +3402,68 @@ describe('Phase 4 Transparent Table Designer UI (Gate 4)', () => {
     const fkOptions = wrapper.findAll('[data-testid="combo-input-option"]')
     expect(fkOptions.map((o) => o.text())).toEqual(['conversations', 'users', 'messages'])
 
-    // Moving mouse across menu/options (and mousedown on menu container scrollbar) MUST NOT close the dropdown
+    // Moving mouse across menu/options (and mousedown on menu container scrollbar) MUST NOT close the dropdown,
+    // and releasing scrollbar refocus MUST preserve active option & scroll position without jumping back to index 0
     await fkMenu.trigger('mousemove')
-    await fkOptions[1].trigger('mouseenter')
+    await fkOptions[2].trigger('mouseenter')
+    await nextTick()
+    const scrollIntoViewSpy = vi.spyOn(fkOptions[0].element as HTMLElement, 'scrollIntoView')
     await fkMenu.trigger('mousedown')
     await refTableInput.trigger('blur')
     await nextTick()
     expect(wrapper.find('[data-testid="combo-input-menu"]').exists()).toBe(true)
     window.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }))
     await nextTick()
+    expect(wrapper.find('[data-testid="combo-input-menu"]').exists()).toBe(true)
+    expect(refTableInput.attributes('aria-activedescendant')).toBe(fkOptions[2].attributes('id'))
+    expect(scrollIntoViewSpy).not.toHaveBeenCalled()
+    scrollIntoViewSpy.mockRestore()
 
-    // Clicking option selects 'users' and closes dropdown
-    await fkOptions[1].trigger('mousedown')
-    await fkOptions[1].trigger('click')
+    // Window blur MUST dismiss the menu even while interactingWithMenu is active (scrollbar hold + Alt-Tab)
+    await fkMenu.trigger('mousedown')
+    window.dispatchEvent(new Event('blur'))
+    await nextTick()
+    expect(wrapper.find('[data-testid="combo-input-menu"]').exists()).toBe(false)
+
+    // Reopen and verify clicking option selects 'users' and closes dropdown
+    await refTableInput.trigger('focus')
+    await nextTick()
+    const fkOptions2 = wrapper.findAll('[data-testid="combo-input-option"]')
+    await fkOptions2[1].trigger('mousedown')
+    await fkOptions2[1].trigger('click')
     await nextTick()
     expect((refTableInput.element as HTMLInputElement).value).toBe('users')
     expect(wrapper.find('[data-testid="combo-input-menu"]').exists()).toBe(false)
 
-    // Escape closes open ComboInput dropdown cleanly without leaking to outer Escape listeners
-    let leakedEsc = false
-    const escSpy = () => {
-      leakedEsc = true
-    }
-    window.addEventListener('keydown', escSpy)
-    await refTableInput.trigger('focus')
+    // IME composition Enter (isComposing=true or keyCode=229) MUST NOT select a preset
+    await refTableInput.setValue('u')
     await nextTick()
     expect(wrapper.find('[data-testid="combo-input-menu"]').exists()).toBe(true)
-    await refTableInput.trigger('keydown', { key: 'Escape' })
+    refTableInput.element.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true, cancelable: true }))
+    await nextTick()
+    expect((refTableInput.element as HTMLInputElement).value).toBe('u')
+    expect(wrapper.find('[data-testid="combo-input-menu"]').exists()).toBe(true)
+    const ime229Ev = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+    Object.defineProperty(ime229Ev, 'keyCode', { value: 229 })
+    refTableInput.element.dispatchEvent(ime229Ev)
+    await nextTick()
+    expect((refTableInput.element as HTMLInputElement).value).toBe('u')
+    expect(wrapper.find('[data-testid="combo-input-menu"]').exists()).toBe(true)
+
+    // Escape closes open ComboInput dropdown cleanly without leaking to outer window keydown listeners
+    const observedKeys: string[] = []
+    const keySpy = (ev: KeyboardEvent) => {
+      observedKeys.push(ev.key)
+    }
+    window.addEventListener('keydown', keySpy)
+    // Verify an unhandled bubbling key reaches window first (wrapper is attached to document.body)
+    refTableInput.element.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', bubbles: true, cancelable: true }))
+    expect(observedKeys).toContain('a')
+    refTableInput.element.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
     await nextTick()
     expect(wrapper.find('[data-testid="combo-input-menu"]').exists()).toBe(false)
-    expect(leakedEsc).toBe(false)
-    window.removeEventListener('keydown', escSpy)
+    expect(observedKeys).not.toContain('Escape')
+    window.removeEventListener('keydown', keySpy)
 
     // 3. MySQL Options tab: zero <datalist>, engine/charset/collation ComboInputs work cleanly
     await wrapper.find('[data-testid="designer-tab-options"]').trigger('click')

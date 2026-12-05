@@ -186,6 +186,7 @@ function onInput(ev: Event) {
 }
 
 function onFocus() {
+  if (open.value) return
   openMenu()
 }
 
@@ -206,6 +207,7 @@ function onBlur(ev: FocusEvent) {
 
 function onKeydown(ev: KeyboardEvent) {
   if (props.disabled) return
+  if (ev.isComposing || ev.keyCode === 229) return
   if (ev.key === 'ArrowDown') {
     if (uniqueOptions.value.length === 0) return
     ev.preventDefault()
@@ -294,9 +296,7 @@ function onWindowResize() {
 }
 
 function onWindowBlur() {
-  if (!interactingWithMenu.value) {
-    closeMenu()
-  }
+  closeMenu()
 }
 
 let listenersAttached = false
