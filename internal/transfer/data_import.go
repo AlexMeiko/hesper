@@ -1053,30 +1053,54 @@ func ImportTableData(ctx context.Context, conn driver.Conn, opts ImportDataOptio
 	txInspector, hasTxInsp = conn.(driver.TxStateInspector)
 	rbCounter, hasRBCounter = conn.(driver.RollbackCounter)
 
-	rollbackTx := func() bool {
+	rollbackTx := func() (rolledBack bool, incomplete bool) {
 		if !inTx {
-			return false
+			return false, false
 		}
 		inTx = false
 		rbCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		if dialect == dto.EngineOracle && oraTx != nil {
-			return oraTx.Rollback(rbCtx) == nil
+			return oraTx.Rollback(rbCtx) == nil, false
 		}
 		if qExec == nil {
-			return false
+			return false, false
 		}
 		rbSQL := "ROLLBACK"
 		if dialect == dto.EngineMySQL || dialect == dto.EngineMariaDB {
 			rbSQL = "ROLLBACK AND NO CHAIN NO RELEASE"
 		}
-		_, rbErr := qExec.Exec(rbCtx, driver.BoundStatement{SQL: rbSQL})
-		return rbErr == nil
+		var rbErr error
+		if ctxExec, ok := conn.(driver.ContextExecutor); ok {
+			_, rbErr = ctxExec.ExecWithContext(rbCtx, driver.BoundStatement{SQL: rbSQL})
+		} else {
+			_, rbErr = qExec.Exec(rbCtx, driver.BoundStatement{SQL: rbSQL})
+		}
+		if rbErr != nil {
+			if aborter, ok := conn.(driver.InFlightAborter); ok {
+				aborter.AbortInFlight()
+			}
+			return false, false
+		}
+		if dialect == dto.EngineMySQL || dialect == dto.EngineMariaDB {
+			if hasMySQLIncompleteRollbackWarning(rbCtx, qExec) {
+				return false, true
+			}
+		}
+		return true, false
 	}
 
 	rollbackAndMarkError := func() dto.StepOutcome {
-		rolledBack := rollbackTx()
+		rolledBack, incomplete := rollbackTx()
 		rowsImported = 0
+		if incomplete {
+			result.RequireInspectDDL = true
+			result.SnapshotWarnings = append(
+				result.SnapshotWarnings,
+				"MySQL/MariaDB 回滚返回警告 1196 (ER_WARNING_NOT_COMPLETE_ROLLBACK): 存在未能回滚的非事务表变更，请先核对数据库状态后再重试",
+			)
+			return dto.StepFailed
+		}
 		if rolledBack {
 			result.TxRolledBackOnError = true
 			return dto.StepRolledBack
@@ -1085,8 +1109,16 @@ func ImportTableData(ctx context.Context, conn driver.Conn, opts ImportDataOptio
 	}
 
 	rollbackAndMarkCancel := func() {
-		rolledBack := rollbackTx()
+		rolledBack, incomplete := rollbackTx()
 		rowsImported = 0
+		if incomplete {
+			result.RequireInspectDDL = true
+			result.SnapshotWarnings = append(
+				result.SnapshotWarnings,
+				"MySQL/MariaDB 取消回滚返回警告 1196 (ER_WARNING_NOT_COMPLETE_ROLLBACK): 存在未能回滚的非事务表变更，请先核对数据库状态后再重试",
+			)
+			return
+		}
 		if rolledBack {
 			result.UncommittedTxRolledBack = true
 		}
@@ -1095,7 +1127,7 @@ func ImportTableData(ctx context.Context, conn driver.Conn, opts ImportDataOptio
 	defer func() {
 		if !committed {
 			if inTx {
-				_ = rollbackTx()
+				_, _ = rollbackTx()
 			} else if dialect == dto.EngineOracle && oraTx != nil {
 				// Always release OracleDataImportTx's active slot (no-op if already finished;
 				// sends zero wire bytes if Conn was aborted/closed on outcome_unknown) so
@@ -1406,10 +1438,17 @@ func ImportTableData(ctx context.Context, conn driver.Conn, opts ImportDataOptio
 
 		// Priority 2: canceled (pre-send cancel or server-confirmed cancel e.g. PG 57014 / MySQL 1317 / SQLite interrupt).
 		if isCanceled() && (!writeSent || (definitive && classified != nil && classified.Code == dto.ErrStatementCanceled)) {
-			if rollbackTx() {
+			rolledBack, incomplete := rollbackTx()
+			rowsImported = 0
+			if incomplete {
+				result.RequireInspectDDL = true
+				result.SnapshotWarnings = append(
+					result.SnapshotWarnings,
+					"MySQL/MariaDB 取消回滚返回警告 1196 (ER_WARNING_NOT_COMPLETE_ROLLBACK): 存在未能回滚的非事务表变更，请先核对数据库状态后再重试",
+				)
+			} else if rolledBack {
 				result.TxRolledBackOnError = true
 			}
-			rowsImported = 0
 			result.Status = dto.TransferStatusCanceled
 			stopped = true
 			return errStopDataImport
@@ -1542,12 +1581,18 @@ func ImportTableData(ctx context.Context, conn driver.Conn, opts ImportDataOptio
 		} else {
 			stmt := buildBatchInsertStatement(dialect, qualTable, joinedCols, len(targetCols), batchVals)
 			conn.ResetWireTracker()
-			_, execErr := qExec.Exec(ctx, stmt)
+			fact, execErr := qExec.Exec(ctx, stmt)
 			writeSent := conn.WriteSent()
 			if execErr != nil {
 				return handleWriteFailure(batchMeta[0], execErr, writeSent)
 			}
-			rowsImported += int64(len(batchVals))
+			if dialect == dto.EngineSQLite {
+				if fact.AffectedRows > 0 {
+					rowsImported += fact.AffectedRows
+				}
+			} else {
+				rowsImported += int64(len(batchVals))
+			}
 		}
 
 		batchVals = batchVals[:0]
@@ -1587,7 +1632,7 @@ func ImportTableData(ctx context.Context, conn driver.Conn, opts ImportDataOptio
 			}
 			stmt := buildSingleInsertStatement(dialect, qualTable, joinedCols, vals)
 			conn.ResetWireTracker()
-			_, execErr := qExec.Exec(ctx, stmt)
+			fact, execErr := qExec.Exec(ctx, stmt)
 			writeSent := conn.WriteSent()
 			if execErr != nil {
 				// Capture WriteSent() BEFORE issuing ROLLBACK TO SAVEPOINT!
@@ -1634,7 +1679,13 @@ func ImportTableData(ctx context.Context, conn driver.Conn, opts ImportDataOptio
 			if _, relErr := qExec.Exec(ctx, driver.BoundStatement{SQL: "RELEASE SAVEPOINT hesper_row_ins"}); relErr != nil {
 				return handleTxControlFailure(meta, relErr, conn.WriteSent(), true)
 			}
-			rowsImported++
+			if dialect == dto.EngineSQLite {
+				if fact.AffectedRows > 0 {
+					rowsImported += fact.AffectedRows
+				}
+			} else {
+				rowsImported++
+			}
 			emitProgress(dto.TransferStatusRunning, false)
 			return nil
 		}
@@ -2257,6 +2308,28 @@ func parseHeaderlessCSVColumnIndex(sourceCol string) (int, bool) {
 		return 0, false
 	}
 	return n - 1, true
+}
+
+// hasMySQLIncompleteRollbackWarning queries SHOW WARNINGS after a MySQL/MariaDB ROLLBACK
+// and returns true if warning 1196 (ER_WARNING_NOT_COMPLETE_ROLLBACK) is reported.
+func hasMySQLIncompleteRollbackWarning(ctx context.Context, qExec driver.QueryExecutor) bool {
+	if qExec == nil {
+		return false
+	}
+	stream, err := qExec.Query(ctx, driver.BoundStatement{SQL: "SHOW WARNINGS"})
+	if err != nil || stream == nil {
+		return false
+	}
+	defer func() { _ = stream.Close() }()
+	for {
+		row, ok, nextErr := stream.Next(nil)
+		if nextErr != nil || !ok {
+			return false
+		}
+		if len(row) >= 2 && strings.TrimSpace(row[1].Text) == "1196" {
+			return true
+		}
+	}
 }
 
 func isPostgresRowSecurityActive(ctx context.Context, qExec driver.QueryExecutor, schema, table string) (bool, error) {

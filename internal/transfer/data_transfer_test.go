@@ -1984,6 +1984,7 @@ func TestDataTransfer_CodeRabbitReviewFixes(t *testing.T) {
 					"SELECT 1 FROM `app`.`legacy_myisam` WHERE 1 = 0",
 					"INSPECT_WRITE_SCHEMA",
 					"ROLLBACK AND NO CHAIN NO RELEASE",
+					"SHOW WARNINGS",
 				}
 				if !slices.Equal(events, wantOrder) {
 					t.Fatalf("MySQL MDL -> Inspect -> Rollback order mismatch (%s):\ngot:  %#v\nwant: %#v", name, events, wantOrder)
@@ -2095,8 +2096,279 @@ func TestDataTransfer_CodeRabbitReviewFixes(t *testing.T) {
 			t.Fatalf("SQLite SAVEPOINT must roll back AFTER INSERT RAISE(FAIL) row 2: got %v want %v", gotIDs, wantIDs)
 		}
 	})
+
+	// 10. ContextExecutor rollback prefers ExecWithContext with bounded deadline and calls
+	//     InFlightAborter.AbortInFlight() when rollback fails/times out.
+	t.Run("context_executor_rollback_and_abort_on_failure", func(t *testing.T) {
+		csvPath := filepath.Join(dir, "ctx_rb.csv")
+		if err := os.WriteFile(csvPath, []byte("id\n1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, tc := range []struct {
+			name          string
+			rbErr         error
+			wantAborts    int32
+			wantRolledBk  bool
+			wantOutcome   dto.StepOutcome
+		}{
+			{
+				name:         "succeeds_with_deadline",
+				rbErr:        nil,
+				wantAborts:   0,
+				wantRolledBk: true,
+				wantOutcome:  dto.StepRolledBack,
+			},
+			{
+				name:         "timeout_triggers_abort_in_flight",
+				rbErr:        context.DeadlineExceeded,
+				wantAborts:   1,
+				wantRolledBk: false,
+				wantOutcome:  dto.StepFailed,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				base := newMockDataConn(dto.EngineMySQL)
+				base.specs["nums"] = &driver.ExportTableSpec{
+					Database: "app", Table: "nums", IsTransactional: true,
+					Columns: []driver.ExportColumnSpec{{Name: "id", DatabaseType: "BIGINT", Kind: dto.KindBigInt}},
+				}
+				base.execWithArgsFn = func(stmt driver.BoundStatement) (driver.ExecFact, bool, error) {
+					if strings.HasPrefix(stmt.SQL, "INSERT INTO ") {
+						return driver.ExecFact{}, true, &mysqldrv.MySQLError{Number: 1062, SQLState: [5]byte{'2', '3', '0', '0', '0'}, Message: "Duplicate entry"}
+					}
+					if strings.HasPrefix(stmt.SQL, "ROLLBACK") {
+						t.Errorf("ROLLBACK must use ContextExecutor.ExecWithContext, not plain Exec")
+					}
+					return driver.ExecFact{AffectedRows: 1}, true, nil
+				}
+				c := &ctxRollbackMockConn{
+					mockDataConn: base,
+					rbErr:        tc.rbErr,
+				}
+				res, err := ImportTableData(context.Background(), c, ImportDataOptions{
+					Dialect:   dto.EngineMySQL,
+					Database:  "app",
+					Table:     "nums",
+					FilePath:  csvPath,
+					Format:    dto.DataFormatCSV,
+					HasHeader: true,
+					Mappings:  []dto.DataColumnMapping{{SourceColumn: "id", TargetColumn: "id"}},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if c.ctxExecCalls.Load() != 1 || !c.sawDeadline.Load() {
+					t.Fatalf("expected 1 ExecWithContext call with deadline, calls=%d deadline=%v", c.ctxExecCalls.Load(), c.sawDeadline.Load())
+				}
+				if c.abortCalls.Load() != tc.wantAborts {
+					t.Fatalf("expected abortCalls=%d, got %d", tc.wantAborts, c.abortCalls.Load())
+				}
+				if res.Status != dto.TransferStatusFailed || res.TxRolledBackOnError != tc.wantRolledBk ||
+					len(res.RowErrors) != 1 || res.RowErrors[0].Outcome != tc.wantOutcome {
+					t.Fatalf("unexpected result for %s: %+v", tc.name, res)
+				}
+			})
+		}
+	})
+
+	// 11. MySQL/MariaDB SHOW WARNINGS code 1196 (ER_WARNING_NOT_COMPLETE_ROLLBACK) after ROLLBACK
+	//     sets RequireInspectDDL=true, emits a 1196 warning, keeps TxRolledBackOnError/UncommittedTxRolledBack=false,
+	//     and records StepFailed instead of StepRolledBack.
+	t.Run("mysql_incomplete_rollback_warning_1196_sets_require_inspect_ddl", func(t *testing.T) {
+		csvPath := filepath.Join(dir, "mysql_1196.csv")
+		if err := os.WriteFile(csvPath, []byte("id\n1\n2\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		make1196Conn := func() *mockDataConn {
+			c := newMockDataConn(dto.EngineMySQL)
+			c.specs["orders"] = &driver.ExportTableSpec{
+				Database: "app", Table: "orders", IsTransactional: true,
+				Columns: []driver.ExportColumnSpec{{Name: "id", DatabaseType: "BIGINT", Kind: dto.KindBigInt}},
+			}
+			c.queryFn = func(stmt driver.BoundStatement) (driver.RowStream, error) {
+				if stmt.SQL == "SHOW WARNINGS" {
+					return &mockTransferRowStream{
+						cols: []dto.ColumnMeta{
+							{Name: "Level", Kind: dto.KindString},
+							{Name: "Code", Kind: dto.KindInt},
+							{Name: "Message", Kind: dto.KindString},
+						},
+						rows: [][]dto.CellValue{
+							{
+								{Kind: dto.KindString, Text: "Warning"},
+								{Kind: dto.KindInt, Text: "1196"},
+								{Kind: dto.KindString, Text: "Some non-transactional changed tables couldn't be rolled back"},
+							},
+						},
+					}, nil
+				}
+				return &mockTransferRowStream{}, nil
+			}
+			return c
+		}
+
+		// Subcase A: atomic error rollback reports 1196.
+		cErr := make1196Conn()
+		cErr.execWithArgsFn = func(stmt driver.BoundStatement) (driver.ExecFact, bool, error) {
+			if strings.HasPrefix(stmt.SQL, "INSERT INTO ") {
+				return driver.ExecFact{}, true, &mysqldrv.MySQLError{Number: 1062, SQLState: [5]byte{'2', '3', '0', '0', '0'}, Message: "Duplicate entry"}
+			}
+			return driver.ExecFact{AffectedRows: 1}, true, nil
+		}
+		resErr, err := ImportTableData(context.Background(), cErr, ImportDataOptions{
+			Dialect:   dto.EngineMySQL,
+			Database:  "app",
+			Table:     "orders",
+			FilePath:  csvPath,
+			Format:    dto.DataFormatCSV,
+			HasHeader: true,
+			Mappings:  []dto.DataColumnMapping{{SourceColumn: "id", TargetColumn: "id"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resErr.Status != dto.TransferStatusFailed || !resErr.RequireInspectDDL ||
+			resErr.TxRolledBackOnError || resErr.UncommittedTxRolledBack || resErr.RowsImported != 0 {
+			t.Fatalf("MySQL 1196 error rollback must set RequireInspectDDL=true and TxRolledBackOnError=false, got %+v", resErr)
+		}
+		if len(resErr.RowErrors) != 1 || resErr.RowErrors[0].Outcome != dto.StepFailed {
+			t.Fatalf("MySQL 1196 must record StepFailed (not StepRolledBack), got %+v", resErr.RowErrors)
+		}
+		if len(resErr.SnapshotWarnings) == 0 || !strings.Contains(resErr.SnapshotWarnings[0], "1196") {
+			t.Fatalf("expected 1196 warning in SnapshotWarnings, got %+v", resErr.SnapshotWarnings)
+		}
+
+		// Subcase B: mid-import cancel rollback reports 1196.
+		cCancel := make1196Conn()
+		var cancelFlag atomic.Bool
+		cCancel.execWithArgsFn = func(stmt driver.BoundStatement) (driver.ExecFact, bool, error) {
+			if strings.HasPrefix(stmt.SQL, "INSERT INTO ") {
+				cancelFlag.Store(true)
+			}
+			return driver.ExecFact{AffectedRows: 1}, true, nil
+		}
+		resCancel, err := ImportTableData(context.Background(), cCancel, ImportDataOptions{
+			Dialect:         dto.EngineMySQL,
+			Database:        "app",
+			Table:           "orders",
+			FilePath:        csvPath,
+			Format:          dto.DataFormatCSV,
+			HasHeader:       true,
+			ContinueOnError: true,
+			CancelRequested: &cancelFlag,
+			Mappings:        []dto.DataColumnMapping{{SourceColumn: "id", TargetColumn: "id"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resCancel.Status != dto.TransferStatusCanceled || !resCancel.RequireInspectDDL ||
+			resCancel.UncommittedTxRolledBack || resCancel.TxRolledBackOnError {
+			t.Fatalf("MySQL 1196 cancel rollback must set RequireInspectDDL=true and UncommittedTxRolledBack=false, got %+v", resCancel)
+		}
+		if len(resCancel.SnapshotWarnings) == 0 || !strings.Contains(resCancel.SnapshotWarnings[0], "1196") {
+			t.Fatalf("expected 1196 warning in cancel SnapshotWarnings, got %+v", resCancel.SnapshotWarnings)
+		}
+	})
+
+	// 12. Real SQLite UNIQUE ON CONFLICT IGNORE counts exact ExecFact.AffectedRows (excluding
+	//     silently ignored duplicate rows) in BOTH batch (!ContinueOnError) and ContinueOnError modes.
+	t.Run("sqlite_on_conflict_ignore_counts_exact_affected_rows", func(t *testing.T) {
+		ctx := context.Background()
+		dbPath := filepath.Join(dir, "sqlite_conflict_ignore.db")
+		if err := os.WriteFile(dbPath, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		conn, err := sqlitedrv.NewOpener().Open(ctx, driver.ResolvedConfig{
+			ConnectionID: "sqlite-ignore-test",
+			Engine:       dto.EngineSQLite,
+			FilePath:     dbPath,
+			Database:     "main",
+		})
+		if err != nil {
+			t.Fatalf("open real sqlite: %v", err)
+		}
+		defer func() { _ = conn.Close() }()
+
+		qExec := conn.(driver.QueryExecutor)
+		if _, err := qExec.Exec(ctx, driver.BoundStatement{
+			SQL: `CREATE TABLE dedup_items (id INTEGER PRIMARY KEY ON CONFLICT IGNORE, label TEXT NOT NULL)`,
+		}); err != nil {
+			t.Fatalf("create dedup_items: %v", err)
+		}
+
+		csvPath := filepath.Join(dir, "sqlite_ignore.csv")
+		if err := os.WriteFile(csvPath, []byte("id,label\n1,a\n2,b\n1,dup_ignored\n3,c\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, cont := range []bool{false, true} {
+			mode := "batch"
+			if cont {
+				mode = "continue_on_error"
+			}
+			if _, err := qExec.Exec(ctx, driver.BoundStatement{SQL: `DELETE FROM dedup_items`}); err != nil {
+				t.Fatal(err)
+			}
+			res, err := ImportTableData(ctx, conn, ImportDataOptions{
+				Dialect:         dto.EngineSQLite,
+				Database:        "main",
+				Table:           "dedup_items",
+				FilePath:        csvPath,
+				Format:          dto.DataFormatCSV,
+				HasHeader:       true,
+				ContinueOnError: cont,
+				Mappings: []dto.DataColumnMapping{
+					{SourceColumn: "id", TargetColumn: "id"},
+					{SourceColumn: "label", TargetColumn: "label"},
+				},
+			})
+			if err != nil {
+				t.Fatalf("SQLite ON CONFLICT IGNORE (%s) failed: %v", mode, err)
+			}
+			if res.Status != dto.TransferStatusSucceeded || res.RowsImported != 3 || res.FailedRows != 0 {
+				t.Fatalf("SQLite ON CONFLICT IGNORE (%s) must count exactly 3 inserted rows (not 4), got %+v", mode, res)
+			}
+			st, err := qExec.Query(ctx, driver.BoundStatement{SQL: `SELECT COUNT(*) FROM dedup_items`})
+			if err != nil {
+				t.Fatal(err)
+			}
+			row, ok, nErr := st.Next(nil)
+			_ = st.Close()
+			if nErr != nil || !ok || len(row) == 0 || row[0].Text != "3" {
+				t.Fatalf("expected 3 persisted rows in dedup_items (%s), got row=%+v err=%v", mode, row, nErr)
+			}
+		}
+	})
 }
 
 type exportOnlyDataConn struct {
 	*mockTransferConn
+}
+
+type ctxRollbackMockConn struct {
+	*mockDataConn
+	rbErr        error
+	ctxExecCalls atomic.Int32
+	sawDeadline  atomic.Bool
+	abortCalls   atomic.Int32
+}
+
+func (c *ctxRollbackMockConn) ExecWithContext(ctx context.Context, stmt driver.BoundStatement) (driver.ExecFact, error) {
+	c.ctxExecCalls.Add(1)
+	if _, ok := ctx.Deadline(); ok {
+		c.sawDeadline.Store(true)
+	}
+	c.mu.Lock()
+	c.executed = append(c.executed, stmt.SQL)
+	c.mu.Unlock()
+	if c.rbErr != nil {
+		return driver.ExecFact{}, c.rbErr
+	}
+	return driver.ExecFact{}, nil
+}
+
+func (c *ctxRollbackMockConn) AbortInFlight() {
+	c.abortCalls.Add(1)
 }
