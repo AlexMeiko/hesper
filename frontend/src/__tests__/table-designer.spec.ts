@@ -16,12 +16,14 @@ import {
   type TableDesignSpec,
 } from '@/api/types'
 import App from '@/App.vue'
+import ChangePlanModal from '@/components/ChangePlanModal.vue'
 import DatabaseOverviewView from '@/components/DatabaseOverviewView.vue'
 import DDLReportModal from '@/components/DDLReportModal.vue'
 import ExplorerSidebar from '@/components/ExplorerSidebar.vue'
 import TableBrowseView from '@/components/TableBrowseView.vue'
 import TableDesignerView from '@/components/TableDesignerView.vue'
 import { useConnectionsStore } from '@/stores/connections'
+import { useGridEditStore } from '@/stores/gridEdit'
 import { useSchemaStore } from '@/stores/schema'
 import { useTransferStore } from '@/stores/transfer'
 import { useUiStore } from '@/stores/ui'
@@ -2195,6 +2197,26 @@ describe('Phase 4 Transparent Table Designer UI (Gate 4)', () => {
     expect(recheckedDraft.columns?.[0]?.primaryKeyDesc).toBe(true)
     expect(recheckedDraft.columns?.[0]?.primaryKeyTableLevel).toBe(true)
 
+    // Switch FK ON DELETE from SET NULL -> CASCADE: payload MUST omit onDeleteColumns!
+    await wrapper.find('[data-testid="designer-tab-foreign_keys"]').trigger('click')
+    await wrapper.find('[data-testid="designer-fk-on-delete-0"]').setValue('CASCADE')
+    await wrapper.find('[data-testid="designer-tab-sql_preview"]').trigger('click')
+    await flushPromises()
+    expect(previewSpy).toHaveBeenCalledTimes(3)
+    const cascadeDraft = previewSpy.mock.calls[2][0].draft
+    expect(cascadeDraft.foreignKeys?.[0]?.onDelete).toBe('CASCADE')
+    expect(cascadeDraft.foreignKeys?.[0]?.onDeleteColumns).toBeUndefined()
+
+    // Switch FK ON DELETE to SET DEFAULT: payload restores preserved onDeleteColumns!
+    await wrapper.find('[data-testid="designer-tab-foreign_keys"]').trigger('click')
+    await wrapper.find('[data-testid="designer-fk-on-delete-0"]').setValue('SET DEFAULT')
+    await wrapper.find('[data-testid="designer-tab-sql_preview"]').trigger('click')
+    await flushPromises()
+    expect(previewSpy).toHaveBeenCalledTimes(4)
+    const setDefaultDraft = previewSpy.mock.calls[3][0].draft
+    expect(setDefaultDraft.foreignKeys?.[0]?.onDelete).toBe('SET DEFAULT')
+    expect(setDefaultDraft.foreignKeys?.[0]?.onDeleteColumns).toEqual(['org_id'])
+
     // DDLReportModal prominently displays report.saveWarning for ALL overallStatus values (even succeeded with failedCount=0)
     const modal = mount(DDLReportModal, { global: { stubs: { teleport: true } } })
     const snap = makeSnapshot({ connectionId: 'pg-r3' })
@@ -2483,21 +2505,26 @@ describe('Phase 4 Transparent Table Designer UI (Gate 4)', () => {
     // 4. ExplorerSidebar runs cancelActiveTransfers + closeTabsByConnection inside beforeClose under pendingTeardown
     wsStore.setDesignerTabState(dTab!.id, { applying: false })
     vi.spyOn(transferStore, 'hasActiveTransfers').mockReturnValue(true)
-    const cancelTransfersSpy = vi.spyOn(transferStore, 'cancelActiveTransfers').mockResolvedValue()
+    let sawPendingInCancelTransfers = false
+    const cancelTransfersSpy = vi.spyOn(transferStore, 'cancelActiveTransfers').mockImplementation(async () => {
+      sawPendingInCancelTransfers = connStore.isPendingTeardown('pg-td')
+    })
     let sawPendingInBeforeClose = false
     const origCloseTabs = wsStore.closeTabsByConnection
-    const closeTabsSpy = vi.spyOn(wsStore, 'closeTabsByConnection').mockImplementation(async (cid) => {
+    const closeTabsSpy = vi.spyOn(wsStore, 'closeTabsByConnection').mockImplementation(async (cid, opts) => {
       sawPendingInBeforeClose = connStore.isPendingTeardown(cid)
       wsStore.setDesignerTabState(dTab!.id, { applying: true })
-      return origCloseTabs(cid)
+      return origCloseTabs(cid, opts)
     })
     vi.spyOn(uiStore, 'requestConfirm').mockResolvedValueOnce(true)
     const expWrapper = mount(ExplorerSidebar)
     await flushPromises()
     await expWrapper.find('[title="断开连接"]').trigger('click')
     await flushPromises()
+    expect(cancelTransfersSpy).toHaveBeenCalledTimes(1)
+    expect(sawPendingInCancelTransfers).toBe(true)
     expect(sawPendingInBeforeClose).toBe(true)
-    expect(closeTabsSpy).toHaveBeenCalledWith('pg-td')
+    expect(closeTabsSpy).toHaveBeenCalledWith('pg-td', { keepUnresolvedDesigner: true })
     expect(connStore.activeMap['pg-td']).toEqual(activeRes)
     expect(wsStore.tabs.some((t) => t.id === 'browse-atomic')).toBe(true)
     closeTabsSpy.mockRestore()
@@ -2527,5 +2554,233 @@ describe('Phase 4 Transparent Table Designer UI (Gate 4)', () => {
     expect(connStore.isPendingTeardown('pg-td')).toBe(false)
     expect(connStore.activeMap['pg-td']).toBeUndefined()
     expect(schemaStore.databasesMap['pg-td']).toBeUndefined()
+  })
+
+  it('preserves unresolved unknownOutcomeState designer tab through Explorer disconnect -> same-endpoint reconnect -> verify unlock, while deleteConnection closes all tabs', async () => {
+    const connStore = useConnectionsStore()
+    const wsStore = useWorkspaceStore()
+    const uiStore = useUiStore()
+    const schemaStore = useSchemaStore()
+
+    vi.spyOn(schemaStore, 'refreshSchemaAfterDDL').mockResolvedValue({
+      objects: 'refreshed',
+      catalog: 'refreshed',
+      current: () => ({ objects: 'refreshed', catalog: 'refreshed' }),
+    })
+
+    const conn = makeConn({
+      id: 'pg-exp-unk',
+      name: 'exp-unk-pg',
+      driver: EngineType.EnginePostgres,
+      envColor: 'green',
+      params: {
+        host: 'db-same.internal',
+        port: 5432,
+        username: 'postgres',
+        defaultDatabase: 'app_db',
+        tls: { mode: 'disable' },
+      },
+      updatedAt: 77,
+    })
+    const activeRes = makeConnectResult({
+      connectionId: 'pg-exp-unk',
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'app_db',
+      currentSchema: 'public',
+    })
+    connStore.connections = [conn]
+    connStore.activeMap['pg-exp-unk'] = activeRes
+
+    vi.spyOn(api, 'previewTableDesign').mockResolvedValue({
+      mode: 'create',
+      engine: EngineType.EnginePostgres,
+      targetSnapshot: makeSnapshot({
+        connectionId: 'pg-exp-unk',
+        configVersion: 1,
+        host: 'db-same.internal',
+        port: 5432,
+      }),
+      planAtomicity: DDLAtomicity.AtomicityTransactional,
+      requiresTableRebuild: false,
+      steps: [{ index: 0, title: '建表', sql: 'CREATE TABLE "public"."exp_orders" ("id" BIGINT PRIMARY KEY)' }],
+      canApply: true,
+      confirmTarget: 'exp-unk-pg/app_db/public/exp_orders',
+    })
+    vi.spyOn(api, 'applyTableDesign').mockResolvedValue({
+      planAtomicity: DDLAtomicity.AtomicityTransactional,
+      overallStatus: 'outcome_unknown',
+      stepResults: [
+        {
+          index: 0,
+          targets: ['exp_orders'],
+          title: '建表',
+          sql: 'CREATE TABLE "public"."exp_orders" ("id" BIGINT PRIMARY KEY)',
+          outcome: StepOutcome.StepOutcomeUnknown,
+          recoveryFact: 'verify_table_ddl',
+        },
+      ],
+      requireInspectDdl: true,
+      succeededCount: 0,
+      failedCount: 0,
+      unknownCount: 1,
+    })
+    const discSpy = vi.spyOn(api, 'disconnect').mockResolvedValue()
+    const delSpy = vi.spyOn(api, 'deleteConnection').mockResolvedValue()
+    vi.spyOn(api, 'listConnections').mockResolvedValue([])
+    vi.spyOn(api, 'connect').mockResolvedValue(activeRes)
+    vi.spyOn(api, 'listDatabases').mockResolvedValue([{ name: 'app_db', isSystem: false }])
+    const loadSpy = vi.spyOn(api, 'loadTableDesign').mockRejectedValueOnce({
+      code: ErrorCode.ErrNotFound,
+      message: 'exp_orders not found',
+      retrySafe: true,
+    })
+
+    // Open both a regular browse tab AND a create designer tab on pg-exp-unk
+    wsStore.tabs.push(makeBrowseTab({ id: 'browse-regular', connectionId: 'pg-exp-unk' }))
+    const dTab = await wsStore.openTableDesigner('pg-exp-unk', 'app_db', 'public', '')
+    const dWrapper = mount(TableDesignerView, { props: { tab: dTab!, active: true } })
+    const expWrapper = mount(ExplorerSidebar)
+    await flushPromises()
+
+    await dWrapper.find('[data-testid="designer-table-name-input"]').setValue('exp_orders')
+    await dWrapper.find('[data-testid="designer-tab-sql_preview"]').trigger('click')
+    await flushPromises()
+    await dWrapper.find('[data-testid="designer-apply-btn"]').trigger('click')
+    await flushPromises()
+    expect(dTab!.hasUnknownOutcome).toBe(true)
+
+    // Disconnect via real ExplorerSidebar click (real beforeClose runs closeTabsByConnection with keepUnresolvedDesigner: true)
+    vi.spyOn(uiStore, 'requestConfirm').mockResolvedValueOnce(true)
+    await expWrapper.find('[title="断开连接"]').trigger('click')
+    await flushPromises()
+
+    expect(discSpy).toHaveBeenCalledWith('pg-exp-unk')
+    expect(connStore.activeMap['pg-exp-unk']).toBeUndefined()
+    // Regular browse tab was closed, while unresolved designer tab stayed open with draft & report intact!
+    expect(wsStore.tabs.some((t) => t.id === 'browse-regular')).toBe(false)
+    expect(wsStore.findDesignerTab(dTab!.id)).toBeDefined()
+    expect((dWrapper.find('[data-testid="designer-table-name-input"]').element as HTMLInputElement).value).toBe('exp_orders')
+    expect(dWrapper.find('[data-testid="designer-unknown-outcome-banner"]').exists()).toBe(true)
+
+    // Reconnect to the exact same endpoint -> verify & unlock cleanly!
+    await connStore.connect('pg-exp-unk')
+    await flushPromises()
+    expect(dWrapper.find('[data-testid="designer-unknown-reconnected-msg"]').exists()).toBe(true)
+    await dWrapper.find('[data-testid="designer-unknown-verify-btn"]').trigger('click')
+    await flushPromises()
+    expect(loadSpy).toHaveBeenCalledWith('pg-exp-unk', 'app_db', 'public', 'exp_orders')
+    expect((dWrapper.find('[data-testid="designer-unknown-ack-btn"]').element as HTMLButtonElement).disabled).toBe(false)
+
+    await dWrapper.find('[data-testid="designer-unknown-ack-btn"]').trigger('click')
+    await nextTick()
+    expect(dTab!.hasUnknownOutcome).toBe(false)
+    expect(dWrapper.find('[data-testid="designer-unknown-outcome-banner"]').exists()).toBe(false)
+
+    // Trigger outcome_unknown again, disconnect (kept open), then deleteConnection via Explorer -> MUST close ALL tabs!
+    await dWrapper.find('[data-testid="designer-refresh-preview-btn"]').trigger('click')
+    await flushPromises()
+    await dWrapper.find('[data-testid="designer-apply-btn"]').trigger('click')
+    await flushPromises()
+    expect(dTab!.hasUnknownOutcome).toBe(true)
+
+    vi.spyOn(uiStore, 'requestConfirm').mockResolvedValueOnce(true)
+    await expWrapper.find('[title="断开连接"]').trigger('click')
+    await flushPromises()
+    expect(wsStore.findDesignerTab(dTab!.id)).toBeDefined()
+
+    vi.spyOn(uiStore, 'requestConfirm').mockResolvedValueOnce(true)
+    await expWrapper.find('[title="删除连接"]').trigger('click')
+    await flushPromises()
+    expect(delSpy).toHaveBeenCalledWith('pg-exp-unk')
+    expect(wsStore.findDesignerTab(dTab!.id)).toBeUndefined()
+    expect(wsStore.tabs).toHaveLength(0)
+  })
+
+  it('rejects connect() during pendingTeardown without mutating epoch/activeMap and blocks ChangePlanModal submit during pendingTeardown', async () => {
+    const connStore = useConnectionsStore()
+    const wsStore = useWorkspaceStore()
+    const uiStore = useUiStore()
+    const gridEdit = useGridEditStore()
+
+    const conn = makeConn({ id: 'pg-r4-guard', name: 'guard-pg', driver: EngineType.EnginePostgres, envColor: 'green' })
+    const activeRes = makeConnectResult({
+      connectionId: 'pg-r4-guard',
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'app_db',
+      currentSchema: 'public',
+    })
+    connStore.connections = [conn]
+    connStore.activeMap['pg-r4-guard'] = activeRes
+
+    const connectSpy = vi.spyOn(api, 'connect').mockResolvedValue(activeRes)
+    vi.spyOn(api, 'disconnect').mockResolvedValue()
+    vi.spyOn(api, 'listDatabases').mockResolvedValue([{ name: 'app_db', isSystem: false }])
+
+    // 1. connect() during pendingTeardown returns null immediately without bumping epoch or touching activeMap
+    let resolveBefore1!: (v: boolean) => void
+    const pDisc = connStore.disconnect('pg-r4-guard', {
+      beforeClose: () => new Promise<boolean>((r) => (resolveBefore1 = r)),
+    })
+    await nextTick()
+    expect(connStore.isPendingTeardown('pg-r4-guard')).toBe(true)
+    const epochDuring = connStore.getConnectionEpoch('pg-r4-guard')
+
+    const blockedConn = await connStore.connect('pg-r4-guard')
+    expect(blockedConn).toBeNull()
+    expect(connectSpy).not.toHaveBeenCalled()
+    expect(connStore.getConnectionEpoch('pg-r4-guard')).toBe(epochDuring)
+    expect(connStore.connectingMap['pg-r4-guard']).toBeFalsy()
+    expect(connStore.activeMap['pg-r4-guard']).toBeUndefined()
+
+    // Finish teardown, then retry connect() -> succeeds normally!
+    resolveBefore1(true)
+    expect(await pDisc).toBe(true)
+    expect(connStore.isPendingTeardown('pg-r4-guard')).toBe(false)
+    const retriedConn = await connStore.connect('pg-r4-guard')
+    expect(retriedConn).toEqual(activeRes)
+    expect(connectSpy).toHaveBeenCalledTimes(1)
+
+    // 2. ChangePlanModal blocks canSubmit & submitPlan while connection is pendingTeardown!
+    const browseTab = makeBrowseTab({
+      id: 'browse-r4-td',
+      connectionId: 'pg-r4-guard',
+      loadedConnEpoch: connStore.getConnectionEpoch('pg-r4-guard'),
+    })
+    wsStore.tabs.push(browseTab)
+    gridEdit.addInsertRow(browseTab.id)
+
+    vi.spyOn(api, 'previewGridChanges').mockResolvedValueOnce({
+      planId: 'plan-r4-1',
+      steps: [{ index: 0, op: 'insert', rowKey: 'ins-1', sql: 'INSERT INTO items VALUES (1)', previewSql: 'INSERT INTO items VALUES (1)' }],
+      deleteCount: 0,
+      updateCount: 0,
+      insertCount: 1,
+      isProduction: false,
+    })
+    const applyGridSpy = vi.spyOn(api, 'applyGridChanges')
+
+    uiStore.openChangePlanModal(browseTab.id)
+    const cpModal = mount(ChangePlanModal, { global: { stubs: { teleport: true } } })
+    await flushPromises()
+    expect((cpModal.find('[data-testid="change-plan-submit-btn"]').element as HTMLButtonElement).disabled).toBe(false)
+
+    // Enter pendingTeardown -> submit button MUST immediately disable and block submitPlan!
+    let resolveBefore2!: (v: boolean) => void
+    const pDiscVeto = connStore.disconnect('pg-r4-guard', {
+      beforeClose: () => new Promise<boolean>((r) => (resolveBefore2 = r)),
+    })
+    await nextTick()
+    expect(connStore.isPendingTeardown('pg-r4-guard')).toBe(true)
+    expect((cpModal.find('[data-testid="change-plan-submit-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+    await cpModal.find('[data-testid="change-plan-submit-btn"]').trigger('click')
+    await flushPromises()
+    expect(applyGridSpy).not.toHaveBeenCalled()
+
+    // Veto teardown -> epoch untouched, activeMap restored, submit button re-enabled!
+    resolveBefore2(false)
+    expect(await pDiscVeto).toBe(false)
+    await nextTick()
+    expect(connStore.isPendingTeardown('pg-r4-guard')).toBe(false)
+    expect((cpModal.find('[data-testid="change-plan-submit-btn"]').element as HTMLButtonElement).disabled).toBe(false)
   })
 })

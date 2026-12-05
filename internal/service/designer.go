@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -15,6 +16,8 @@ import (
 type unknownOutcomeEntry struct {
 	gen                uint64
 	allowNotFoundClear bool
+	linkedSourceKey    string // non-empty on ALTER rename destination: points to original table's key
+	linkedSourceGen    uint64 // original table's gen recorded at the same rename outcome_unknown
 }
 
 // DesignerService orchestrates Table Designer inspection, single-source SQL migration planning,
@@ -81,12 +84,35 @@ func normalizeDesignerTargetTable(engine dto.EngineType, table string) string {
 	return table
 }
 
+func normalizeSQLitePhysicalPath(engine dto.EngineType, rawPath string) (string, bool) {
+	if engine != dto.EngineSQLite {
+		return rawPath, false
+	}
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" || strings.EqualFold(trimmed, ":memory:") || strings.HasPrefix(strings.ToLower(trimmed), "file::memory:") {
+		return trimmed, false
+	}
+	cleaned := filepath.Clean(trimmed)
+	if abs, err := filepath.Abs(cleaned); err == nil {
+		cleaned = abs
+	}
+	return cleaned, true
+}
+
+func designerScopeKey(connID, database string, targetID designerTargetIdentity) string {
+	normDB := normalizeDesignerScopeDB(targetID.engine, database)
+	if cleanPath, shared := normalizeSQLitePhysicalPath(targetID.engine, targetID.filePath); shared {
+		return "sqlite-file\x00" + cleanPath + "\x00" + normDB
+	}
+	return connID + "\x00" + normDB
+}
+
 func (s *DesignerService) tryAcquireDesignerScope(
 	connID, database string,
 	targetID designerTargetIdentity,
 	tables ...string,
 ) (func(), string, dto.ErrorCode) {
-	key := connID + "\x00" + normalizeDesignerScopeDB(targetID.engine, database)
+	key := designerScopeKey(connID, database, targetID)
 	s.opMu.Lock()
 	if s.activeOp == nil {
 		s.activeOp = make(map[string]struct{})
@@ -135,20 +161,25 @@ func designerTargetIdentityFromSnapshot(snap dto.OperationTargetSnapshot) design
 		port:     snap.Port,
 		filePath: snap.FilePath,
 		database: normalizeDesignerScopeDB(snap.Engine, snap.Database),
-		schema:   snap.Schema,
+		schema:   normalizeDesignerScopeDB(snap.Engine, snap.Schema),
 	}
 }
 
 func designerTargetKey(id designerTargetIdentity, table string) string {
 	normDB := normalizeDesignerScopeDB(id.engine, id.database)
+	normSchema := normalizeDesignerScopeDB(id.engine, id.schema)
 	normTbl := normalizeDesignerTargetTable(id.engine, table)
+	if cleanPath, shared := normalizeSQLitePhysicalPath(id.engine, id.filePath); shared {
+		return fmt.Sprintf("sqlite-file\x00%s\x00%s\x00%s\x00%s", cleanPath, normDB, normSchema, normTbl)
+	}
 	return fmt.Sprintf("%s\x00%s\x00%s\x00%d\x00%s\x00%s\x00%s\x00%s",
-		id.connID, id.engine, id.host, id.port, id.filePath, normDB, id.schema, normTbl)
+		id.connID, id.engine, id.host, id.port, id.filePath, normDB, normSchema, normTbl)
 }
 
 type unknownTargetSpec struct {
 	table              string
 	allowNotFoundClear bool
+	linkedSourceTable  string // non-empty on ALTER rename destination: links back to origTable recorded in the same event
 }
 
 func (s *DesignerService) markOutcomeUnknown(id designerTargetIdentity, targets ...unknownTargetSpec) {
@@ -163,10 +194,15 @@ func (s *DesignerService) markOutcomeUnknown(id designerTargetIdentity, targets 
 		if strings.TrimSpace(t.table) == "" {
 			continue
 		}
-		s.unresolvedUnknown[designerTargetKey(id, t.table)] = unknownOutcomeEntry{
+		entry := unknownOutcomeEntry{
 			gen:                gen,
 			allowNotFoundClear: t.allowNotFoundClear,
 		}
+		if strings.TrimSpace(t.linkedSourceTable) != "" {
+			entry.linkedSourceKey = designerTargetKey(id, t.linkedSourceTable)
+			entry.linkedSourceGen = gen
+		}
+		s.unresolvedUnknown[designerTargetKey(id, t.table)] = entry
 	}
 }
 
@@ -202,6 +238,14 @@ func (s *DesignerService) clearOutcomeUnknownIfGen(id designerTargetIdentity, ta
 	if cur, ok := s.unresolvedUnknown[key]; ok && cur.gen == expectedGen {
 		if !fromNotFound || cur.allowNotFoundClear {
 			delete(s.unresolvedUnknown, key)
+			// When live LoadTableDesign(newTable) SUCCEEDS confirming an ALTER rename took effect,
+			// also release the linked original source table lock ONLY if its generation still matches
+			// the exact rename event (never clearing a newer lock recorded on the original name!).
+			if !fromNotFound && cur.linkedSourceKey != "" && cur.linkedSourceGen > 0 {
+				if srcCur, srcOK := s.unresolvedUnknown[cur.linkedSourceKey]; srcOK && srcCur.gen == cur.linkedSourceGen {
+					delete(s.unresolvedUnknown, cur.linkedSourceKey)
+				}
+			}
 		}
 	}
 	s.opMu.Unlock()
@@ -705,6 +749,7 @@ func (s *DesignerService) applyTableDesignInternal(
 				targets = append(targets, unknownTargetSpec{
 					table:              newTbl,
 					allowNotFoundClear: true,
+					linkedSourceTable:  origTbl,
 				})
 			}
 		}

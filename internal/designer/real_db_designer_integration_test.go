@@ -1016,6 +1016,187 @@ func TestRealDBDesigner_SQLiteRound3Regressions(t *testing.T) {
 	}
 }
 
+func TestRealDBDesigner_SQLiteRound4Regressions(t *testing.T) {
+	ctx := context.Background()
+	st := newRealDesignerStack(t)
+
+	dbPath := filepath.Join(st.tmpDir, "sqlite_r4.db")
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rawDB.Close() })
+
+	seedSQL := `
+		-- 1. View triggers with single-quoted UPDATE OF column + unresolved column (legacy),
+		--    all-unresolved UPDATE OF trigger (ghost_old), and unconditional UPDATE trigger.
+		CREATE TABLE t_r4 (
+			id INTEGER PRIMARY KEY,
+			note TEXT,
+			extra TEXT
+		);
+		INSERT INTO t_r4 (id, note, extra) VALUES (1, 'hello', 'ok');
+
+		CREATE VIEW v_upd_mixed AS SELECT id, note FROM t_r4;
+		CREATE TRIGGER trg_upd_mixed INSTEAD OF UPDATE OF 'note', legacy ON v_upd_mixed BEGIN
+			UPDATE t_r4 SET note = NEW.note WHERE id = OLD.id;
+		END;
+
+		CREATE VIEW v_upd_dead AS SELECT id FROM t_r4;
+		CREATE TRIGGER trg_upd_dead INSTEAD OF UPDATE OF ghost_old ON v_upd_dead BEGIN
+			SELECT 1;
+		END;
+
+		CREATE VIEW v_upd_any AS SELECT id, note FROM t_r4;
+		CREATE TRIGGER trg_upd_any INSTEAD OF UPDATE ON v_upd_any BEGIN
+			UPDATE t_r4 SET note = NEW.note WHERE id = OLD.id;
+		END;
+
+		-- 2. SELECT * view with previously unresolved UPDATE OF archived trigger -> adding archived activates it!
+		CREATE TABLE t_star (
+			id INTEGER PRIMARY KEY,
+			title TEXT
+		);
+		INSERT INTO t_star (id, title) VALUES (1, 'first');
+		CREATE VIEW v_star AS SELECT * FROM t_star;
+		CREATE TRIGGER trg_star_arch INSTEAD OF UPDATE OF archived ON v_star BEGIN
+			UPDATE t_star SET title = NEW.title WHERE id = OLD.id;
+		END;
+
+		-- 3. Partial index WHERE active = 1 where active is dropped and status is renamed to active.
+		CREATE TABLE t_part (
+			id INTEGER PRIMARY KEY,
+			active INTEGER,
+			status INTEGER
+		);
+		CREATE INDEX idx_part_act ON t_part (id) WHERE active = 1;
+	`
+	if _, err := rawDB.Exec(seedSQL); err != nil {
+		t.Fatalf("seed SQLite R4 fixture: %v", err)
+	}
+
+	connDTO := saveDesignerConn(t, st.connSvc, dto.SaveConnectionRequest{
+		Name:   "sqlite-r4-rw",
+		Driver: dto.EngineSQLite,
+		Params: dto.ConnectionParams{FilePath: dbPath},
+	})
+
+	// 1. Rebuild t_r4 (changing extra -> NOT NULL):
+	//    - Single-quoted 'note' + unresolved legacy passes, probing ONLY resolved "note" and echoing concrete SQL!
+	//    - All-unresolved ghost_old skips UPDATE probe and passes!
+	//    - Unconditional INSTEAD OF UPDATE has valid comment preview (no SET ...), executes concrete EXPLAIN UPDATE,
+	//      and echoes concrete SQL in report.StepResults!
+	r4Spec, err := st.designerSvc.LoadTableDesign(ctx, connDTO.ID, "main", "", "t_r4")
+	if err != nil {
+		t.Fatalf("LoadTableDesign(t_r4): %v", err)
+	}
+	r4Draft := *r4Spec
+	r4Draft.Columns = append([]dto.DesignerColumn(nil), r4Spec.Columns...)
+	r4Draft.Columns[2].Nullable = false
+	r4Plan, err := st.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+		ConnectionID: connDTO.ID, Database: "main", Mode: dto.TableDesignModeAlter,
+		OriginalTable: "t_r4", Draft: r4Draft, OriginalFingerprint: r4Spec.Fingerprint,
+	})
+	if err != nil || !r4Plan.CanApply || !r4Plan.RequiresTableRebuild {
+		t.Fatalf("t_r4 preview failed: plan=%+v err=%v", r4Plan, err)
+	}
+	for _, stp := range r4Plan.Steps {
+		if strings.Contains(stp.SQL, "SET ...") {
+			t.Fatalf("preview step must not contain invalid SET ... placeholder: %+v", stp)
+		}
+	}
+	r4Rep, err := st.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+		ConnectionID: connDTO.ID, Database: "main", Mode: dto.TableDesignModeAlter,
+		OriginalTable: "t_r4", Draft: r4Draft,
+		OriginalFingerprint: r4Plan.OriginalFingerprint, TargetSnapshot: r4Plan.TargetSnapshot,
+	})
+	if err != nil || r4Rep.OverallStatus != "succeeded" {
+		t.Fatalf("t_r4 rebuild with mixed/unresolved/unconditional UPDATE triggers failed: rep=%+v err=%v", r4Rep, err)
+	}
+	sawMixedResolvedSQL := false
+	sawUncondSQL := false
+	for _, sr := range r4Rep.StepResults {
+		if strings.Contains(sr.Title, "trg_upd_mixed") && sr.SQL == `EXPLAIN UPDATE "main"."v_upd_mixed" SET "note" = NULL WHERE 0` {
+			sawMixedResolvedSQL = true
+		}
+		if strings.Contains(sr.Title, "trg_upd_any") && strings.HasPrefix(sr.SQL, `EXPLAIN UPDATE "main"."v_upd_any" SET "`) && strings.HasSuffix(sr.SQL, `" = NULL WHERE 0`) {
+			sawUncondSQL = true
+		}
+	}
+	if !sawMixedResolvedSQL || !sawUncondSQL {
+		t.Fatalf("expected concrete runtime EXPLAIN UPDATE SQL echoed in MigrationReport (mixed=%v uncond=%v): %+v", sawMixedResolvedSQL, sawUncondSQL, r4Rep.StepResults)
+	}
+	if _, err := rawDB.Exec(`UPDATE v_upd_mixed SET note = 'updated' WHERE id = 1`); err != nil {
+		t.Fatalf("v_upd_mixed INSTEAD OF UPDATE broke after rebuild: %v", err)
+	}
+
+	// 2. Adding column `archived` to `t_star` newly binds `trg_star_arch` (UPDATE OF archived on SELECT * view v_star) ->
+	//    MUST fail at trigger check step and atomically roll back the entire rebuild!
+	starSpec, err := st.designerSvc.LoadTableDesign(ctx, connDTO.ID, "main", "", "t_star")
+	if err != nil {
+		t.Fatalf("LoadTableDesign(t_star): %v", err)
+	}
+	starDraft := *starSpec
+	starDraft.Columns = append([]dto.DesignerColumn(nil), starSpec.Columns...)
+	starDraft.Columns[1].Nullable = false // force 12-step rebuild!
+	starDraft.Columns = append(starDraft.Columns, dto.DesignerColumn{Name: "archived", DataType: "INTEGER", Nullable: true})
+	starPlan, err := st.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+		ConnectionID: connDTO.ID, Database: "main", Mode: dto.TableDesignModeAlter,
+		OriginalTable: "t_star", Draft: starDraft, OriginalFingerprint: starSpec.Fingerprint,
+	})
+	if err != nil || !starPlan.CanApply || !starPlan.RequiresTableRebuild {
+		t.Fatalf("t_star preview failed: plan=%+v err=%v", starPlan, err)
+	}
+	starRep, err := st.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+		ConnectionID: connDTO.ID, Database: "main", Mode: dto.TableDesignModeAlter,
+		OriginalTable: "t_star", Draft: starDraft,
+		OriginalFingerprint: starPlan.OriginalFingerprint, TargetSnapshot: starPlan.TargetSnapshot,
+	})
+	if err != nil {
+		t.Fatalf("t_star apply err: %v", err)
+	}
+	if starRep.OverallStatus != "rolled_back" || starRep.FailedCount != 1 || starRep.RequireInspectDDL {
+		t.Fatalf("expected rolled_back when SELECT * view newly binds UPDATE OF archived trigger, got: %+v", starRep)
+	}
+	foundNewlyBoundFail := false
+	for _, sr := range starRep.StepResults {
+		if sr.Outcome == dto.StepFailed && strings.Contains(sr.Title, "trg_star_arch") && strings.Contains(sr.RawDBError, "新绑定") {
+			foundNewlyBoundFail = true
+		}
+	}
+	if !foundNewlyBoundFail {
+		t.Fatalf("expected failing step to report newly bound UPDATE OF archived on trg_star_arch: %+v", starRep.StepResults)
+	}
+	// Verify `archived` column did NOT leak onto t_star after rollback!
+	starAfter, err := st.designerSvc.LoadTableDesign(ctx, connDTO.ID, "main", "", "t_star")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range starAfter.Columns {
+		if c.Name == "archived" {
+			t.Fatalf("t_star rollback failed: archived column leaked!")
+		}
+	}
+
+	// 3. Partial index WHERE active = 1: dropping `active` and renaming `status` -> `active` MUST block in planning!
+	partSpec, err := st.designerSvc.LoadTableDesign(ctx, connDTO.ID, "main", "", "t_part")
+	if err != nil {
+		t.Fatalf("LoadTableDesign(t_part): %v", err)
+	}
+	partDraft := *partSpec
+	partDraft.Columns = []dto.DesignerColumn{
+		partSpec.Columns[0],
+		{OriginalName: "status", Name: "active", DataType: "INTEGER", Nullable: true},
+	}
+	partPlan, err := st.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+		ConnectionID: connDTO.ID, Database: "main", Mode: dto.TableDesignModeAlter,
+		OriginalTable: "t_part", Draft: partDraft, OriginalFingerprint: partSpec.Fingerprint,
+	})
+	if err != nil || partPlan.CanApply || len(partPlan.UnsupportedReasons) == 0 {
+		t.Fatalf("dropping active and renaming status->active must block partial index WHERE active = 1: plan=%+v err=%v", partPlan, err)
+	}
+}
+
 // =============================================================================
 // Real MySQL 8.4 & MariaDB 11.4 Integration Tests (guarded by HESPER_REQUIRE_REAL_DB)
 // Exercises CREATE TABLE, single-stmt ALTER TABLE, and multi-step `partial_applied`!

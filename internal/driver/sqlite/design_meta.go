@@ -1007,14 +1007,15 @@ func parseSQLiteCreateTableDDL(ddl string) parsedSQLiteTableDDL {
 		elements = append(elements, toks[segStart:closeIdx])
 	}
 
+	lastFKIdx := -1
 	for _, elem := range elements {
 		if len(elem) == 0 {
 			continue
 		}
 		if isSQLiteTableConstraint(elem) {
-			parseSQLiteTableConstraintElement(ddl, elem, &out)
+			parseSQLiteTableConstraintElement(ddl, elem, &out, &lastFKIdx)
 		} else {
-			parseSQLiteColumnElement(ddl, elem, &out)
+			parseSQLiteColumnElement(ddl, elem, &out, &lastFKIdx)
 		}
 	}
 	return out
@@ -1053,7 +1054,7 @@ func isSQLiteTableConstraint(elem []sqliteToken) bool {
 	return t.isKeyword("PRIMARY") || t.isKeyword("UNIQUE") || t.isKeyword("CHECK") || t.isKeyword("FOREIGN")
 }
 
-func parseSQLiteTableConstraintElement(ddl string, elem []sqliteToken, out *parsedSQLiteTableDDL) {
+func parseSQLiteTableConstraintElement(ddl string, elem []sqliteToken, out *parsedSQLiteTableDDL, lastFKIdx *int) {
 	idx := 0
 	constraintName := ""
 	if elem[0].isKeyword("CONSTRAINT") && len(elem) >= 3 && elem[1].isIdent() {
@@ -1121,6 +1122,7 @@ func parseSQLiteTableConstraintElement(ddl string, elem []sqliteToken, out *pars
 				onDelete:   onDelete,
 				deferrable: defClause,
 			})
+			*lastFKIdx = len(out.fkMetas) - 1
 		}
 	}
 }
@@ -1313,7 +1315,7 @@ func parseSQLiteDeferrableAt(toks []sqliteToken, start int) (clause string, cons
 	return "", 0
 }
 
-func parseSQLiteColumnElement(ddl string, elem []sqliteToken, out *parsedSQLiteTableDDL) {
+func parseSQLiteColumnElement(ddl string, elem []sqliteToken, out *parsedSQLiteTableDDL, lastFKIdx *int) {
 	if len(elem) == 0 || !elem[0].isIdent() {
 		return
 	}
@@ -1321,7 +1323,6 @@ func parseSQLiteColumnElement(ddl string, elem []sqliteToken, out *parsedSQLiteT
 	lowerCol := asciiFoldLower(colName)
 
 	pendingConstraintName := ""
-	lastInlineFKIdx := -1
 	depth := 0
 	for i := 1; i < len(elem); i++ {
 		tk := elem[i]
@@ -1387,18 +1388,18 @@ func parseSQLiteColumnElement(ddl string, elem []sqliteToken, out *parsedSQLiteT
 				onDelete:   onDelete,
 				deferrable: defClause,
 			})
-			lastInlineFKIdx = len(out.fkMetas) - 1
+			*lastFKIdx = len(out.fkMetas) - 1
 			pendingConstraintName = ""
 			i += 1 + consumed
 			continue
 		}
-		// Associate a trailing [NOT] DEFERRABLE [INITIALLY ...] appearing after another column
-		// constraint (e.g. REFERENCES parent(id) CHECK (col > 0) DEFERRABLE INITIALLY DEFERRED)
-		// with the most recent inline FK declared on this column.
-		if lastInlineFKIdx >= 0 && ((tk.isKeyword("NOT") && i+1 < len(elem) && elem[i+1].isKeyword("DEFERRABLE")) || tk.isKeyword("DEFERRABLE")) {
+		// Associate a trailing [NOT] DEFERRABLE [INITIALLY ...] appearing after another constraint
+		// (same column or cross-column in CREATE TABLE) with the most recent FK declared in the table,
+		// matching SQLite's parser semantics (sqlite3DeferForeignKey).
+		if *lastFKIdx >= 0 && ((tk.isKeyword("NOT") && i+1 < len(elem) && elem[i+1].isKeyword("DEFERRABLE")) || tk.isKeyword("DEFERRABLE")) {
 			defClause, advance := parseSQLiteDeferrableAt(elem, i)
 			if defClause != "" {
-				out.fkMetas[lastInlineFKIdx].deferrable = defClause
+				out.fkMetas[*lastFKIdx].deferrable = defClause
 				i += advance - 1
 				continue
 			}

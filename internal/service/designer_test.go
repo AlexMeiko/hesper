@@ -835,7 +835,10 @@ func TestDesignerService_SnapshotInvalidation_ReadOnly_ProdConfirm_SchemaChanged
 			DetectedType:     dto.EngineMySQL,
 			DesignInspectErr: dto.NewAppError(dto.ErrNotFound, "not visible", "orders"),
 		})
-		_, _ = alterSt.designerSvc.LoadTableDesign(ctx, mc.ID, "app", "", "orders")
+		_, notFoundErr := alterSt.designerSvc.LoadTableDesign(ctx, mc.ID, "app", "", "orders")
+		if !errors.As(notFoundErr, &ae) || ae.Code != dto.ErrNotFound {
+			t.Fatalf("expected ErrNotFound from LoadTableDesign(orders), got %v", notFoundErr)
+		}
 		_, errStillLocked := alterSt.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
 			ConnectionID: mc.ID, Database: "app", Mode: dto.TableDesignModeAlter,
 			OriginalTable: "orders", Draft: alterDraft,
@@ -938,6 +941,211 @@ func TestDesignerService_SnapshotInvalidation_ReadOnly_ProdConfirm_SchemaChanged
 		})
 		if !errors.As(errOrigStillLocked, &ae) || ae.Code != dto.ErrCommitOutcomeUnknown {
 			t.Fatalf("original table orders must remain locked on ErrNotFound after rename outcome_unknown; got %v", errOrigStillLocked)
+		}
+
+		// 4. Linked rename reconciliation: when LoadTableDesign(newTable) SUCCEEDS confirming the rename
+		//    took effect, it also clears the linked source table lock (only when source gen is unchanged)!
+		alterSt.fakeOpener.SetBehavior(fake.FaultBehavior{
+			DetectedType:             dto.EngineMySQL,
+			DropAfterPartialResponse: true,
+			DropAtStep:               1,
+			DesignSpecs: map[string]*dto.TableDesignSpec{
+				"orders": {
+					Table:       "orders",
+					Fingerprint: "fp-ord-3",
+					Columns: []dto.DesignerColumn{
+						{OriginalName: "id", Name: "id", DataType: "BIGINT", PrimaryKey: true},
+					},
+				},
+			},
+		})
+		// First clear prior `orders` lock via live inspect so we start a clean linked rename test.
+		if _, err := alterSt.designerSvc.LoadTableDesign(ctx, mc.ID, "app", "", "orders"); err != nil {
+			t.Fatal(err)
+		}
+		renameDraft3 := dto.TableDesignSpec{
+			Table:   "orders_v3",
+			Columns: []dto.DesignerColumn{{OriginalName: "id", Name: "id", DataType: "BIGINT", PrimaryKey: true}},
+		}
+		planRen3, err := alterSt.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+			ConnectionID: mc.ID, Database: "app", Mode: dto.TableDesignModeAlter,
+			OriginalTable: "orders", Draft: renameDraft3, OriginalFingerprint: "fp-ord-3",
+		})
+		if err != nil || !planRen3.CanApply {
+			t.Fatalf("rename3 preview failed: %+v err=%v", planRen3, err)
+		}
+		repRen3, err := alterSt.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+			ConnectionID: mc.ID, Database: "app", Mode: dto.TableDesignModeAlter,
+			OriginalTable: "orders", Draft: renameDraft3,
+			OriginalFingerprint: "fp-ord-3", TargetSnapshot: planRen3.TargetSnapshot,
+		})
+		if err != nil || repRen3.OverallStatus != "outcome_unknown" {
+			t.Fatalf("expected rename3 outcome_unknown: rep=%+v err=%v", repRen3, err)
+		}
+		// Live LoadTableDesign("orders_v3") SUCCEEDS -> releases BOTH orders_v3 AND linked source `orders`!
+		alterSt.fakeOpener.SetBehavior(fake.FaultBehavior{
+			DetectedType: dto.EngineMySQL,
+			DesignSpecs: map[string]*dto.TableDesignSpec{
+				"orders_v3": {
+					Table:       "orders_v3",
+					Fingerprint: "fp-ord-v3",
+					Columns:     []dto.DesignerColumn{{OriginalName: "id", Name: "id", DataType: "BIGINT", PrimaryKey: true}},
+				},
+			},
+		})
+		if _, err := alterSt.designerSvc.LoadTableDesign(ctx, mc.ID, "app", "", "orders_v3"); err != nil {
+			t.Fatalf("LoadTableDesign(orders_v3) failed: %v", err)
+		}
+		// Re-creating a fresh table named `orders` now succeeds because linked source lock was released!
+		planRecreateOrig, err := alterSt.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+			ConnectionID: mc.ID, Database: "app", Mode: dto.TableDesignModeCreate,
+			Draft: dto.TableDesignSpec{Table: "orders", Columns: []dto.DesignerColumn{{Name: "id", DataType: "BIGINT", PrimaryKey: true}}},
+		})
+		if err != nil || !planRecreateOrig.CanApply {
+			t.Fatalf("recreate orders preview failed: %+v err=%v", planRecreateOrig, err)
+		}
+		alterSt.fakeOpener.SetBehavior(fake.FaultBehavior{DetectedType: dto.EngineMySQL})
+		if repRec, errRec := alterSt.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+			ConnectionID: mc.ID, Database: "app", Mode: dto.TableDesignModeCreate,
+			Draft:          dto.TableDesignSpec{Table: "orders", Columns: []dto.DesignerColumn{{Name: "id", DataType: "BIGINT", PrimaryKey: true}}},
+			TargetSnapshot: planRecreateOrig.TargetSnapshot,
+		}); errRec != nil || repRec.OverallStatus != "succeeded" {
+			t.Fatalf("expected linked source table `orders` lock released after LoadTableDesign(orders_v3) succeeded: rep=%+v err=%v", repRec, errRec)
+		}
+	})
+
+	t.Run("SQLiteSharedFilePathAndSchemaNormalizationAcrossProfiles", func(t *testing.T) {
+		execEntered := make(chan struct{})
+		releaseExec := make(chan struct{})
+		var releaseOnce sync.Once
+		unblock := func() { releaseOnce.Do(func() { close(releaseExec) }) }
+		t.Cleanup(unblock)
+
+		sharedSt := newDesignerTestStack(t, fake.FaultBehavior{
+			DetectedType: dto.EngineSQLite,
+		})
+		rawPathA := filepath.Join(sharedSt.tmpDir, "shared.db")
+		rawPathB := filepath.Join(sharedSt.tmpDir, ".", "shared.db")
+
+		connA, err := sharedSt.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+			Name:   "sq-profile-a",
+			Driver: dto.EngineFake,
+			Params: dto.ConnectionParams{FilePath: rawPathA},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		connB, err := sharedSt.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+			Name:   "sq-profile-b",
+			Driver: dto.EngineFake,
+			Params: dto.ConnectionParams{FilePath: rawPathB},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sharedSt.connSvc.Connect(ctx, connA.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sharedSt.connSvc.Connect(ctx, connB.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		draft := dto.TableDesignSpec{
+			Table:   "SharedItems",
+			Columns: []dto.DesignerColumn{{Name: "id", DataType: "INTEGER", PrimaryKey: true}},
+		}
+		planA, err := sharedSt.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+			ConnectionID: connA.ID, Database: "", Schema: "", Mode: dto.TableDesignModeCreate, Draft: draft,
+		})
+		if err != nil || !planA.CanApply {
+			t.Fatalf("planA failed: %+v err=%v", planA, err)
+		}
+		planB, err := sharedSt.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+			ConnectionID: connB.ID, Database: "MAIN", Schema: "main", Mode: dto.TableDesignModeCreate,
+			Draft: dto.TableDesignSpec{Table: "SHAREDITEMS", Columns: draft.Columns},
+		})
+		if err != nil || !planB.CanApply {
+			t.Fatalf("planB failed: %+v err=%v", planB, err)
+		}
+
+		// 1. Concurrent Apply across two DIFFERENT saved profiles pointing to the SAME SQLite file
+		//    must collide with ErrConcurrencyConflict!
+		sharedSt.fakeOpener.SetBehavior(fake.FaultBehavior{
+			DetectedType: dto.EngineSQLite,
+			OnExecStart: func(step int, _ driver.BoundStatement) {
+				if step == 2 { // CREATE TABLE
+					close(execEntered)
+					<-releaseExec
+				}
+			},
+		})
+		doneA := make(chan error, 1)
+		go func() {
+			_, e := sharedSt.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+				ConnectionID: connA.ID, Database: "", Schema: "", Mode: dto.TableDesignModeCreate,
+				Draft: draft, TargetSnapshot: planA.TargetSnapshot,
+			})
+			doneA <- e
+		}()
+		select {
+		case <-execEntered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for profile A Apply to enter exec")
+		}
+		_, errB := sharedSt.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+			ConnectionID: connB.ID, Database: "MAIN", Schema: "main", Mode: dto.TableDesignModeCreate,
+			Draft:          dto.TableDesignSpec{Table: "SHAREDITEMS", Columns: draft.Columns},
+			TargetSnapshot: planB.TargetSnapshot,
+		})
+		unblock()
+		if errA := <-doneA; errA != nil {
+			t.Fatalf("profile A Apply failed: %v", errA)
+		}
+		var ae *dto.AppError
+		if !errors.As(errB, &ae) || ae.Code != dto.ErrConcurrencyConflict {
+			t.Fatalf("two profiles sharing the same SQLite file must share concurrency scope; got %v", errB)
+		}
+
+		// 2. outcome_unknown recorded via profile A (db="", schema="", table="SharedItems")
+		//    MUST block profile B (db="MAIN", schema="main", table="SHAREDITEMS") with ErrCommitOutcomeUnknown!
+		sharedSt.fakeOpener.SetBehavior(fake.FaultBehavior{
+			DetectedType:             dto.EngineSQLite,
+			DropAfterPartialResponse: true,
+			DropAtStep:               3, // COMMIT
+			ExecErrAtStep:            map[int]error{4: errors.New("rollback lost")},
+		})
+		repUnk, err := sharedSt.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+			ConnectionID: connA.ID, Database: "", Schema: "", Mode: dto.TableDesignModeCreate,
+			Draft: draft, TargetSnapshot: planA.TargetSnapshot,
+		})
+		if err != nil || repUnk.OverallStatus != "outcome_unknown" {
+			t.Fatalf("expected outcome_unknown via profile A: rep=%+v err=%v", repUnk, err)
+		}
+		_, errBBlocked := sharedSt.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+			ConnectionID: connB.ID, Database: "MAIN", Schema: "main", Mode: dto.TableDesignModeCreate,
+			Draft:          dto.TableDesignSpec{Table: "SHAREDITEMS", Columns: draft.Columns},
+			TargetSnapshot: planB.TargetSnapshot,
+		})
+		if !errors.As(errBBlocked, &ae) || ae.Code != dto.ErrCommitOutcomeUnknown {
+			t.Fatalf("profile B (schema=main, db=MAIN, table=SHAREDITEMS) must be blocked by profile A outcome_unknown on same SQLite file; got %v", errBBlocked)
+		}
+
+		// 3. Reconciling via LoadTableDesign on profile B (schema="MAIN", db="main", table="shareditems")
+		//    clears the shared lock for profile A too!
+		sharedSt.fakeOpener.SetBehavior(fake.FaultBehavior{
+			DetectedType:     dto.EngineSQLite,
+			DesignInspectErr: dto.NewAppError(dto.ErrNotFound, "not found", "shareditems"),
+		})
+		_, nfErr := sharedSt.designerSvc.LoadTableDesign(ctx, connB.ID, "main", "MAIN", "shareditems")
+		if !errors.As(nfErr, &ae) || ae.Code != dto.ErrNotFound {
+			t.Fatalf("expected ErrNotFound from profile B LoadTableDesign, got %v", nfErr)
+		}
+		sharedSt.fakeOpener.SetBehavior(fake.FaultBehavior{DetectedType: dto.EngineSQLite})
+		if repAOK, errAOK := sharedSt.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+			ConnectionID: connA.ID, Database: "", Schema: "", Mode: dto.TableDesignModeCreate,
+			Draft: draft, TargetSnapshot: planA.TargetSnapshot,
+		}); errAOK != nil || repAOK.OverallStatus != "succeeded" {
+			t.Fatalf("expected profile A unlocked after profile B reconciled shared SQLite file: rep=%+v err=%v", repAOK, errAOK)
 		}
 	})
 }

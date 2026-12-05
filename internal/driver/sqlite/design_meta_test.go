@@ -590,4 +590,35 @@ func TestSQLiteInspectTableDesign_Round3TablePKDescAutoIncDiffRefColsAndTrailing
 	if len(parsed.fkMetas) != 1 || parsed.fkMetas[0].deferrable != "DEFERRABLE INITIALLY DEFERRED" {
 		t.Fatalf("expected trailing DEFERRABLE INITIALLY DEFERRED attached to inline FK, got %+v", parsed.fkMetas)
 	}
+
+	// 4. Cross-column DEFERRABLE (matching SQLite sqlite3DeferForeignKey table-scope semantics):
+	//    DEFERRABLE on a later column binds to the most recent FK declared earlier in CREATE TABLE
+	//    (both inline REFERENCES and table-level FOREIGN KEY).
+	if _, err := c.Exec(ctx, driver.BoundStatement{SQL: `CREATE TABLE t_cross_col_defer (
+		id INTEGER PRIMARY KEY,
+		pid INTEGER REFERENCES parents2(id),
+		marker INTEGER CHECK (marker >= 0) DEFERRABLE INITIALLY DEFERRED
+	)`}); err != nil {
+		t.Fatalf("create t_cross_col_defer failed: %v", err)
+	}
+	specCross, err := c.InspectTableDesign(ctx, "main", "", "t_cross_col_defer")
+	if err != nil {
+		t.Fatalf("InspectTableDesign(t_cross_col_defer) failed: %v", err)
+	}
+	if len(specCross.Checks) != 1 || specCross.Checks[0].Expression != "marker >= 0" {
+		t.Fatalf("expected marker CHECK preserved, got %+v", specCross.Checks)
+	}
+	if len(specCross.ForeignKeys) != 1 || specCross.ForeignKeys[0].Deferrable != "DEFERRABLE INITIALLY DEFERRED" {
+		t.Fatalf("expected cross-column DEFERRABLE INITIALLY DEFERRED bound to pid FK, got %+v", specCross.ForeignKeys)
+	}
+
+	// Also verify table-level FOREIGN KEY followed by a column-level DEFERRABLE binds to the table-level FK.
+	parsedTblFK := parseSQLiteCreateTableDDL(`CREATE TABLE t_tbl_fk_cross (
+		p1 INTEGER,
+		FOREIGN KEY (p1) REFERENCES parents2(id),
+		marker INTEGER DEFERRABLE INITIALLY DEFERRED
+	)`)
+	if len(parsedTblFK.fkMetas) != 1 || parsedTblFK.fkMetas[0].deferrable != "DEFERRABLE INITIALLY DEFERRED" {
+		t.Fatalf("expected DEFERRABLE after table-level FK to bind to table-level FK, got %+v", parsedTblFK.fkMetas)
+	}
 }

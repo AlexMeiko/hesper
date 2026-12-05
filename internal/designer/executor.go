@@ -341,6 +341,28 @@ func executeSQLitePlan(
 		}
 	}
 
+	// Capture pre-rebuild view column sets for any view having an INSTEAD OF UPDATE OF trigger
+	// BEFORE Step 0 drops views/tables, so post-recreate validation can detect lost or newly bound columns!
+	preRebuildViewCols := make(map[string]map[string]bool)
+	if built.SQLiteRebuild {
+		for _, step := range built.ExecSteps {
+			if step.Kind != StepKindSQLiteTriggerCheck || step.CheckTriggerEvent != "UPDATE" || len(step.CheckTriggerCols) == 0 {
+				continue
+			}
+			vk := asciiFoldSQLite(step.CheckView)
+			if _, seen := preRebuildViewCols[vk]; seen {
+				continue
+			}
+			_, colSet, vErr := querySQLiteViewColumns(ctx, qExec, step.CheckView)
+			if vErr != nil {
+				rbErr := rollbackSQLiteTx()
+				finalizeSQLitePreStepMetaFailure(conn, report, fmt.Sprintf("读取依赖视图 %s 重建前列信息", step.CheckView), vErr, rbErr)
+				return report, nil
+			}
+			preRebuildViewCols[vk] = colSet
+		}
+	}
+
 	// Capture original AUTOINCREMENT high-water mark inside the rebuild transaction BEFORE dropping origTable.
 	var origAutoIncSeq int64
 	var hasOrigAutoIncSeq bool
@@ -369,7 +391,11 @@ func executeSQLitePlan(
 		case StepKindSQLiteViewCheck:
 			stepErr = runSQLiteViewCheck(ctx, qExec, step.CheckView, step.SQL)
 		case StepKindSQLiteTriggerCheck:
-			stepErr = runSQLiteTriggerCheck(ctx, qExec, step)
+			var executedSQL string
+			executedSQL, stepErr = runSQLiteTriggerCheck(ctx, qExec, step, preRebuildViewCols)
+			if executedSQL != "" {
+				report.StepResults[i].SQL = executedSQL
+			}
 		default:
 			conn.ResetWireTracker()
 			_, stepErr = runExecStmt(ctx, qExec, ctxExec, step.SQL)
@@ -495,67 +521,127 @@ func runSQLiteViewCheck(ctx context.Context, qExec driver.QueryExecutor, viewNam
 	return nil
 }
 
-func querySQLiteFirstColumn(ctx context.Context, qExec driver.QueryExecutor, viewName string) (string, error) {
+func querySQLiteViewColumns(ctx context.Context, qExec driver.QueryExecutor, viewName string) ([]string, map[string]bool, error) {
 	stream, err := qExec.Query(ctx, driver.BoundStatement{
 		SQL: fmt.Sprintf(`PRAGMA "main".table_info(%s)`, quoteIdent(dto.EngineSQLite, viewName)),
 	})
 	if err != nil {
-		return "", err
+		return nil, nil, err
 	}
-	row, ok, nextErr := stream.Next(nil)
+	var cols []string
+	colSet := make(map[string]bool)
+	for {
+		row, ok, nextErr := stream.Next(nil)
+		if nextErr != nil {
+			_ = stream.Close()
+			return nil, nil, nextErr
+		}
+		if !ok {
+			break
+		}
+		if len(row) >= 2 {
+			name := cellTextAt(row, 1)
+			if name != "" {
+				cols = append(cols, name)
+				colSet[asciiFoldSQLite(name)] = true
+			}
+		}
+	}
 	_ = stream.Close()
-	if nextErr != nil {
-		return "", nextErr
-	}
-	if !ok || len(row) < 2 {
-		return "", nil
-	}
-	return cellTextAt(row, 1), nil
+	return cols, colSet, nil
 }
 
-func runSQLiteTriggerCheck(ctx context.Context, qExec driver.QueryExecutor, step PlannedStep) error {
+func runSQLiteTriggerCheck(
+	ctx context.Context,
+	qExec driver.QueryExecutor,
+	step PlannedStep,
+	preRebuildViewCols map[string]map[string]bool,
+) (string, error) {
 	qView := `"main".` + quoteIdent(dto.EngineSQLite, step.CheckView)
-	explainSQL := step.SQL
+	explainSQL := ""
 	switch step.CheckTriggerEvent {
 	case "DELETE":
 		explainSQL = fmt.Sprintf("EXPLAIN DELETE FROM %s WHERE 0", qView)
 	case "UPDATE":
-		if len(step.CheckTriggerCols) > 0 {
-			sets := make([]string, len(step.CheckTriggerCols))
-			for i, c := range step.CheckTriggerCols {
-				sets[i] = quoteIdent(dto.EngineSQLite, c) + " = NULL"
-			}
-			explainSQL = fmt.Sprintf("EXPLAIN UPDATE %s SET %s WHERE 0", qView, strings.Join(sets, ", "))
-		} else {
-			firstCol, ferr := querySQLiteFirstColumn(ctx, qExec, step.CheckView)
-			if ferr != nil {
-				return dto.NewAppError(
-					dto.ErrTxAborted,
-					fmt.Sprintf("校验视图触发器 %s (视图 %s) 前读取视图列信息失败，已阻止提交", step.CheckTrigger, step.CheckView),
-					ferr.Error(),
-				).WithCause(ferr)
-			}
-			if firstCol != "" {
-				explainSQL = fmt.Sprintf("EXPLAIN UPDATE %s SET %s = NULL WHERE 0", qView, quoteIdent(dto.EngineSQLite, firstCol))
-			}
-		}
-	default: // INSERT
-		firstCol, ferr := querySQLiteFirstColumn(ctx, qExec, step.CheckView)
+		newCols, newSet, ferr := querySQLiteViewColumns(ctx, qExec, step.CheckView)
 		if ferr != nil {
-			return dto.NewAppError(
+			return "", dto.NewAppError(
 				dto.ErrTxAborted,
 				fmt.Sprintf("校验视图触发器 %s (视图 %s) 前读取视图列信息失败，已阻止提交", step.CheckTrigger, step.CheckView),
 				ferr.Error(),
 			).WithCause(ferr)
 		}
-		if firstCol != "" {
-			explainSQL = fmt.Sprintf("EXPLAIN INSERT INTO %s (%s) VALUES (NULL)", qView, quoteIdent(dto.EngineSQLite, firstCol))
+		if len(step.CheckTriggerCols) > 0 {
+			if len(newCols) == 0 {
+				// Unit-test mock without PRAGMA table_info rows: fall back to probing declared UPDATE OF columns.
+				sets := make([]string, len(step.CheckTriggerCols))
+				for i, c := range step.CheckTriggerCols {
+					sets[i] = quoteIdent(dto.EngineSQLite, c) + " = NULL"
+				}
+				explainSQL = fmt.Sprintf("EXPLAIN UPDATE %s SET %s WHERE 0", qView, strings.Join(sets, ", "))
+			} else {
+				origSet := preRebuildViewCols[asciiFoldSQLite(step.CheckView)]
+				hasOrig := len(origSet) > 0
+				var resolvedCols []string
+				seenResolved := make(map[string]bool)
+				for _, col := range step.CheckTriggerCols {
+					ck := asciiFoldSQLite(col)
+					wasResolved := hasOrig && origSet[ck]
+					nowResolved := newSet[ck]
+					if hasOrig && wasResolved && !nowResolved {
+						return "", dto.NewAppError(
+							dto.ErrTxAborted,
+							fmt.Sprintf("视图 INSTEAD OF 触发器 %s (视图 %s) 的 UPDATE OF 列 %s 在重建后视图中已丢失，已阻止提交", step.CheckTrigger, step.CheckView, col),
+							fmt.Sprintf("view=%s trigger=%s column=%s", step.CheckView, step.CheckTrigger, col),
+						)
+					}
+					if hasOrig && !wasResolved && nowResolved {
+						return "", dto.NewAppError(
+							dto.ErrTxAborted,
+							fmt.Sprintf("视图 INSTEAD OF 触发器 %s (视图 %s) 的 UPDATE OF 列 %s 原本在视图中未绑定，重建后新绑定到该列并可能激活旧触发器，已阻止提交", step.CheckTrigger, step.CheckView, col),
+							fmt.Sprintf("view=%s trigger=%s column=%s", step.CheckView, step.CheckTrigger, col),
+						)
+					}
+					if nowResolved && !seenResolved[ck] {
+						seenResolved[ck] = true
+						resolvedCols = append(resolvedCols, col)
+					}
+				}
+				if len(resolvedCols) == 0 {
+					// Every UPDATE OF column remained unresolved both before and after rebuild: skip UPDATE probe cleanly.
+					return fmt.Sprintf("-- 视图 %s 的 INSTEAD OF UPDATE OF 触发器 %s 声明列重建前后均未解析，已跳过 UPDATE 编译探测", step.CheckView, step.CheckTrigger), nil
+				}
+				sets := make([]string, len(resolvedCols))
+				for i, c := range resolvedCols {
+					sets[i] = quoteIdent(dto.EngineSQLite, c) + " = NULL"
+				}
+				explainSQL = fmt.Sprintf("EXPLAIN UPDATE %s SET %s WHERE 0", qView, strings.Join(sets, ", "))
+			}
+		} else {
+			if len(newCols) == 0 {
+				return step.SQL, nil
+			}
+			explainSQL = fmt.Sprintf("EXPLAIN UPDATE %s SET %s = NULL WHERE 0", qView, quoteIdent(dto.EngineSQLite, newCols[0]))
+		}
+	default: // INSERT
+		newCols, _, ferr := querySQLiteViewColumns(ctx, qExec, step.CheckView)
+		if ferr != nil {
+			return "", dto.NewAppError(
+				dto.ErrTxAborted,
+				fmt.Sprintf("校验视图触发器 %s (视图 %s) 前读取视图列信息失败，已阻止提交", step.CheckTrigger, step.CheckView),
+				ferr.Error(),
+			).WithCause(ferr)
+		}
+		if len(newCols) > 0 {
+			explainSQL = fmt.Sprintf("EXPLAIN INSERT INTO %s (%s) VALUES (NULL)", qView, quoteIdent(dto.EngineSQLite, newCols[0]))
+		} else {
+			explainSQL = fmt.Sprintf("EXPLAIN INSERT INTO %s DEFAULT VALUES", qView)
 		}
 	}
 
 	stream, err := qExec.Query(ctx, driver.BoundStatement{SQL: explainSQL})
 	if err != nil {
-		return dto.NewAppError(
+		return explainSQL, dto.NewAppError(
 			dto.ErrTxAborted,
 			fmt.Sprintf("视图 INSTEAD OF 触发器 %s (视图 %s) 在重建后编译失败 (可能引用了已删除或重命名的基表列)，已阻止提交", step.CheckTrigger, step.CheckView),
 			err.Error(),
@@ -565,7 +651,7 @@ func runSQLiteTriggerCheck(ctx context.Context, qExec driver.QueryExecutor, step
 		_, ok, nextErr := stream.Next(nil)
 		if nextErr != nil {
 			_ = stream.Close()
-			return dto.NewAppError(
+			return explainSQL, dto.NewAppError(
 				dto.ErrTxAborted,
 				fmt.Sprintf("视图 INSTEAD OF 触发器 %s (视图 %s) 在重建后编译校验失败，已阻止提交", step.CheckTrigger, step.CheckView),
 				nextErr.Error(),
@@ -576,7 +662,7 @@ func runSQLiteTriggerCheck(ctx context.Context, qExec driver.QueryExecutor, step
 		}
 	}
 	_ = stream.Close()
-	return nil
+	return explainSQL, nil
 }
 
 func querySQLiteSequenceValue(ctx context.Context, qExec driver.QueryExecutor, tableName string) (int64, bool, error) {
@@ -660,18 +746,22 @@ func appendReportSaveWarning(report *dto.MigrationReport, msg string) {
 	}
 }
 
-func finalizeSQLitePreStepSequenceFailure(conn driver.Conn, report *dto.MigrationReport, seqErr, rbErr error) {
+func finalizeSQLitePreStepMetaFailure(conn driver.Conn, report *dto.MigrationReport, label string, metaErr, rbErr error) {
 	markAllNotRun(report)
-	_, rawMsg := formatStepError(conn, seqErr, rbErr)
+	_, rawMsg := formatStepError(conn, metaErr, rbErr)
 	if rbErr != nil {
 		_ = conn.Close()
 		report.RequireInspectDDL = true
 		report.OverallStatus = "outcome_unknown"
-		appendReportSaveWarning(report, fmt.Sprintf("读取 SQLite AUTOINCREMENT 序列高水位 (sqlite_sequence) 失败且回滚清理未确认，未调度任何 DDL 步骤 (%s)", rawMsg))
+		appendReportSaveWarning(report, fmt.Sprintf("%s失败且回滚清理未确认，未调度任何 DDL 步骤 (%s)", label, rawMsg))
 		return
 	}
 	report.OverallStatus = "failed"
-	appendReportSaveWarning(report, fmt.Sprintf("读取 SQLite AUTOINCREMENT 序列高水位 (sqlite_sequence) 失败，已确认回滚事务且未调度任何 DDL 步骤 (%s)", rawMsg))
+	appendReportSaveWarning(report, fmt.Sprintf("%s失败，已确认回滚事务且未调度任何 DDL 步骤 (%s)", label, rawMsg))
+}
+
+func finalizeSQLitePreStepSequenceFailure(conn driver.Conn, report *dto.MigrationReport, seqErr, rbErr error) {
+	finalizeSQLitePreStepMetaFailure(conn, report, "读取 SQLite AUTOINCREMENT 序列高水位 (sqlite_sequence)", seqErr, rbErr)
 }
 
 func finalizeSQLitePostStepSequenceFailure(conn driver.Conn, report *dto.MigrationReport, seqErr, rbErr error) {

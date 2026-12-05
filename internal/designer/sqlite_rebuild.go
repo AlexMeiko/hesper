@@ -152,10 +152,11 @@ func planSQLiteAlterTable(
 		built.Plan.Warnings = append(built.Plan.Warnings, "SQLite 不支持表注释或列注释，已忽略注释变更")
 	}
 
-	pkChanged, _, _ := primaryKeyChanged(dto.EngineSQLite, orig, draft, renameMap)
-	fDiff := diffForeignKeys(dto.EngineSQLite, orig.ForeignKeys, draft.ForeignKeys, renameMap)
+	colIDMap := buildColumnIdentityMap(dto.EngineSQLite, orig, matches)
+	pkChanged, _, _ := primaryKeyChanged(dto.EngineSQLite, orig, draft, renameMap, colIDMap)
+	fDiff := diffForeignKeys(dto.EngineSQLite, orig.ForeignKeys, draft.ForeignKeys, renameMap, colIDMap)
 	cDiff := diffChecks(dto.EngineSQLite, orig.Checks, draft.Checks)
-	iDiff := diffIndexes(dto.EngineSQLite, orig.Indexes, draft.Indexes, renameMap)
+	iDiff := diffIndexes(dto.EngineSQLite, orig.Indexes, draft.Indexes, renameMap, colIDMap)
 	droppedCols := droppedOriginalColumns(orig, matches)
 
 	needsRebuild := sqliteNeedsTableRebuild(orig, draft, matches, pkChanged, fDiff, cDiff, iDiff, droppedCols)
@@ -535,7 +536,9 @@ func planSQLiteTwelveStepRebuild(
 
 	// Precompute standalone index recreation SQL BEFORE emitting steps so any index whose
 	// RawCreateSQL carries extra semantics (COLLATE/DESC/WHERE) is rewritten cleanly across
-	// table/column renames, or fails closed cleanly if safe rewriting is not possible.
+	// table/column renames, or fails closed cleanly if safe rewriting is not possible
+	// (including partial index WHERE predicates referencing dropped or renamed columns).
+	colIDMap := buildColumnIdentityMap(dto.EngineSQLite, orig, matches)
 	origStandaloneByKey := make(map[string]dto.DesignerIndex)
 	for _, oi := range orig.Indexes {
 		if !oi.IsPrimary && !isSQLiteAutoIndex(oi) {
@@ -558,21 +561,20 @@ func planSQLiteTwelveStepRebuild(
 				origKey = identKey(dto.EngineSQLite, idx.Name)
 			}
 			if oi, ok := origStandaloneByKey[origKey]; ok && strings.TrimSpace(oi.RawCreateSQL) != "" {
-				origColsAfterRename := remapNames(dto.EngineSQLite, oi.Columns, renameMap)
 				sameBase := identEqual(dto.EngineSQLite, oi.Name, idx.Name) &&
 					oi.Unique == idx.Unique &&
 					normalizeIndexMethod(dto.EngineSQLite, oi.Method) == normalizeIndexMethod(dto.EngineSQLite, idx.Method) &&
 					strings.TrimSpace(oi.WhereClause) == strings.TrimSpace(idx.WhereClause) &&
-					stringSliceEqual(dto.EngineSQLite, origColsAfterRename, idx.Columns)
+					columnIdentitiesEqual(dto.EngineSQLite, colIDMap, oi.Columns, idx.Columns, renameMap)
 				if sameBase {
-					if !tableRenamed && len(renamedColMap) == 0 {
+					if !tableRenamed && len(renamedColMap) == 0 && len(droppedColKeys) == 0 {
 						createIdxSQL = strings.TrimRight(strings.TrimSpace(oi.RawCreateSQL), ";")
 					} else {
-						rewritten, rwOK := rewriteSQLiteIndexDDL(oi.RawCreateSQL, origTable, newTable, tableRenamed, renamedColMap)
+						rewritten, rwOK := rewriteSQLiteIndexDDL(oi.RawCreateSQL, origTable, newTable, tableRenamed, renamedColMap, droppedColKeys)
 						if !rwOK {
 							built.Plan.UnsupportedReasons = append(
 								built.Plan.UnsupportedReasons,
-								fmt.Sprintf("重建表并重命名表或列时无法安全重写索引 %s 的原始定义以保留排序规则、排序方向或过滤条件，请先调整该索引后再操作", oi.Name),
+								fmt.Sprintf("重建表并修改/删除/重命名列时无法安全重写索引 %s 的原始定义以保留排序规则、排序方向或 WHERE 过滤条件，请先调整该索引后再操作", oi.Name),
 							)
 							return
 						}
@@ -727,32 +729,32 @@ func planSQLiteTwelveStepRebuild(
 	}
 
 	// Step H3: Compile-check every recreated INSTEAD OF trigger on dependent views via zero-side-effect
-	// EXPLAIN DML before COMMIT so a trigger body referencing a renamed/dropped base table column fails
-	// and rolls back the entire transaction atomically!
+	// EXPLAIN DML before COMMIT so a trigger body referencing a renamed/dropped base table column
+	// (or an INSTEAD OF UPDATE OF trigger whose column resolution binding changed) fails and rolls back
+	// the entire transaction atomically!
 	for _, pt := range parsedInsteadOfTriggers {
 		qView := `"main".` + quoteIdent(dto.EngineSQLite, pt.viewName)
 		previewSQL := ""
+		notes := []string{"提交前以零副作用 EXPLAIN 编译校验重建后的视图 INSTEAD OF 触发器程序，若触发器体引用了已改名或删除的基表列则立即回滚整个事务"}
 		switch pt.event {
 		case "DELETE":
 			previewSQL = fmt.Sprintf("EXPLAIN DELETE FROM %s WHERE 0", qView)
 		case "UPDATE":
 			if len(pt.updateOfCols) > 0 {
-				sets := make([]string, len(pt.updateOfCols))
-				for i, c := range pt.updateOfCols {
-					sets[i] = quoteIdent(dto.EngineSQLite, c) + " = NULL"
-				}
-				previewSQL = fmt.Sprintf("EXPLAIN UPDATE %s SET %s WHERE 0", qView, strings.Join(sets, ", "))
+				previewSQL = fmt.Sprintf("-- 运行期动态探测: 比对视图 %s 重建前后列绑定并对已解析的 UPDATE OF (%s) 列执行 EXPLAIN UPDATE", pt.viewName, strings.Join(pt.updateOfCols, ", "))
 			} else {
-				previewSQL = fmt.Sprintf("EXPLAIN UPDATE %s SET ... WHERE 0", qView)
+				previewSQL = fmt.Sprintf("-- 运行期动态探测: 读取重建后视图 %s 的有效列并执行 EXPLAIN UPDATE", pt.viewName)
 			}
+			notes = append(notes, "该步骤依赖重建后视图的实际列集合，运行期将动态生成具体 EXPLAIN UPDATE 语句并回显至执行报告")
 		default: // INSERT
-			previewSQL = fmt.Sprintf("EXPLAIN INSERT INTO %s DEFAULT VALUES", qView)
+			previewSQL = fmt.Sprintf("-- 运行期动态探测: 读取重建后视图 %s 的有效列并执行 EXPLAIN INSERT", pt.viewName)
+			notes = append(notes, "该步骤依赖重建后视图的实际列集合，运行期将动态生成具体 EXPLAIN INSERT 语句并回显至执行报告")
 		}
 		built.ExecSteps = append(built.ExecSteps, PlannedStep{
 			Preview: dto.MigrationStepPreview{
 				Title: fmt.Sprintf("校验视图触发器程序 (%s / %s)", pt.triggerName, pt.viewName),
 				SQL:   previewSQL,
-				Notes: []string{"提交前以零副作用 EXPLAIN 编译校验重建后的视图 INSTEAD OF 触发器程序，若触发器体引用了已改名或删除的基表列则立即回滚整个事务"},
+				Notes: notes,
 			},
 			Kind:              StepKindSQLiteTriggerCheck,
 			SQL:               previewSQL,
@@ -975,15 +977,15 @@ type sqlSpanReplace struct {
 // rewriteSQLiteIndexTableName rewrites ONLY the target table identifier in a SQLite
 // CREATE [UNIQUE] INDEX [IF NOT EXISTS] [schema.]<idx> ON <origTable> (...) statement.
 func rewriteSQLiteIndexTableName(rawSQL, origTable, newTable string) (string, bool) {
-	return rewriteSQLiteIndexDDL(rawSQL, origTable, newTable, true, nil)
+	return rewriteSQLiteIndexDDL(rawSQL, origTable, newTable, true, nil, nil)
 }
 
 // rewriteSQLiteIndexDDL rewrites the target table identifier (when tableRenamed) and any renamed
 // plain indexed column identifiers in a SQLite CREATE [UNIQUE] INDEX ... ON <origTable> (...) [WHERE ...]
 // statement while preserving COLLATE, ASC/DESC, and unaffected WHERE clauses verbatim.
 // Accepts legacy single-quoted table names (e.g. ON 'items') and emits standard double-quoted identifiers.
-// Returns ok=false if the index cannot be safely rewritten (expression item or WHERE referencing a renamed col).
-func rewriteSQLiteIndexDDL(rawSQL, origTable, newTable string, tableRenamed bool, colRenameMap map[string]string) (string, bool) {
+// Returns ok=false if the index cannot be safely rewritten (expression item or WHERE referencing a renamed or dropped col).
+func rewriteSQLiteIndexDDL(rawSQL, origTable, newTable string, tableRenamed bool, colRenameMap map[string]string, droppedColKeys map[string]bool) (string, bool) {
 	trimmed := strings.TrimRight(strings.TrimSpace(rawSQL), ";")
 	toks, ok := tokenizeSQLiteSQL(trimmed)
 	if !ok || len(toks) < 6 {
@@ -1107,13 +1109,15 @@ func rewriteSQLiteIndexDDL(rawSQL, origTable, newTable string, tableRenamed bool
 		}
 	}
 
-	// Verify trailing WHERE clause (if any): fail closed if a renamed column is referenced inside WHERE!
+	// Verify trailing WHERE clause (if any): fail closed if a renamed OR dropped original column
+	// is referenced inside WHERE (preventing silent rebinding when an original column is dropped
+	// and another column is renamed/added with the same name)!
 	afterCols := toks[closeParen+1:]
 	if len(afterCols) > 0 {
 		if !isSQLiteKeyword(afterCols[0], "WHERE") {
 			return "", false
 		}
-		if len(colRenameMap) > 0 {
+		if len(colRenameMap) > 0 || len(droppedColKeys) > 0 {
 			for k := 1; k < len(afterCols); k++ {
 				tok := afterCols[k]
 				if !isSQLiteIdentTok(tok) {
@@ -1123,7 +1127,8 @@ func rewriteSQLiteIndexDDL(rawSQL, origTable, newTable string, tableRenamed bool
 				if k+1 < len(afterCols) && afterCols[k+1].kind == sqTokSymbol && afterCols[k+1].raw == "(" {
 					continue
 				}
-				if _, renamed := colRenameMap[asciiFoldSQLite(tok.val)]; renamed {
+				ck := asciiFoldSQLite(tok.val)
+				if _, renamed := colRenameMap[ck]; renamed || droppedColKeys[ck] {
 					return "", false
 				}
 			}
@@ -1203,7 +1208,7 @@ func parseSQLiteTriggerHeader(def string) (event string, updateOfCols []string, 
 		if i < len(toks) && isSQLiteKeyword(toks[i], "OF") {
 			i++
 			for {
-				if i >= len(toks) || !isSQLiteIdentTok(toks[i]) {
+				if i >= len(toks) || isSQLiteKeyword(toks[i], "ON") || !isSQLiteNameTok(toks[i]) {
 					return "", nil, false
 				}
 				updateOfCols = append(updateOfCols, toks[i].val)

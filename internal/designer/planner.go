@@ -1377,6 +1377,14 @@ func planCreateTable(dialect dto.EngineType, db, schema string, draft dto.TableD
 		}
 		createSQL := fmt.Sprintf("CREATE TABLE %s (\n%s\n)", qualifyTable(dto.EnginePostgres, db, schema, draft.Table), strings.Join(defs, ",\n"))
 		addStep(fmt.Sprintf("创建表 %s", draft.Table), createSQL)
+		// Create draft indexes (including non-partial UNIQUE indexes) BEFORE deferred NOT VALID FKs
+		// so a self-referencing NOT VALID FK targeting a UNIQUE-indexed column succeeds!
+		for _, idx := range draft.Indexes {
+			if idx.IsPrimary {
+				continue
+			}
+			addStep(fmt.Sprintf("创建索引 %s", idx.Name), buildCreateIndexSQL(dto.EnginePostgres, db, schema, draft.Table, idx))
+		}
 		for i, fk := range deferredFKs {
 			addStep(
 				fmt.Sprintf("添加延迟校验外键约束 %s", fkLabel(fk, i)),
@@ -1388,12 +1396,6 @@ func planCreateTable(dialect dto.EngineType, db, schema string, draft dto.TableD
 				fmt.Sprintf("添加延迟校验检查约束 %s", chkLabel(chk, i)),
 				fmt.Sprintf("ALTER TABLE %s ADD %s", qualifyTable(dto.EnginePostgres, db, schema, draft.Table), buildCheckClause(dto.EnginePostgres, chk)),
 			)
-		}
-		for _, idx := range draft.Indexes {
-			if idx.IsPrimary {
-				continue
-			}
-			addStep(fmt.Sprintf("创建索引 %s", idx.Name), buildCreateIndexSQL(dto.EnginePostgres, db, schema, draft.Table, idx))
 		}
 		if draft.Comment != "" {
 			addStep(
@@ -1430,6 +1432,11 @@ type constraintRename struct {
 	kind    string
 }
 
+type oracleConstraintStateChange struct {
+	name  string
+	state string
+}
+
 type indexDiff struct {
 	drop               []dto.DesignerIndex
 	create             []dto.DesignerIndex
@@ -1438,9 +1445,52 @@ type indexDiff struct {
 }
 
 type fkDiff struct {
-	drop   []dto.DesignerForeignKey
-	add    []dto.DesignerForeignKey
-	rename []constraintRename
+	drop        []dto.DesignerForeignKey
+	add         []dto.DesignerForeignKey
+	rename      []constraintRename
+	modifyState []oracleConstraintStateChange
+}
+
+// columnIdentityMap maps original and draft column names to original physical column indices
+// so constraint/index diffing detects drop+rename-replacement (e.g. drop `ref` and rename `spare` -> `ref`)
+// instead of falsely matching columns by name alone.
+type columnIdentityMap struct {
+	origIdxByOrigName  map[string]int
+	origIdxByDraftName map[string]int
+}
+
+func buildColumnIdentityMap(dialect dto.EngineType, orig *dto.TableDesignSpec, matches []columnMatch) *columnIdentityMap {
+	if orig == nil {
+		return nil
+	}
+	m := &columnIdentityMap{
+		origIdxByOrigName:  make(map[string]int, len(orig.Columns)),
+		origIdxByDraftName: make(map[string]int, len(matches)),
+	}
+	for i, oc := range orig.Columns {
+		m.origIdxByOrigName[identKey(dialect, oc.Name)] = i
+	}
+	for _, cm := range matches {
+		m.origIdxByDraftName[identKey(dialect, cm.draft.Name)] = cm.origIdx
+	}
+	return m
+}
+
+func columnIdentitiesEqual(dialect dto.EngineType, idMap *columnIdentityMap, origCols, draftCols []string, renameMap map[string]string) bool {
+	if len(origCols) != len(draftCols) {
+		return false
+	}
+	if idMap == nil {
+		return stringSliceEqual(dialect, remapNames(dialect, origCols, renameMap), draftCols)
+	}
+	for i := range origCols {
+		oIdx, oOK := idMap.origIdxByOrigName[identKey(dialect, origCols[i])]
+		dOrigIdx, dOK := idMap.origIdxByDraftName[identKey(dialect, draftCols[i])]
+		if !oOK || !dOK || dOrigIdx < 0 || oIdx != dOrigIdx {
+			return false
+		}
+	}
+	return true
 }
 
 type checkDiff struct {
@@ -1482,7 +1532,7 @@ func buildRenameMap(dialect dto.EngineType, matches []columnMatch) map[string]st
 	return m
 }
 
-func diffIndexes(dialect dto.EngineType, origIdxs, draftIdxs []dto.DesignerIndex, renameMap map[string]string) indexDiff {
+func diffIndexes(dialect dto.EngineType, origIdxs, draftIdxs []dto.DesignerIndex, renameMap map[string]string, colIDMap *columnIdentityMap) indexDiff {
 	var res indexDiff
 	origMap := make(map[string]dto.DesignerIndex)
 	var origOrder []string
@@ -1510,12 +1560,11 @@ func diffIndexes(dialect dto.EngineType, origIdxs, draftIdxs []dto.DesignerIndex
 			continue
 		}
 		matchedOrig[lookupKey] = true
-		origColsAfterRename := remapNames(dialect, oi.Columns, renameMap)
 		structSame := oi.Unique == di.Unique &&
 			normalizeIndexMethod(dialect, oi.Method) == normalizeIndexMethod(dialect, di.Method) &&
 			strings.TrimSpace(oi.WhereClause) == strings.TrimSpace(di.WhereClause) &&
 			oi.IsExpression == di.IsExpression &&
-			(oi.IsExpression || (stringSliceEqual(dialect, origColsAfterRename, di.Columns) && prefixLengthsEqual(oi.PrefixLengths, di.PrefixLengths, len(di.Columns))))
+			(oi.IsExpression || (columnIdentitiesEqual(dialect, colIDMap, oi.Columns, di.Columns, renameMap) && prefixLengthsEqual(oi.PrefixLengths, di.PrefixLengths, len(di.Columns))))
 		if dialect == dto.EnginePostgres && strings.TrimSpace(oi.ConstraintName) != "" {
 			if structSame && di.Unique {
 				if !identEqual(dialect, oi.ConstraintName, di.Name) {
@@ -1547,9 +1596,14 @@ func diffIndexes(dialect dto.EngineType, origIdxs, draftIdxs []dto.DesignerIndex
 	return res
 }
 
-func fkBodyEqual(dialect dto.EngineType, a, b dto.DesignerForeignKey, renameMap map[string]string) bool {
-	aCols := remapNames(dialect, a.Columns, renameMap)
-	aDelCols := remapNames(dialect, a.OnDeleteColumns, renameMap)
+func oracleFKStateClause(normModifier string) string {
+	if normModifier == "" {
+		return "ENABLE VALIDATE"
+	}
+	return normModifier
+}
+
+func fkCoreEqual(dialect dto.EngineType, a, b dto.DesignerForeignKey, renameMap map[string]string, colIDMap *columnIdentityMap) bool {
 	normAction := func(s string) string {
 		u := strings.ToUpper(strings.TrimSpace(s))
 		if u == "" {
@@ -1557,22 +1611,26 @@ func fkBodyEqual(dialect dto.EngineType, a, b dto.DesignerForeignKey, renameMap 
 		}
 		return u
 	}
-	return stringSliceEqual(dialect, aCols, b.Columns) &&
+	return columnIdentitiesEqual(dialect, colIDMap, a.Columns, b.Columns, renameMap) &&
 		identEqual(dialect, a.RefSchema, b.RefSchema) &&
 		identEqual(dialect, a.RefTable, b.RefTable) &&
 		stringSliceEqual(dialect, a.RefColumns, b.RefColumns) &&
 		normAction(a.OnUpdate) == normAction(b.OnUpdate) &&
 		normAction(a.OnDelete) == normAction(b.OnDelete) &&
-		stringSliceEqual(dialect, aDelCols, b.OnDeleteColumns) &&
-		normalizeFKDeferrable(a.Deferrable) == normalizeFKDeferrable(b.Deferrable) &&
+		columnIdentitiesEqual(dialect, colIDMap, a.OnDeleteColumns, b.OnDeleteColumns, renameMap) &&
+		normalizeFKDeferrable(a.Deferrable) == normalizeFKDeferrable(b.Deferrable)
+}
+
+func fkBodyEqual(dialect dto.EngineType, a, b dto.DesignerForeignKey, renameMap map[string]string, colIDMap *columnIdentityMap) bool {
+	return fkCoreEqual(dialect, a, b, renameMap, colIDMap) &&
 		normalizeFKModifier(a.Modifier) == normalizeFKModifier(b.Modifier)
 }
 
-func fkStructEqual(dialect dto.EngineType, a, b dto.DesignerForeignKey, renameMap map[string]string) bool {
-	return identEqual(dialect, a.Name, b.Name) && fkBodyEqual(dialect, a, b, renameMap)
+func fkStructEqual(dialect dto.EngineType, a, b dto.DesignerForeignKey, renameMap map[string]string, colIDMap *columnIdentityMap) bool {
+	return identEqual(dialect, a.Name, b.Name) && fkBodyEqual(dialect, a, b, renameMap, colIDMap)
 }
 
-func diffForeignKeys(dialect dto.EngineType, origFKs, draftFKs []dto.DesignerForeignKey, renameMap map[string]string) fkDiff {
+func diffForeignKeys(dialect dto.EngineType, origFKs, draftFKs []dto.DesignerForeignKey, renameMap map[string]string, colIDMap *columnIdentityMap) fkDiff {
 	var res fkDiff
 	matched := make([]bool, len(origFKs))
 	for _, dfk := range draftFKs {
@@ -1595,7 +1653,7 @@ func diffForeignKeys(dialect dto.EngineType, origFKs, draftFKs []dto.DesignerFor
 		}
 		if foundIdx == -1 && dfk.Name == "" {
 			for i, ofk := range origFKs {
-				if !matched[i] && fkStructEqual(dialect, ofk, dfk, renameMap) {
+				if !matched[i] && fkStructEqual(dialect, ofk, dfk, renameMap, colIDMap) {
 					foundIdx = i
 					break
 				}
@@ -1606,14 +1664,35 @@ func diffForeignKeys(dialect dto.EngineType, origFKs, draftFKs []dto.DesignerFor
 			continue
 		}
 		matched[foundIdx] = true
-		if fkStructEqual(dialect, origFKs[foundIdx], dfk, renameMap) {
+		if fkStructEqual(dialect, origFKs[foundIdx], dfk, renameMap, colIDMap) {
 			continue
 		}
-		// On PostgreSQL and Oracle, a rename-only FK change uses native RENAME CONSTRAINT
-		// so DISABLE/NOT VALID/DEFERRABLE state and existing rows are never re-validated!
-		if (dialect == dto.EnginePostgres || dialect == dto.EngineOracle) &&
+		// On Oracle, state-only (Modifier) and/or rename-only FK changes use native RENAME CONSTRAINT
+		// and/or MODIFY CONSTRAINT <state> without ever dropping the FK (preventing permanent constraint
+		// loss if ENABLE VALIDATE rejects orphan rows after an implicitly-committed DROP CONSTRAINT).
+		if dialect == dto.EngineOracle &&
 			origFKs[foundIdx].Name != "" && dfk.Name != "" &&
-			fkBodyEqual(dialect, origFKs[foundIdx], dfk, renameMap) {
+			fkCoreEqual(dialect, origFKs[foundIdx], dfk, renameMap, colIDMap) {
+			if !identEqual(dialect, origFKs[foundIdx].Name, dfk.Name) {
+				res.rename = append(res.rename, constraintRename{
+					oldName: origFKs[foundIdx].Name,
+					newName: dfk.Name,
+					kind:    "外键约束",
+				})
+			}
+			if normalizeFKModifier(origFKs[foundIdx].Modifier) != normalizeFKModifier(dfk.Modifier) {
+				res.modifyState = append(res.modifyState, oracleConstraintStateChange{
+					name:  dfk.Name,
+					state: oracleFKStateClause(normalizeFKModifier(dfk.Modifier)),
+				})
+			}
+			continue
+		}
+		// On PostgreSQL, a rename-only FK change uses native RENAME CONSTRAINT so NOT VALID / DEFERRABLE
+		// state and existing rows are never re-validated!
+		if dialect == dto.EnginePostgres &&
+			origFKs[foundIdx].Name != "" && dfk.Name != "" &&
+			fkBodyEqual(dialect, origFKs[foundIdx], dfk, renameMap, colIDMap) {
 			res.rename = append(res.rename, constraintRename{
 				oldName: origFKs[foundIdx].Name,
 				newName: dfk.Name,
@@ -1733,11 +1812,103 @@ func validFKModifier(dialect dto.EngineType, norm string) bool {
 	return false
 }
 
-// scheduleConstraintRenames topologically orders constraint renames (unique constraints + FKs)
-// so a chain like uq_b -> uq_c, uq_a -> uq_b executes uq_b -> uq_c BEFORE uq_a -> uq_b.
-// Returns a non-empty reason if a rename cycle (e.g. c1 <-> c2) is detected.
-func scheduleConstraintRenames(dialect dto.EngineType, pending []constraintRename) ([]constraintRename, string) {
-	if len(pending) <= 1 {
+// collectReservedConstraintNames returns every constraint name on the same table that remains
+// occupied after planned drops and is NOT being renamed away, plus any newly added constraint names,
+// so constraint renames (single or batch) fail closed before execution on any name collision.
+func collectReservedConstraintNames(
+	dialect dto.EngineType,
+	origTable string,
+	orig *dto.TableDesignSpec,
+	pkChanged, hadOrigPK bool,
+	iDiff indexDiff,
+	fDiff fkDiff,
+	cDiff checkDiff,
+	pendingRenames []constraintRename,
+) map[string]string {
+	reserved := make(map[string]string)
+	dropped := make(map[string]bool)
+	renamedAway := make(map[string]bool)
+	for _, fk := range fDiff.drop {
+		if fk.Name != "" {
+			dropped[identKey(dialect, fk.Name)] = true
+		}
+	}
+	for _, chk := range cDiff.drop {
+		if chk.Name != "" {
+			dropped[identKey(dialect, chk.Name)] = true
+		}
+	}
+	for _, idx := range iDiff.drop {
+		if strings.TrimSpace(idx.ConstraintName) != "" {
+			dropped[identKey(dialect, idx.ConstraintName)] = true
+		}
+	}
+	for _, cr := range pendingRenames {
+		renamedAway[identKey(dialect, cr.oldName)] = true
+	}
+
+	addReserved := func(name string) {
+		if strings.TrimSpace(name) == "" {
+			return
+		}
+		k := identKey(dialect, name)
+		if !dropped[k] && !renamedAway[k] {
+			reserved[k] = name
+		}
+	}
+
+	// Surviving PK constraint name (when PK is NOT being dropped).
+	if !pkChanged && hadOrigPK {
+		pkName := findOrigPrimaryIndexName(orig)
+		if pkName == "" && dialect == dto.EnginePostgres {
+			pkName = origTable + "_pkey"
+		}
+		addReserved(pkName)
+	}
+	for _, idx := range orig.Indexes {
+		if !idx.IsPrimary && strings.TrimSpace(idx.ConstraintName) != "" {
+			addReserved(strings.TrimSpace(idx.ConstraintName))
+		}
+	}
+	for _, fk := range orig.ForeignKeys {
+		addReserved(fk.Name)
+	}
+	for _, chk := range orig.Checks {
+		addReserved(chk.Name)
+	}
+	// Newly added constraints (in the same ALTER batch) cannot share names with rename targets either.
+	for _, fk := range fDiff.add {
+		if strings.TrimSpace(fk.Name) != "" {
+			reserved[identKey(dialect, fk.Name)] = fk.Name
+		}
+	}
+	for _, chk := range cDiff.add {
+		if strings.TrimSpace(chk.Name) != "" {
+			reserved[identKey(dialect, chk.Name)] = chk.Name
+		}
+	}
+	return reserved
+}
+
+// scheduleConstraintRenames checks every rename target (even single renames) for collisions against
+// surviving & newly added same-table constraints and duplicate targets, then topologically orders
+// batch renames so a chain like uq_b -> uq_c, uq_a -> uq_b executes uq_b -> uq_c BEFORE uq_a -> uq_b.
+func scheduleConstraintRenames(dialect dto.EngineType, pending []constraintRename, reserved map[string]string) ([]constraintRename, string) {
+	if len(pending) == 0 {
+		return nil, ""
+	}
+	seenTargets := make(map[string]string, len(pending))
+	for _, cr := range pending {
+		tk := identKey(dialect, cr.newName)
+		if conflict, exists := reserved[tk]; exists {
+			return nil, fmt.Sprintf("约束重命名目标 %s 与同表保留或新增约束 %s 名称冲突，请更换名称或先删除冲突约束", cr.newName, conflict)
+		}
+		if prevOld, dup := seenTargets[tk]; dup {
+			return nil, fmt.Sprintf("多个约束 (%s 与 %s) 同时重命名为重复名称 %s", prevOld, cr.oldName, cr.newName)
+		}
+		seenTargets[tk] = cr.oldName
+	}
+	if len(pending) == 1 {
 		return pending, ""
 	}
 	scheduled := make([]bool, len(pending))
@@ -1988,11 +2159,10 @@ func diffChecks(dialect dto.EngineType, origChecks, draftChecks []dto.DesignerCh
 	return res
 }
 
-func primaryKeyChanged(dialect dto.EngineType, orig *dto.TableDesignSpec, draft dto.TableDesignSpec, renameMap map[string]string) (changed bool, hadOrigPK bool, newPKCols []string) {
+func primaryKeyChanged(dialect dto.EngineType, orig *dto.TableDesignSpec, draft dto.TableDesignSpec, renameMap map[string]string, colIDMap *columnIdentityMap) (changed bool, hadOrigPK bool, newPKCols []string) {
 	origPK := orderedPKColumns(orig.Columns)
 	newPK := orderedPKColumns(draft.Columns)
-	origRemapped := remapNames(dialect, origPK, renameMap)
-	return !stringSliceEqual(dialect, origRemapped, newPK), len(origPK) > 0, newPK
+	return !columnIdentitiesEqual(dialect, colIDMap, origPK, newPK, renameMap), len(origPK) > 0, newPK
 }
 
 func findOrigPrimaryIndexName(orig *dto.TableDesignSpec) string {
@@ -2024,9 +2194,10 @@ func droppedOriginalColumns(orig *dto.TableDesignSpec, matches []columnMatch) []
 
 func planPostgresAlterTable(schema, origTable string, orig *dto.TableDesignSpec, draft dto.TableDesignSpec, matches []columnMatch, built *BuiltPlan) {
 	renameMap := buildRenameMap(dto.EnginePostgres, matches)
-	pkChanged, hadOrigPK, newPKCols := primaryKeyChanged(dto.EnginePostgres, orig, draft, renameMap)
-	iDiff := diffIndexes(dto.EnginePostgres, orig.Indexes, draft.Indexes, renameMap)
-	fDiff := diffForeignKeys(dto.EnginePostgres, orig.ForeignKeys, draft.ForeignKeys, renameMap)
+	colIDMap := buildColumnIdentityMap(dto.EnginePostgres, orig, matches)
+	pkChanged, hadOrigPK, newPKCols := primaryKeyChanged(dto.EnginePostgres, orig, draft, renameMap, colIDMap)
+	iDiff := diffIndexes(dto.EnginePostgres, orig.Indexes, draft.Indexes, renameMap, colIDMap)
+	fDiff := diffForeignKeys(dto.EnginePostgres, orig.ForeignKeys, draft.ForeignKeys, renameMap, colIDMap)
 	cDiff := diffChecks(dto.EnginePostgres, orig.Checks, draft.Checks)
 	droppedCols := droppedOriginalColumns(orig, matches)
 
@@ -2044,7 +2215,8 @@ func planPostgresAlterTable(schema, origTable string, orig *dto.TableDesignSpec,
 	combinedConstraintRenames := make([]constraintRename, 0, len(iDiff.renameConstraints)+len(fDiff.rename))
 	combinedConstraintRenames = append(combinedConstraintRenames, iDiff.renameConstraints...)
 	combinedConstraintRenames = append(combinedConstraintRenames, fDiff.rename...)
-	orderedConstraintRenames, crCycleErr := scheduleConstraintRenames(dto.EnginePostgres, combinedConstraintRenames)
+	pgReserved := collectReservedConstraintNames(dto.EnginePostgres, origTable, orig, pkChanged, hadOrigPK, iDiff, fDiff, cDiff, combinedConstraintRenames)
+	orderedConstraintRenames, crCycleErr := scheduleConstraintRenames(dto.EnginePostgres, combinedConstraintRenames, pgReserved)
 	if crCycleErr != "" {
 		built.Plan.UnsupportedReasons = append(built.Plan.UnsupportedReasons, crCycleErr)
 		return
@@ -2252,9 +2424,10 @@ func planPostgresAlterTable(schema, origTable string, orig *dto.TableDesignSpec,
 
 func planMySQLAlterTable(dialect dto.EngineType, db, origTable string, orig *dto.TableDesignSpec, draft dto.TableDesignSpec, matches []columnMatch, built *BuiltPlan) {
 	renameMap := buildRenameMap(dialect, matches)
-	pkChanged, hadOrigPK, newPKCols := primaryKeyChanged(dialect, orig, draft, renameMap)
-	iDiff := diffIndexes(dialect, orig.Indexes, draft.Indexes, renameMap)
-	fDiff := diffForeignKeys(dialect, orig.ForeignKeys, draft.ForeignKeys, renameMap)
+	colIDMap := buildColumnIdentityMap(dialect, orig, matches)
+	pkChanged, hadOrigPK, newPKCols := primaryKeyChanged(dialect, orig, draft, renameMap, colIDMap)
+	iDiff := diffIndexes(dialect, orig.Indexes, draft.Indexes, renameMap, colIDMap)
+	fDiff := diffForeignKeys(dialect, orig.ForeignKeys, draft.ForeignKeys, renameMap, colIDMap)
 	cDiff := diffChecks(dialect, orig.Checks, draft.Checks)
 	droppedCols := droppedOriginalColumns(orig, matches)
 
@@ -2494,9 +2667,10 @@ func computeReorderedDraftIndices(matches []columnMatch) map[int]bool {
 
 func planOracleAlterTable(schema, origTable string, orig *dto.TableDesignSpec, draft dto.TableDesignSpec, matches []columnMatch, built *BuiltPlan) {
 	renameMap := buildRenameMap(dto.EngineOracle, matches)
-	pkChanged, hadOrigPK, newPKCols := primaryKeyChanged(dto.EngineOracle, orig, draft, renameMap)
-	iDiff := diffIndexes(dto.EngineOracle, orig.Indexes, draft.Indexes, renameMap)
-	fDiff := diffForeignKeys(dto.EngineOracle, orig.ForeignKeys, draft.ForeignKeys, renameMap)
+	colIDMap := buildColumnIdentityMap(dto.EngineOracle, orig, matches)
+	pkChanged, hadOrigPK, newPKCols := primaryKeyChanged(dto.EngineOracle, orig, draft, renameMap, colIDMap)
+	iDiff := diffIndexes(dto.EngineOracle, orig.Indexes, draft.Indexes, renameMap, colIDMap)
+	fDiff := diffForeignKeys(dto.EngineOracle, orig.ForeignKeys, draft.ForeignKeys, renameMap, colIDMap)
 	cDiff := diffChecks(dto.EngineOracle, orig.Checks, draft.Checks)
 	droppedCols := droppedOriginalColumns(orig, matches)
 
@@ -2505,7 +2679,8 @@ func planOracleAlterTable(schema, origTable string, orig *dto.TableDesignSpec, d
 		built.Plan.UnsupportedReasons = append(built.Plan.UnsupportedReasons, renameCycleErr)
 		return
 	}
-	orderedFKRenames, fkCycleErr := scheduleConstraintRenames(dto.EngineOracle, fDiff.rename)
+	oraReserved := collectReservedConstraintNames(dto.EngineOracle, origTable, orig, pkChanged, hadOrigPK, iDiff, fDiff, cDiff, fDiff.rename)
+	orderedFKRenames, fkCycleErr := scheduleConstraintRenames(dto.EngineOracle, fDiff.rename, oraReserved)
 	if fkCycleErr != "" {
 		built.Plan.UnsupportedReasons = append(built.Plan.UnsupportedReasons, fkCycleErr)
 		return
@@ -2634,6 +2809,12 @@ func planOracleAlterTable(schema, origTable string, orig *dto.TableDesignSpec, d
 	}
 	for _, fk := range fDiff.add {
 		addStep(fmt.Sprintf("添加外键 %s", fk.Name), fmt.Sprintf("ALTER TABLE %s ADD %s", qTbl(), buildForeignKeyClause(dto.EngineOracle, schema, fk)))
+	}
+	for _, ms := range fDiff.modifyState {
+		addStep(
+			fmt.Sprintf("修改外键约束状态 %s (%s)", ms.name, ms.state),
+			fmt.Sprintf("ALTER TABLE %s MODIFY CONSTRAINT %s %s", qTbl(), quoteIdent(dto.EngineOracle, ms.name), ms.state),
+		)
 	}
 	for _, idx := range iDiff.create {
 		addStep(fmt.Sprintf("创建索引 %s", idx.Name), buildCreateIndexSQL(dto.EngineOracle, "", schema, curTable, idx))

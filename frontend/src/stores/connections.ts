@@ -224,38 +224,50 @@ export const useConnectionsStore = defineStore('connections', () => {
       uiStore.notify('warning', '该连接有变更正在提交中', '请等待当前提交结果返回后再删除连接')
       return false
     }
-    const { group, startEpoch } = beginPendingTeardown(id)
+    const usePendingTeardown = Boolean(opts?.beforeDelete || opts?.canProceed || isPendingTeardown(id))
+    let group: PendingTeardownGroup | null = null
+    let startEpoch = getConnectionEpoch(id)
     let delEpoch = -1
     let abortedByBeforeDelete = false
     let rpcDispatched = false
     let teardownEnded = false
     const releaseTeardown = () => {
-      if (!teardownEnded) {
+      if (!teardownEnded && group) {
         teardownEnded = true
         finishPendingTeardown(id, group)
       }
     }
+    if (usePendingTeardown) {
+      const pending = beginPendingTeardown(id)
+      group = pending.group
+      startEpoch = pending.startEpoch
+    } else {
+      delEpoch = invalidateConnection(id, true)
+      rpcDispatched = true
+    }
     try {
       await enqueueLifecycle(id, async () => {
         try {
-          if (useWorkspaceStore().hasSubmittingTabs(id) || (opts?.canProceed && !opts.canProceed())) {
-            abortedByBeforeDelete = true
-            uiStore.notify('warning', '该连接有变更正在提交中', '请等待当前提交结果返回后再删除连接')
-            return
-          }
-          if (opts?.beforeDelete) {
-            const ok = await opts.beforeDelete()
-            if (ok === false) {
+          if (usePendingTeardown) {
+            if (useWorkspaceStore().hasSubmittingTabs(id) || (opts?.canProceed && !opts.canProceed())) {
               abortedByBeforeDelete = true
+              uiStore.notify('warning', '该连接有变更正在提交中', '请等待当前提交结果返回后再删除连接')
               return
             }
-          }
-          group.committed = true
-          rpcDispatched = true
-          if (getConnectionEpoch(id) === startEpoch) {
-            delEpoch = invalidateConnection(id, true)
-          } else {
-            useSchemaStore().clearConnectionCache(id)
+            if (opts?.beforeDelete) {
+              const ok = await opts.beforeDelete()
+              if (ok === false) {
+                abortedByBeforeDelete = true
+                return
+              }
+            }
+            if (group) group.committed = true
+            rpcDispatched = true
+            if (getConnectionEpoch(id) === startEpoch) {
+              delEpoch = invalidateConnection(id, true)
+            } else {
+              useSchemaStore().clearConnectionCache(id)
+            }
           }
           await api.deleteConnection(id)
         } finally {
@@ -281,6 +293,9 @@ export const useConnectionsStore = defineStore('connections', () => {
   }
 
   async function connect(connId: string): Promise<ConnectResult | null> {
+    if (isPendingTeardown(connId)) {
+      return null
+    }
     if (inflightConnects.has(connId)) {
       return inflightConnects.get(connId)!
     }
@@ -391,44 +406,58 @@ export const useConnectionsStore = defineStore('connections', () => {
       uiStore.notify('warning', '该连接有变更正在提交中', '请等待当前提交结果返回后再断开连接')
       return false
     }
-    const { group, startEpoch } = beginPendingTeardown(connId)
+    const usePendingTeardown = Boolean(
+      opts?.beforeClose || shouldCancelTransfers || opts?.canProceed || isPendingTeardown(connId),
+    )
+    let group: PendingTeardownGroup | null = null
+    let startEpoch = getConnectionEpoch(connId)
     let discEpoch = -1
     let abortedByBeforeClose = false
     let rpcDispatched = false
     let teardownEnded = false
     const releaseTeardown = () => {
-      if (!teardownEnded) {
+      if (!teardownEnded && group) {
         teardownEnded = true
         finishPendingTeardown(connId, group)
       }
     }
+    if (usePendingTeardown) {
+      const pending = beginPendingTeardown(connId)
+      group = pending.group
+      startEpoch = pending.startEpoch
+    } else {
+      discEpoch = invalidateConnection(connId, false)
+      rpcDispatched = true
+    }
     try {
       await enqueueLifecycle(connId, async () => {
         try {
-          if (wsStore.hasSubmittingTabs(connId) || (opts?.canProceed && !opts.canProceed())) {
-            abortedByBeforeClose = true
-            uiStore.notify('warning', '该连接有变更正在提交中', '请等待当前提交结果返回后再断开连接')
-            return
-          }
-          if (shouldCancelTransfers) {
-            await transferStore.cancelActiveTransfers(connId)
+          if (usePendingTeardown) {
             if (wsStore.hasSubmittingTabs(connId) || (opts?.canProceed && !opts.canProceed())) {
               abortedByBeforeClose = true
               uiStore.notify('warning', '该连接有变更正在提交中', '请等待当前提交结果返回后再断开连接')
               return
             }
-          }
-          if (opts?.beforeClose) {
-            const ok = await opts.beforeClose()
-            if (ok === false) {
-              abortedByBeforeClose = true
-              return
+            if (shouldCancelTransfers) {
+              await transferStore.cancelActiveTransfers(connId)
+              if (wsStore.hasSubmittingTabs(connId) || (opts?.canProceed && !opts.canProceed())) {
+                abortedByBeforeClose = true
+                uiStore.notify('warning', '该连接有变更正在提交中', '请等待当前提交结果返回后再断开连接')
+                return
+              }
             }
-          }
-          group.committed = true
-          rpcDispatched = true
-          if (getConnectionEpoch(connId) === startEpoch) {
-            discEpoch = invalidateConnection(connId, false)
+            if (opts?.beforeClose) {
+              const ok = await opts.beforeClose()
+              if (ok === false) {
+                abortedByBeforeClose = true
+                return
+              }
+            }
+            if (group) group.committed = true
+            rpcDispatched = true
+            if (getConnectionEpoch(connId) === startEpoch) {
+              discEpoch = invalidateConnection(connId, false)
+            }
           }
           await api.disconnect(connId)
         } finally {

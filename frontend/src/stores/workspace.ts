@@ -132,6 +132,7 @@ export interface DesignerTab {
   activeSection: DesignerSection
   dirty: boolean
   applying: boolean
+  hasUnknownOutcome?: boolean
   staleNotice: string
   loadedConnEpoch: number
 }
@@ -273,7 +274,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   function isDesignerTabDirty(tab: DesignerTab): boolean {
-    return tab.dirty || tab.applying
+    return tab.dirty || tab.applying || Boolean(tab.hasUnknownOutcome)
   }
 
   function hasSubmittingTabs(connectionId?: string): boolean {
@@ -2020,6 +2021,15 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         cancelLabel: '保留',
       })
       if (!ok) return
+    } else if (opts?.confirmDirty && tab.kind === 'designer' && tab.hasUnknownOutcome) {
+      const ok = await uiStore.requestConfirm({
+        title: '关闭含结果未知变更的表设计标签',
+        message: `表设计标签「${tab.title}」存在结果未知的结构变更尚未完成核实。关闭标签将丢失本地保留的草稿、执行报告与同端点核实入口 (不会改变数据库实际结果)，确认关闭吗？`,
+        tone: 'danger',
+        confirmLabel: '仍要关闭',
+        cancelLabel: '保留核实',
+      })
+      if (!ok) return
     } else if (opts?.confirmDirty && tab.kind === 'designer' && tab.dirty) {
       const ok = await uiStore.requestConfirm({
         title: '关闭未保存的表设计标签',
@@ -2837,6 +2847,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       activeSection: 'columns',
       dirty: false,
       applying: false,
+      hasUnknownOutcome: false,
       staleNotice: '',
       loadedConnEpoch: connStore.getConnectionEpoch(connectionId),
     })
@@ -2848,7 +2859,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   function setDesignerTabState(
     tabId: string,
     patch: Partial<
-      Pick<DesignerTab, 'mode' | 'title' | 'table' | 'activeSection' | 'dirty' | 'applying' | 'staleNotice' | 'loadedConnEpoch'>
+      Pick<
+        DesignerTab,
+        'mode' | 'title' | 'table' | 'activeSection' | 'dirty' | 'applying' | 'hasUnknownOutcome' | 'staleNotice' | 'loadedConnEpoch'
+      >
     >,
   ) {
     const tab = findDesignerTab(tabId)
@@ -2859,6 +2873,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     if (patch.activeSection !== undefined) tab.activeSection = patch.activeSection
     if (patch.dirty !== undefined) tab.dirty = patch.dirty
     if (patch.applying !== undefined) tab.applying = patch.applying
+    if (patch.hasUnknownOutcome !== undefined) tab.hasUnknownOutcome = patch.hasUnknownOutcome
     if (patch.staleNotice !== undefined) tab.staleNotice = patch.staleNotice
     if (patch.loadedConnEpoch !== undefined) tab.loadedConnEpoch = patch.loadedConnEpoch
   }
@@ -2924,17 +2939,24 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     return schemaStore.refreshSchemaAfterDDL(connectionId, effectiveDb, schema, { reloadObjects: true })
   }
 
-  async function closeTabsByConnection(connectionId: string): Promise<boolean> {
+  async function closeTabsByConnection(
+    connectionId: string,
+    opts?: { keepUnresolvedDesigner?: boolean },
+  ): Promise<boolean> {
     // Atomic all-or-nothing guard: if any tab on this connection is currently applying/submitting,
     // reject immediately without closing ANY tab.
     if (hasSubmittingTabs(connectionId)) {
       return false
     }
-    const toClose = tabs.value.filter((t) => t.connectionId === connectionId).map((t) => t.id)
+    const shouldKeep = (t: WorkspaceTab) =>
+      Boolean(opts?.keepUnresolvedDesigner && t.kind === 'designer' && t.hasUnknownOutcome)
+    const toClose = tabs.value
+      .filter((t) => t.connectionId === connectionId && !shouldKeep(t))
+      .map((t) => t.id)
     for (const id of toClose) {
       await closeTab(id)
     }
-    return !tabs.value.some((t) => t.connectionId === connectionId)
+    return !tabs.value.some((t) => t.connectionId === connectionId && !shouldKeep(t))
   }
 
   async function openOverviewQuery(tabId: string, objectName?: string): Promise<QueryTab | null> {

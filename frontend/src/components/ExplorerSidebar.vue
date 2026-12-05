@@ -640,7 +640,7 @@ async function onDisconnect(connId: string) {
         uiStore.notify('warning', '该连接有变更正在提交中', '请等待当前提交结果返回后再断开连接')
         return false
       }
-      return wsStore.closeTabsByConnection(connId)
+      return wsStore.closeTabsByConnection(connId, { keepUnresolvedDesigner: true })
     },
   })
   if (disconnected) {

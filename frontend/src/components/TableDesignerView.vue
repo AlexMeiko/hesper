@@ -379,6 +379,14 @@ watch(
   { immediate: true },
 )
 
+watch(
+  () => Boolean(unknownOutcomeState.value),
+  (hasUnknown) => {
+    wsStore.setDesignerTabState(props.tab.id, { hasUnknownOutcome: hasUnknown })
+  },
+  { immediate: true },
+)
+
 const isConnEpochStale = computed(
   () => connStore.getConnectionEpoch(props.tab.connectionId) !== props.tab.loadedConnEpoch,
 )
@@ -1277,9 +1285,15 @@ function buildPlanDraftPayload(): TableDesignSpec {
       }
     }
   }
-  if (isOracle.value && cloned.foreignKeys) {
+  if (cloned.foreignKeys) {
     for (const fk of cloned.foreignKeys) {
-      fk.onUpdate = ''
+      if (isOracle.value) {
+        fk.onUpdate = ''
+      }
+      const delAction = (fk.onDelete ?? '').trim().toUpperCase()
+      if (delAction !== 'SET NULL' && delAction !== 'SET DEFAULT') {
+        delete fk.onDeleteColumns
+      }
     }
   }
   return cloned

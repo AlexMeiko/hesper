@@ -199,7 +199,7 @@ function toggleDeleteSelectedRow() {
 }
 
 function openChangePlan() {
-  if (draftActionsLocked.value || isSavingConn.value) return
+  if (draftActionsLocked.value || isSavingConn.value || connStore.isPendingTeardown(props.tab.connectionId)) return
   if (gridEdit.activeEditor?.tabId === props.tab.id) {
     gridEdit.commitActiveEditor(props.tab.id)
   }

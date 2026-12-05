@@ -106,6 +106,7 @@ const isSavingConn = computed(() => (tab.value ? connStore.isSavingConnection(ta
 const canSubmit = computed(() => {
   if (!tab.value || !plan.value) return false
   if (previewLoading.value || isSubmitting.value || isSavingConn.value) return false
+  if (connStore.isPendingTeardown(tab.value.connectionId)) return false
   if (isCommitUnknown.value || isZeroSteps.value) return false
   if (applyInFlightConflict.value) return false
   if (isNotCommitted.value && !canRetrySamePlan.value) return false
@@ -389,7 +390,13 @@ async function submitPlan() {
   const curTab = tab.value
   const curPlan = plan.value
   if (!curTab || !curPlan || !canSubmit.value) return
-  if (connStore.isSavingConnection(curTab.connectionId) || wsStore.isBrowseTabStale(curTab)) return
+  if (
+    connStore.isSavingConnection(curTab.connectionId) ||
+    connStore.isPendingTeardown(curTab.connectionId) ||
+    wsStore.isBrowseTabStale(curTab)
+  ) {
+    return
+  }
 
   const seq = openSeq
   const activeTabId = curTab.id
@@ -424,6 +431,7 @@ async function submitPlan() {
       Boolean(liveTab) &&
       !wsStore.isBrowseTabStale(liveTab!) &&
       !connStore.isSavingConnection(liveTab!.connectionId) &&
+      !connStore.isPendingTeardown(liveTab!.connectionId) &&
       connStore.getConnectionEpoch(connId) === capturedConnEpoch
     )
   }
