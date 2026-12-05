@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { nextTick } from 'vue'
+import { defineComponent, nextTick } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { api } from '@/api/client'
@@ -22,6 +22,7 @@ import DDLReportModal from '@/components/DDLReportModal.vue'
 import ExplorerSidebar from '@/components/ExplorerSidebar.vue'
 import TableBrowseView from '@/components/TableBrowseView.vue'
 import TableDesignerView from '@/components/TableDesignerView.vue'
+import { useShortcuts } from '@/composables/useShortcuts'
 import { useConnectionsStore } from '@/stores/connections'
 import { useGridEditStore } from '@/stores/gridEdit'
 import { useSchemaStore } from '@/stores/schema'
@@ -3128,5 +3129,182 @@ describe('Phase 4 Transparent Table Designer UI (Gate 4)', () => {
     expect((createWrapper.find('[data-testid="designer-table-name-input"]').element as HTMLInputElement).value).toBe('')
     expect(createTab!.dirty).toBe(false)
     expect((createWrapper.find('[data-testid="designer-discard-drafts-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+  })
+
+  it('registers TableDesignPlanModal / prodConfirmOpen in uiStore modal stack, blocks Mod+K, prioritizes global dialogs on Escape even while applying, and unregisters cleanly', async () => {
+    const connStore = useConnectionsStore()
+    const wsStore = useWorkspaceStore()
+    const uiStore = useUiStore()
+
+    const prodConn = makeConn({
+      id: 'pg-stack',
+      name: 'prod-stack-pg',
+      driver: EngineType.EnginePostgres,
+      envColor: 'red',
+      readOnly: false,
+    })
+    connStore.connections = [prodConn]
+    connStore.activeMap['pg-stack'] = makeConnectResult({
+      connectionId: 'pg-stack',
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'app_db',
+      currentSchema: 'public',
+    })
+
+    vi.spyOn(api, 'previewTableDesign').mockResolvedValue({
+      mode: 'create',
+      engine: EngineType.EnginePostgres,
+      targetSnapshot: makeSnapshot({ connectionId: 'pg-stack' }),
+      planAtomicity: DDLAtomicity.AtomicityTransactional,
+      requiresTableRebuild: false,
+      steps: [{ index: 0, title: '建表', sql: 'CREATE TABLE "public"."stack_tbl" ("id" BIGINT PRIMARY KEY)' }],
+      canApply: true,
+      confirmTarget: 'prod-stack-pg/app_db/public/stack_tbl',
+    })
+    let resolveApply!: (r: MigrationReport) => void
+    vi.spyOn(api, 'applyTableDesign').mockImplementationOnce(
+      () =>
+        new Promise<MigrationReport>((resolve) => {
+          resolveApply = resolve
+        }),
+    )
+
+    // Mount global shortcut host first (matching App.vue lifecycle)
+    const ShortcutHost = defineComponent({
+      setup() {
+        useShortcuts()
+        return () => null
+      },
+    })
+    mount(ShortcutHost)
+
+    const tab = await wsStore.openTableDesigner('pg-stack', 'app_db', 'public', '')
+    const wrapper = mount(TableDesignerView, { props: { tab: tab!, active: true } })
+    await flushPromises()
+    expect(uiStore.designerModal).toBeNull()
+
+    // Open TableDesignPlanModal -> registered in uiStore and blocks Mod+K
+    await wrapper.find('[data-testid="designer-table-name-input"]').setValue('stack_tbl')
+    await wrapper.find('[data-testid="designer-preview-apply-btn"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="designer-plan-modal"]').exists()).toBe(true)
+    expect(uiStore.designerModal?.tabId).toBe(tab!.id)
+    expect(uiStore.hasOpenModal).toBe(true)
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true }))
+    await nextTick()
+    expect(uiStore.commandPaletteOpen).toBe(false)
+
+    // Open production confirm modal on top -> Mod+K stays blocked
+    await wrapper.find('[data-testid="designer-apply-btn"]').trigger('click')
+    await nextTick()
+    expect(wrapper.find('[data-testid="designer-prod-confirm-modal"]').exists()).toBe(true)
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true }))
+    await nextTick()
+    expect(uiStore.commandPaletteOpen).toBe(false)
+
+    // If a global dialog (CommandPalette) is opened above designer modals, Escape closes it FIRST
+    uiStore.openCommandPalette()
+    await nextTick()
+    expect(uiStore.commandPaletteOpen).toBe(true)
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    await nextTick()
+    expect(uiStore.commandPaletteOpen).toBe(false)
+    expect(wrapper.find('[data-testid="designer-prod-confirm-modal"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="designer-plan-modal"]').exists()).toBe(true)
+
+    // Next Escape closes prodConfirmOpen ONLY, leaving TableDesignPlanModal open
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    await nextTick()
+    expect(wrapper.find('[data-testid="designer-prod-confirm-modal"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="designer-plan-modal"]').exists()).toBe(true)
+
+    // Re-open prod confirm, start in-flight apply, then open CommandPalette -> Escape MUST close CommandPalette (not swallow it!) while keeping preview modal locked
+    await wrapper.find('[data-testid="designer-apply-btn"]').trigger('click')
+    await nextTick()
+    await wrapper.find('[data-testid="designer-prod-confirm-input"]').setValue('prod-stack-pg/app_db/public/stack_tbl')
+    const applyClick = wrapper.find('[data-testid="designer-prod-confirm-submit"]').trigger('click')
+    await nextTick()
+    expect(wrapper.find('[data-testid="designer-plan-modal"]').exists()).toBe(true)
+    expect((wrapper.find('[data-testid="designer-preview-close-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    uiStore.openCommandPalette()
+    await nextTick()
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    await nextTick()
+    expect(uiStore.commandPaletteOpen).toBe(false)
+    expect(wrapper.find('[data-testid="designer-plan-modal"]').exists()).toBe(true)
+
+    // Pressing Escape again while still applying MUST keep TableDesignPlanModal locked open
+    const lockedEsc = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+    window.dispatchEvent(lockedEsc)
+    await nextTick()
+    expect(lockedEsc.defaultPrevented).toBe(true)
+    expect(wrapper.find('[data-testid="designer-plan-modal"]').exists()).toBe(true)
+
+    // Finish apply with rolled_back -> modal closes & unregisters cleanly
+    resolveApply({
+      planAtomicity: DDLAtomicity.AtomicityTransactional,
+      overallStatus: 'rolled_back',
+      stepResults: [
+        {
+          index: 0,
+          targets: ['stack_tbl'],
+          title: '建表',
+          sql: 'CREATE TABLE "public"."stack_tbl" ("id" BIGINT PRIMARY KEY)',
+          outcome: StepOutcome.StepRolledBack,
+        },
+      ],
+      requireInspectDdl: false,
+      succeededCount: 0,
+      failedCount: 1,
+      unknownCount: 0,
+    })
+    await applyClick
+    await flushPromises()
+    uiStore.closeDdlReportModal()
+    await nextTick()
+    expect(wrapper.find('[data-testid="designer-plan-modal"]').exists()).toBe(false)
+    expect(uiStore.designerModal).toBeNull()
+    expect(uiStore.hasOpenModal).toBe(false)
+
+    // Reopen preview modal: tab switch (active -> false) unregisters cleanly; active -> true re-registers; Escape closes & unregisters
+    await wrapper.find('[data-testid="designer-preview-apply-btn"]').trigger('click')
+    await flushPromises()
+    expect(uiStore.designerModal?.tabId).toBe(tab!.id)
+
+    await wrapper.setProps({ active: false })
+    await nextTick()
+    expect(uiStore.designerModal).toBeNull()
+
+    await wrapper.setProps({ active: true })
+    await nextTick()
+    expect(uiStore.designerModal?.tabId).toBe(tab!.id)
+
+    // Unmount while modal is open unregisters cleanly
+    wrapper.unmount()
+    await nextTick()
+    expect(uiStore.designerModal).toBeNull()
+    expect(uiStore.hasOpenModal).toBe(false)
+
+    // Reverse mount order (TableDesignerView mounted BEFORE ShortcutHost): global dialog still closes first on Escape
+    const tab2 = await wsStore.openTableDesigner('pg-stack', 'app_db', 'public', '')
+    const wrapper2 = mount(TableDesignerView, { props: { tab: tab2!, active: true } })
+    mount(ShortcutHost)
+    await flushPromises()
+    await wrapper2.find('[data-testid="designer-table-name-input"]').setValue('stack_tbl_2')
+    await wrapper2.find('[data-testid="designer-preview-apply-btn"]').trigger('click')
+    await flushPromises()
+    uiStore.openCommandPalette()
+    await nextTick()
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    await nextTick()
+    expect(uiStore.commandPaletteOpen).toBe(false)
+    expect(wrapper2.find('[data-testid="designer-plan-modal"]').exists()).toBe(true)
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    await nextTick()
+    expect(wrapper2.find('[data-testid="designer-plan-modal"]').exists()).toBe(false)
+    expect(uiStore.designerModal).toBeNull()
   })
 })

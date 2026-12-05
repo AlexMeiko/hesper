@@ -1832,24 +1832,40 @@ watch(locale, () => {
   })
 })
 
-function onWindowKeydown(ev: KeyboardEvent) {
-  if (ev.key !== 'Escape' || !props.active) return
-  if (uiStore.confirmDialog || uiStore.sshSecretPrompt) return
+function handleDesignerModalEscape(): boolean {
   if (prodConfirmOpen.value) {
-    ev.preventDefault()
-    ev.stopPropagation()
     closeProdConfirm()
-    return
+    return true
   }
-  if (previewModalOpen.value && !uiStore.ddlReportModal) {
-    ev.preventDefault()
-    ev.stopPropagation()
+  if (previewModalOpen.value) {
     closePreviewModal()
+    return true
+  }
+  return false
+}
+
+watch(
+  [() => props.active, previewModalOpen, prodConfirmOpen],
+  ([isActive, previewOpen, prodOpen]) => {
+    if (isActive && (previewOpen || prodOpen)) {
+      uiStore.registerDesignerModal(props.tab.id, handleDesignerModalEscape)
+    } else {
+      uiStore.unregisterDesignerModal(props.tab.id)
+    }
+  },
+  { immediate: true },
+)
+
+function onWindowKeydown(ev: KeyboardEvent) {
+  if (ev.defaultPrevented || ev.key !== 'Escape' || !props.active) return
+  if (uiStore.hasNonDesignerModal) return
+  if (handleDesignerModalEscape()) {
+    ev.preventDefault()
   }
 }
 
 onMounted(() => {
-  window.addEventListener('keydown', onWindowKeydown, true)
+  window.addEventListener('keydown', onWindowKeydown, false)
   if (props.tab.mode === 'alter' && props.tab.table) {
     void loadLiveSpec()
   } else {
@@ -1860,7 +1876,8 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
-  window.removeEventListener('keydown', onWindowKeydown, true)
+  window.removeEventListener('keydown', onWindowKeydown, false)
+  uiStore.unregisterDesignerModal(props.tab.id)
 })
 </script>
 

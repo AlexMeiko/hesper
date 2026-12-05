@@ -140,6 +140,11 @@ export interface SSHSecretSubmission {
   saveSecret: boolean
 }
 
+export interface DesignerModalRegistration {
+  tabId: string
+  onEscape: () => boolean
+}
+
 /**
  * Centralized UI store owning global toasts and all modal overlays
  * so Esc priority handling and modal lifecycle stay in one predictable place.
@@ -169,6 +174,7 @@ export const useUiStore = defineStore('ui', () => {
   const ddlTarget = ref<DdlTarget | null>(null)
   const inspectedCell = ref<InspectedCell | null>(null)
   const changePlanTabId = ref<string | null>(null)
+  const designerModal = ref<DesignerModalRegistration | null>(null)
   const cleanupModal = ref<CleanupModalRequest | null>(null)
   const cleanupExecToken = ref<number | null>(null)
   let cleanupExecSeq = 0
@@ -247,6 +253,16 @@ export const useUiStore = defineStore('ui', () => {
 
   function closeChangePlanModal() {
     changePlanTabId.value = null
+  }
+
+  function registerDesignerModal(tabId: string, onEscape: () => boolean) {
+    designerModal.value = { tabId, onEscape }
+  }
+
+  function unregisterDesignerModal(tabId: string) {
+    if (designerModal.value?.tabId === tabId) {
+      designerModal.value = null
+    }
   }
 
   function openCleanupModal(req: CleanupModalRequest) {
@@ -398,7 +414,7 @@ export const useUiStore = defineStore('ui', () => {
     resolver?.(res)
   }
 
-  const hasOpenModal = computed(() => {
+  const hasNonDesignerModal = computed(() => {
     const gridEdit = useGridEditStore()
     return (
       Boolean(confirmDialog.value) ||
@@ -418,6 +434,8 @@ export const useUiStore = defineStore('ui', () => {
       Boolean(ddlTarget.value)
     )
   })
+
+  const hasOpenModal = computed(() => hasNonDesignerModal.value || Boolean(designerModal.value))
 
   /**
    * Closes only the topmost open modal, active cell popover, or active browse right drawer (matching visual z-order).
@@ -508,6 +526,11 @@ export const useUiStore = defineStore('ui', () => {
       closeTableDdl()
       return true
     }
+    if (designerModal.value) {
+      if (designerModal.value.onEscape()) {
+        return true
+      }
+    }
     if (gridEdit.activeEditor?.surface === 'popover') {
       gridEdit.closeCellEditor()
       return true
@@ -553,6 +576,7 @@ export const useUiStore = defineStore('ui', () => {
     ddlTarget,
     inspectedCell,
     changePlanTabId,
+    designerModal,
     cleanupModal,
     cleanupExecuting,
     ddlReportModal,
@@ -563,6 +587,7 @@ export const useUiStore = defineStore('ui', () => {
     confirmDialog,
     sshSecretPrompt,
     sshSecretSaveMode,
+    hasNonDesignerModal,
     hasOpenModal,
     openNewConnectionModal,
     openEditConnectionModal,
@@ -578,6 +603,8 @@ export const useUiStore = defineStore('ui', () => {
     closeInspector,
     openChangePlanModal,
     closeChangePlanModal,
+    registerDesignerModal,
+    unregisterDesignerModal,
     openCleanupModal,
     closeCleanupModal,
     beginCleanupExecution,
