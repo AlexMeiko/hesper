@@ -58,6 +58,10 @@ func (b *QueryBinding) ExecuteSQL(ctx context.Context, req dto.ExecuteSQLRequest
 	return b.svc.ExecuteSQL(ctx, req)
 }
 
+func (b *QueryBinding) ExplainSQL(ctx context.Context, req dto.ExplainSQLRequest) (*dto.ExplainResult, error) {
+	return b.svc.ExplainSQL(ctx, req)
+}
+
 func (b *QueryBinding) FetchResultPage(req dto.FetchResultPageRequest) (*dto.FetchResultPageResponse, error) {
 	return b.svc.FetchResultPage(req)
 }
