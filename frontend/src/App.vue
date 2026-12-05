@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted } from 'vue'
-import { Database, FilePlus2, GitCompareArrows, Loader2, Plus, Table2, TerminalSquare, Wrench, X } from 'lucide-vue-next'
+import { Database, FilePlus2, GitCompareArrows, Loader2, Network, Plus, Table2, TerminalSquare, Wrench, X } from 'lucide-vue-next'
 import { api } from '@/api/client'
 import { useDragResize } from '@/composables/useDragResize'
 import { useShortcuts } from '@/composables/useShortcuts'
@@ -20,6 +20,7 @@ import DatabaseOverviewView from './components/DatabaseOverviewView.vue'
 import DataExportModal from './components/DataExportModal.vue'
 import DataImportModal from './components/DataImportModal.vue'
 import DDLReportModal from './components/DDLReportModal.vue'
+import ERDiagramView from './components/ERDiagramView.vue'
 import ExplorerSidebar from './components/ExplorerSidebar.vue'
 import QueryTabView from './components/QueryTabView.vue'
 import SchemaDiffView from './components/SchemaDiffView.vue'
@@ -81,6 +82,11 @@ function tabTooltip(tab: WorkspaceTab): string {
   }
   if (tab.kind === 'schema_diff') {
     return `只读结构对比 · ${tab.title}`
+  }
+  if (tab.kind === 'er') {
+    const c = connStore.getConnection(tab.connectionId)
+    const scope = [tab.database, tab.schema].filter(Boolean).join('.')
+    return `ER 关系图 · ${c?.name || tab.connectionId}${scope ? ` · ${scope}` : ''}`
   }
   return tab.title
 }
@@ -167,6 +173,7 @@ onUnmounted(() => {
               <Database v-else-if="tab.kind === 'overview'" class="w-3.5 h-3.5 shrink-0 text-accent" />
               <Wrench v-else-if="tab.kind === 'designer'" class="w-3.5 h-3.5 shrink-0 text-warning" />
               <GitCompareArrows v-else-if="tab.kind === 'schema_diff'" class="w-3.5 h-3.5 shrink-0 text-accent" />
+              <Network v-else-if="tab.kind === 'er'" class="w-3.5 h-3.5 shrink-0 text-accent" />
               <TerminalSquare v-else class="w-3.5 h-3.5 shrink-0 text-accent" />
 
               <span class="truncate font-medium">{{ tab.title }}</span>
@@ -214,6 +221,7 @@ onUnmounted(() => {
                 <DatabaseOverviewView v-else-if="tab.kind === 'overview'" :tab="tab" :active="wsStore.activeTabId === tab.id" />
                 <TableDesignerView v-else-if="tab.kind === 'designer'" :tab="tab" :active="wsStore.activeTabId === tab.id" />
                 <SchemaDiffView v-else-if="tab.kind === 'schema_diff'" :tab="tab" :active="wsStore.activeTabId === tab.id" />
+                <ERDiagramView v-else-if="tab.kind === 'er'" :tab="tab" :active="wsStore.activeTabId === tab.id" />
                 <QueryTabView v-else :tab="tab" :active="wsStore.activeTabId === tab.id" />
               </div>
             </template>

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { FilePlus2, GitCompareArrows, Moon, Plug, Plus, Search, Settings, Sun, Table2 } from 'lucide-vue-next'
+import { FilePlus2, GitCompareArrows, Moon, Network, Plug, Plus, Search, Settings, Sun, Table2 } from 'lucide-vue-next'
 import { useConnectionsStore } from '@/stores/connections'
 import { useSchemaStore } from '@/stores/schema'
 import { useSettingsStore } from '@/stores/settings'
@@ -44,7 +44,11 @@ const entries = computed<PaletteEntry[]>(() => {
         const tab = wsStore.activeTab
         if (
           tab &&
-          (tab.kind === 'overview' || tab.kind === 'browse' || tab.kind === 'query' || tab.kind === 'designer')
+          (tab.kind === 'overview' ||
+            tab.kind === 'browse' ||
+            tab.kind === 'query' ||
+            tab.kind === 'designer' ||
+            tab.kind === 'er')
         ) {
           wsStore.openSchemaDiff({
             sourceConnectionId: tab.connectionId,
@@ -56,6 +60,43 @@ const entries = computed<PaletteEntry[]>(() => {
         } else {
           wsStore.openSchemaDiff()
         }
+      },
+    },
+    {
+      id: 'act-er-diagram',
+      kind: 'action',
+      label: '查看 ER 图 (ER Diagram)',
+      sub: '以只读交互画布可视化表结构与外键关系，支持导出 Mermaid 与 SVG',
+      run: () => {
+        const tab = wsStore.activeTab
+        if (tab && tab.kind === 'er') {
+          wsStore.setActiveTab(tab.id)
+          return
+        }
+        if (
+          tab &&
+          (tab.kind === 'overview' || tab.kind === 'browse' || tab.kind === 'query' || tab.kind === 'designer')
+        ) {
+          wsStore.openERDiagram(tab.connectionId, tab.database, tab.schema)
+          return
+        }
+        if (tab && tab.kind === 'schema_diff' && tab.sourceConnectionId) {
+          wsStore.openERDiagram(tab.sourceConnectionId, tab.sourceDatabase, tab.sourceSchema)
+          return
+        }
+        const activeConn = Object.values(connStore.activeMap).find((c) => !c.capabilities.viewDefinitionsOnly)
+        if (activeConn) {
+          wsStore.openERDiagram(activeConn.connectionId, activeConn.currentDb, activeConn.currentSchema ?? '')
+          return
+        }
+        const firstConn = connStore.connections.find(
+          (c) => !connStore.getActive(c.id)?.capabilities.viewDefinitionsOnly,
+        )
+        if (firstConn) {
+          wsStore.openERDiagram(firstConn.id, firstConn.params.defaultDatabase || '', '')
+          return
+        }
+        uiStore.openNewConnectionModal()
       },
     },
     {
@@ -190,6 +231,7 @@ function onKeydown(ev: KeyboardEvent) {
           <Plug v-else-if="item.kind === 'connection'" class="w-4 h-4 shrink-0 opacity-80" />
           <Plus v-else-if="item.id === 'act-new-conn'" class="w-4 h-4 shrink-0 opacity-80" />
           <GitCompareArrows v-else-if="item.id === 'act-schema-diff'" class="w-4 h-4 shrink-0 opacity-80" />
+          <Network v-else-if="item.id === 'act-er-diagram'" class="w-4 h-4 shrink-0 opacity-80" />
           <Settings v-else-if="item.id === 'act-settings'" class="w-4 h-4 shrink-0 opacity-80" />
           <Sun v-else-if="settings.theme === 'dark'" class="w-4 h-4 shrink-0 opacity-80" />
           <Moon v-else class="w-4 h-4 shrink-0 opacity-80" />

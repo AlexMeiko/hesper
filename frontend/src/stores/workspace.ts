@@ -158,7 +158,16 @@ export interface SchemaDiffTab {
   targetSchema: string
 }
 
-export type WorkspaceTab = BrowseTab | QueryTab | OverviewTab | DesignerTab | SchemaDiffTab
+export interface ERTab {
+  id: string
+  kind: 'er'
+  title: string
+  connectionId: string
+  database: string
+  schema: string
+}
+
+export type WorkspaceTab = BrowseTab | QueryTab | OverviewTab | DesignerTab | SchemaDiffTab | ERTab
 
 function makeId(prefix: string): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -288,6 +297,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   function findSchemaDiffTab(tabId: string): SchemaDiffTab | undefined {
     return tabs.value.find((t): t is SchemaDiffTab => t.id === tabId && t.kind === 'schema_diff')
+  }
+
+  function findERTab(tabId: string): ERTab | undefined {
+    return tabs.value.find((t): t is ERTab => t.id === tabId && t.kind === 'er')
   }
 
   function isQueryTabDirty(tab: QueryTab): boolean {
@@ -3185,6 +3198,67 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     if (patch.targetSchema !== undefined) tab.targetSchema = patch.targetSchema
   }
 
+  /**
+   * Opens or reuses a read-only 5-engine Visual ER Diagram workspace tab for (connectionId, database, schema).
+   */
+  function openERDiagram(
+    connectionId: string,
+    database = '',
+    schema = '',
+  ): ERTab | null {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    if (!connectionId || connStore.isPendingTeardown(connectionId)) {
+      return null
+    }
+    const active = connStore.getActive(connectionId)
+    if (active?.capabilities.viewDefinitionsOnly) {
+      return null
+    }
+    const conn = connStore.getConnection(connectionId)
+    const effectiveDb = schemaStore.resolveEffectiveDatabase(
+      connectionId,
+      database || active?.currentDb || conn?.params.defaultDatabase || '',
+    )
+    const effectiveSchema = schema ?? ''
+
+    const existing = tabs.value.find(
+      (t): t is ERTab =>
+        t.kind === 'er' &&
+        t.connectionId === connectionId &&
+        t.database === effectiveDb &&
+        t.schema === effectiveSchema,
+    )
+    if (existing) {
+      setActiveTab(existing.id)
+      return existing
+    }
+
+    const scopeLabel = [effectiveDb || conn?.name || '', effectiveSchema].filter(Boolean).join('.')
+    const tab: ERTab = reactive({
+      id: makeId('er'),
+      kind: 'er',
+      title: scopeLabel ? `ER 图 · ${scopeLabel}` : 'ER 图',
+      connectionId,
+      database: effectiveDb,
+      schema: effectiveSchema,
+    })
+    tabs.value.push(tab)
+    setActiveTab(tab.id)
+    return tab
+  }
+
+  function setERTabState(
+    tabId: string,
+    patch: Partial<Pick<ERTab, 'title' | 'database' | 'schema'>>,
+  ) {
+    const tab = findERTab(tabId)
+    if (!tab) return
+    if (patch.title !== undefined) tab.title = patch.title
+    if (patch.database !== undefined) tab.database = patch.database
+    if (patch.schema !== undefined) tab.schema = patch.schema
+  }
+
   async function closeTabsByConnection(
     connectionId: string,
     opts?: { keepUnresolvedDesigner?: boolean },
@@ -3397,6 +3471,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     findOverviewTab,
     findDesignerTab,
     findSchemaDiffTab,
+    findERTab,
     isQueryTabDirty,
     isQueryTabReady,
     isBrowseTabDirty,
@@ -3417,6 +3492,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     applyTableDesignResult,
     openSchemaDiff,
     setSchemaDiffTabState,
+    openERDiagram,
+    setERTabState,
     openDatabaseOverview,
     refreshOverviewTab,
     handleInvalidatedSchemas,

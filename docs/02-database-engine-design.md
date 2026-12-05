@@ -344,6 +344,9 @@ type MigrationReport struct {
 - **五引擎只读表结构对比 (`internal/schemadiff` + `SchemaDiffService.CompareSchemas`)**：
   - **复用表设计器元数据探测 (`driver.TableDesignInspector`)**：完整覆盖 MySQL / MariaDB / PostgreSQL / SQLite / Oracle 五引擎，100% 只读 (只读与可写连接均可对比，绝不写入源库或目标库)。支持整库/整 Schema 对比及单表对 (`SourceTable`/`TargetTable`) 对比，输出五态表分类 (`identical` / `only_in_source` / `only_in_target` / `modified` / `unsupported`) 以及列、索引、外键、CHECK 约束与表选项的逐项 `FieldChange` 差异。
   - **预览态同方言同步 DDL**：当源与目标同引擎 (含 MySQL / MariaDB 兼容) 时，复用 `internal/designer.BuildPlan` 按外键拓扑序生成 `only_in_source` 的 `CREATE TABLE`、为 `modified` 生成针对目标库/Schema 的 `ALTER TABLE` 或 SQLite 12 步安全重建脚本，对 `only_in_target` 仅输出注释态 `-- DROP TABLE ...;` 提醒、绝不静默删表；跨引擎对比设置 `SameEngine=false`、清空 `SyncSQL` 并返回明确警示。
+- **五引擎只读可视化 ER 关系图 (`ERService.GetSchemaERGraph` + `ERBinding`)**:
+  - **100% 只读元数据探测与安全校验**：复用 Track A 元数据池 (`MetaInspector.ListTables` + `driver.TableDesignInspector.InspectTableDesign`) 覆盖 MySQL 8.4 / MariaDB 11.4 / PostgreSQL 16 / SQLite 3.54.1 / Oracle 23ai/26ai Free 五引擎，只读与可写连接均可调用，绝不修改目标库；校验连接与目标库合法性 (强制校验 Oracle 固定 `service` 与 PostgreSQL / Oracle 非空 Schema)，按确定性顺序排序并强制 `MaxTables` 截断上限 (默认 `200`，硬上限 `500`，超限时置 `Truncated=true` 并附清晰提示)，单表缺少权限或元数据异常时记录告警并优雅降级而非令整图失败。
+  - **精准基数推导与外键语义**：对每条外键生成确定性 `ID`，准确标注 `IsForeignKey` / `IsUnique` 与预估行数 `EstimatedRows`；仅当 `SourceColumns` 列集合匹配源表主键或非部分 (`WhereClause == ""`)、非表达式 (`!IsExpression`) 的 `UNIQUE` 索引时推断 `Cardinality="1:1"`，否则一律推断为 `"1:N"`；完整支持复合多列外键、自引用外键 (`SourceTable == TargetTable` 且 `!ExternalTarget`)，并在目标 Schema 与当前图不同或目标表不在返回节点集内时明确置位 `CrossSchema` 与 `ExternalTarget`。
 
 ## Oracle 引擎支持与边界
 

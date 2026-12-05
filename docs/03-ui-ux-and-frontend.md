@@ -60,7 +60,7 @@
 | :--- | :--- |
 | `useConnectionsStore` | 连接列表、在线态（`activeMap`）、并发连接去重与后端下发的 `Capabilities` |
 | `useSchemaStore` | 左侧虚拟树已加载库/Schema/表对象与补全字典缓存，含在途请求去重及按连接代次/请求序号防乱序覆写 |
-| `useWorkspaceStore` | 打开的 Tab (`BrowseTab` / `QueryTab` / `OverviewTab` / `DesignerTab` / `SchemaDiffTab`)、统一 Tab 修改 Actions、未保存草稿关闭门禁、当前在途 `execID`、EXPLAIN 执行计划态、只读快照行 (`markRaw`)、以及**后端权威回报的 `SessionState`** (前端严禁自行推断事务是否已结束) |
+| `useWorkspaceStore` | 打开的 Tab (`BrowseTab` / `QueryTab` / `OverviewTab` / `DesignerTab` / `SchemaDiffTab` / `ERTab`)、统一 Tab 修改 Actions、未保存草稿关闭门禁、当前在途 `execID`、EXPLAIN 执行计划态、只读快照行 (`markRaw`)、以及**后端权威回报的 `SessionState`** (前端严禁自行推断事务是否已结束) |
 | `useUiStore` | 全局 Toast 通知与全部浮窗状态（连接/设置/DDL/值预览/快速跳转/二次确认框），统一管理 `Esc` 关闭层级栈 |
 | `useSettingsStore` | 外观主题 (跟随系统/亮色/暗色)、字号缩放与统一行高指标 (`densityMetrics`)、侧栏宽度、默认页大小、不可见空白符显示开关、单元格编辑方式 (`gridEditSurface`: 默认贴附气泡 / 可切右侧常驻可关闭面板) 及面板宽度、草稿新增行位置 (`draftInsertPosition`: 默认置顶 / 可切置底) |
 | `useGridEditStore` | 按 `tabId` 绑定读取页连接代次的未提交草稿 (增/改/删单元格)、Undo/Redo 栈、单飞行提交门禁、`unknown` 冻结摘要与原目标核对状态、分标签右侧编辑面板开关状态、以及气泡 / 右侧面板 / `ValueInspector` 三端共享编辑缓冲 |
@@ -144,6 +144,11 @@
 - **多入口直达与只读工作区 (`SchemaDiffTab`)**：在库管理总览顶部提供 `[结构对比]`、对象浏览器库/Schema/SQLite 节点右键菜单提供 `结构对比`、`Ctrl+K` 命令面板提供 `结构对比 (Schema Diff)`，点击即打开或复用 `kind: 'schema_diff'` 标签页 (五引擎只读与可写连接均开放)。
 - **源/目标选择与五态筛选**：顶部提供源端与目标端级联选择器 (连接 -> 数据库 -> PG/Oracle Schema) 与一键 `[互换]`，点击 `[开始对比]` 调用 `api.compareSchemas`；结果顶部展示五态统计卡片 (`仅源库` / `仅目标库` / `有差异` / `一致` / `不支持`)、状态筛选胶囊与表名搜索。
 - **细粒度并排差异与同步 DDL 预览**：左侧列出筛选后的表清单及差异计数/SQLite `需重建` 标识；右侧主区并排展示列、索引、外键、检查约束与表选项的具体字段变更 (`targetValue -> sourceValue`)、不支持原因及本表同步 SQL 片段；底部可折叠「同步 DDL 预览」面板提供 `[复制同步 SQL]` 与 `[在查询标签打开]`——非 Oracle 同方言目标可一键打开至目标查询标签审阅，Oracle 目标保持只读复制并禁用打开至查询标签 (明示自由 SQL 编辑器为受限只读)，跨引擎对比清晰提示仅同方言目标自动生成同步 DDL。
+
+### 4.8 五引擎可视化 ER 关系图 (`ERDiagramView`)
+- **多入口直达与只读工作区 (`ERTab`)**：在库管理总览顶部提供 `[ER 图]`、对象浏览器库/Schema/SQLite 节点右键菜单提供 `查看 ER 图`、`Ctrl+K` 命令面板提供 `查看 ER 图 (ER Diagram)`，按 `(connectionId, database, schema)` 自动复用已有 `kind: 'er'` 标签页并遵循 `isPendingTeardown` 拆连接门禁 (五引擎只读与可写连接均开放)。
+- **纯 TypeScript 布局与导出引擎 (`utils/erLayout.ts`，零新增第三方依赖)**：采用确定性拓扑层级算法将外键父表置于子表上游 (支持循环引用确定性回退，并将孤立表排布于下方无重叠网格)，根据卡片实时相对 X 坐标动态选择左/右列锚点生成平滑三次贝塞尔连线与自引用弧线；支持一键导出自包含且严格 XML 转义的独立 `.svg` 矢量图，以及合法转义的 Mermaid `erDiagram` 代码 (`||--||` 表示 `1:1`，`}o--||` 表示 `1:N`，跨 Schema / 外部目标以清晰注释记录)。
+- **交互画布、详情检视与诚实状态横幅**：顶部工具栏提供 PG/Oracle Schema 切换器、搜索框 (淡化非匹配卡片并高亮匹配表与相连外键)、`显示类型` / `仅显示键列` 开关、`自动布局`、缩放 `-`/`+`/`适配画布` (`25%-200%` 滚轮缩放)、`复制 Mermaid`、`导出 SVG` / 复制源码与刷新；画布支持拖拽背景平移、拖拽表卡片实时重算 SVG 路径，点击表或外键连线高亮一跳邻域并在底部详情栏展示约束名、列映射 (`src -> tgt`)、`1:1`/`1:N`、`ON UPDATE`/`ON DELETE` 及 `跨 Schema` / `外部目标` 徽标；表卡片头部内置 `[浏览]` (`openTableBrowse`) 与 `[设计]` (`openTableDesigner`) 快捷跳转，顶部对 `truncated` 表数截断、后端 `warnings`、跨 Schema / 外部目标外键及空库/错误状态给出清晰诚实提示。
 
 ---
 
