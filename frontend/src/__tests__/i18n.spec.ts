@@ -15,6 +15,7 @@ import {
   allMessages,
   extractPlaceholders,
   formatMessage,
+  getActiveLocale,
   getAllLocaleKeys,
   localeModules,
   matchSupportedLocale,
@@ -173,6 +174,68 @@ describe('i18n locale normalization and first-launch auto-detection', () => {
     expect(settings.localePreference).toBe('system')
     expect(settings.locale).toBe('en-US')
   })
+
+  it('falls back safely to system locale when localStorage throws outside Pinia or during store init', () => {
+    localStorage.setItem(LOCALE_STORAGE_KEY, 'zh-CN')
+    setNavigatorLocales('fr-FR', ['fr-FR'])
+    const origGetItem = localStorage.getItem.bind(localStorage)
+    const getItemSpy = vi.spyOn(localStorage, 'getItem').mockImplementation((key: string) => {
+      if (key === LOCALE_STORAGE_KEY) {
+        throw new DOMException('SecurityError')
+      }
+      return origGetItem(key)
+    })
+
+    // Outside active Pinia: resolveFallbackActiveLocale catches storage error and falls back to resolveSystemLocale()
+    setActivePinia(undefined)
+    expect(getActiveLocale()).toBe('en-US')
+    expect(t('core.topbar.quickJump')).toBe('Quick Jump')
+    expect(getItemSpy).toHaveBeenCalledWith(LOCALE_STORAGE_KEY)
+
+    // Inside Pinia init: readStoredLocalePreference catches storage error and defaults to 'system'
+    getItemSpy.mockClear()
+    setActivePinia(createPinia())
+    const settings = useSettingsStore()
+    expect(getItemSpy).toHaveBeenCalledWith(LOCALE_STORAGE_KEY)
+    expect(settings.localePreference).toBe('system')
+    expect(settings.locale).toBe('en-US')
+  })
+
+  it('keeps runtime languagechange precedence over an in-flight startup loadAppInfo() response', async () => {
+    localStorage.clear()
+    setNavigatorLocales('zh-CN', ['zh-CN'])
+    setActivePinia(createPinia())
+
+    const settings = useSettingsStore()
+    const updater = useUpdaterStore()
+    expect(settings.locale).toBe('zh-CN')
+
+    let resolveAppInfo!: (info: AppInfo) => void
+    vi.spyOn(api, 'getAppInfo').mockImplementation(
+      () =>
+        new Promise<AppInfo>((resolve) => {
+          resolveAppInfo = resolve
+        }),
+    )
+
+    const pending = updater.loadAppInfo()
+
+    // While getAppInfo() is in-flight, the runtime dispatches a languagechange to en-GB
+    setNavigatorLocales('en-GB', ['en-GB'])
+    window.dispatchEvent(new Event('languagechange'))
+    expect(settings.detectedSystemLocale).toBe('en-US')
+    expect(settings.detectedSystemLocaleTag).toBe('en-GB')
+    expect(settings.locale).toBe('en-US')
+
+    // Stale startup OS locale resolves afterward and must NOT override the newer languagechange
+    resolveAppInfo(makeAppInfo({ systemLocale: 'zh-CN' }))
+    await pending
+
+    expect(settings.detectedSystemLocale).toBe('en-US')
+    expect(settings.detectedSystemLocaleTag).toBe('en-GB')
+    expect(settings.locale).toBe('en-US')
+    expect(document.documentElement.lang).toBe('en-US')
+  })
 })
 
 describe('SettingsModal language selector and localStorage persistence', () => {
@@ -272,6 +335,42 @@ describe('SettingsModal language selector and localStorage persistence', () => {
     const badgeText = wrapper.find('[data-testid="detected-system-locale"]').text()
     expect(badgeText).toContain('English (en-GB)')
     expect(badgeText).not.toContain('zh-CN')
+  })
+
+  it('shows inline session-only warning in SettingsModal when localStorage.setItem throws and clears it on recovery', async () => {
+    vi.spyOn(api, 'isWailsRuntime').mockReturnValue(false)
+    const settings = useSettingsStore()
+    const uiStore = useUiStore()
+    uiStore.openSettingsModal()
+
+    const wrapper = mount(SettingsModal)
+    await nextTick()
+    expect(wrapper.find('[data-testid="locale-storage-warning"]').exists()).toBe(false)
+
+    const setItemSpy = vi.spyOn(localStorage, 'setItem').mockImplementation(() => {
+      throw new DOMException('QuotaExceededError')
+    })
+
+    await wrapper.find('[data-testid="locale-option-en-US"]').trigger('click')
+    await nextTick()
+
+    expect(setItemSpy).toHaveBeenCalledWith(LOCALE_STORAGE_KEY, 'en-US')
+    expect(settings.localePreference).toBe('en-US')
+    expect(settings.locale).toBe('en-US')
+    expect(settings.localeStorageFailed).toBe(true)
+    const warning = wrapper.find('[data-testid="locale-storage-warning"]')
+    expect(warning.exists()).toBe(true)
+    expect(warning.text()).toContain('current session only')
+
+    // Subsequent successful save clears the warning banner
+    setItemSpy.mockRestore()
+    await wrapper.find('[data-testid="locale-option-zh-CN"]').trigger('click')
+    await nextTick()
+
+    expect(settings.localePreference).toBe('zh-CN')
+    expect(settings.localeStorageFailed).toBe(false)
+    expect(localStorage.getItem(LOCALE_STORAGE_KEY)).toBe('zh-CN')
+    expect(wrapper.find('[data-testid="locale-storage-warning"]').exists()).toBe(false)
   })
 })
 

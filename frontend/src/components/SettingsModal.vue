@@ -303,6 +303,15 @@ const draftPositionOptions = computed<
             </div>
           </button>
         </div>
+
+        <div
+          v-if="settings.localeStorageFailed"
+          data-testid="locale-storage-warning"
+          class="rounded-md border border-warning/40 bg-warning-soft px-3 py-2 flex items-start gap-2 text-xs text-warning"
+        >
+          <AlertCircle class="w-4 h-4 shrink-0 mt-0.5" />
+          <span>{{ t('core.settings.language.storageWarning') }}</span>
+        </div>
       </section>
 
       <div class="border-t border-border" />

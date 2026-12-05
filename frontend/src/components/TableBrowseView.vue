@@ -320,6 +320,7 @@ function openNewQueryFromTable() {
     props.tab.schema,
     buildQuickSelectSQL(props.tab.schema, props.tab.table, dialect.value),
     t('wb.common.queryObjectTitle', { name: props.tab.table }),
+    { titleI18n: { key: 'wb.common.queryObjectTitle', params: { name: props.tab.table } } },
   )
 }
 

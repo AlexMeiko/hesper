@@ -12,6 +12,7 @@ import {
   type TableDetail,
   type TableEditability,
 } from '@/api/types'
+import { t } from '@/i18n'
 import { formatTablePath } from './tableMeta'
 
 export interface TableWriteCapabilities {
@@ -51,7 +52,7 @@ export function formatConnectionTargetSummary(
   const tablePath = formatTablePath(database, schema, table, hasDatabases)
   if (!conn) return tablePath
   if (conn.driver === EngineType.EngineSQLite) {
-    const fp = conn.params.filePath || '(未配置路径)'
+    const fp = conn.params.filePath || t('wb.gridEdit.unconfiguredPath')
     return `sqlite://${fp} · ${tablePath}`
   }
   const host = conn.params.host || '127.0.0.1'
@@ -125,16 +126,16 @@ export function findColumnIndex(columns: ColumnMeta[], colName: string): number 
  * without assuming every non-insertable column is a generated column (e.g. BLOB columns).
  */
 export function getNonInsertableCellLabel(colDetail?: ColumnDetail): string {
-  if (colDetail?.generatedKind) return '自动生成'
-  if (colDetail?.identityKind === 'always') return '自增标识'
-  return '只读'
+  if (colDetail?.generatedKind) return t('wb.gridEdit.labelGenerated')
+  if (colDetail?.identityKind === 'always') return t('wb.gridEdit.labelIdentity')
+  return t('wb.gridEdit.labelReadOnly')
 }
 
 export function getNonInsertableCellReason(colDetail?: ColumnDetail): string {
   if (colDetail?.readOnlyReason) return colDetail.readOnlyReason
-  if (colDetail?.generatedKind) return '生成列由数据库自动计算，不可手动写入'
-  if (colDetail?.identityKind === 'always') return 'IDENTITY ALWAYS 列由数据库自动生成，不可手动写入'
-  return '该列不允许手动插入'
+  if (colDetail?.generatedKind) return t('wb.gridEdit.reasonGeneratedInsert')
+  if (colDetail?.identityKind === 'always') return t('wb.gridEdit.reasonIdentityAlwaysInsert')
+  return t('wb.gridEdit.reasonNotInsertable')
 }
 
 /**
@@ -164,42 +165,45 @@ export function getTableWriteCapabilities(
   }
 
   if (detailError) {
+    const reason = t('wb.gridEdit.detailLoadFailed')
     return {
       canInsert: false,
       canMutateExisting: false,
       detailLoaded: false,
-      lockedReason: '表列结构加载失败，已锁定网格编辑',
-      mutateLockedReason: '表列结构加载失败，已锁定网格编辑',
+      lockedReason: reason,
+      mutateLockedReason: reason,
       columnMap,
     }
   }
 
   if (connReadOnly) {
+    const reason = t('wb.gridEdit.connReadOnly')
     return {
       canInsert: false,
       canMutateExisting: false,
       detailLoaded,
-      lockedReason: '当前连接为只读模式，禁止网格写入',
-      mutateLockedReason: '当前连接为只读模式，禁止网格写入',
+      lockedReason: reason,
+      mutateLockedReason: reason,
       columnMap,
     }
   }
 
   if (!effectiveEditability) {
+    const reason = t('wb.gridEdit.loadingEditability')
     return {
       canInsert: false,
       canMutateExisting: false,
       detailLoaded,
-      lockedReason: '正在加载表可写能力...',
-      mutateLockedReason: '正在加载表可写能力...',
+      lockedReason: reason,
+      mutateLockedReason: reason,
       columnMap,
     }
   }
 
-  const reasonsText = (effectiveEditability.reasons ?? []).filter(Boolean).join('；')
+  const reasonsText = (effectiveEditability.reasons ?? []).filter(Boolean).join(t('wb.common.reasonSep'))
 
   if (!effectiveEditability.canWrite) {
-    const reason = reasonsText || '当前对象不可写入 (例如视图或只读连接)'
+    const reason = reasonsText || t('wb.gridEdit.objectNotWritable')
     return {
       canInsert: false,
       canMutateExisting: false,
@@ -211,7 +215,7 @@ export function getTableWriteCapabilities(
   }
 
   if (!effectiveEditability.batchTransactional) {
-    const reason = reasonsText || '当前存储引擎不支持事务整批提交，已禁止网格写入'
+    const reason = reasonsText || t('wb.gridEdit.nonTransactionalEngine')
     return {
       canInsert: false,
       canMutateExisting: false,
@@ -223,12 +227,13 @@ export function getTableWriteCapabilities(
   }
 
   if (!detailLoaded) {
+    const reason = t('wb.gridEdit.loadingColumnMeta')
     return {
       canInsert: false,
       canMutateExisting: false,
       detailLoaded: false,
-      lockedReason: '正在加载列级可写元数据...',
-      mutateLockedReason: '正在加载列级可写元数据...',
+      lockedReason: reason,
+      mutateLockedReason: reason,
       columnMap,
     }
   }
@@ -244,7 +249,7 @@ export function getTableWriteCapabilities(
     lockedReason: '',
     mutateLockedReason: hasStableIdentity
       ? ''
-      : reasonsText || '当前表无主键或非空唯一键，仅支持新增行，不可行内修改或删除已有行',
+      : reasonsText || t('wb.gridEdit.noStableIdentity'),
     columnMap,
   }
 }
@@ -262,30 +267,30 @@ export function getRowMutationGuard(
   if (!caps.canMutateExisting) {
     return {
       canMutate: false,
-      reason: caps.mutateLockedReason || caps.lockedReason || '当前表不支持修改或删除已有行',
+      reason: caps.mutateLockedReason || caps.lockedReason || t('wb.gridEdit.cannotMutateExisting'),
     }
   }
   if (!row) {
-    return { canMutate: false, reason: '行数据不可用' }
+    return { canMutate: false, reason: t('wb.gridEdit.rowUnavailable') }
   }
   const keyColumns = editability?.keyColumns ?? []
   if (keyColumns.length === 0) {
-    return { canMutate: false, reason: '缺少稳定唯一键列，无法定位该行' }
+    return { canMutate: false, reason: t('wb.gridEdit.missingKeyColumns') }
   }
   for (const keyCol of keyColumns) {
     const idx = findColumnIndex(columns, keyCol)
     if (idx < 0) {
-      return { canMutate: false, reason: `结果集中缺少稳定键列 "${keyCol}"，无法安全定位该行` }
+      return { canMutate: false, reason: t('wb.gridEdit.keyColMissingInResult', { col: keyCol }) }
     }
     const cell = row[idx]
     if (!cell || cell.kind === ValueKind.KindNull) {
-      return { canMutate: false, reason: `稳定键列 "${keyCol}" 值为 NULL，禁止修改或删除` }
+      return { canMutate: false, reason: t('wb.gridEdit.keyColNull', { col: keyCol }) }
     }
     if (cell.truncated) {
-      return { canMutate: false, reason: `稳定键列 "${keyCol}" 原值已截断，禁止修改或删除` }
+      return { canMutate: false, reason: t('wb.gridEdit.keyColTruncated', { col: keyCol }) }
     }
     if (cell.kind === ValueKind.KindBinary) {
-      return { canMutate: false, reason: `稳定键列 "${keyCol}" 为二进制类型，暂不支持网格修改或删除` }
+      return { canMutate: false, reason: t('wb.gridEdit.keyColBinary', { col: keyCol }) }
     }
   }
   return { canMutate: true, reason: '' }
@@ -335,7 +340,7 @@ export function getCellEditGuard(opts: {
         editable: false,
         allowNull: false,
         allowDefault: false,
-        reason: caps.lockedReason || '当前表禁止新增行',
+        reason: caps.lockedReason || t('wb.gridEdit.insertDisabled'),
         isMultiline,
         isJson,
       }
@@ -345,7 +350,7 @@ export function getCellEditGuard(opts: {
         editable: false,
         allowNull: false,
         allowDefault: false,
-        reason: '缺少列级可写元数据，禁止写入',
+        reason: t('wb.gridEdit.missingColMetaWrite'),
         isMultiline,
         isJson,
       }
@@ -365,7 +370,7 @@ export function getCellEditGuard(opts: {
         editable: false,
         allowNull: false,
         allowDefault: false,
-        reason: colDetail.readOnlyReason || '二进制列暂不支持文本网格录入',
+        reason: colDetail.readOnlyReason || t('wb.gridEdit.binaryInsertUnsupported'),
         isMultiline: false,
         isJson: false,
       }
@@ -385,7 +390,7 @@ export function getCellEditGuard(opts: {
       editable: false,
       allowNull: false,
       allowDefault: false,
-      reason: '该行已标记待删除，取消删除标记后可编辑',
+      reason: t('wb.gridEdit.rowMarkedDeleted'),
       isMultiline,
       isJson,
     }
@@ -407,7 +412,7 @@ export function getCellEditGuard(opts: {
       editable: false,
       allowNull: false,
       allowDefault: false,
-      reason: '缺少列级可写元数据，禁止修改',
+      reason: t('wb.gridEdit.missingColMetaUpdate'),
       isMultiline,
       isJson,
     }
@@ -417,10 +422,10 @@ export function getCellEditGuard(opts: {
     const reason =
       colDetail.readOnlyReason ||
       (colDetail.generatedKind
-        ? '生成列由数据库自动计算，不可修改'
+        ? t('wb.gridEdit.reasonGeneratedUpdate')
         : colDetail.identityKind === 'always'
-          ? 'IDENTITY ALWAYS 列不可手动修改'
-          : '该列不可修改')
+          ? t('wb.gridEdit.reasonIdentityAlwaysUpdate')
+          : t('wb.gridEdit.reasonNotUpdatable'))
     return { editable: false, allowNull: false, allowDefault: false, reason, isMultiline, isJson }
   }
 
@@ -429,7 +434,7 @@ export function getCellEditGuard(opts: {
       editable: false,
       allowNull: false,
       allowDefault: false,
-      reason: '原值已被后端截断，为防并发校验误判禁止网格修改',
+      reason: t('wb.gridEdit.cellTruncatedUpdate'),
       isMultiline,
       isJson,
     }
@@ -440,7 +445,7 @@ export function getCellEditGuard(opts: {
       editable: false,
       allowNull: false,
       allowDefault: false,
-      reason: colDetail.readOnlyReason || '二进制列暂不支持网格文本修改',
+      reason: colDetail.readOnlyReason || t('wb.gridEdit.binaryUpdateUnsupported'),
       isMultiline: false,
       isJson: false,
     }

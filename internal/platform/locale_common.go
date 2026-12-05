@@ -1,6 +1,9 @@
 package platform
 
-import "strings"
+import (
+	"strings"
+	"unicode/utf16"
+)
 
 func detectLocaleFromEnv(getenv func(string) string) string {
 	for _, key := range []string{"LC_ALL", "LC_MESSAGES", "LANG"} {
@@ -14,6 +17,26 @@ func detectLocaleFromEnv(getenv func(string) string) string {
 				return loc
 			}
 		}
+	}
+	return ""
+}
+
+// parseFirstPreferredUILanguage parses a Windows multi-sz UTF-16 buffer (PZZWSTR)
+// returned by GetUserPreferredUILanguages and returns the first valid normalized locale tag.
+func parseFirstPreferredUILanguage(buf []uint16) string {
+	start := 0
+	for start < len(buf) {
+		end := start
+		for end < len(buf) && buf[end] != 0 {
+			end++
+		}
+		if end == start {
+			break
+		}
+		if loc := normalizeLocaleTag(string(utf16.Decode(buf[start:end]))); loc != "" {
+			return loc
+		}
+		start = end + 1
 	}
 	return ""
 }

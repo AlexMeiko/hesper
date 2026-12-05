@@ -81,8 +81,8 @@
 
 ### 多语言界面 (简体中文 / English)
 
-- **首次启动自动跟随系统语言**：默认采用「跟随系统 (自动)」(`system`) 策略，启动时优先读取原生操作系统语言 (Windows 通过纯 Go `kernel32.dll` `GetUserDefaultLocaleName`，Linux/Unix 按 `LC_ALL` → `LC_MESSAGES` → `LANG` → `LANGUAGE` 读取并安全忽略 `C`/`POSIX`) 并结合 WebView/浏览器 `navigator.languages` 自动匹配 (`zh*` 映射为 `zh-CN`，其余语言映射为 `en-US`)，运行期亦响应系统语言变更事件 (`languagechange`)。
-- **偏好设置即时手动切换**：可在「偏好设置 (`Ctrl+,`) -> 语言 / Language」中随时切换 `跟随系统 (自动)`、`简体中文` 或 `English` (界面同步展示当前检测到的系统语言)，无需重启即全量刷新所有工作台视图、弹窗与工具页，并将偏好持久化至 `localStorage` (`sqlm:locale`) 与 `<html lang>` 属性。
+- **首次启动自动跟随系统语言**：默认采用「跟随系统 (自动)」(`system`) 策略，启动时优先读取原生操作系统语言 (Windows 通过纯 Go `kernel32.dll` `GetUserPreferredUILanguages` 优先读取用户首选 UI 显示语言，回退 `GetUserDefaultLocaleName` 及 POSIX 环境变量；Linux/Unix 按 `LC_ALL` → `LC_MESSAGES` → `LANG` → `LANGUAGE` 读取并安全忽略 `C`/`POSIX`) 并结合 WebView/浏览器 `navigator.languages` 自动匹配 (`zh*` 映射为 `zh-CN`，其余语言映射为 `en-US`)，运行期亦响应系统语言变更事件 (`languagechange`)。
+- **偏好设置即时手动切换**：可在「偏好设置 (`Ctrl+,`) -> 语言 / Language」中随时切换 `跟随系统 (自动)`、`简体中文` 或 `English` (界面同步展示当前检测到的系统语言)，无需重启即刷新工作台视图、工具页及新打开的弹窗，并将偏好持久化至 `localStorage` (`sqlm:locale`) 与 `<html lang>` 属性。
 
 ---
 

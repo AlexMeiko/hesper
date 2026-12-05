@@ -834,6 +834,7 @@ function openQuickQueryFromMenu() {
     schema,
     buildQuickSelectSQL(schema, table, dialect),
     t('wb.common.queryObjectTitle', { name: table }),
+    { titleI18n: { key: 'wb.common.queryObjectTitle', params: { name: table } } },
   )
   closeContextMenu()
 }

@@ -55,7 +55,7 @@ const props = withDefaults(
   },
 )
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const connStore = useConnectionsStore()
 const schemaStore = useSchemaStore()
 const wsStore = useWorkspaceStore()
@@ -621,6 +621,10 @@ async function openSyncSqlInQueryTab() {
     { explicitSchema: Boolean(targetSchemaName) },
   )
 }
+
+watch(locale, () => {
+  syncTabMetadata()
+})
 
 onMounted(() => {
   if (sourceConnId.value) {

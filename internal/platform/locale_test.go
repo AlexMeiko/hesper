@@ -4,6 +4,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"unicode/utf16"
 )
 
 func TestNormalizeLocaleTag(t *testing.T) {
@@ -94,6 +95,68 @@ func TestDetectLocaleFromEnvPriority(t *testing.T) {
 			t.Fatalf("got %q, want empty", got)
 		}
 	})
+}
+
+func encodeMultiSZ(items ...string) []uint16 {
+	var out []uint16
+	for _, item := range items {
+		out = append(out, utf16.Encode([]rune(item))...)
+		out = append(out, 0)
+	}
+	out = append(out, 0)
+	return out
+}
+
+func TestParseFirstPreferredUILanguage(t *testing.T) {
+	tests := []struct {
+		name string
+		buf  []uint16
+		want string
+	}{
+		{
+			name: "single language",
+			buf:  encodeMultiSZ("zh-CN"),
+			want: "zh-CN",
+		},
+		{
+			name: "multiple preferred UI languages returns first",
+			buf:  encodeMultiSZ("zh-Hans-CN", "en-US"),
+			want: "zh-Hans-CN",
+		},
+		{
+			name: "skips non-linguistic C entry to next UI language",
+			buf:  encodeMultiSZ("C", "en-GB", "zh-CN"),
+			want: "en-GB",
+		},
+		{
+			name: "normalizes underscore and encoding suffix",
+			buf:  encodeMultiSZ("en_US.UTF-8", "zh-CN"),
+			want: "en-US",
+		},
+		{
+			name: "double-nul empty buffer",
+			buf:  []uint16{0, 0},
+			want: "",
+		},
+		{
+			name: "empty slice",
+			buf:  nil,
+			want: "",
+		},
+		{
+			name: "without trailing nul still parses cleanly",
+			buf:  utf16.Encode([]rune("fr-FR")),
+			want: "fr-FR",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := parseFirstPreferredUILanguage(tc.buf); got != tc.want {
+				t.Fatalf("parseFirstPreferredUILanguage() = %q, want %q", got, tc.want)
+			}
+		})
+	}
 }
 
 func TestDetectSystemLocaleRuntime(t *testing.T) {

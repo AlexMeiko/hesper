@@ -46,7 +46,7 @@ import {
   type TableDesignPlanRequest,
   type TableDesignSpec,
 } from '@/api/types'
-import { useI18n } from '@/i18n'
+import { useI18n, type MessageKey, type MessageParams } from '@/i18n'
 import { useConnectionsStore } from '@/stores/connections'
 import { useSchemaStore } from '@/stores/schema'
 import { useUiStore, type DDLReportModalState } from '@/stores/ui'
@@ -66,7 +66,7 @@ const props = withDefaults(
   },
 )
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const connStore = useConnectionsStore()
 const schemaStore = useSchemaStore()
 const wsStore = useWorkspaceStore()
@@ -87,8 +87,27 @@ const isSQLite = computed(() => dialect.value === EngineType.EngineSQLite)
 const isOracle = computed(() => dialect.value === EngineType.EngineOracle)
 const hasSchemas = computed(() => Boolean(caps.value?.hasSchemas))
 
+type LocalizedNotice =
+  | { kind: 'i18n'; key: MessageKey; params?: MessageParams; paramKeys?: Record<string, MessageKey> }
+  | { kind: 'raw'; text: string }
+
+function resolveLocalizedNotice(notice: LocalizedNotice | null | undefined): string {
+  if (!notice) return ''
+  if (notice.kind === 'raw') return notice.text
+  if (!notice.paramKeys) return t(notice.key, notice.params)
+  const resolvedParams: MessageParams = { ...(notice.params ?? {}) }
+  for (const [paramName, paramKey] of Object.entries(notice.paramKeys)) {
+    resolvedParams[paramName] = t(paramKey)
+  }
+  return t(notice.key, resolvedParams)
+}
+
 const loadingSpec = ref(false)
 const loadError = ref<AppError | null>(null)
+const loadErrorFallbackKey = ref<MessageKey | null>(null)
+const loadErrorMessage = computed(() =>
+  loadError.value?.message || (loadErrorFallbackKey.value ? t(loadErrorFallbackKey.value) : ''),
+)
 const originalSpec = ref<TableDesignSpec | null>(null)
 const originalFingerprint = ref('')
 const draft = ref<TableDesignSpec>(createStarterSpec())
@@ -96,13 +115,26 @@ const baselineJson = ref('')
 
 const previewLoading = ref(false)
 const previewError = ref<AppError | null>(null)
+const previewErrorFallbackKey = ref<MessageKey | null>(null)
 const plan = ref<TableDesignPlan | null>(null)
 const lastPreviewDraftJson = ref('')
 
 const applying = ref(false)
 const applyError = ref<AppError | null>(null)
-const schemaChangedPrompt = ref('')
-const planInvalidatedPrompt = ref('')
+const applyErrorFallbackKey = ref<MessageKey | null>(null)
+const previewOrApplyErrorMessage = computed(() => {
+  if (applyError.value) {
+    return applyError.value.message || (applyErrorFallbackKey.value ? t(applyErrorFallbackKey.value) : '')
+  }
+  if (previewError.value) {
+    return previewError.value.message || (previewErrorFallbackKey.value ? t(previewErrorFallbackKey.value) : '')
+  }
+  return ''
+})
+const schemaChangedPromptState = ref<LocalizedNotice | null>(null)
+const schemaChangedPrompt = computed(() => resolveLocalizedNotice(schemaChangedPromptState.value))
+const planInvalidatedPromptState = ref<LocalizedNotice | null>(null)
+const planInvalidatedPrompt = computed(() => resolveLocalizedNotice(planInvalidatedPromptState.value))
 const reloadRequiredAfterApply = ref(false)
 const lastReportPayload = ref<DDLReportModalState | null>(null)
 
@@ -128,10 +160,11 @@ interface UnknownOutcomeState {
   reportPayload: DDLReportModalState
   inspected: boolean
   verifiedConnEpoch: number
-  inspectMessage: string
+  inspectNotice: LocalizedNotice | null
   tableMissingConfirmed: boolean
 }
 const unknownOutcomeState = ref<UnknownOutcomeState | null>(null)
+const unknownInspectMessage = computed(() => resolveLocalizedNotice(unknownOutcomeState.value?.inspectNotice))
 const verifyingUnknown = ref(false)
 
 const editLocked = computed(() => applying.value || loadingSpec.value || verifyingUnknown.value)
@@ -988,8 +1021,9 @@ async function loadLiveSpec(targetTableOverride?: string): Promise<boolean> {
     plan.value = null
     lastPreviewDraftJson.value = ''
     loadError.value = null
-    schemaChangedPrompt.value = ''
-    planInvalidatedPrompt.value = ''
+    loadErrorFallbackKey.value = null
+    schemaChangedPromptState.value = null
+    planInvalidatedPromptState.value = null
     reloadRequiredAfterApply.value = false
     wsStore.setDesignerTabState(props.tab.id, {
       dirty: false,
@@ -1003,6 +1037,7 @@ async function loadLiveSpec(targetTableOverride?: string): Promise<boolean> {
   const seq = ++loadSeq
   loadingSpec.value = true
   loadError.value = null
+  loadErrorFallbackKey.value = null
   const startEpoch = connStore.getConnectionEpoch(props.tab.connectionId)
 
   try {
@@ -1041,17 +1076,18 @@ async function loadLiveSpec(targetTableOverride?: string): Promise<boolean> {
     if (!outcome.ok) {
       if (outcome.canceled || outcome.aborted) {
         if (reloadRequiredAfterApply.value) {
-          planInvalidatedPrompt.value = t('tools.designer.reloadCanceledAfterApply')
+          planInvalidatedPromptState.value = { kind: 'i18n', key: 'tools.designer.reloadCanceledAfterApply' }
         }
         return false
       }
+      loadErrorFallbackKey.value = outcome.error?.message ? null : 'tools.designer.loadSpecFailed'
       loadError.value = outcome.error ?? {
         code: ErrorCode.ErrInternal,
-        message: t('tools.designer.loadSpecFailed'),
+        message: '',
         retrySafe: false,
       }
       if (reloadRequiredAfterApply.value) {
-        planInvalidatedPrompt.value = t('tools.designer.reloadFailedAfterApply')
+        planInvalidatedPromptState.value = { kind: 'i18n', key: 'tools.designer.reloadFailedAfterApply' }
       }
       return false
     }
@@ -1062,10 +1098,13 @@ async function loadLiveSpec(targetTableOverride?: string): Promise<boolean> {
     baselineJson.value = serializeEditableDraft(normalized)
     plan.value = null
     lastPreviewDraftJson.value = ''
+    loadErrorFallbackKey.value = null
     previewError.value = null
+    previewErrorFallbackKey.value = null
     applyError.value = null
-    schemaChangedPrompt.value = ''
-    planInvalidatedPrompt.value = ''
+    applyErrorFallbackKey.value = null
+    schemaChangedPromptState.value = null
+    planInvalidatedPromptState.value = null
     reloadRequiredAfterApply.value = false
     wsStore.setDesignerTabState(props.tab.id, {
       dirty: false,
@@ -1170,7 +1209,7 @@ async function verifyUnknownOutcomeTarget() {
     const primaryTarget = curUnknown.attemptedTable || curUnknown.originalTable
     if (primaryTarget.trim() === '') {
       curUnknown.inspected = false
-      curUnknown.inspectMessage = t('tools.designer.unknownMissingTableName')
+      curUnknown.inspectNotice = { kind: 'i18n', key: 'tools.designer.unknownMissingTableName' }
       return
     }
     let inspectedTarget = primaryTarget
@@ -1193,7 +1232,11 @@ async function verifyUnknownOutcomeTarget() {
       } else if (fallback.canceled || fallback.aborted) {
         curUnknown.inspected = false
         curUnknown.tableMissingConfirmed = false
-        curUnknown.inspectMessage = t('tools.designer.unknownFallbackCanceled', { table: curUnknown.originalTable })
+        curUnknown.inspectNotice = {
+          kind: 'i18n',
+          key: 'tools.designer.unknownFallbackCanceled',
+          params: { table: curUnknown.originalTable },
+        }
         return
       } else if (fallback.error?.code === ErrorCode.ErrNotFound) {
         curUnknown.inspected = true
@@ -1203,19 +1246,37 @@ async function verifyUnknownOutcomeTarget() {
           staleNotice: '',
           loadedConnEpoch: verifyStartEpoch,
         })
-        curUnknown.inspectMessage = t('tools.designer.unknownBothMissing', {
-          primary: primaryTarget,
-          original: curUnknown.originalTable,
-        })
+        curUnknown.inspectNotice = {
+          kind: 'i18n',
+          key: 'tools.designer.unknownBothMissing',
+          params: {
+            primary: primaryTarget,
+            original: curUnknown.originalTable,
+          },
+        }
         return
       } else {
         curUnknown.inspected = false
         curUnknown.tableMissingConfirmed = false
-        curUnknown.inspectMessage = t('tools.designer.unknownFallbackFailed', {
-          primary: primaryTarget,
-          original: curUnknown.originalTable,
-          message: fallback.error?.message || t('tools.designer.unknownError'),
-        })
+        curUnknown.inspectNotice = fallback.error?.message
+          ? {
+              kind: 'i18n',
+              key: 'tools.designer.unknownFallbackFailed',
+              params: {
+                primary: primaryTarget,
+                original: curUnknown.originalTable,
+                message: fallback.error.message,
+              },
+            }
+          : {
+              kind: 'i18n',
+              key: 'tools.designer.unknownFallbackFailed',
+              params: {
+                primary: primaryTarget,
+                original: curUnknown.originalTable,
+              },
+              paramKeys: { message: 'tools.designer.unknownError' },
+            }
         return
       }
     }
@@ -1230,8 +1291,8 @@ async function verifyUnknownOutcomeTarget() {
       plan.value = null
       lastPreviewDraftJson.value = ''
       reloadRequiredAfterApply.value = false
-      schemaChangedPrompt.value = ''
-      planInvalidatedPrompt.value = ''
+      schemaChangedPromptState.value = null
+      planInvalidatedPromptState.value = null
       wsStore.setDesignerTabState(props.tab.id, {
         mode: 'alter',
         table: resolvedTable,
@@ -1243,10 +1304,14 @@ async function verifyUnknownOutcomeTarget() {
       curUnknown.inspected = true
       curUnknown.verifiedConnEpoch = verifyStartEpoch
       curUnknown.tableMissingConfirmed = false
-      curUnknown.inspectMessage =
-        curUnknown.mode === 'create'
-          ? t('tools.designer.unknownCreateExists', { table: resolvedTable })
-          : t('tools.designer.unknownAlterLoaded', { table: resolvedTable })
+      curUnknown.inspectNotice = {
+        kind: 'i18n',
+        key:
+          curUnknown.mode === 'create'
+            ? 'tools.designer.unknownCreateExists'
+            : 'tools.designer.unknownAlterLoaded',
+        params: { table: resolvedTable },
+      }
       return
     }
 
@@ -1260,18 +1325,30 @@ async function verifyUnknownOutcomeTarget() {
         staleNotice: '',
         loadedConnEpoch: verifyStartEpoch,
       })
-      curUnknown.inspectMessage =
-        curUnknown.mode === 'create'
-          ? t('tools.designer.unknownCreateMissing', { table: primaryTarget })
-          : t('tools.designer.unknownAlterMissing', { table: primaryTarget })
+      curUnknown.inspectNotice = {
+        kind: 'i18n',
+        key:
+          curUnknown.mode === 'create'
+            ? 'tools.designer.unknownCreateMissing'
+            : 'tools.designer.unknownAlterMissing',
+        params: { table: primaryTarget },
+      }
       return
     }
 
     curUnknown.inspected = false
     curUnknown.tableMissingConfirmed = false
-    curUnknown.inspectMessage = t('tools.designer.unknownVerifyFailed', {
-      message: outcome.error?.message || t('tools.designer.unknownError'),
-    })
+    curUnknown.inspectNotice = outcome.error?.message
+      ? {
+          kind: 'i18n',
+          key: 'tools.designer.unknownVerifyFailed',
+          params: { message: outcome.error.message },
+        }
+      : {
+          kind: 'i18n',
+          key: 'tools.designer.unknownVerifyFailed',
+          paramKeys: { message: 'tools.designer.unknownError' },
+        }
   } finally {
     verifyingUnknown.value = false
   }
@@ -1313,7 +1390,7 @@ function buildPlanDraftPayload(): TableDesignSpec {
 async function loadPreview() {
   if (applying.value || loadingSpec.value || verifyingUnknown.value) return
   if (reloadRequiredAfterApply.value || (props.tab.mode === 'alter' && !originalSpec.value)) {
-    planInvalidatedPrompt.value = t('tools.designer.reloadBeforePreview')
+    planInvalidatedPromptState.value = { kind: 'i18n', key: 'tools.designer.reloadBeforePreview' }
     return
   }
   const seq = ++previewSeq
@@ -1331,8 +1408,10 @@ async function loadPreview() {
 
   previewLoading.value = true
   previewError.value = null
+  previewErrorFallbackKey.value = null
   applyError.value = null
-  planInvalidatedPrompt.value = ''
+  applyErrorFallbackKey.value = null
+  planInvalidatedPromptState.value = null
   const draftSnapshotJson = currentDraftJson.value
   const req: TableDesignPlanRequest = {
     connectionId: props.tab.connectionId,
@@ -1360,25 +1439,30 @@ async function loadPreview() {
     if (!isPreviewContextStillCurrent()) return
     if (!outcome.ok) {
       if (outcome.canceled || outcome.aborted) return
-      const err = outcome.error ?? {
-        code: ErrorCode.ErrInternal,
-        message: t('tools.designer.previewFailed'),
-        retrySafe: false,
-      }
+      const err = outcome.error
       plan.value = null
-      if (err.code === ErrorCode.ErrSchemaChanged) {
-        schemaChangedPrompt.value = err.message || t('tools.designer.schemaChangedPreviewFallback')
-      } else if (err.code === ErrorCode.ErrPlanInvalidated) {
-        planInvalidatedPrompt.value = err.message || t('tools.designer.planInvalidatedPreviewFallback')
+      if (err?.code === ErrorCode.ErrSchemaChanged) {
+        schemaChangedPromptState.value = err.message
+          ? { kind: 'raw', text: err.message }
+          : { kind: 'i18n', key: 'tools.designer.schemaChangedPreviewFallback' }
+      } else if (err?.code === ErrorCode.ErrPlanInvalidated) {
+        planInvalidatedPromptState.value = err.message
+          ? { kind: 'raw', text: err.message }
+          : { kind: 'i18n', key: 'tools.designer.planInvalidatedPreviewFallback' }
       } else {
-        previewError.value = err
+        previewErrorFallbackKey.value = err?.message ? null : 'tools.designer.previewFailed'
+        previewError.value = err ?? {
+          code: ErrorCode.ErrInternal,
+          message: '',
+          retrySafe: false,
+        }
       }
       return
     }
     plan.value = outcome.value
     lastPreviewDraftJson.value = draftSnapshotJson
-    schemaChangedPrompt.value = ''
-    planInvalidatedPrompt.value = ''
+    schemaChangedPromptState.value = null
+    planInvalidatedPromptState.value = null
     wsStore.setDesignerTabState(props.tab.id, {
       staleNotice: '',
       loadedConnEpoch: startEpoch,
@@ -1465,6 +1549,7 @@ async function executeApply(confirmText: string) {
   if (!curPlan || applyDisabled.value) return
   applying.value = true
   applyError.value = null
+  applyErrorFallbackKey.value = null
   wsStore.setDesignerTabState(props.tab.id, { applying: true })
 
   const appliedMode = props.tab.mode
@@ -1500,22 +1585,27 @@ async function executeApply(confirmText: string) {
     if (!wsStore.findDesignerTab(props.tab.id)) return
     if (!outcome.ok) {
       if (outcome.canceled || outcome.aborted) return
-      const err = outcome.error ?? {
-        code: ErrorCode.ErrInternal,
-        message: t('tools.designer.applyFailed'),
-        retrySafe: false,
-      }
-      if (err.code === ErrorCode.ErrSchemaChanged) {
-        schemaChangedPrompt.value = err.message || t('tools.designer.schemaChangedApplyFallback')
+      const err = outcome.error
+      if (err?.code === ErrorCode.ErrSchemaChanged) {
+        schemaChangedPromptState.value = err.message
+          ? { kind: 'raw', text: err.message }
+          : { kind: 'i18n', key: 'tools.designer.schemaChangedApplyFallback' }
         plan.value = null
         uiStore.notify('warning', t('tools.designer.schemaChangedNotifyTitle'), schemaChangedPrompt.value)
-      } else if (err.code === ErrorCode.ErrPlanInvalidated) {
-        planInvalidatedPrompt.value = err.message || t('tools.designer.planInvalidatedApplyFallback')
+      } else if (err?.code === ErrorCode.ErrPlanInvalidated) {
+        planInvalidatedPromptState.value = err.message
+          ? { kind: 'raw', text: err.message }
+          : { kind: 'i18n', key: 'tools.designer.planInvalidatedApplyFallback' }
         plan.value = null
         uiStore.notify('warning', t('tools.designer.planInvalidatedNotifyTitle'), planInvalidatedPrompt.value)
       } else {
-        applyError.value = err
-        uiStore.notify('error', t('tools.designer.applyFailedNotifyTitle'), err.message)
+        applyErrorFallbackKey.value = err?.message ? null : 'tools.designer.applyFailed'
+        applyError.value = err ?? {
+          code: ErrorCode.ErrInternal,
+          message: '',
+          retrySafe: false,
+        }
+        uiStore.notify('error', t('tools.designer.applyFailedNotifyTitle'), previewOrApplyErrorMessage.value)
       }
       return
     }
@@ -1551,7 +1641,7 @@ async function executeApply(confirmText: string) {
         // Execution target changed while Apply was in flight (e.g. Host A -> Host B):
         // retain the original target's report, skip auto-reloading from the new target and skip
         // overwriting baselineJson, and keep the explicit reload gate active.
-        planInvalidatedPrompt.value = t('tools.designer.targetChangedAfterApply')
+        planInvalidatedPromptState.value = { kind: 'i18n', key: 'tools.designer.targetChangedAfterApply' }
       } else {
         baselineJson.value = currentDraftJson.value
         const nextTable = targetTableName
@@ -1566,7 +1656,7 @@ async function executeApply(confirmText: string) {
     } else if (report.overallStatus === 'partial_applied') {
       plan.value = null
       lastPreviewDraftJson.value = ''
-      planInvalidatedPrompt.value = t('tools.designer.partialAppliedPrompt')
+      planInvalidatedPromptState.value = { kind: 'i18n', key: 'tools.designer.partialAppliedPrompt' }
     } else if (report.overallStatus === 'outcome_unknown' || report.requireInspectDdl) {
       plan.value = null
       lastPreviewDraftJson.value = ''
@@ -1579,12 +1669,13 @@ async function executeApply(confirmText: string) {
         reportPayload,
         inspected: false,
         verifiedConnEpoch: -1,
-        inspectMessage: '',
+        inspectNotice: null,
         tableMissingConfirmed: false,
       }
     }
   } catch (err) {
     const appErr = parseAppError(err)
+    applyErrorFallbackKey.value = null
     applyError.value = appErr
     uiStore.notify('error', t('tools.designer.applyFailedNotifyTitle'), appErr.message)
   } finally {
@@ -1601,6 +1692,15 @@ watch(
     }
   },
 )
+
+watch(locale, () => {
+  wsStore.setDesignerTabState(props.tab.id, {
+    title:
+      props.tab.mode === 'alter' && props.tab.table
+        ? t('tools.designer.tabTitleAlter', { table: props.tab.table })
+        : t('tools.designer.modeCreate'),
+  })
+})
 
 function onWindowKeydown(ev: KeyboardEvent) {
   if (ev.key === 'Escape' && prodConfirmOpen.value) {
@@ -1736,11 +1836,11 @@ onBeforeUnmount(() => {
             {{ t('tools.designer.unknownTargetMismatch') }}
           </p>
           <p
-            v-else-if="unknownOutcomeState.inspectMessage"
+            v-else-if="unknownInspectMessage"
             data-testid="designer-unknown-inspect-msg"
             class="m-0 font-medium"
           >
-            {{ unknownOutcomeState.inspectMessage }}
+            {{ unknownInspectMessage }}
           </p>
           <p
             v-else-if="isUnknownReconnectedSameEndpoint"
@@ -1830,7 +1930,7 @@ onBeforeUnmount(() => {
     >
       <div class="flex items-center gap-2 min-w-0">
         <AlertOctagon class="w-4 h-4 shrink-0" />
-        <span>{{ t('tools.designer.loadErrorPrefix', { message: loadError.message }) }}</span>
+        <span>{{ t('tools.designer.loadErrorPrefix', { message: loadErrorMessage }) }}</span>
       </div>
       <button
         type="button"
@@ -2924,7 +3024,7 @@ onBeforeUnmount(() => {
             <AlertOctagon class="w-4 h-4 shrink-0" />
             <span>{{ applyError ? t('tools.designer.applyFailed') : t('tools.designer.previewFailed') }}</span>
           </div>
-          <p class="m-0 leading-relaxed">{{ (applyError || previewError)?.message }}</p>
+          <p class="m-0 leading-relaxed">{{ previewOrApplyErrorMessage }}</p>
           <p v-if="(applyError || previewError)?.detail" class="m-0 font-mono-tabular text-[11px] opacity-90 break-all">
             {{ (applyError || previewError)?.detail }}
           </p>

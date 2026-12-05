@@ -33,7 +33,7 @@ GitHub Actions 工作流 `Build Desktop Clients` (`.github/workflows/go.yml`) �
 
 应用支持 `zh-CN` (简体中文) 与 `en-US` (English) 双语界面，默认在首次启动时自动跟随操作系统语言，并可在「偏好设置 -> 语言 / Language」手动切换并持久化于 `localStorage` (`sqlm:locale`)：
 
-1. **Windows (`internal/platform/locale_windows.go`)**：以纯 Go `CGO_ENABLED=0` 方式懒加载 `kernel32.dll` 的 `GetUserDefaultLocaleName` 获取当前用户系统区域设置 (如 `zh-CN`、`en-US`)，无需额外 CGO 依赖。
+1. **Windows (`internal/platform/locale_windows.go`)**：以纯 Go `CGO_ENABLED=0` 方式懒加载 `kernel32.dll`，优先通过 `GetUserPreferredUILanguages` 读取用户首选 UI 显示语言，回退 `GetUserDefaultLocaleName` 及 POSIX 环境变量 (`LC_ALL`/`LC_MESSAGES`/`LANG`/`LANGUAGE`)，并与 `internal/platform/locale_common.go` 共用归一化逻辑，无需额外 CGO 依赖。
 2. **Linux / Unix (`internal/platform/locale_unix.go`)**：按 POSIX 优先级依次读取 `LC_ALL` → `LC_MESSAGES` → `LANG` → `LANGUAGE`，将 `zh_CN.UTF-8` 等标签归一化为 BCP-47 形式 (`zh-CN`)，并安全忽略 `C` / `POSIX` / `C.UTF-8`。
 3. **前端回退与响应式切换**：后端在 `UpdaterService.GetAppInfo` 中通过 `AppInfo.systemLocale` 下发操作系统语言，前端 `useSettingsStore` 结合浏览器/WebView `navigator.languages` 与 `languagechange` 事件在 `system` 模式下实时解析有效界面语言 (`zh*` → `zh-CN`，其余 → `en-US`)。
 

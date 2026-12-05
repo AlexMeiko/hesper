@@ -1,4 +1,5 @@
 import { StepCompletion, StepOutcome, type MigrationReport, type MigrationStepResult } from '@/api/types'
+import { t } from '@/i18n'
 
 // Step numbers shown to the user start at 1; reports carry 0-based indexes.
 export const stepNumber = (index: number) => index + 1
@@ -12,12 +13,18 @@ export const stepNumber = (index: number) => index + 1
 export function describeRemoval(report: MigrationReport | null | undefined): string | null {
   const removal = report?.removal
   if (!removal || removal.targets === 0) return null
-  let text = `${removal.targets} 个目标已确认删除。${removal.explicitSteps} 个显式删除步骤成功`
+  const summary = t('wb.cleanupReport.removalSummary', {
+    targets: removal.targets,
+    explicitSteps: removal.explicitSteps,
+  })
   const cascaded = removal.cascaded ?? []
   if (cascaded.length > 0) {
-    text += '，另 ' + cascaded.map((g) => `${g.count} 个目标随步骤 ${stepNumber(g.byStep)} 删除`).join('，')
+    const cascadedText = cascaded
+      .map((g) => t('wb.cleanupReport.removalCascadedItem', { count: g.count, step: stepNumber(g.byStep) }))
+      .join(t('wb.cleanupReport.removalCascadedSep'))
+    return t('wb.cleanupReport.removalSummaryWithCascaded', { summary, cascaded: cascadedText })
   }
-  return text
+  return summary
 }
 
 // Whether a step of the report removed targets of other steps: then counting executed steps would mislead.
@@ -34,21 +41,29 @@ export function hasCascadedRemoval(report: MigrationReport | null | undefined): 
 export function describeStepCompletion(step: MigrationStepResult): string | null {
   const removedBy = new Map((step.cascaded ?? []).map((c) => [c.target, c.byStep]))
   if (step.outcome === StepOutcome.StepApplied && step.completion === StepCompletion.CompletionCascaded) {
-    const list = [...removedBy].map(([target, by]) => `${target} 已随步骤 ${stepNumber(by)} 删除`).join('；')
-    return `原对象已由前序步骤连带删除：${list}。本步未发送语句`
+    const list = [...removedBy]
+      .map(([target, by]) => t('wb.cleanupReport.targetDroppedByStep', { target, step: stepNumber(by) }))
+      .join(t('wb.common.reasonSep'))
+    return t('wb.cleanupReport.stepCascadedNoStmt', { list })
   }
   if (step.outcome === StepOutcome.StepApplied && step.completion === StepCompletion.CompletionExplicit) {
-    const also = (step.alsoRemoved ?? []).map((r) => `${r.target} (步骤 ${stepNumber(r.step)})`)
-    return also.length > 0 ? `本步显式执行成功，同时删除了已选的 ${also.join('、')}` : '本步显式执行成功'
+    const also = (step.alsoRemoved ?? []).map((r) =>
+      t('wb.cleanupReport.alsoRemovedItem', { target: r.target, step: stepNumber(r.step) }),
+    )
+    return also.length > 0
+      ? t('wb.cleanupReport.stepExplicitAlsoRemoved', { targets: also.join(t('wb.common.listSep')) })
+      : t('wb.cleanupReport.stepExplicitSucceeded')
   }
   if (removedBy.size > 0) {
     // Only steps that sent nothing get here: a removed target stops the step before any statement.
     return (step.targets ?? [])
       .map((target) => {
         const by = removedBy.get(target)
-        return by === undefined ? `${target} 本步未执行，现状未核实` : `${target} 已随步骤 ${stepNumber(by)} 删除`
+        return by === undefined
+          ? t('wb.cleanupReport.targetNotRunUnverified', { target })
+          : t('wb.cleanupReport.targetDroppedByStep', { target, step: stepNumber(by) })
       })
-      .join('；')
+      .join(t('wb.common.reasonSep'))
   }
   return null
 }

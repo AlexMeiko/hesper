@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { computed, markRaw, reactive, ref } from 'vue'
+import { computed, markRaw, reactive, ref, watch } from 'vue'
 import { api, parseAppError } from '@/api/client'
 import {
   CleanupAction,
@@ -28,7 +28,12 @@ import { useSchemaStore, type SchemaRefreshResult } from './schema'
 import { useSettingsStore } from './settings'
 import { useTransferStore } from './transfer'
 import { useUiStore, type ConfirmBatchStatementItem, type ConfirmContextInfo } from './ui'
-import { t } from '@/i18n'
+import { t, type MessageKey, type MessageParams } from '@/i18n'
+
+export interface TabTitleI18n {
+  key: MessageKey
+  params?: MessageParams
+}
 
 export interface BrowseTab {
   id: string
@@ -62,6 +67,7 @@ export interface OverviewTab {
   id: string
   kind: 'overview'
   title: string
+  titleI18n?: TabTitleI18n
   connectionId: string
   database: string
   /** Latest schema confirmed in a fresh schema list; empty until confirmed (gates object loading and cleanup). */
@@ -84,6 +90,7 @@ export interface QueryTab {
   id: string
   kind: 'query'
   title: string
+  titleI18n?: TabTitleI18n
   connectionId: string
   database: string
   schema: string
@@ -132,6 +139,7 @@ export interface DesignerTab {
   kind: 'designer'
   mode: TableDesignMode
   title: string
+  titleI18n?: TabTitleI18n
   connectionId: string
   database: string
   schema: string
@@ -148,6 +156,7 @@ export interface SchemaDiffTab {
   id: string
   kind: 'schema_diff'
   title: string
+  titleI18n?: TabTitleI18n
   connectionId: string
   database: string
   schema: string
@@ -163,6 +172,7 @@ export interface ERTab {
   id: string
   kind: 'er'
   title: string
+  titleI18n?: TabTitleI18n
   connectionId: string
   database: string
   schema: string
@@ -192,12 +202,25 @@ function isSessionLevelError(err: AppError | null | undefined): boolean {
 }
 
 export const useWorkspaceStore = defineStore('workspace', () => {
+  const settingsStore = useSettingsStore()
   const tabs = ref<WorkspaceTab[]>([])
   const activeTabId = ref<string>('')
   let querySeq = 1
   const browseLoadSeq: Record<string, number> = {}
   const queryExecSeq: Record<string, number> = {}
   const queryExplainSeq: Record<string, number> = {}
+
+  watch(
+    () => settingsStore.locale,
+    () => {
+      for (const tab of tabs.value) {
+        if ('titleI18n' in tab && tab.titleI18n) {
+          tab.title = t(tab.titleI18n.key, tab.titleI18n.params)
+        }
+      }
+    },
+    { flush: 'sync' },
+  )
 
   const activeTab = computed<WorkspaceTab | null>(() => {
     return tabs.value.find((t) => t.id === activeTabId.value) ?? null
@@ -957,7 +980,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     schema = '',
     initialSql = '',
     customTitle = '',
-    opts?: { explicitSchema?: boolean },
+    opts?: { explicitSchema?: boolean; titleI18n?: TabTitleI18n },
   ): Promise<QueryTab | null> {
     const connStore = useConnectionsStore()
     const schemaStore = useSchemaStore()
@@ -987,10 +1010,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
     const id = makeId('query')
     const hasSchemasInitial = Boolean(active.capabilities.hasSchemas)
+    const titleI18n: TabTitleI18n | undefined = customTitle
+      ? opts?.titleI18n
+      : { key: 'wb.workspace.defaultQueryTitle', params: { seq: querySeq++ } }
     const tab: QueryTab = reactive({
       id,
       kind: 'query',
-      title: customTitle || t('wb.workspace.defaultQueryTitle', { seq: querySeq++ }),
+      title: customTitle || t(titleI18n!.key, titleI18n!.params),
+      titleI18n,
       connectionId,
       database: targetDb,
       schema: targetSchema,
@@ -2263,17 +2290,33 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   // --- Database Management Overview Tab (PR #10) ---
 
-  function computeOverviewTitle(connectionId: string, database: string, schema: string): string {
+  function computeOverviewTitleSpec(
+    connectionId: string,
+    database: string,
+    schema: string,
+  ): { title: string; titleI18n?: TabTitleI18n } {
     const connStore = useConnectionsStore()
     const active = connStore.getActive(connectionId)
     const conn = connStore.getConnection(connectionId)
     if (active && !active.capabilities.hasDatabases) {
-      return conn?.name || database || t('wb.workspace.defaultOverviewTitle')
+      const explicit = conn?.name || database
+      return explicit
+        ? { title: explicit }
+        : { title: t('wb.workspace.defaultOverviewTitle'), titleI18n: { key: 'wb.workspace.defaultOverviewTitle' } }
     }
     if (active?.capabilities.hasSchemas && schema) {
-      return `${database}.${schema}`
+      return { title: `${database}.${schema}` }
     }
-    return database || conn?.name || t('wb.workspace.defaultOverviewTitle')
+    const explicit = database || conn?.name
+    return explicit
+      ? { title: explicit }
+      : { title: t('wb.workspace.defaultOverviewTitle'), titleI18n: { key: 'wb.workspace.defaultOverviewTitle' } }
+  }
+
+  function applyOverviewTitle(tab: OverviewTab, connectionId: string, database: string, schema: string) {
+    const spec = computeOverviewTitleSpec(connectionId, database, schema)
+    tab.title = spec.title
+    tab.titleI18n = spec.titleI18n
   }
 
   // How many loads of one schema list an overview open waits for when SQL DDL keeps superseding them.
@@ -2401,7 +2444,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             tab.desiredSchema = tab.schema
           }
           tab.schema = ''
-          tab.title = computeOverviewTitle(connId, db, '')
+          applyOverviewTitle(tab, connId, db, '')
         }
       } else if (tab.kind === 'browse') {
         if (tab.schema && invalidatedSchemas.has(tab.schema)) {
@@ -2431,7 +2474,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             tab.desiredSchema = tab.schema
           }
           tab.schema = ''
-          tab.title = computeOverviewTitle(connId, db, '')
+          applyOverviewTitle(tab, connId, db, '')
         }
       } else if (tab.kind === 'browse') {
         if (tab.schema && !validSet.has(tab.schema)) {
@@ -2532,7 +2575,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       existingBefore.desiredSchema = schema
       if (existingBefore.schema !== schema) {
         existingBefore.schema = ''
-        existingBefore.title = computeOverviewTitle(connectionId, existingBefore.database, '')
+        applyOverviewTitle(existingBefore, connectionId, existingBefore.database, '')
       }
     }
 
@@ -2577,7 +2620,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
           : ''
         existing.desiredSchema = desired || nextSchema
         existing.schema = nextSchema
-        existing.title = computeOverviewTitle(connectionId, existing.database, nextSchema)
+        applyOverviewTitle(existing, connectionId, existing.database, nextSchema)
       }
       // Only steal focus if the user has not explicitly navigated to another tab while schemas were loading.
       if (isLatestSelection()) {
@@ -2604,10 +2647,12 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         : ''
       : ''
 
+    const overviewTitleSpec = computeOverviewTitleSpec(connectionId, targetDb, targetSchema)
     const tab: OverviewTab = reactive({
       id: makeId('overview'),
       kind: 'overview',
-      title: computeOverviewTitle(connectionId, targetDb, targetSchema),
+      title: overviewTitleSpec.title,
+      titleI18n: overviewTitleSpec.titleI18n,
       connectionId,
       database: targetDb,
       schema: targetSchema,
@@ -2666,13 +2711,13 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       if (!settled.ok) {
         live.desiredSchema = desired
         live.schema = ''
-        live.title = computeOverviewTitle(connId, db, '')
+        applyOverviewTitle(live, connId, db, '')
         return false
       }
       const confirmed = resolveConfirmedSchema(settled.schemas, desired, schemaStore)
       live.desiredSchema = desired || confirmed
       live.schema = confirmed
-      live.title = computeOverviewTitle(connId, db, confirmed)
+      applyOverviewTitle(live, connId, db, confirmed)
       if (!confirmed) return false
       await schemaStore.loadObjects(connId, db, confirmed, true).catch(() => {})
       return isStillValid()
@@ -2696,7 +2741,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     nextOverviewOpSeq(tabId)
     tab.desiredSchema = schema
     tab.schema = schema
-    tab.title = computeOverviewTitle(tab.connectionId, tab.database, tab.schema)
+    applyOverviewTitle(tab, tab.connectionId, tab.database, tab.schema)
     const oKey = schemaStore.objKey(tab.connectionId, tab.database, tab.schema)
     if (!schemaStore.objectsMap[oKey]?.loaded) {
       void schemaStore.loadObjects(tab.connectionId, tab.database, tab.schema).catch(() => {})
@@ -3030,11 +3075,16 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     if (connStore.isPendingTeardown(connectionId)) {
       return null
     }
+    const designerTitleI18n: TabTitleI18n =
+      mode === 'create'
+        ? { key: 'wb.common.newTable' }
+        : { key: 'wb.workspace.designerTabTitle', params: { table: targetTable } }
     const tab: DesignerTab = reactive({
       id: makeId('designer'),
       kind: 'designer',
       mode,
-      title: mode === 'create' ? t('wb.common.newTable') : t('wb.workspace.designerTabTitle', { table: targetTable }),
+      title: t(designerTitleI18n.key, designerTitleI18n.params),
+      titleI18n: designerTitleI18n,
       connectionId,
       database: effectiveDb,
       schema: effectiveSchema,
@@ -3056,15 +3106,40 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     patch: Partial<
       Pick<
         DesignerTab,
-        'mode' | 'title' | 'table' | 'activeSection' | 'dirty' | 'applying' | 'hasUnknownOutcome' | 'staleNotice' | 'loadedConnEpoch'
+        | 'mode'
+        | 'title'
+        | 'titleI18n'
+        | 'table'
+        | 'activeSection'
+        | 'dirty'
+        | 'applying'
+        | 'hasUnknownOutcome'
+        | 'staleNotice'
+        | 'loadedConnEpoch'
       >
     >,
   ) {
     const tab = findDesignerTab(tabId)
     if (!tab) return
     if (patch.mode !== undefined) tab.mode = patch.mode
-    if (patch.title !== undefined) tab.title = patch.title
     if (patch.table !== undefined) tab.table = patch.table
+    if (patch.titleI18n !== undefined) {
+      tab.titleI18n = patch.titleI18n
+      tab.title = patch.title ?? t(patch.titleI18n.key, patch.titleI18n.params)
+    } else if (patch.title !== undefined) {
+      if (
+        tab.table &&
+        (patch.title === t('tools.designer.tabTitleAlter', { table: tab.table }) ||
+          patch.title === t('wb.workspace.designerTabTitle', { table: tab.table }))
+      ) {
+        tab.titleI18n = { key: 'wb.workspace.designerTabTitle', params: { table: tab.table } }
+      } else if (patch.title === t('wb.common.newTable')) {
+        tab.titleI18n = { key: 'wb.common.newTable' }
+      } else {
+        tab.titleI18n = undefined
+      }
+      tab.title = patch.title
+    }
     if (patch.activeSection !== undefined) tab.activeSection = patch.activeSection
     if (patch.dirty !== undefined) tab.dirty = patch.dirty
     if (patch.applying !== undefined) tab.applying = patch.applying
@@ -3163,10 +3238,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
     const srcConn = srcConnId ? connStore.getConnection(srcConnId) : undefined
     const scopeLabel = [srcDb || srcConn?.name || '', srcSchema].filter(Boolean).join('.')
+    const diffTitleI18n: TabTitleI18n = scopeLabel
+      ? { key: 'wb.workspace.schemaDiffTabTitle', params: { scope: scopeLabel } }
+      : { key: 'wb.common.schemaDiff' }
     const tab: SchemaDiffTab = reactive({
       id: makeId('schemadiff'),
       kind: 'schema_diff',
-      title: scopeLabel ? t('wb.workspace.schemaDiffTabTitle', { scope: scopeLabel }) : t('wb.common.schemaDiff'),
+      title: t(diffTitleI18n.key, diffTitleI18n.params),
+      titleI18n: diffTitleI18n,
       connectionId: srcConnId,
       database: srcDb,
       schema: srcSchema,
@@ -3188,6 +3267,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       Pick<
         SchemaDiffTab,
         | 'title'
+        | 'titleI18n'
         | 'connectionId'
         | 'sourceConnectionId'
         | 'sourceDatabase'
@@ -3200,7 +3280,6 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   ) {
     const tab = findSchemaDiffTab(tabId)
     if (!tab) return
-    if (patch.title !== undefined) tab.title = patch.title
     if (patch.connectionId !== undefined) tab.connectionId = patch.connectionId
     if (patch.sourceConnectionId !== undefined) {
       tab.sourceConnectionId = patch.sourceConnectionId
@@ -3217,6 +3296,30 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     if (patch.targetConnectionId !== undefined) tab.targetConnectionId = patch.targetConnectionId
     if (patch.targetDatabase !== undefined) tab.targetDatabase = patch.targetDatabase
     if (patch.targetSchema !== undefined) tab.targetSchema = patch.targetSchema
+    if (patch.titleI18n !== undefined) {
+      tab.titleI18n = patch.titleI18n
+      tab.title = patch.title ?? t(patch.titleI18n.key, patch.titleI18n.params)
+    } else if (patch.title !== undefined) {
+      const connStore = useConnectionsStore()
+      const srcConn = tab.sourceConnectionId ? connStore.getConnection(tab.sourceConnectionId) : undefined
+      const tgtConn = tab.targetConnectionId ? connStore.getConnection(tab.targetConnectionId) : undefined
+      const srcLabel = [tab.sourceDatabase || srcConn?.name || '', tab.sourceSchema].filter(Boolean).join('.')
+      const tgtLabel = [tab.targetDatabase || tgtConn?.name || '', tab.targetSchema].filter(Boolean).join('.')
+      if (srcLabel && tgtLabel && patch.title === t('tools.schemaDiff.tabTitlePair', { src: srcLabel, tgt: tgtLabel })) {
+        tab.titleI18n = { key: 'tools.schemaDiff.tabTitlePair', params: { src: srcLabel, tgt: tgtLabel } }
+      } else if (
+        srcLabel &&
+        (patch.title === t('tools.schemaDiff.tabTitleSourceOnly', { src: srcLabel }) ||
+          patch.title === t('wb.workspace.schemaDiffTabTitle', { scope: srcLabel }))
+      ) {
+        tab.titleI18n = { key: 'wb.workspace.schemaDiffTabTitle', params: { scope: srcLabel } }
+      } else if (patch.title === t('tools.schemaDiff.tabTitleDefault') || patch.title === t('wb.common.schemaDiff')) {
+        tab.titleI18n = { key: 'wb.common.schemaDiff' }
+      } else {
+        tab.titleI18n = undefined
+      }
+      tab.title = patch.title
+    }
   }
 
   /**
@@ -3256,10 +3359,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
 
     const scopeLabel = [effectiveDb || conn?.name || '', effectiveSchema].filter(Boolean).join('.')
+    const erTitleI18n: TabTitleI18n = scopeLabel
+      ? { key: 'wb.workspace.erDiagramTabTitle', params: { scope: scopeLabel } }
+      : { key: 'wb.common.erDiagram' }
     const tab: ERTab = reactive({
       id: makeId('er'),
       kind: 'er',
-      title: scopeLabel ? t('wb.workspace.erDiagramTabTitle', { scope: scopeLabel }) : t('wb.common.erDiagram'),
+      title: t(erTitleI18n.key, erTitleI18n.params),
+      titleI18n: erTitleI18n,
       connectionId,
       database: effectiveDb,
       schema: effectiveSchema,
@@ -3271,13 +3378,31 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   function setERTabState(
     tabId: string,
-    patch: Partial<Pick<ERTab, 'title' | 'database' | 'schema'>>,
+    patch: Partial<Pick<ERTab, 'title' | 'titleI18n' | 'database' | 'schema'>>,
   ) {
     const tab = findERTab(tabId)
     if (!tab) return
-    if (patch.title !== undefined) tab.title = patch.title
     if (patch.database !== undefined) tab.database = patch.database
     if (patch.schema !== undefined) tab.schema = patch.schema
+    if (patch.titleI18n !== undefined) {
+      tab.titleI18n = patch.titleI18n
+      tab.title = patch.title ?? t(patch.titleI18n.key, patch.titleI18n.params)
+    } else if (patch.title !== undefined) {
+      const conn = useConnectionsStore().getConnection(tab.connectionId)
+      const scopeLabel = [tab.database || conn?.name || '', tab.schema].filter(Boolean).join('.')
+      if (
+        scopeLabel &&
+        (patch.title === t('tools.er.tabTitleWithScope', { scope: scopeLabel }) ||
+          patch.title === t('wb.workspace.erDiagramTabTitle', { scope: scopeLabel }))
+      ) {
+        tab.titleI18n = { key: 'wb.workspace.erDiagramTabTitle', params: { scope: scopeLabel } }
+      } else if (patch.title === t('tools.er.tabTitle') || patch.title === t('wb.common.erDiagram')) {
+        tab.titleI18n = { key: 'wb.common.erDiagram' }
+      } else {
+        tab.titleI18n = undefined
+      }
+      tab.title = patch.title
+    }
   }
 
   async function closeTabsByConnection(
@@ -3325,6 +3450,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
           requestedSchema,
           objectName ? buildQuickSelectSQL(requestedSchema, objectName, dialect) : '',
           objectName ? t('wb.common.queryObjectTitle', { name: objectName }) : '',
+          objectName ? { titleI18n: { key: 'wb.common.queryObjectTitle', params: { name: objectName } } } : undefined,
         )
       }
     }
@@ -3342,7 +3468,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         target.schema,
         buildQuickSelectSQL(target.schema, objectName, dialect),
         t('wb.common.queryObjectTitle', { name: objectName }),
-        { explicitSchema },
+        { explicitSchema, titleI18n: { key: 'wb.common.queryObjectTitle', params: { name: objectName } } },
       )
     }
     return openQueryTab(tab.connectionId, target.database, target.schema, '', '', { explicitSchema })
@@ -3359,6 +3485,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     schema: string,
     initialSql = '',
     customTitle = '',
+    opts?: { titleI18n?: TabTitleI18n },
   ): Promise<QueryTab | null> {
     const connStore = useConnectionsStore()
     const schemaStore = useSchemaStore()
@@ -3390,9 +3517,12 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         notifySchemaReselectRequired()
         return null
       }
-      return openQueryTab(connectionId, effectiveDb, schema, initialSql, customTitle, { explicitSchema: true })
+      return openQueryTab(connectionId, effectiveDb, schema, initialSql, customTitle, {
+        explicitSchema: true,
+        titleI18n: opts?.titleI18n,
+      })
     }
-    return openQueryTab(connectionId, effectiveDb, '', initialSql, customTitle)
+    return openQueryTab(connectionId, effectiveDb, '', initialSql, customTitle, { titleI18n: opts?.titleI18n })
   }
 
   /**

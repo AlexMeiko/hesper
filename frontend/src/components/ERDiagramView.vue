@@ -34,7 +34,7 @@ import {
   type ERGraphResult,
   type ERTableNode,
 } from '@/api/types'
-import { useI18n } from '@/i18n'
+import { useI18n, type MessageKey } from '@/i18n'
 import { useConnectionsStore } from '@/stores/connections'
 import { useSchemaStore } from '@/stores/schema'
 import { useSettingsStore } from '@/stores/settings'
@@ -79,7 +79,7 @@ const props = withDefaults(
   },
 )
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const connStore = useConnectionsStore()
 const schemaStore = useSchemaStore()
 const settingsStore = useSettingsStore()
@@ -91,6 +91,10 @@ const selectedDb = ref(props.tab.database)
 const selectedSchema = ref(props.tab.schema)
 const loading = ref(false)
 const error = ref<AppError | null>(null)
+const errorMessageKey = ref<MessageKey | null>(null)
+const errorMessageText = computed(() =>
+  errorMessageKey.value ? t(errorMessageKey.value) : (error.value?.message ?? ''),
+)
 const graph = ref<ERGraphResult | null>(null)
 const positions = shallowRef<ERPositionMap>(createPositionMap())
 const configChangedStale = ref(false)
@@ -614,6 +618,7 @@ async function loadERGraph(opts?: { overrideSchema?: string; preservePositions?:
   const seq = ++loadSeq
   loading.value = true
   error.value = null
+  errorMessageKey.value = null
   configChangedStale.value = false
 
   let startEpoch = connStore.getConnectionEpoch(connId)
@@ -638,6 +643,7 @@ async function loadERGraph(opts?: { overrideSchema?: string; preservePositions?:
       startEpoch = connStore.getConnectionEpoch(connId)
     }
     if (!active) {
+      errorMessageKey.value = 'tools.er.errConnectFailed'
       error.value = {
         code: ErrorCode.ErrConnectionFailed,
         message: t('tools.er.errConnectFailed'),
@@ -707,6 +713,7 @@ async function loadERGraph(opts?: { overrideSchema?: string; preservePositions?:
       graph.value = null
       positions.value = createPositionMap()
       clearSelection()
+      errorMessageKey.value = 'tools.er.errNoSchema'
       error.value = {
         code: ErrorCode.ErrInvalidArgument,
         message: t('tools.er.errNoSchema'),
@@ -761,6 +768,7 @@ async function loadERGraph(opts?: { overrideSchema?: string; preservePositions?:
     }
   } catch (err) {
     if (!isCurrent()) return
+    errorMessageKey.value = null
     error.value = parseAppError(err)
   } finally {
     if (seq === loadSeq) {
@@ -799,6 +807,7 @@ watch(
     positions.value = createPositionMap()
     clearSelection()
     error.value = null
+    errorMessageKey.value = null
     configChangedStale.value = true
     if (isFixedDatabase.value) {
       const updatedDb = conn.value?.params.defaultDatabase || activeConn.value?.currentDb || ''
@@ -822,6 +831,12 @@ watch(
     fitToCanvas()
   },
 )
+
+watch(locale, () => {
+  const db = graph.value?.database || selectedDb.value || props.tab.database
+  const schema = hasSchemas.value ? (graph.value?.schema ?? selectedSchema.value) : ''
+  syncTabMetadata(db, schema)
+})
 
 onMounted(() => {
   void loadERGraph()
@@ -1175,7 +1190,7 @@ onBeforeUnmount(() => {
             <AlertTriangle class="w-5 h-5 text-danger shrink-0 mt-0.5" />
             <div class="min-w-0 space-y-1">
               <div class="text-sm font-semibold text-ink">{{ t('tools.er.errorTitle') }}</div>
-              <div class="text-xs text-danger break-words">{{ error.message }}</div>
+              <div class="text-xs text-danger break-words">{{ errorMessageText }}</div>
               <div v-if="error.detail" class="text-[11px] text-ink-muted font-mono-tabular break-words">
                 {{ error.detail }}
               </div>
@@ -1248,11 +1263,11 @@ onBeforeUnmount(() => {
           class="absolute top-3 left-3 z-20 max-w-md px-3 py-2 rounded-lg border border-danger/40 bg-elevated shadow text-xs text-danger flex items-center gap-2"
         >
           <AlertTriangle class="w-3.5 h-3.5 shrink-0" />
-          <span class="truncate">{{ error.message }}</span>
+          <span class="truncate">{{ errorMessageText }}</span>
           <button
             type="button"
             class="border-0 bg-transparent text-ink-muted hover:text-ink cursor-pointer p-0.5"
-            @click="error = null"
+            @click="error = null; errorMessageKey = null"
           >
             <X class="w-3 h-3" />
           </button>

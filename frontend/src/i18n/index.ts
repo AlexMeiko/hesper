@@ -84,9 +84,13 @@ export function formatMessage(template: string, params?: MessageParams): string 
 
 function resolveFallbackActiveLocale(): Locale {
   if (typeof localStorage !== 'undefined') {
-    const stored = localStorage.getItem(LOCALE_STORAGE_KEY)
-    if (stored === 'zh-CN' || stored === 'en-US') {
-      return stored
+    try {
+      const stored = localStorage.getItem(LOCALE_STORAGE_KEY)
+      if (stored === 'zh-CN' || stored === 'en-US') {
+        return stored
+      }
+    } catch {
+      // Storage access may throw in restricted/private environments; fall through to system detection.
     }
   }
   return resolveSystemLocale()

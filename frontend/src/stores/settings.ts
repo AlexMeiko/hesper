@@ -40,8 +40,12 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
 }
 
 function readStoredLocalePreference(): LocalePreference {
-  const stored = localStorage.getItem(LOCALE_STORAGE_KEY) as LocalePreference | null
-  return stored && VALID_LOCALE_PREFERENCES.includes(stored) ? stored : 'system'
+  try {
+    const stored = localStorage.getItem(LOCALE_STORAGE_KEY) as LocalePreference | null
+    return stored && VALID_LOCALE_PREFERENCES.includes(stored) ? stored : 'system'
+  } catch {
+    return 'system'
+  }
 }
 
 function readSystemPrefersDark(): boolean {
@@ -64,6 +68,7 @@ export const useSettingsStore = defineStore('settings', () => {
   const systemPrefersDark = ref<boolean>(readSystemPrefersDark())
 
   const localePreference = ref<LocalePreference>(readStoredLocalePreference())
+  const localeStorageFailed = ref<boolean>(false)
   const osSystemLocale = ref<string>('')
   const osLocaleAtTick = ref<number>(-1)
 
@@ -156,16 +161,39 @@ export const useSettingsStore = defineStore('settings', () => {
     }
   }
 
+  function getBrowserLocaleTick(): number {
+    return browserLocaleTick.value
+  }
+
   function setLocalePreference(pref: LocalePreference) {
     if (!VALID_LOCALE_PREFERENCES.includes(pref)) return
     localePreference.value = pref
-    localStorage.setItem(LOCALE_STORAGE_KEY, pref)
+    try {
+      localStorage.setItem(LOCALE_STORAGE_KEY, pref)
+      localeStorageFailed.value = false
+    } catch {
+      localeStorageFailed.value = true
+    }
   }
 
-  function setOsSystemLocale(raw?: string | null) {
+  function setOsSystemLocale(raw?: string | null, observedTick?: number) {
+    const effectiveTick =
+      typeof observedTick === 'number' && Number.isFinite(observedTick)
+        ? observedTick
+        : browserLocaleTick.value
     const normalized = normalizeLocaleTag(raw)
+    if (!normalized) {
+      if (effectiveTick >= osLocaleAtTick.value) {
+        osSystemLocale.value = ''
+        osLocaleAtTick.value = -1
+      }
+      return
+    }
+    if (effectiveTick < osLocaleAtTick.value) {
+      return
+    }
     osSystemLocale.value = normalized
-    osLocaleAtTick.value = normalized ? browserLocaleTick.value : -1
+    osLocaleAtTick.value = effectiveTick
   }
 
   function applyFontScale(scale: FontScale) {
@@ -244,14 +272,6 @@ export const useSettingsStore = defineStore('settings', () => {
   )
 
   watch(
-    localePreference,
-    (val) => {
-      localStorage.setItem(LOCALE_STORAGE_KEY, val)
-    },
-    { flush: 'sync' },
-  )
-
-  watch(
     locale,
     (resolved) => {
       applyLocale(resolved)
@@ -307,6 +327,7 @@ export const useSettingsStore = defineStore('settings', () => {
     systemPrefersDark,
     locale,
     localePreference,
+    localeStorageFailed,
     osSystemLocale,
     detectedSystemLocale,
     detectedSystemLocaleTag,
@@ -322,6 +343,7 @@ export const useSettingsStore = defineStore('settings', () => {
     ignoredUpdateVersion,
     setThemePreference,
     toggleTheme,
+    getBrowserLocaleTick,
     setLocalePreference,
     setOsSystemLocale,
     setFontScale,

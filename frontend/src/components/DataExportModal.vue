@@ -24,7 +24,7 @@ import {
   type ExportDataPreview,
   type TransferResult,
 } from '@/api/types'
-import { useI18n } from '@/i18n'
+import { useI18n, type MessageKey, type MessageParams } from '@/i18n'
 import { useConnectionsStore } from '@/stores/connections'
 import { useTransferStore } from '@/stores/transfer'
 import { useUiStore } from '@/stores/ui'
@@ -52,15 +52,28 @@ const prettyJson = ref(false)
 const selectedColumns = ref<string[]>([])
 const filePath = ref('')
 
+type LocalizedNotice =
+  | { kind: 'i18n'; key: MessageKey; params?: MessageParams }
+  | { kind: 'raw'; text: string }
+
 const preview = ref<ExportDataPreview | null>(null)
 const previewLoading = ref(false)
 const previewError = ref<AppError | null>(null)
-const invalidatedNotice = ref('')
+const invalidatedNoticeState = ref<LocalizedNotice | null>(null)
+const invalidatedNotice = computed(() => {
+  const state = invalidatedNoticeState.value
+  if (!state) return ''
+  return state.kind === 'i18n' ? t(state.key, state.params) : state.text
+})
 const pickingPath = ref(false)
 
 const activeTaskId = ref('')
 const result = ref<TransferResult | null>(null)
 const runError = ref<AppError | null>(null)
+const runErrorFallbackKey = ref<MessageKey | null>(null)
+const runErrorMessage = computed(() =>
+  runErrorFallbackKey.value ? t(runErrorFallbackKey.value) : (runError.value?.message ?? ''),
+)
 
 let previewSeq = 0
 let pickSeq = 0
@@ -147,6 +160,7 @@ function setFormat(nextFmt: DataFileFormat) {
   filePath.value = ''
   result.value = null
   runError.value = null
+  runErrorFallbackKey.value = null
 }
 
 async function pickSavePath() {
@@ -178,7 +192,7 @@ async function loadPreview(preserveSelection = false) {
   const curReq = req.value
   if (!curReq) return
   const seq = ++previewSeq
-  invalidatedNotice.value = ''
+  invalidatedNoticeState.value = null
   previewError.value = null
   previewLoading.value = true
 
@@ -216,7 +230,7 @@ async function loadPreview(preserveSelection = false) {
       selectedColumns.value = cols
     }
     if (connStore.getConnectionEpoch(curReq.connectionId) !== capturedConnEpoch) {
-      invalidatedNotice.value = t('tools.sqlExport.previewInvalidated')
+      invalidatedNoticeState.value = { kind: 'i18n', key: 'tools.sqlExport.previewInvalidated' }
     }
     return
   }
@@ -235,9 +249,10 @@ watch(
     pickingPath.value = false
     preview.value = null
     previewError.value = null
-    invalidatedNotice.value = ''
+    invalidatedNoticeState.value = null
     result.value = null
     runError.value = null
+    runErrorFallbackKey.value = null
     activeTaskId.value = ''
     filePath.value = ''
     format.value = DataFileFormat.DataFormatCSV
@@ -261,7 +276,7 @@ watch(
   (nextEpoch) => {
     if (!req.value || isRunning.value || !preview.value) return
     if (nextEpoch !== modalConnEpoch) {
-      invalidatedNotice.value = t('tools.sqlExport.previewInvalidated')
+      invalidatedNoticeState.value = { kind: 'i18n', key: 'tools.sqlExport.previewInvalidated' }
     }
   },
 )
@@ -275,7 +290,8 @@ async function handleStartExport() {
   activeTaskId.value = taskId
   result.value = null
   runError.value = null
-  invalidatedNotice.value = ''
+  runErrorFallbackKey.value = null
+  invalidatedNoticeState.value = null
 
   const isCsv = format.value === DataFileFormat.DataFormatCSV
   const isJsonArray = format.value === DataFileFormat.DataFormatJSONArray
@@ -341,17 +357,25 @@ async function handleStartExport() {
     return
   }
 
+  const fallbackKey: MessageKey | null = outcome.error
+    ? null
+    : outcome.canceled
+      ? 'tools.sqlExport.errCanceled'
+      : 'tools.sqlExport.errAborted'
   const err: AppError = outcome.error ?? {
     code: ErrorCode.ErrStatementCanceled,
-    message: outcome.canceled ? t('tools.sqlExport.errCanceled') : t('tools.sqlExport.errAborted'),
+    message: t(fallbackKey!),
     retrySafe: false,
   }
   transferStore.failTask(taskId, err)
   if (activeTaskId.value !== taskId) return
   if (err.code === ErrorCode.ErrPlanInvalidated) {
-    invalidatedNotice.value = err.message || t('tools.dataExport.planInvalidatedFallback')
+    invalidatedNoticeState.value = err.message
+      ? { kind: 'raw', text: err.message }
+      : { kind: 'i18n', key: 'tools.dataExport.planInvalidatedFallback' }
     preview.value = null
   } else {
+    runErrorFallbackKey.value = fallbackKey
     runError.value = err
   }
 }
@@ -769,7 +793,7 @@ function handleClose() {
           <XCircle class="w-4 h-4 shrink-0" />
           {{ t('tools.sqlExport.runErrorTitle', { code: runError.code }) }}
         </div>
-        <p class="m-0 break-all">{{ runError.message }}</p>
+        <p class="m-0 break-all">{{ runErrorMessage }}</p>
         <p v-if="runError.detail" class="m-0 text-[11px] font-mono-tabular opacity-85 break-all">
           {{ runError.detail }}
         </p>

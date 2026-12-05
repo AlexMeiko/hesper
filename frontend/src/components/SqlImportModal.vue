@@ -24,7 +24,7 @@ import {
   type ImportSQLPreview,
   type TransferResult,
 } from '@/api/types'
-import { useI18n } from '@/i18n'
+import { useI18n, type MessageKey, type MessageParams } from '@/i18n'
 import { useConnectionsStore } from '@/stores/connections'
 import { useSchemaStore } from '@/stores/schema'
 import { useTransferStore } from '@/stores/transfer'
@@ -48,6 +48,10 @@ const isOracle = computed(() => {
 })
 const isProduction = computed(() => conn.value?.envColor === 'red')
 
+type LocalizedNotice =
+  | { kind: 'i18n'; key: MessageKey; params?: MessageParams }
+  | { kind: 'raw'; text: string }
+
 const cancelBtnRef = ref<HTMLButtonElement | null>(null)
 const filePath = ref('')
 const preview = ref<ImportSQLPreview | null>(null)
@@ -56,12 +60,21 @@ const previewError = ref<AppError | null>(null)
 const continueOnError = ref(false)
 const typedConfirm = ref('')
 const outcomeUnknownAck = ref(false)
-const invalidatedNotice = ref('')
+const invalidatedNoticeState = ref<LocalizedNotice | null>(null)
+const invalidatedNotice = computed(() => {
+  const state = invalidatedNoticeState.value
+  if (!state) return ''
+  return state.kind === 'i18n' ? t(state.key, state.params) : state.text
+})
 const pickingFile = ref(false)
 
 const activeTaskId = ref('')
 const result = ref<TransferResult | null>(null)
 const runError = ref<AppError | null>(null)
+const runErrorFallbackKey = ref<MessageKey | null>(null)
+const runErrorMessage = computed(() =>
+  runErrorFallbackKey.value ? t(runErrorFallbackKey.value) : (runError.value?.message ?? ''),
+)
 
 let previewSeq = 0
 let modalConnEpoch = 0
@@ -130,7 +143,8 @@ async function pickImportFile() {
       filePath.value = picked.trim()
       result.value = null
       runError.value = null
-      invalidatedNotice.value = ''
+      runErrorFallbackKey.value = null
+      invalidatedNoticeState.value = null
       typedConfirm.value = ''
       outcomeUnknownAck.value = false
       await loadPreview()
@@ -159,7 +173,7 @@ async function loadPreview() {
   previewingPath = path
   previewLoading.value = true
   previewError.value = null
-  invalidatedNotice.value = ''
+  invalidatedNoticeState.value = null
   typedConfirm.value = ''
   outcomeUnknownAck.value = false
   const capturedConnEpoch = connStore.getConnectionEpoch(curReq.connectionId)
@@ -179,7 +193,7 @@ async function loadPreview() {
     }
     preview.value = res
     if (connStore.getConnectionEpoch(curReq.connectionId) !== capturedConnEpoch) {
-      invalidatedNotice.value = t('tools.common.importPreviewInvalidated')
+      invalidatedNoticeState.value = { kind: 'i18n', key: 'tools.common.importPreviewInvalidated' }
     }
     if (isProduction.value) {
       await nextTick()
@@ -220,7 +234,8 @@ async function handleStartImport() {
   activeTaskId.value = taskId
   result.value = null
   runError.value = null
-  invalidatedNotice.value = ''
+  runErrorFallbackKey.value = null
+  invalidatedNoticeState.value = null
   outcomeUnknownAck.value = false
 
   const importPayload = {
@@ -284,17 +299,25 @@ async function handleStartImport() {
     return
   }
 
+  const fallbackKey: MessageKey | null = outcome.error
+    ? null
+    : outcome.canceled
+      ? 'tools.common.errImportCanceled'
+      : 'tools.common.errImportAborted'
   const err: AppError = outcome.error ?? {
     code: ErrorCode.ErrStatementCanceled,
-    message: outcome.canceled ? t('tools.common.errImportCanceled') : t('tools.common.errImportAborted'),
+    message: t(fallbackKey!),
     retrySafe: false,
   }
   transferStore.failTask(taskId, err)
   if (activeTaskId.value !== taskId) return
   if (err.code === ErrorCode.ErrPlanInvalidated) {
-    invalidatedNotice.value = err.message || t('tools.sqlImport.planInvalidatedFallback')
+    invalidatedNoticeState.value = err.message
+      ? { kind: 'raw', text: err.message }
+      : { kind: 'i18n', key: 'tools.sqlImport.planInvalidatedFallback' }
     preview.value = null
   } else {
+    runErrorFallbackKey.value = fallbackKey
     runError.value = err
   }
 }
@@ -342,10 +365,11 @@ watch(
     continueOnError.value = false
     typedConfirm.value = ''
     outcomeUnknownAck.value = false
-    invalidatedNotice.value = ''
+    invalidatedNoticeState.value = null
     activeTaskId.value = ''
     result.value = null
     runError.value = null
+    runErrorFallbackKey.value = null
     if (nextReq) {
       modalConnEpoch = connStore.getConnectionEpoch(nextReq.connectionId)
     }
@@ -365,9 +389,10 @@ watch(filePath, (nextPath) => {
     previewError.value = null
     typedConfirm.value = ''
     outcomeUnknownAck.value = false
-    invalidatedNotice.value = ''
+    invalidatedNoticeState.value = null
     result.value = null
     runError.value = null
+    runErrorFallbackKey.value = null
   }
 })
 
@@ -376,7 +401,7 @@ watch(
   (nextEpoch) => {
     if (!req.value || isRunning.value || !preview.value) return
     if (nextEpoch !== modalConnEpoch) {
-      invalidatedNotice.value = t('tools.common.importPreviewInvalidated')
+      invalidatedNoticeState.value = { kind: 'i18n', key: 'tools.common.importPreviewInvalidated' }
     }
   },
 )
@@ -688,7 +713,7 @@ function handleClose() {
           <XCircle class="w-4 h-4 shrink-0" />
           {{ t('tools.common.importRunErrorTitle', { code: runError.code }) }}
         </div>
-        <p class="m-0 break-all">{{ runError.message }}</p>
+        <p class="m-0 break-all">{{ runErrorMessage }}</p>
         <p v-if="runError.detail" class="m-0 text-[11px] font-mono-tabular opacity-85 break-all">
           {{ runError.detail }}
         </p>

@@ -97,12 +97,13 @@ export const useUpdaterStore = defineStore('updater', () => {
 
   async function loadAppInfo(): Promise<AppInfo | null> {
     if (inflightAppInfo) return inflightAppInfo
+    const observedLocaleTick = settings.getBrowserLocaleTick()
     inflightAppInfo = api
       .getAppInfo()
       .then((info) => {
         appInfo.value = info
         if (info?.systemLocale) {
-          settings.setOsSystemLocale(info.systemLocale)
+          settings.setOsSystemLocale(info.systemLocale, observedLocaleTick)
         }
         return info
       })
