@@ -5,9 +5,6 @@ import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
-  CheckCircle2,
-  Code2,
-  Copy,
   Eye,
   KeyRound,
   Link2,
@@ -54,7 +51,10 @@ import { useWorkspaceStore, type DesignerSection, type DesignerTab } from '@/sto
 import { copyToClipboard } from '@/utils/clipboard'
 import { engineLabel, envColorHex } from '@/utils/format'
 import { runWithSSHChallenges, type SaveFeedbackPayload } from '@/utils/sshChallenge'
+import { formatTablePath } from '@/utils/tableMeta'
 import BaseModal from './BaseModal.vue'
+import PendingChangesBar from './PendingChangesBar.vue'
+import TableDesignPlanModal from './TableDesignPlanModal.vue'
 
 const props = withDefaults(
   defineProps<{
@@ -168,7 +168,10 @@ const unknownInspectMessage = computed(() => resolveLocalizedNotice(unknownOutco
 const verifyingUnknown = ref(false)
 
 const editLocked = computed(() => applying.value || loadingSpec.value || verifyingUnknown.value)
+const isSavingConn = computed(() => connStore.isSavingConnection(props.tab.connectionId))
+const envHex = computed(() => envColorHex(conn.value?.envColor))
 
+const previewModalOpen = ref(false)
 const prodConfirmOpen = ref(false)
 const typedConfirm = ref('')
 const prodCancelBtnRef = ref<HTMLButtonElement | null>(null)
@@ -417,6 +420,11 @@ watch(
 watch(
   () => Boolean(unknownOutcomeState.value),
   (hasUnknown) => {
+    if (hasUnknown) {
+      previewModalOpen.value = false
+      prodConfirmOpen.value = false
+      typedConfirm.value = ''
+    }
     wsStore.setDesignerTabState(props.tab.id, { hasUnknownOutcome: hasUnknown })
   },
   { immediate: true },
@@ -694,6 +702,7 @@ const previewOutdated = computed(
 
 const applyDisabledReason = computed(() => {
   if (isReadOnly.value) return t('tools.designer.applyDisabledReadOnly')
+  if (isSavingConn.value) return t('tools.designer.savingConnPreviewDisabled')
   if (connStore.isPendingTeardown(props.tab.connectionId)) return t('tools.designer.applyDisabledTeardown')
   if (unknownOutcomeState.value) return t('tools.designer.applyDisabledUnknown')
   if (applying.value) return t('tools.designer.applyDisabledApplying')
@@ -736,27 +745,172 @@ const designerTabs = computed<Array<{ id: DesignerSection; label: string; badge?
         ? String(triggers.value.length + dependentViews.value.length)
         : undefined,
   },
-  {
-    id: 'sql_preview',
-    label: t('tools.designer.tabSqlPreview'),
-    badge: plan.value ? String((plan.value.steps ?? []).length) : undefined,
-  },
 ])
+
+const showPendingBar = computed(
+  () =>
+    !unknownOutcomeState.value &&
+    !reloadRequiredAfterApply.value &&
+    !loadError.value &&
+    !loadingSpec.value &&
+    (props.tab.mode === 'create' || (Boolean(originalSpec.value) && isDirty.value)),
+)
+
+const draftTableDisplay = computed(() => draft.value.table.trim() || t('tools.designer.untitledTable'))
+
+const alterChangedSectionLabels = computed<string[]>(() => {
+  const orig = originalSpec.value
+  if (!orig) return []
+  const labels: string[] = []
+  if (JSON.stringify(draft.value.columns ?? []) !== JSON.stringify(orig.columns ?? [])) {
+    labels.push(t('tools.designer.tabColumns'))
+  }
+  if (JSON.stringify(draft.value.indexes ?? []) !== JSON.stringify(orig.indexes ?? [])) {
+    labels.push(t('tools.designer.tabIndexes'))
+  }
+  if (JSON.stringify(draft.value.foreignKeys ?? []) !== JSON.stringify(orig.foreignKeys ?? [])) {
+    labels.push(t('tools.designer.tabForeignKeys'))
+  }
+  if (JSON.stringify(draft.value.checks ?? []) !== JSON.stringify(orig.checks ?? [])) {
+    labels.push(t('tools.designer.tabChecks'))
+  }
+  if (
+    draft.value.table !== orig.table ||
+    (draft.value.engine ?? '') !== (orig.engine ?? '') ||
+    (draft.value.charset ?? '') !== (orig.charset ?? '') ||
+    (draft.value.collation ?? '') !== (orig.collation ?? '') ||
+    (draft.value.comment ?? '') !== (orig.comment ?? '') ||
+    Boolean(draft.value.withoutRowId) !== Boolean(orig.withoutRowId) ||
+    Boolean(draft.value.strict) !== Boolean(orig.strict)
+  ) {
+    labels.push(t('tools.designer.tabOptions'))
+  }
+  return labels
+})
+
+const modalTargetPath = computed(() => {
+  const parts: string[] = []
+  if (conn.value?.name) parts.push(conn.value.name)
+  const tbl = draft.value.table.trim() || props.tab.table || t('tools.designer.untitledTable')
+  const path = formatTablePath(
+    props.tab.database,
+    props.tab.schema,
+    tbl,
+    activeConn.value?.capabilities.hasDatabases !== false,
+  )
+  if (path) parts.push(path)
+  return parts.join(' · ')
+})
 
 function switchSection(section: DesignerSection) {
   wsStore.setDesignerTabState(props.tab.id, { activeSection: section })
-  if (section === 'sql_preview') {
-    const needsReloadFirst = reloadRequiredAfterApply.value || (props.tab.mode === 'alter' && !originalSpec.value)
-    if (
-      !previewLoading.value &&
-      !loadingSpec.value &&
-      !needsReloadFirst &&
-      (!plan.value || previewOutdated.value || Boolean(planInvalidatedPrompt.value))
-    ) {
-      void loadPreview()
-    }
+}
+
+function openPreviewModal() {
+  if (editLocked.value || isSavingConn.value || (props.tab.mode === 'alter' && !originalSpec.value)) return
+  previewModalOpen.value = true
+  const needsReloadFirst = reloadRequiredAfterApply.value || (props.tab.mode === 'alter' && !originalSpec.value)
+  if (
+    !previewLoading.value &&
+    !loadingSpec.value &&
+    !needsReloadFirst &&
+    (!plan.value || previewOutdated.value || Boolean(planInvalidatedPrompt.value))
+  ) {
+    void loadPreview()
   }
 }
+
+function closePreviewModal() {
+  if (applying.value) return
+  previewModalOpen.value = false
+}
+
+function initCreateDraft() {
+  previewSeq++
+  previewLoading.value = false
+  const starter = createStarterSpec()
+  originalSpec.value = null
+  originalFingerprint.value = ''
+  draft.value = starter
+  baselineJson.value = serializeEditableDraft(starter)
+  plan.value = null
+  lastPreviewDraftJson.value = ''
+  loadError.value = null
+  loadErrorFallbackKey.value = null
+  previewError.value = null
+  previewErrorFallbackKey.value = null
+  applyError.value = null
+  applyErrorFallbackKey.value = null
+  schemaChangedPromptState.value = null
+  planInvalidatedPromptState.value = null
+  reloadRequiredAfterApply.value = false
+  previewModalOpen.value = false
+  prodConfirmOpen.value = false
+  typedConfirm.value = ''
+  wsStore.setDesignerTabState(props.tab.id, {
+    dirty: false,
+    staleNotice: '',
+    loadedConnEpoch: connStore.getConnectionEpoch(props.tab.connectionId),
+  })
+}
+
+async function handleDiscardDrafts() {
+  if (editLocked.value) return
+  if (props.tab.mode === 'create') {
+    if (!isDirty.value) return
+    const ok = await uiStore.requestConfirm({
+      title: t('tools.designer.resetDraftTitle'),
+      message: t('tools.designer.resetDraftMsg'),
+      tone: 'warning',
+      confirmLabel: t('tools.designer.resetDraftBtn'),
+      cancelLabel: t('tools.designer.keepDraft'),
+    })
+    if (!ok || editLocked.value) return
+    initCreateDraft()
+    return
+  }
+
+  if (!isDirty.value || !originalSpec.value) return
+  const ok = await uiStore.requestConfirm({
+    title: t('tools.designer.discardDraftTitle'),
+    message: t('tools.designer.discardDraftMsg', { table: props.tab.table }),
+    tone: 'warning',
+    confirmLabel: t('tools.designer.discardDraftConfirmBtn'),
+    cancelLabel: t('tools.designer.keepDraft'),
+  })
+  if (!ok || editLocked.value || !originalSpec.value) return
+  previewSeq++
+  previewLoading.value = false
+  const restored = normalizeSpec(originalSpec.value, true)
+  draft.value = restored
+  baselineJson.value = serializeEditableDraft(restored)
+  plan.value = null
+  lastPreviewDraftJson.value = ''
+  previewError.value = null
+  previewErrorFallbackKey.value = null
+  applyError.value = null
+  applyErrorFallbackKey.value = null
+  previewModalOpen.value = false
+  prodConfirmOpen.value = false
+  typedConfirm.value = ''
+}
+
+watch(
+  () => props.tab.mode === 'alter' && !isDirty.value,
+  (isCleanAlter) => {
+    if (
+      isCleanAlter &&
+      previewModalOpen.value &&
+      !applying.value &&
+      !previewError.value &&
+      !applyError.value &&
+      !schemaChangedPrompt.value &&
+      !planInvalidatedPrompt.value
+    ) {
+      previewModalOpen.value = false
+    }
+  },
+)
 
 // --- Column Operations ---
 
@@ -1013,23 +1167,7 @@ async function loadLiveSpec(targetTableOverride?: string): Promise<boolean> {
 
   const rawTable = targetTableOverride ?? props.tab.table
   if (rawTable.trim() === '') {
-    const starter = createStarterSpec()
-    originalSpec.value = null
-    originalFingerprint.value = ''
-    draft.value = starter
-    baselineJson.value = serializeEditableDraft(starter)
-    plan.value = null
-    lastPreviewDraftJson.value = ''
-    loadError.value = null
-    loadErrorFallbackKey.value = null
-    schemaChangedPromptState.value = null
-    planInvalidatedPromptState.value = null
-    reloadRequiredAfterApply.value = false
-    wsStore.setDesignerTabState(props.tab.id, {
-      dirty: false,
-      staleNotice: '',
-      loadedConnEpoch: connStore.getConnectionEpoch(props.tab.connectionId),
-    })
+    initCreateDraft()
     return true
   }
   const tableName = rawTable
@@ -1106,6 +1244,9 @@ async function loadLiveSpec(targetTableOverride?: string): Promise<boolean> {
     schemaChangedPromptState.value = null
     planInvalidatedPromptState.value = null
     reloadRequiredAfterApply.value = false
+    previewModalOpen.value = false
+    prodConfirmOpen.value = false
+    typedConfirm.value = ''
     wsStore.setDesignerTabState(props.tab.id, {
       dirty: false,
       staleNotice: '',
@@ -1136,19 +1277,7 @@ async function confirmDiscardDirtyForReload(): Promise<boolean> {
 async function handleReloadClick() {
   if (applying.value || loadingSpec.value || verifyingUnknown.value) return
   if (!(await confirmDiscardDirtyForReload())) return
-  const ok = await loadLiveSpec()
-  if (ok && props.tab.activeSection === 'sql_preview' && !loadError.value) {
-    await loadPreview()
-  }
-}
-
-async function handleReloadFromPrompt() {
-  if (applying.value || loadingSpec.value || verifyingUnknown.value) return
-  if (!(await confirmDiscardDirtyForReload())) return
-  const ok = await loadLiveSpec()
-  if (ok && props.tab.activeSection === 'sql_preview' && !loadError.value) {
-    await loadPreview()
-  }
+  await loadLiveSpec()
 }
 
 function reopenLastReport() {
@@ -1630,6 +1759,7 @@ async function executeApply(confirmText: string) {
       targetSummary: appliedTargetSummary,
     }
     lastReportPayload.value = reportPayload
+    previewModalOpen.value = false
     uiStore.openDdlReportModal(reportPayload)
 
     if (report.overallStatus === 'succeeded') {
@@ -1703,10 +1833,18 @@ watch(locale, () => {
 })
 
 function onWindowKeydown(ev: KeyboardEvent) {
-  if (ev.key === 'Escape' && prodConfirmOpen.value) {
+  if (ev.key !== 'Escape' || !props.active) return
+  if (uiStore.confirmDialog || uiStore.sshSecretPrompt) return
+  if (prodConfirmOpen.value) {
     ev.preventDefault()
     ev.stopPropagation()
     closeProdConfirm()
+    return
+  }
+  if (previewModalOpen.value && !uiStore.ddlReportModal) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    closePreviewModal()
   }
 }
 
@@ -1793,26 +1931,16 @@ onBeforeUnmount(() => {
         </button>
 
         <button
+          v-if="tab.mode === 'alter'"
           type="button"
           data-testid="designer-reload-btn"
           class="btn btn-sm"
           :disabled="editLocked"
-          :title="tab.mode === 'create' ? t('tools.designer.resetDraftTitle') : t('tools.designer.reloadAlterTitle')"
+          :title="t('tools.designer.reloadAlterTitle')"
           @click="handleReloadClick"
         >
           <RefreshCw class="w-3.5 h-3.5" :class="loadingSpec ? 'animate-spin' : ''" />
-          {{ tab.mode === 'create' ? t('tools.designer.resetDraftBtn') : t('tools.common.reload') }}
-        </button>
-
-        <button
-          type="button"
-          data-testid="designer-goto-preview-btn"
-          class="btn btn-primary btn-sm"
-          :disabled="editLocked"
-          @click="switchSection('sql_preview')"
-        >
-          <Code2 class="w-3.5 h-3.5" />
-          {{ t('tools.designer.tabSqlPreview') }}
+          {{ t('tools.common.reload') }}
         </button>
       </div>
     </div>
@@ -1916,7 +2044,7 @@ onBeforeUnmount(() => {
         data-testid="designer-reload-live-btn"
         class="btn btn-sm shrink-0"
         :disabled="editLocked"
-        @click="handleReloadFromPrompt"
+        @click="handleReloadClick"
       >
         <RefreshCw class="w-3.5 h-3.5" :class="loadingSpec ? 'animate-spin' : ''" />
         {{ t('tools.designer.reloadLiveBtn') }}
@@ -1958,7 +2086,7 @@ onBeforeUnmount(() => {
       </ul>
     </div>
 
-    <!-- 6-Tab Navigation Bar -->
+    <!-- 5-Tab Navigation Bar -->
     <div
       role="tablist"
       :aria-label="t('tools.designer.tablistAriaLabel')"
@@ -1984,8 +2112,7 @@ onBeforeUnmount(() => {
         <KeyRound v-else-if="item.id === 'indexes'" class="w-3.5 h-3.5" />
         <Link2 v-else-if="item.id === 'foreign_keys'" class="w-3.5 h-3.5" />
         <ListChecks v-else-if="item.id === 'checks'" class="w-3.5 h-3.5" />
-        <Settings2 v-else-if="item.id === 'options'" class="w-3.5 h-3.5" />
-        <Code2 v-else class="w-3.5 h-3.5" />
+        <Settings2 v-else class="w-3.5 h-3.5" />
         <span>{{ item.label }}</span>
         <span
           v-if="item.badge !== undefined"
@@ -2936,229 +3063,87 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <!-- ==================== TAB 6: SQL Preview ==================== -->
-      <div v-else data-testid="designer-panel-sql_preview" class="space-y-4 max-w-5xl">
-        <!-- Read-Only Inspection Notice -->
-        <div
-          v-if="isReadOnly"
-          data-testid="designer-preview-readonly-banner"
-          class="rounded-lg border border-warning bg-warning-soft text-warning px-3.5 py-2.5 text-xs flex items-center gap-2"
-        >
-          <Shield class="w-4 h-4 shrink-0" />
-          <span>{{ t('tools.designer.previewReadOnlyBanner') }}</span>
-        </div>
-
-        <!-- Preview Action & Atomicity Bar -->
-        <div class="rounded-lg border border-border bg-surface px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-          <div class="flex flex-wrap items-center gap-2 text-xs">
-            <span class="font-semibold text-ink">{{ t('tools.designer.previewBarTitle') }}</span>
-            <span
-              v-if="atomicityBadge"
-              data-testid="designer-plan-atomicity"
-              class="px-2 py-0.5 rounded-full text-[11px] font-semibold"
-              :class="atomicityBadge.cls"
-            >
-              {{ atomicityBadge.label }}
-            </span>
-            <span
-              v-if="plan"
-              class="px-2 py-0.5 rounded-full text-[11px] bg-subtle text-ink-secondary font-mono-tabular"
-            >
-              {{ t('tools.designer.stepsCountBadge', { count: (plan.steps ?? []).length }) }}
-            </span>
-            <span
-              v-if="previewOutdated"
-              data-testid="designer-preview-outdated-badge"
-              class="px-2 py-0.5 rounded-full text-[11px] bg-warning-soft text-warning font-medium"
-            >
-              {{ t('tools.designer.previewOutdatedBadge') }}
-            </span>
-          </div>
-
-          <div class="flex items-center gap-2">
-            <button
-              type="button"
-              data-testid="designer-refresh-preview-btn"
-              class="btn btn-sm"
-              :disabled="previewLoading || editLocked"
-              @click="loadPreview"
-            >
-              <RefreshCw class="w-3.5 h-3.5" :class="previewLoading ? 'animate-spin' : ''" />
-              {{ t('tools.designer.refreshPreviewBtn') }}
-            </button>
-
-            <button
-              type="button"
-              data-testid="designer-copy-sql-btn"
-              class="btn btn-sm"
-              :disabled="!plan || (plan.steps ?? []).length === 0"
-              @click="copyAllPreviewSql"
-            >
-              <Copy class="w-3.5 h-3.5" />
-              {{ t('tools.designer.copySqlBtn') }}
-            </button>
-
-            <button
-              type="button"
-              data-testid="designer-apply-btn"
-              class="btn btn-sm"
-              :class="isProduction ? 'btn-danger' : 'btn-primary'"
-              :disabled="applyDisabled"
-              :title="applyDisabledReason || t('tools.designer.applyBtnTitle')"
-              @click="handleApplyClick"
-            >
-              <Loader2 v-if="applying" class="w-3.5 h-3.5 animate-spin" />
-              <Send v-else class="w-3.5 h-3.5" />
-              {{ t('tools.designer.applyBtn') }}
-            </button>
-          </div>
-        </div>
-
-        <!-- Preview or Apply RPC Error -->
-        <div
-          v-if="previewError || applyError"
-          data-testid="designer-preview-error"
-          class="rounded-lg border border-danger bg-danger-soft text-danger p-3.5 text-xs space-y-1"
-        >
-          <div class="font-semibold flex items-center gap-1.5">
-            <AlertOctagon class="w-4 h-4 shrink-0" />
-            <span>{{ applyError ? t('tools.designer.applyFailed') : t('tools.designer.previewFailed') }}</span>
-          </div>
-          <p class="m-0 leading-relaxed">{{ previewOrApplyErrorMessage }}</p>
-          <p v-if="(applyError || previewError)?.detail" class="m-0 font-mono-tabular text-[11px] opacity-90 break-all">
-            {{ (applyError || previewError)?.detail }}
-          </p>
-        </div>
-
-        <!-- Preview Loading -->
-        <div v-if="previewLoading" class="py-12 flex items-center justify-center gap-2 text-xs text-ink-muted">
-          <Loader2 class="w-4 h-4 animate-spin text-accent" />
-          <span>{{ t('tools.designer.previewLoadingText') }}</span>
-        </div>
-
-        <template v-else-if="plan">
-          <!-- SQLite RequiresTableRebuild Banner -->
-          <div
-            v-if="plan.requiresTableRebuild"
-            data-testid="designer-rebuild-banner"
-            class="rounded-lg border border-warning bg-warning-soft text-warning p-4 text-xs space-y-2.5"
-          >
-            <div class="flex items-start gap-2">
-              <AlertTriangle class="w-4 h-4 shrink-0 mt-0.5" />
-              <div class="space-y-1 min-w-0">
-                <div class="font-semibold text-[13px]">
-                  {{ t('tools.designer.sqliteRebuildTitle') }}
-                </div>
-                <p class="m-0 leading-relaxed">
-                  {{ t('tools.designer.sqliteRebuildDesc') }}
-                </p>
-              </div>
-            </div>
-
-            <div
-              v-if="(plan.affectedViews ?? []).length > 0"
-              data-testid="designer-rebuild-affected-views"
-              class="rounded border border-warning/40 bg-canvas/80 text-ink px-3 py-2 space-y-1"
-            >
-              <div class="text-[11px] font-semibold text-ink-secondary">{{ t('tools.designer.affectedViewsLabel') }}</div>
-              <div class="flex flex-wrap gap-1.5">
-                <span
-                  v-for="vName in plan.affectedViews"
-                  :key="vName"
-                  class="px-2 py-0.5 rounded bg-accent-soft text-accent-text font-mono-tabular text-[11px]"
-                >
-                  {{ vName }}
-                </span>
-              </div>
-            </div>
-
-            <div
-              v-if="(plan.affectedTriggers ?? []).length > 0"
-              data-testid="designer-rebuild-affected-triggers"
-              class="rounded border border-warning/40 bg-canvas/80 text-ink px-3 py-2 space-y-1"
-            >
-              <div class="text-[11px] font-semibold text-ink-secondary">
-                {{ t('tools.designer.affectedTriggersLabel') }}
-              </div>
-              <div class="flex flex-wrap gap-1.5">
-                <span
-                  v-for="tName in plan.affectedTriggers"
-                  :key="tName"
-                  class="px-2 py-0.5 rounded bg-warning-soft text-warning font-mono-tabular text-[11px] font-medium"
-                >
-                  {{ tName }}
-                </span>
-              </div>
-            </div>
-          </div>
-
-          <!-- Unsupported Reasons Blockers -->
-          <div
-            v-if="(plan.unsupportedReasons ?? []).length > 0"
-            data-testid="designer-plan-blockers"
-            class="rounded-lg border border-danger bg-danger-soft text-danger p-3.5 text-xs space-y-1.5"
-          >
-            <div class="font-semibold flex items-center gap-1.5">
-              <AlertOctagon class="w-4 h-4 shrink-0" />
-              <span>{{ t('tools.designer.planBlockersTitle') }}</span>
-            </div>
-            <ul class="m-0 pl-5 space-y-1">
-              <li v-for="(reason, rIdx) in plan.unsupportedReasons" :key="rIdx">{{ reason }}</li>
-            </ul>
-          </div>
-
-          <!-- Plan Warnings -->
-          <div
-            v-if="(plan.warnings ?? []).length > 0"
-            data-testid="designer-plan-warnings"
-            class="rounded-lg border border-warning/70 bg-warning-soft/50 text-warning p-3.5 text-xs space-y-1.5"
-          >
-            <div class="font-semibold flex items-center gap-1.5">
-              <AlertTriangle class="w-4 h-4 shrink-0" />
-              <span>{{ t('tools.designer.planWarningsTitle') }}</span>
-            </div>
-            <ul class="m-0 pl-5 space-y-1">
-              <li v-for="(warn, wIdx) in plan.warnings" :key="wIdx">{{ warn }}</li>
-            </ul>
-          </div>
-
-          <!-- No-Op State -->
-          <div
-            v-if="(plan.steps ?? []).length === 0 && (plan.unsupportedReasons ?? []).length === 0"
-            data-testid="designer-plan-empty"
-            class="rounded-lg border border-border bg-surface p-8 text-center text-xs text-ink-muted space-y-1.5"
-          >
-            <CheckCircle2 class="w-5 h-5 mx-auto text-success" />
-            <div>{{ t('tools.designer.planEmptyText') }}</div>
-          </div>
-
-          <!-- Ordered Single-Source SQL Steps -->
-          <div v-else-if="(plan.steps ?? []).length > 0" class="space-y-2.5">
-            <div
-              v-for="step in plan.steps"
-              :key="step.index"
-              data-testid="designer-plan-step"
-              class="rounded-lg border border-border bg-surface p-3 space-y-2 text-xs"
-            >
-              <div class="flex flex-wrap items-center justify-between gap-2">
-                <span class="font-semibold text-ink">
-                  {{ t('tools.designer.stepHeading', { num: step.index + 1, title: step.title }) }}
-                </span>
-              </div>
-              <pre
-                class="m-0 p-2.5 rounded border border-border bg-canvas text-ink font-mono-tabular text-[12px] whitespace-pre-wrap break-all overflow-x-auto select-text"
-              >{{ step.sql }}</pre>
-              <ul
-                v-if="(step.notes ?? []).length > 0"
-                class="m-0 pl-4 space-y-0.5 text-[11px] text-ink-secondary"
-              >
-                <li v-for="(note, nIdx) in step.notes" :key="nIdx">{{ note }}</li>
-              </ul>
-            </div>
-          </div>
-        </template>
-      </div>
     </div>
+
+    <!-- Shared Sticky Bottom Pending Changes Bar -->
+    <PendingChangesBar v-if="showPendingBar" test-id="designer-draft-bar">
+      <template #summary>
+        <span data-testid="designer-draft-summary" class="font-semibold text-warning">
+          {{
+            tab.mode === 'create'
+              ? t('tools.designer.pendingCreateSummary', { table: draftTableDisplay, count: columns.length })
+              : alterChangedSectionLabels.length > 0
+                ? t('tools.designer.pendingAlterSummaryWithSections', {
+                    sections: alterChangedSectionLabels.join(' · '),
+                  })
+                : t('tools.designer.pendingAlterSummary')
+          }}
+        </span>
+        <span class="text-ink-muted">{{ t('tools.designer.draftLocalHint') }}</span>
+        <span
+          v-if="isReadOnly"
+          data-testid="designer-draft-readonly-hint"
+          class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-warning-soft text-warning text-[11px] font-medium border border-warning/40"
+        >
+          <Shield class="w-3 h-3" />
+          {{ t('tools.designer.draftReadOnlyHint') }}
+        </span>
+      </template>
+
+      <template #actions>
+        <button
+          type="button"
+          data-testid="designer-discard-drafts-btn"
+          class="btn btn-sm"
+          :disabled="editLocked || (tab.mode === 'create' && !isDirty)"
+          @click="handleDiscardDrafts"
+        >
+          {{ tab.mode === 'create' ? t('tools.designer.resetDraftBtn') : t('tools.designer.discardDraftsBtn') }}
+        </button>
+        <button
+          type="button"
+          data-testid="designer-preview-apply-btn"
+          class="btn btn-primary btn-sm"
+          :disabled="editLocked || isSavingConn || (tab.mode === 'alter' && !originalSpec)"
+          :title="isSavingConn ? t('tools.designer.savingConnPreviewDisabled') : t('tools.designer.previewApplyBtnTitle')"
+          @click="openPreviewModal"
+        >
+          <Send class="w-3.5 h-3.5" />
+          {{ isReadOnly ? t('tools.designer.previewSqlOnlyBtn') : t('tools.designer.previewApplyBtn') }}
+        </button>
+      </template>
+    </PendingChangesBar>
+
+    <!-- Table Design SQL Preview & Apply Modal -->
+    <TableDesignPlanModal
+      :open="previewModalOpen"
+      :mode="tab.mode"
+      :env-hex="envHex"
+      :target-path="modalTargetPath"
+      :is-production="isProduction"
+      :is-read-only="isReadOnly"
+      :plan="plan"
+      :atomicity-badge="atomicityBadge"
+      :preview-loading="previewLoading"
+      :preview-outdated="previewOutdated"
+      :applying="applying"
+      :edit-locked="editLocked"
+      :apply-disabled="applyDisabled"
+      :apply-disabled-reason="applyDisabledReason"
+      :preview-error="previewError"
+      :apply-error="applyError"
+      :error-message="previewOrApplyErrorMessage"
+      :schema-changed-prompt="schemaChangedPrompt"
+      :plan-invalidated-prompt="planInvalidatedPrompt"
+      :stale-notice="tab.staleNotice"
+      :is-conn-epoch-stale="isConnEpochStale"
+      :reload-required="reloadRequiredAfterApply"
+      @close="closePreviewModal"
+      @refresh="loadPreview"
+      @copy="copyAllPreviewSql"
+      @apply="handleApplyClick"
+      @reload="handleReloadClick"
+    />
 
     <!-- Production Red Connection Verbatim Confirm Modal (default focus on Cancel!) -->
     <BaseModal

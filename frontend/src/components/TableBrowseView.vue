@@ -35,6 +35,7 @@ import { findFirstWritableColIndex, getTableWriteCapabilities } from '@/utils/gr
 import { buildQuickSelectSQL, formatEditabilitySummary } from '@/utils/tableMeta'
 import DataGrid, { type GridCopyNotice, type GridEditAdapter, type GridSelectedRow } from './DataGrid.vue'
 import PaginationBar from './PaginationBar.vue'
+import PendingChangesBar from './PendingChangesBar.vue'
 import SessionBanner from './SessionBanner.vue'
 
 const props = withDefaults(
@@ -812,12 +813,11 @@ function onGridCopied(notice: GridCopyNotice) {
     />
 
     <!-- Pending Uncommitted Draft Action Bar (hidden during unknown verification where top banner takes over) -->
-    <div
+    <PendingChangesBar
       v-if="changeCounts.total > 0 && !unknownCtx"
-      data-testid="browse-draft-bar"
-      class="shrink-0 px-3 py-2 border-t border-warning/50 bg-warning-soft/75 flex flex-wrap items-center justify-between gap-2 text-xs"
+      test-id="browse-draft-bar"
     >
-      <div class="flex flex-wrap items-center gap-2 text-ink">
+      <template #summary>
         <span class="font-semibold text-warning">
           {{
             t('wb.browse.pendingDraftSummary', {
@@ -835,9 +835,9 @@ function onGridCopied(notice: GridCopyNotice) {
         >
           {{ t('wb.browse.oracleEmptyStringHint') }}
         </span>
-      </div>
+      </template>
 
-      <div class="flex items-center gap-1.5">
+      <template #actions>
         <button
           type="button"
           data-testid="browse-undo-btn"
@@ -881,7 +881,7 @@ function onGridCopied(notice: GridCopyNotice) {
           <Send class="w-3.5 h-3.5" />
           {{ t('wb.browse.previewCommitBtn') }}
         </button>
-      </div>
-    </div>
+      </template>
+    </PendingChangesBar>
   </div>
 </template>
