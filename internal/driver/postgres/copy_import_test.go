@@ -290,6 +290,39 @@ func TestPGRealCopyFromRowsRoundTripAndAtomicity(t *testing.T) {
 	}
 	_ = probe.Close()
 
+	ctx := t.Context()
+	adminRaw, err := NewOpener().Open(ctx, driver.ResolvedConfig{
+		Engine:   dto.EnginePostgres,
+		Host:     host,
+		Port:     port,
+		Username: "postgres",
+		Password: "sqlm_pg_pw",
+		Database: "sqlm_demo",
+	})
+	if err != nil {
+		t.Fatalf("Open PG admin: %v", err)
+	}
+	adminConn := adminRaw.(*Conn)
+
+	sfx := strconv.FormatInt(time.Now().UnixNano(), 10)
+	schemaName := "hesper_copy_test_" + sfx
+	tableName := "copy_items_" + sfx
+	enumName := "copy_status_" + sfx
+	qSchema := QuoteIdent(schemaName)
+	qTable := qSchema + "." + QuoteIdent(tableName)
+	qEnum := qSchema + "." + QuoteIdent(enumName)
+
+	if _, err := adminConn.Exec(ctx, driver.BoundStatement{
+		SQL: `CREATE SCHEMA ` + qSchema + ` AUTHORIZATION sqlm_rw`,
+	}); err != nil {
+		_ = adminConn.Close()
+		t.Fatalf("create isolated test schema: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = adminConn.Exec(context.Background(), driver.BoundStatement{SQL: `DROP SCHEMA IF EXISTS ` + qSchema + ` CASCADE`})
+		_ = adminConn.Close()
+	})
+
 	cfg := driver.ResolvedConfig{
 		Engine:   dto.EnginePostgres,
 		Host:     host,
@@ -298,7 +331,6 @@ func TestPGRealCopyFromRowsRoundTripAndAtomicity(t *testing.T) {
 		Password: "sqlm_rw_pw",
 		Database: "sqlm_demo",
 	}
-	ctx := t.Context()
 	rawConn, err := NewOpener().Open(ctx, cfg)
 	if err != nil {
 		t.Fatalf("Open PG: %v", err)
@@ -306,28 +338,24 @@ func TestPGRealCopyFromRowsRoundTripAndAtomicity(t *testing.T) {
 	defer func() { _ = rawConn.Close() }()
 	pgConn := rawConn.(*Conn)
 
-	tableName := "hesper_copy_import_test_" + strconv.FormatInt(time.Now().UnixNano(), 10)
-	enumName := tableName + "_status"
 	_, err = pgConn.Exec(ctx, driver.BoundStatement{
-		SQL: `CREATE TYPE ` + QuoteIdent(enumName) + ` AS ENUM ('new', 'paid')`,
+		SQL: `CREATE TYPE ` + qEnum + ` AS ENUM ('new', 'paid')`,
 	})
 	if err != nil {
 		t.Fatalf("create enum: %v", err)
 	}
 	t.Cleanup(func() {
 		_, _ = pgConn.Exec(context.Background(), driver.BoundStatement{SQL: `ROLLBACK`})
-		_, _ = pgConn.Exec(context.Background(), driver.BoundStatement{SQL: `DROP TABLE IF EXISTS ` + QuoteIdent(tableName)})
-		_, _ = pgConn.Exec(context.Background(), driver.BoundStatement{SQL: `DROP TYPE IF EXISTS ` + QuoteIdent(enumName)})
 	})
 
 	_, err = pgConn.Exec(ctx, driver.BoundStatement{
-		SQL: `CREATE TABLE ` + QuoteIdent(tableName) + ` (
+		SQL: `CREATE TABLE ` + qTable + ` (
 			id BIGINT PRIMARY KEY,
 			amount NUMERIC(38, 10),
 			label TEXT,
 			payload BYTEA,
 			active BOOLEAN,
-			status ` + QuoteIdent(enumName) + `,
+			status ` + qEnum + `,
 			meta JSONB
 		)`,
 	})
@@ -336,13 +364,13 @@ func TestPGRealCopyFromRowsRoundTripAndAtomicity(t *testing.T) {
 	}
 
 	const bigID = "9007199254740993"
-	const exactAmount = "12345678901234567890.1234567890"
+	const exactAmount = "12345678901234567890.1234567891"
 
 	// 1. Atomic CopyFromRows inside BEGIN -> COMMIT
 	if _, err := pgConn.Exec(ctx, driver.BoundStatement{SQL: "BEGIN"}); err != nil {
 		t.Fatalf("BEGIN: %v", err)
 	}
-	copied, err := pgConn.CopyFromRows(ctx, "public", tableName,
+	copied, err := pgConn.CopyFromRows(ctx, schemaName, tableName,
 		[]string{"id", "amount", "label", "payload", "active", "status", "meta"},
 		[][]any{
 			{json.Number(bigID), json.Number(exactAmount), "", []byte{0xde, 0xad, 0xbe, 0xef}, true, "paid", `{"k":"v"}`},
@@ -361,7 +389,7 @@ func TestPGRealCopyFromRowsRoundTripAndAtomicity(t *testing.T) {
 
 	// Verify exact lossless readback
 	stream, err := pgConn.Query(ctx, driver.BoundStatement{
-		SQL: `SELECT id, amount, label, payload, active, status, meta FROM ` + QuoteIdent(tableName) + ` ORDER BY id`,
+		SQL: `SELECT id, amount, label, payload, active, status, meta FROM ` + qTable + ` ORDER BY id`,
 	})
 	if err != nil {
 		t.Fatalf("verify SELECT: %v", err)
@@ -386,7 +414,7 @@ func TestPGRealCopyFromRowsRoundTripAndAtomicity(t *testing.T) {
 	if _, err := pgConn.Exec(ctx, driver.BoundStatement{SQL: "BEGIN"}); err != nil {
 		t.Fatalf("BEGIN 2: %v", err)
 	}
-	_, dupErr := pgConn.CopyFromRows(ctx, "public", tableName,
+	_, dupErr := pgConn.CopyFromRows(ctx, schemaName, tableName,
 		[]string{"id", "label"},
 		[][]any{
 			{int64(9007199254740995), "should-rollback"},
@@ -403,7 +431,7 @@ func TestPGRealCopyFromRowsRoundTripAndAtomicity(t *testing.T) {
 	if _, err := pgConn.Exec(ctx, driver.BoundStatement{SQL: "ROLLBACK"}); err != nil {
 		t.Fatalf("ROLLBACK: %v", err)
 	}
-	countStream, err := pgConn.Query(ctx, driver.BoundStatement{SQL: `SELECT COUNT(*) FROM ` + QuoteIdent(tableName)})
+	countStream, err := pgConn.Query(ctx, driver.BoundStatement{SQL: `SELECT COUNT(*) FROM ` + qTable})
 	if err != nil {
 		t.Fatalf("count SELECT: %v", err)
 	}

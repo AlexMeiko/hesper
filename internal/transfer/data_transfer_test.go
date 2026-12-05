@@ -1385,6 +1385,63 @@ func TestImportTableData_AuditEdgeCases(t *testing.T) {
 			t.Fatalf("expected RELEASE SAVEPOINT error recorded in RowErrors, got %+v", res.RowErrors)
 		}
 	})
+
+	// 5. MySQL/MariaDB TINYINT(1) carries DataType="tinyint", ColumnType="tinyint(1)", NativeType="tinyint"
+	//    and MUST bind CSV "true"/"false" -> int64(1)/int64(0) (matching real MySQL 8.4 / MariaDB 11.4).
+	t.Run("mysql_tinyint1_columntype_binds_csv_booleans", func(t *testing.T) {
+		csvPath := filepath.Join(dir, "mysql_bool.csv")
+		if err := os.WriteFile(csvPath, []byte("id,active\n1,true\n2,false\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c := newMockDataConn(dto.EngineMySQL)
+		c.writeSchema = &driver.WriteSchema{
+			Dialect:  dto.EngineMySQL,
+			Database: "app",
+			Table:    "flags",
+			Columns: []driver.WriteColumn{
+				{
+					Detail:     dto.ColumnDetail{Name: "id", DataType: "bigint", ColumnType: "bigint"},
+					NativeType: "bigint",
+				},
+				{
+					Detail:     dto.ColumnDetail{Name: "active", DataType: "tinyint", ColumnType: "tinyint(1)"},
+					NativeType: "tinyint",
+				},
+			},
+			Editability: dto.TableEditability{CanWrite: true, BatchTransactional: true},
+		}
+		var gotArgs []any
+		c.execWithArgsFn = func(stmt driver.BoundStatement) (driver.ExecFact, bool, error) {
+			if strings.HasPrefix(stmt.SQL, "INSERT INTO ") {
+				gotArgs = append(gotArgs, stmt.Args...)
+			}
+			return driver.ExecFact{AffectedRows: 2}, true, nil
+		}
+		res, err := ImportTableData(context.Background(), c, ImportDataOptions{
+			Dialect:   dto.EngineMySQL,
+			Database:  "app",
+			Table:     "flags",
+			FilePath:  csvPath,
+			Format:    dto.DataFormatCSV,
+			HasHeader: true,
+			Mappings: []dto.DataColumnMapping{
+				{SourceColumn: "id", TargetColumn: "id"},
+				{SourceColumn: "active", TargetColumn: "active"},
+			},
+		})
+		if err != nil || res.Status != dto.TransferStatusSucceeded || res.RowsImported != 2 {
+			t.Fatalf("MySQL tinyint(1) import failed: res=%+v err=%v", res, err)
+		}
+		if len(gotArgs) != 4 {
+			t.Fatalf("expected 4 bound args, got %#v", gotArgs)
+		}
+		if v1, ok := gotArgs[1].(int64); !ok || v1 != 1 {
+			t.Fatalf("expected CSV \"true\" -> int64(1) for tinyint(1), got %T(%#v)", gotArgs[1], gotArgs[1])
+		}
+		if v2, ok := gotArgs[3].(int64); !ok || v2 != 0 {
+			t.Fatalf("expected CSV \"false\" -> int64(0) for tinyint(1), got %T(%#v)", gotArgs[3], gotArgs[3])
+		}
+	})
 }
 
 type commitCancelingOracleConn struct {

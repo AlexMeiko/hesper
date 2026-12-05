@@ -94,6 +94,7 @@ type ImportDataOptions struct {
 type importTargetCol struct {
 	Name           string
 	DataType       string
+	ColumnType     string
 	NativeType     string
 	SQLiteAffinity string
 	Nullable       bool
@@ -2129,6 +2130,7 @@ func inspectAndValidateImportTargetColumns(
 				col: importTargetCol{
 					Name:           wc.Detail.Name,
 					DataType:       wc.Detail.DataType,
+					ColumnType:     wc.Detail.ColumnType,
 					NativeType:     wc.NativeType,
 					SQLiteAffinity: wc.SQLiteAffinity,
 					Nullable:       wc.Detail.Nullable,
@@ -2151,6 +2153,7 @@ func inspectAndValidateImportTargetColumns(
 				col: importTargetCol{
 					Name:           c.Name,
 					DataType:       c.DataType,
+					ColumnType:     c.ColumnType,
 					NativeType:     c.ColumnType,
 					SQLiteAffinity: inferSQLiteAffinityFromType(c.DataType),
 					Nullable:       c.Nullable,
@@ -2177,6 +2180,7 @@ func inspectAndValidateImportTargetColumns(
 				col: importTargetCol{
 					Name:           c.Name,
 					DataType:       c.DatabaseType,
+					ColumnType:     c.DatabaseType,
 					NativeType:     c.DatabaseType,
 					SQLiteAffinity: inferSQLiteAffinityFromType(c.DatabaseType),
 					Nullable:       true,
@@ -2258,9 +2262,12 @@ func isBoolTargetColumn(col importTargetCol) bool {
 		return true
 	}
 	upper := strings.ToUpper(strings.TrimSpace(col.DataType))
+	colTypeUpper := strings.ToUpper(strings.TrimSpace(col.ColumnType))
 	nativeUpper := strings.ToUpper(strings.TrimSpace(col.NativeType))
 	return upper == "BOOL" || upper == "BOOLEAN" ||
+		colTypeUpper == "BOOL" || colTypeUpper == "BOOLEAN" ||
 		nativeUpper == "BOOL" || nativeUpper == "BOOLEAN" ||
+		strings.HasPrefix(colTypeUpper, "TINYINT(1)") ||
 		strings.HasPrefix(nativeUpper, "TINYINT(1)")
 }
 

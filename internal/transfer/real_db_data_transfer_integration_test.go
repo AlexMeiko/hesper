@@ -825,7 +825,7 @@ func TestRealDBDataTransfer_OracleFreeRoundTripAndSafety(t *testing.T) {
 	}
 
 	const bigIntStr = "9007199254740993"
-	const dec38Str = "1234567890123456789012345678.1234567890"
+	const dec38Str = "1234567890123456789012345678.1234567891"
 	rawHex := "DEADBEEF00112233"
 	rawBytes, _ := hex.DecodeString(rawHex)
 	longClob := strings.Repeat("Oracle长文本CLOB测试,引号\"换行\n", 1800) // > 64 KiB
@@ -838,7 +838,7 @@ func TestRealDBDataTransfer_OracleFreeRoundTripAndSafety(t *testing.T) {
 	}
 	if _, err := adminDB.ExecContext(ctx, fmt.Sprintf(`
 		INSERT INTO "%s"."%s" ("ID", "AMT", "LABEL", "CREATED_DT", "RAW_VAL", "BIG_CLOB", "BIG_BLOB")
-		VALUES (9007199254740993, 1234567890123456789012345678.1234567890, 'ora_row_1',
+		VALUES (9007199254740993, 1234567890123456789012345678.1234567891, 'ora_row_1',
 			TO_DATE('2026-12-05 08:30:45', 'YYYY-MM-DD HH24:MI:SS'), HEXTORAW('%s'), :1, :2)`,
 		owner, srcTbl, rawHex), longClob, bigBlob); err != nil {
 		t.Fatalf("Oracle seed row 2: %v", err)

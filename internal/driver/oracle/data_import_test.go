@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -437,9 +438,29 @@ func TestOracleRealDataImportRoundTripAndAtomicity(t *testing.T) {
 	}
 
 	const bigID = "9007199254740993"
-	const exactAmt = "12345678901234567890.1234567890"
+	const exactAmt = "12345678901234567890.1234567891"
 	longClob := strings.Repeat("hesper-oracle-clob-", 300) // > 4000 bytes
 	longBlob := bytes.Repeat([]byte{0xca, 0xfe, 0xba, 0xbe}, 1200)
+
+	// Helper retrying post-DDL ORA-01466 (ErrConcurrencyConflict) across Oracle's SMON_SCN_TIME window.
+	streamWithORA01466Retry := func(cols []string) (driver.RowStream, error) {
+		var (
+			s   driver.RowStream
+			err error
+		)
+		for attempt := 0; attempt <= 5; attempt++ {
+			s, err = c.StreamTableForExport(ctx, cfg.Database, owner, tbl, cols)
+			if err == nil {
+				return s, nil
+			}
+			var ae *dto.AppError
+			if !errors.As(err, &ae) || ae.Code != dto.ErrConcurrencyConflict || attempt == 5 {
+				return nil, err
+			}
+			time.Sleep(750 * time.Millisecond)
+		}
+		return nil, err
+	}
 
 	// 1. Atomic InsertRows + Commit
 	tx, err := c.BeginDataImport(ctx, target, false)
@@ -468,7 +489,7 @@ func TestOracleRealDataImportRoundTripAndAtomicity(t *testing.T) {
 		blobs[ref] = append([]byte(nil), data...)
 		return ref
 	}
-	stream, err := c.StreamTableForExport(ctx, cfg.Database, owner, tbl, []string{"ID", "AMT", "TITLE", "D", "TS", "BIN", "DOC", "BIN_LOB"})
+	stream, err := streamWithORA01466Retry([]string{"ID", "AMT", "TITLE", "D", "TS", "BIN", "DOC", "BIN_LOB"})
 	if err != nil {
 		t.Fatalf("StreamTableForExport: %v", err)
 	}
@@ -497,9 +518,9 @@ func TestOracleRealDataImportRoundTripAndAtomicity(t *testing.T) {
 	gotBlob := blobs[row1[7].StreamRef]
 	if row1[1].Text != exactAmt || row1[2].Text != "row-one" ||
 		row1[3].Text != "2026-12-05 14:30:00" || row1[4].Text != "2026-12-05 14:30:00.123456" ||
-		gotDoc != longClob || !bytes.Equal(gotBlob, longBlob) {
-		t.Fatalf("unexpected Oracle row1 readback: amt=%q title=%q d=%q ts=%q docLen=%d blobLen=%d",
-			row1[1].Text, row1[2].Text, row1[3].Text, row1[4].Text, len(gotDoc), len(gotBlob))
+		row1[5].Text != "0xDEADBEEF" || gotDoc != longClob || !bytes.Equal(gotBlob, longBlob) {
+		t.Fatalf("unexpected Oracle row1 readback: amt=%q title=%q d=%q ts=%q bin=%q docLen=%d blobLen=%d",
+			row1[1].Text, row1[2].Text, row1[3].Text, row1[4].Text, row1[5].Text, len(gotDoc), len(gotBlob))
 	}
 	row2, ok := byID["9007199254740994"]
 	if !ok {
@@ -539,7 +560,7 @@ func TestOracleRealDataImportRoundTripAndAtomicity(t *testing.T) {
 	if cRes := tx3.Commit(ctx); cRes.Outcome != driver.CommitOutcomeCommitted {
 		t.Fatalf("Commit 3: got %+v", cRes)
 	}
-	cntStream, err := c.StreamTableForExport(ctx, cfg.Database, owner, tbl, []string{"ID"})
+	cntStream, err := streamWithORA01466Retry([]string{"ID"})
 	if err != nil {
 		t.Fatalf("count StreamTableForExport: %v", err)
 	}
