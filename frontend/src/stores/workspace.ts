@@ -144,7 +144,7 @@ export interface QueryTab {
   history: QueryHistoryItem[]
 }
 
-export type DesignerSection = 'columns' | 'indexes' | 'foreign_keys' | 'checks' | 'options' | 'sql_preview'
+export type DesignerSection = 'columns' | 'indexes' | 'foreign_keys' | 'checks' | 'options'
 
 export interface DesignerTab {
   id: string

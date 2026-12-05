@@ -23,6 +23,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: Validate release tag SemVer
         if: github.ref_type == 'tag'
@@ -85,13 +87,68 @@ jobs:
         id: meta
         shell: bash
         run: |
+          export LC_ALL=C
           commit="${GITHUB_SHA::7}"
           build_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+            ver="${GITHUB_REF_NAME#v}"
           else
-            echo "version=0.5.0-dev.g${commit}" >> "$GITHUB_OUTPUT"
+            next_base="$(
+              git tag --merged HEAD --list 'v*' | awk '
+                function cmp_dec(a, b) {
+                  if (length(a) != length(b)) return (length(a) > length(b)) ? 1 : -1
+                  if (("_" a) == ("_" b)) return 0
+                  return (("_" a) > ("_" b)) ? 1 : -1
+                }
+                function inc_dec(s,    i, d, carry, out) {
+                  carry = 1
+                  out = ""
+                  for (i = length(s); i >= 1; i--) {
+                    d = substr(s, i, 1) + carry
+                    if (d == 10) {
+                      out = "0" out
+                      carry = 1
+                    } else {
+                      out = d out
+                      carry = 0
+                    }
+                  }
+                  if (carry) out = "1" out
+                  return out
+                }
+                BEGIN {
+                  max_u64 = "18446744073709551615"
+                  found = 0
+                }
+                /^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/ {
+                  n = split(substr($0, 2), p, "[.]")
+                  if (n != 3) next
+                  if (cmp_dec(p[1], max_u64) > 0 || cmp_dec(p[2], max_u64) > 0 || cmp_dec(p[3], max_u64) > 0) next
+                  c1 = found ? cmp_dec(p[1], best1) : 1
+                  c2 = (found && c1 == 0) ? cmp_dec(p[2], best2) : 0
+                  c3 = (found && c1 == 0 && c2 == 0) ? cmp_dec(p[3], best3) : 0
+                  if (!found || c1 > 0 || (c1 == 0 && (c2 > 0 || (c2 == 0 && c3 > 0)))) {
+                    best1 = p[1]; best2 = p[2]; best3 = p[3]; found = 1
+                  }
+                }
+                END {
+                  if (!found) {
+                    print "0.0.0"
+                  } else if (cmp_dec(best3, max_u64) < 0) {
+                    printf "%s.%s.%s\n", best1, best2, inc_dec(best3)
+                  } else if (cmp_dec(best2, max_u64) < 0) {
+                    printf "%s.%s.0\n", best1, inc_dec(best2)
+                  } else if (cmp_dec(best1, max_u64) < 0) {
+                    printf "%s.0.0\n", inc_dec(best1)
+                  } else {
+                    print "0.0.0"
+                  }
+                }
+              '
+            )"
+            ver="${next_base}-dev.g${commit}"
           fi
+          echo "version=${ver}" >> "$GITHUB_OUTPUT"
           echo "commit=${commit}" >> "$GITHUB_OUTPUT"
           echo "build_date=${build_date}" >> "$GITHUB_OUTPUT"
 
@@ -120,6 +177,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: Validate release tag SemVer
         if: github.ref_type == 'tag'
@@ -175,9 +234,52 @@ jobs:
           $commit = $env:GITHUB_SHA.Substring(0, 7)
           $buildDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
           if ($env:GITHUB_REF_TYPE -eq "tag") {
-            $ver = $env:GITHUB_REF_NAME -replace '^v', ''
+            $ver = $env:GITHUB_REF_NAME -creplace '^v', ''
           } else {
-            $ver = "0.5.0-dev.g$commit"
+            $tags = @(git tag --merged HEAD --list 'v*')
+            if ($LASTEXITCODE -ne 0) {
+              Write-Error "Failed to list reachable git tags (exit code $LASTEXITCODE)"
+              exit $LASTEXITCODE
+            }
+            $stableRe = '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+            $found = $false
+            [uint64]$bestMaj = 0
+            [uint64]$bestMin = 0
+            [uint64]$bestPat = 0
+            foreach ($tag in $tags) {
+              if (-not ($tag -cmatch $stableRe)) {
+                continue
+              }
+              [uint64]$maj = 0
+              [uint64]$min = 0
+              [uint64]$pat = 0
+              if (-not ([uint64]::TryParse($Matches[1], [ref]$maj) -and
+                        [uint64]::TryParse($Matches[2], [ref]$min) -and
+                        [uint64]::TryParse($Matches[3], [ref]$pat))) {
+                continue
+              }
+              if (-not $found -or
+                  $maj -gt $bestMaj -or
+                  ($maj -eq $bestMaj -and $min -gt $bestMin) -or
+                  ($maj -eq $bestMaj -and $min -eq $bestMin -and $pat -gt $bestPat)) {
+                $bestMaj = $maj
+                $bestMin = $min
+                $bestPat = $pat
+                $found = $true
+              }
+            }
+            if (-not $found) {
+              $nextBase = "0.0.0"
+            } elseif ($bestPat -lt [uint64]::MaxValue) {
+              $nextBase = "$bestMaj.$bestMin.$($bestPat + [uint64]1)"
+            } elseif ($bestMin -lt [uint64]::MaxValue) {
+              $nextBase = "$bestMaj.$($bestMin + [uint64]1).0"
+            } elseif ($bestMaj -lt [uint64]::MaxValue) {
+              $nextBase = "$($bestMaj + [uint64]1).0.0"
+            } else {
+              $nextBase = "0.0.0"
+            }
+            $ver = "$nextBase-dev.g$commit"
           }
           Add-Content -Path $env:GITHUB_OUTPUT -Value "version=$ver"
           Add-Content -Path $env:GITHUB_OUTPUT -Value "commit=$commit"

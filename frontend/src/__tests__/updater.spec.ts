@@ -622,4 +622,17 @@ describe('In-app updater store, TopBar badge, SettingsModal UI, and App lifecycl
     expect(updaterStore.downloadedReleaseLabel).toBe('')
     expect(wrapper.find('[data-testid="update-download-complete"]').exists()).toBe(false)
   })
+
+  it('falls back to v0.0.0-dev when appInfo is unloaded and displays CI-derived dev versions', async () => {
+    const uiStore = useUiStore()
+    const updaterStore = useUpdaterStore()
+    uiStore.openSettingsModal()
+
+    const wrapper = mount(SettingsModal)
+    expect(wrapper.find('[data-testid="current-app-version"]').text()).toBe('v0.0.0-dev')
+
+    updaterStore.appInfo = makeAppInfo({ version: '0.1.1-dev.gabcdef0' })
+    await nextTick()
+    expect(wrapper.find('[data-testid="current-app-version"]').text()).toBe('v0.1.1-dev.gabcdef0')
+  })
 })

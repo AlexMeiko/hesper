@@ -25,6 +25,7 @@ import (
 	"hesper/internal/dto"
 	"hesper/internal/service"
 	"hesper/internal/updater"
+	"hesper/internal/version"
 )
 
 func TestUpdaterServiceGetAppInfo(t *testing.T) {
@@ -39,6 +40,11 @@ func TestUpdaterServiceGetAppInfo(t *testing.T) {
 	if info.Version != "0.5.0-dev" || info.Commit != "1d8a280" || info.BuildDate != "2026-12-05T10:00:00Z" ||
 		info.OS != "windows" || info.Arch != "amd64" || info.RepoURL != "https://github.com/AlexMeiko/hesper" {
 		t.Fatalf("unexpected AppInfo: %+v", info)
+	}
+
+	defaultInfo := service.NewUpdaterService(service.UpdaterServiceOptions{}).GetAppInfo()
+	if defaultInfo.Version != version.Version || defaultInfo.Version != "0.0.0-dev" {
+		t.Fatalf("default AppInfo.Version = %q, want %q (version.Version=%q)", defaultInfo.Version, "0.0.0-dev", version.Version)
 	}
 }
 

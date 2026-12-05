@@ -45,12 +45,13 @@ export function useShortcuts() {
       return
     }
 
-    // 2. Mod+K: Command Palette (blocked while confirm / SSH secret / ChangePlanModal / cleanup modals are active)
+    // 2. Mod+K: Command Palette (blocked while confirm / SSH secret / ChangePlanModal / designer / cleanup modals are active)
     if (mod && !ev.shiftKey && !ev.altKey && key === 'k') {
       if (
         uiStore.confirmDialog ||
         uiStore.sshSecretPrompt ||
         uiStore.changePlanTabId ||
+        uiStore.designerModal ||
         uiStore.cleanupModal ||
         uiStore.ddlReportModal
       ) {
@@ -68,6 +69,7 @@ export function useShortcuts() {
         Boolean(uiStore.confirmDialog) ||
         Boolean(uiStore.sshSecretPrompt) ||
         Boolean(uiStore.changePlanTabId) ||
+        Boolean(uiStore.designerModal) ||
         Boolean(uiStore.cleanupModal) ||
         Boolean(uiStore.ddlReportModal) ||
         Boolean(uiStore.inspectedCell) ||
@@ -113,6 +115,7 @@ export function useShortcuts() {
         browseTab ||
         overviewTab ||
         Boolean(uiStore.changePlanTabId) ||
+        Boolean(uiStore.designerModal) ||
         Boolean(uiStore.cleanupModal) ||
         Boolean(uiStore.ddlReportModal) ||
         hasProtectedBrowseState

@@ -21,6 +21,7 @@ import (
 	"unicode/utf8"
 
 	"hesper/internal/dto"
+	"hesper/internal/version"
 )
 
 func sha256Hex(data []byte) string {
@@ -146,6 +147,114 @@ func TestSemVerComparePrecedence(t *testing.T) {
 	b, _ := ParseSemVer("v0.5.0-rc.1+def456")
 	if a.Compare(b) != 0 {
 		t.Fatalf("expected build metadata to be ignored, got %d", a.Compare(b))
+	}
+}
+
+func TestDevVersionPrecedenceAndUpdateCheck(t *testing.T) {
+	if version.Version != "0.0.0-dev" {
+		t.Fatalf("default version.Version = %q, want %q", version.Version, "0.0.0-dev")
+	}
+
+	chain := []string{
+		"0.0.0-dev",
+		"0.0.0-dev.gabcdef0",
+		"0.1.0",
+		"0.1.1-dev.gabcdef0",
+		"0.1.1",
+		"0.2.0",
+	}
+	parsed := make([]SemVer, len(chain))
+	for i, s := range chain {
+		v, err := ParseSemVer(s)
+		if err != nil {
+			t.Fatalf("ParseSemVer(%q): %v", s, err)
+		}
+		parsed[i] = v
+	}
+	for i := 0; i < len(parsed); i++ {
+		for j := i + 1; j < len(parsed); j++ {
+			if got := parsed[i].Compare(parsed[j]); got != -1 {
+				t.Fatalf("expected %s < %s, got %d", chain[i], chain[j], got)
+			}
+			if got := parsed[j].Compare(parsed[i]); got != 1 {
+				t.Fatalf("expected %s > %s, got %d", chain[j], chain[i], got)
+			}
+		}
+	}
+
+	cases := []struct {
+		name           string
+		currentVersion string
+		wantCurrent    string
+		latestTag      string
+		wantHasUpdate  bool
+	}{
+		{
+			name:           "uninjected_default_detects_v0_1_0",
+			currentVersion: "",
+			wantCurrent:    "0.0.0-dev",
+			latestTag:      "v0.1.0",
+			wantHasUpdate:  true,
+		},
+		{
+			name:           "uninjected_default_detects_v0_2_0",
+			currentVersion: "0.0.0-dev",
+			wantCurrent:    "0.0.0-dev",
+			latestTag:      "v0.2.0",
+			wantHasUpdate:  true,
+		},
+		{
+			name:           "ci_dev_after_v0_1_0_does_not_nag_for_v0_1_0",
+			currentVersion: "0.1.1-dev.gabcdef0",
+			wantCurrent:    "0.1.1-dev.gabcdef0",
+			latestTag:      "v0.1.0",
+			wantHasUpdate:  false,
+		},
+		{
+			name:           "ci_dev_after_v0_1_0_detects_v0_1_1",
+			currentVersion: "0.1.1-dev.gabcdef0",
+			wantCurrent:    "0.1.1-dev.gabcdef0",
+			latestTag:      "v0.1.1",
+			wantHasUpdate:  true,
+		},
+		{
+			name:           "ci_dev_after_v0_1_0_detects_v0_2_0",
+			currentVersion: "0.1.1-dev.gabcdef0",
+			wantCurrent:    "0.1.1-dev.gabcdef0",
+			latestTag:      "v0.2.0",
+			wantHasUpdate:  true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(githubRelease{
+					TagName: tc.latestTag,
+					HTMLURL: "https://github.com/AlexMeiko/hesper/releases/tag/" + tc.latestTag,
+				})
+			}))
+			defer srv.Close()
+
+			checker := NewChecker(CheckerConfig{
+				CurrentVersion:       tc.currentVersion,
+				APIBaseURL:           srv.URL,
+				AllowedAPIHosts:      []string{"127.0.0.1"},
+				AllowedDownloadHosts: []string{"127.0.0.1"},
+				HTTPClient:           srv.Client(),
+			})
+			res, err := checker.Check(context.Background())
+			if err != nil {
+				t.Fatalf("Check failed: %v", err)
+			}
+			if res.CurrentVersion != tc.wantCurrent {
+				t.Fatalf("CurrentVersion = %q, want %q", res.CurrentVersion, tc.wantCurrent)
+			}
+			if res.HasUpdate != tc.wantHasUpdate {
+				t.Fatalf("Check(%s vs %s) HasUpdate = %v, want %v", tc.wantCurrent, tc.latestTag, res.HasUpdate, tc.wantHasUpdate)
+			}
+		})
 	}
 }
 

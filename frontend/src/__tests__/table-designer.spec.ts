@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { nextTick } from 'vue'
+import { defineComponent, nextTick } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { api } from '@/api/client'
@@ -22,6 +22,7 @@ import DDLReportModal from '@/components/DDLReportModal.vue'
 import ExplorerSidebar from '@/components/ExplorerSidebar.vue'
 import TableBrowseView from '@/components/TableBrowseView.vue'
 import TableDesignerView from '@/components/TableDesignerView.vue'
+import { useShortcuts } from '@/composables/useShortcuts'
 import { useConnectionsStore } from '@/stores/connections'
 import { useGridEditStore } from '@/stores/gridEdit'
 import { useSchemaStore } from '@/stores/schema'
@@ -192,7 +193,7 @@ describe('Phase 4 Transparent Table Designer UI (Gate 4)', () => {
     vi.restoreAllMocks()
   })
 
-  it('exercises all 6 tabs in create mode, previews single-source SQL, copies SQL, applies, transitions to alter mode, and refreshes schemaStore', async () => {
+  it('exercises all 5 structural tabs in create mode, previews single-source SQL in modal via bottom bar, copies SQL, applies, transitions to alter mode, and refreshes schemaStore', async () => {
     const connStore = useConnectionsStore()
     const schemaStore = useSchemaStore()
     const wsStore = useWorkspaceStore()
@@ -312,13 +313,21 @@ describe('Phase 4 Transparent Table Designer UI (Gate 4)', () => {
     const wrapper = mount(TableDesignerView, { props: { tab: tab!, active: true } })
     await flushPromises()
 
-    // Verify all 6 tabs exist with exact Chinese labels
+    // Verify 5 structural tabs exist with exact Chinese labels (no 6th sql_preview tab or top-right goto button)
     expect(wrapper.find('[data-testid="designer-tab-columns"]').text()).toContain('列')
     expect(wrapper.find('[data-testid="designer-tab-indexes"]').text()).toContain('索引')
     expect(wrapper.find('[data-testid="designer-tab-foreign_keys"]').text()).toContain('外键')
     expect(wrapper.find('[data-testid="designer-tab-checks"]').text()).toContain('检查约束')
     expect(wrapper.find('[data-testid="designer-tab-options"]').text()).toContain('选项')
-    expect(wrapper.find('[data-testid="designer-tab-sql_preview"]').text()).toContain('SQL 预览')
+    expect(wrapper.find('[data-testid="designer-tab-sql_preview"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="designer-goto-preview-btn"]').exists()).toBe(false)
+
+    // Create mode shows bottom yellow pending bar immediately; reset button disabled until dirty
+    expect(wrapper.find('[data-testid="designer-draft-bar"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="designer-draft-bar"]').classes()).toEqual(
+      expect.arrayContaining(['border-warning/50', 'bg-warning-soft/75']),
+    )
+    expect((wrapper.find('[data-testid="designer-discard-drafts-btn"]').element as HTMLButtonElement).disabled).toBe(true)
 
     // Tab 1: Set table name, add column, reorder columns
     await wrapper.find('[data-testid="designer-table-name-input"]').setValue('orders')
@@ -328,6 +337,7 @@ describe('Phase 4 Transparent Table Designer UI (Gate 4)', () => {
     await wrapper.find('[data-testid="designer-col-nullable-1"]').setValue(false)
     await wrapper.find('[data-testid="designer-col-comment-1"]').setValue('下单用户')
     expect(tab!.dirty).toBe(true)
+    expect((wrapper.find('[data-testid="designer-discard-drafts-btn"]').element as HTMLButtonElement).disabled).toBe(false)
 
     // Tab 2: Add unique index with column picker
     await wrapper.find('[data-testid="designer-tab-indexes"]').trigger('click')
@@ -358,9 +368,10 @@ describe('Phase 4 Transparent Table Designer UI (Gate 4)', () => {
     expect(wrapper.find('[data-testid="designer-opt-engine"]').exists()).toBe(true)
     await wrapper.find('[data-testid="designer-opt-comment"]').setValue('订单表')
 
-    // Tab 6: SQL Preview auto-triggers previewTableDesign
-    await wrapper.find('[data-testid="designer-tab-sql_preview"]').trigger('click')
+    // Bottom pending bar opens SQL Preview modal & auto-triggers previewTableDesign
+    await wrapper.find('[data-testid="designer-preview-apply-btn"]').trigger('click')
     await flushPromises()
+    expect(wrapper.find('[data-testid="designer-plan-modal"]').exists()).toBe(true)
     expect(previewSpy).toHaveBeenCalledTimes(1)
     expect(previewSpy.mock.calls[0][0].mode).toBe('create')
     expect(previewSpy.mock.calls[0][0].draft.table).toBe('orders')
@@ -376,18 +387,20 @@ describe('Phase 4 Transparent Table Designer UI (Gate 4)', () => {
     await flushPromises()
     expect(copySpy).toHaveBeenCalledWith(expect.stringMatching(/^CREATE TABLE `orders`.*;$/))
 
-    // Apply on non-production green connection executes immediately
+    // Apply on non-production green connection executes immediately and auto-closes preview modal
     await wrapper.find('[data-testid="designer-apply-btn"]').trigger('click')
     await flushPromises()
 
     expect(applySpy).toHaveBeenCalledTimes(1)
     expect(refreshSpy).toHaveBeenCalledWith('mysql-1', 'shop', '', { reloadObjects: true })
     expect(uiStore.ddlReportModal?.report.overallStatus).toBe('succeeded')
-    // Transitions create -> alter and reloads live table spec
+    expect(wrapper.find('[data-testid="designer-plan-modal"]').exists()).toBe(false)
+    // Transitions create -> alter and reloads live table spec (draft bar hides when clean)
     expect(tab!.mode).toBe('alter')
     expect(tab!.table).toBe('orders')
     expect(tab!.title).toBe('设计表: orders')
     expect(tab!.dirty).toBe(false)
+    expect(wrapper.find('[data-testid="designer-draft-bar"]').exists()).toBe(false)
     expect(loadDesignSpy).toHaveBeenCalledWith('mysql-1', 'shop', '', 'orders')
   })
 
@@ -498,13 +511,18 @@ describe('Phase 4 Transparent Table Designer UI (Gate 4)', () => {
     expect(wrapper.find('[data-testid="designer-opt-instead-of-trigger"]').text()).toContain('INSTEAD OF 触发器')
     expect(wrapper.find('[data-testid="designer-opt-instead-of-trigger"]').text()).toContain('trg_v_items_ins')
 
-    // Change column type & nullable -> open Tab 6 SQL Preview
+    // Clean alter tab hides bottom bar until edited
+    expect(wrapper.find('[data-testid="designer-draft-bar"]').exists()).toBe(false)
+
+    // Change column type & nullable -> bottom bar appears -> open SQL Preview modal
     await wrapper.find('[data-testid="designer-tab-columns"]').trigger('click')
     await wrapper.find('[data-testid="designer-col-type-1"]').setValue('REAL')
     await wrapper.find('[data-testid="designer-col-nullable-1"]').setValue(false)
-    await wrapper.find('[data-testid="designer-tab-sql_preview"]').trigger('click')
+    expect(wrapper.find('[data-testid="designer-draft-bar"]').exists()).toBe(true)
+    await wrapper.find('[data-testid="designer-preview-apply-btn"]').trigger('click')
     await flushPromises()
 
+    expect(wrapper.find('[data-testid="designer-plan-modal"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="designer-plan-atomicity"]').text()).toBe('事务原子')
     expect(wrapper.find('[data-testid="designer-rebuild-banner"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="designer-rebuild-affected-views"]').text()).toContain('v_items')
@@ -589,9 +607,14 @@ describe('Phase 4 Transparent Table Designer UI (Gate 4)', () => {
     expect(wrapper.find('[data-testid="designer-oracle-fk-note"]').exists()).toBe(true)
     expect((wrapper.find('[data-testid="designer-fk-on-update-0"]').element as HTMLSelectElement).disabled).toBe(true)
 
-    // Tab 6 SQL Preview loads cleanly, while [应用变更] is disabled with read-only tooltip
-    await wrapper.find('[data-testid="designer-tab-sql_preview"]').trigger('click')
+    // Edit draft in read-only inspection mode -> bottom bar shows read-only hint -> SQL Preview modal loads cleanly while [应用变更] is disabled with read-only tooltip
+    await wrapper.find('[data-testid="designer-tab-columns"]').trigger('click')
+    await wrapper.find('[data-testid="designer-add-column-btn"]').trigger('click')
+    expect(wrapper.find('[data-testid="designer-draft-bar"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="designer-draft-readonly-hint"]').exists()).toBe(true)
+    await wrapper.find('[data-testid="designer-preview-apply-btn"]').trigger('click')
     await flushPromises()
+    expect(wrapper.find('[data-testid="designer-plan-modal"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="designer-preview-readonly-banner"]').exists()).toBe(true)
     const applyBtn = wrapper.find('[data-testid="designer-apply-btn"]')
     expect((applyBtn.element as HTMLButtonElement).disabled).toBe(true)
@@ -603,6 +626,7 @@ describe('Phase 4 Transparent Table Designer UI (Gate 4)', () => {
   it('enforces production confirmTarget gate with default focus on Cancel and handles ERR_SCHEMA_CHANGED reload prompt', async () => {
     const connStore = useConnectionsStore()
     const wsStore = useWorkspaceStore()
+    const uiStore = useUiStore()
 
     const prodConn = makeConn({
       id: 'pg-prod',
@@ -644,8 +668,11 @@ describe('Phase 4 Transparent Table Designer UI (Gate 4)', () => {
     })
     await flushPromises()
 
-    await wrapper.find('[data-testid="designer-tab-sql_preview"]').trigger('click')
+    await wrapper.find('[data-testid="designer-add-column-btn"]').trigger('click')
+    await wrapper.find('[data-testid="designer-preview-apply-btn"]').trigger('click')
     await flushPromises()
+    expect(wrapper.find('[data-testid="designer-plan-modal"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="designer-preview-prod-warning"]').exists()).toBe(true)
 
     // Clicking [应用变更] on red production opens verbatim confirmTarget modal with default focus on Cancel
     await wrapper.find('[data-testid="designer-apply-btn"]').trigger('click')
@@ -675,12 +702,17 @@ describe('Phase 4 Transparent Table Designer UI (Gate 4)', () => {
       }),
     )
 
-    // ERR_SCHEMA_CHANGED displays reload prompt banner and clicking reload calls loadTableDesign again
+    // ERR_SCHEMA_CHANGED keeps preview modal open with stale banner & top reload prompt; confirming reload calls loadTableDesign again
+    expect(wrapper.find('[data-testid="designer-plan-modal"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="designer-preview-stale-banner"]').text()).toContain('表结构已被其他会话修改')
     expect(wrapper.find('[data-testid="designer-schema-changed-banner"]').text()).toContain('表结构已被其他会话修改')
     expect(loadSpy).toHaveBeenCalledTimes(1)
-    await wrapper.find('[data-testid="designer-reload-live-btn"]').trigger('click')
+    vi.spyOn(uiStore, 'requestConfirm').mockResolvedValueOnce(true)
+    await wrapper.find('[data-testid="designer-preview-reload-live-btn"]').trigger('click')
     await flushPromises()
     expect(loadSpy).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('[data-testid="designer-plan-modal"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="designer-draft-bar"]').exists()).toBe(false)
   })
 
   it('renders five-state DDLReportModal outcomes (succeeded, rolled_back, partial_applied, outcome_unknown) and marks affected BrowseTab stale + refreshes schemaStore', async () => {
@@ -1030,19 +1062,23 @@ describe('Phase 4 Transparent Table Designer UI (Gate 4)', () => {
     const wrapper = mount(TableDesignerView, { props: { tab: tab!, active: true } })
     await flushPromises()
 
-    await wrapper.find('[data-testid="designer-tab-sql_preview"]').trigger('click')
+    await wrapper.find('[data-testid="designer-add-column-btn"]').trigger('click')
+    await wrapper.find('[data-testid="designer-preview-apply-btn"]').trigger('click')
     await flushPromises()
 
+    expect(wrapper.find('[data-testid="designer-plan-modal"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="designer-plan-blockers"]').text()).toContain('暂不支持修改生成列表达式')
     expect((wrapper.find('[data-testid="designer-apply-btn"]').element as HTMLButtonElement).disabled).toBe(true)
 
-    // Refresh preview -> second plan is valid; apply hits ERR_PLAN_INVALIDATED -> shows reload banner
+    // Refresh preview -> second plan is valid; apply hits ERR_PLAN_INVALIDATED -> keeps modal open with stale banner & top reload banner
     await wrapper.find('[data-testid="designer-refresh-preview-btn"]').trigger('click')
     await flushPromises()
     expect((wrapper.find('[data-testid="designer-apply-btn"]').element as HTMLButtonElement).disabled).toBe(false)
 
     await wrapper.find('[data-testid="designer-apply-btn"]').trigger('click')
     await flushPromises()
+    expect(wrapper.find('[data-testid="designer-plan-modal"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="designer-preview-stale-banner"]').text()).toContain('旧计划已失效')
     expect(wrapper.find('[data-testid="designer-schema-changed-banner"]').text()).toContain('旧计划已失效')
     expect(loadSpy).toHaveBeenCalledTimes(1)
   })
@@ -1110,8 +1146,8 @@ describe('Phase 4 Transparent Table Designer UI (Gate 4)', () => {
     await wrapper.find('[data-testid="designer-check-name-1"]').setValue('chk_sku_len')
     await wrapper.find('[data-testid="designer-check-expr-1"]').setValue("length(sku) > 0")
 
-    // Trigger preview and inspect exact payload sent to backend
-    await wrapper.find('[data-testid="designer-tab-sql_preview"]').trigger('click')
+    // Trigger preview via bottom pending bar and inspect exact payload sent to backend
+    await wrapper.find('[data-testid="designer-preview-apply-btn"]').trigger('click')
     await flushPromises()
 
     expect(previewSpy).toHaveBeenCalledTimes(1)
@@ -1185,7 +1221,7 @@ describe('Phase 4 Transparent Table Designer UI (Gate 4)', () => {
     await flushPromises()
 
     await wrapper.find('[data-testid="designer-table-name-input"]').setValue('widgets')
-    await wrapper.find('[data-testid="designer-tab-sql_preview"]').trigger('click')
+    await wrapper.find('[data-testid="designer-preview-apply-btn"]').trigger('click')
     await flushPromises()
 
     // Copy multi-step SQL terminates step 0 with ';' and avoids doubling ';' on step 1
@@ -1195,13 +1231,15 @@ describe('Phase 4 Transparent Table Designer UI (Gate 4)', () => {
       'CREATE TABLE "public"."widgets" ("id" BIGINT PRIMARY KEY);\n\nCREATE INDEX idx_w ON "public"."widgets"("id");',
     )
 
-    // Apply succeeds, but post-create loadTableDesign fails -> consumed plan MUST be invalidated and Apply disabled
+    // Apply succeeds, but post-create loadTableDesign fails -> modal closes, consumed plan invalidated, and draft bar stays hidden until reload
     await wrapper.find('[data-testid="designer-apply-btn"]').trigger('click')
     await flushPromises()
     expect(tab!.mode).toBe('alter')
     expect(tab!.table).toBe('widgets')
-    expect(wrapper.findAll('[data-testid="designer-plan-step"]')).toHaveLength(0)
-    expect((wrapper.find('[data-testid="designer-apply-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+    expect(wrapper.find('[data-testid="designer-plan-modal"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="designer-draft-bar"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="designer-schema-changed-banner"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="designer-load-error"]').exists()).toBe(true)
 
     // Simulate another tab closing/replacing the shared DDLReportModal -> per-tab reopen button restores exact report
     uiStore.closeDdlReportModal()
@@ -1277,17 +1315,15 @@ describe('Phase 4 Transparent Table Designer UI (Gate 4)', () => {
     await flushPromises()
 
     await wrapper.find('[data-testid="designer-table-name-input"]').setValue('draft_orders')
-    await wrapper.find('[data-testid="designer-tab-sql_preview"]').trigger('click')
+    await wrapper.find('[data-testid="designer-preview-apply-btn"]').trigger('click')
     await flushPromises()
     await wrapper.find('[data-testid="designer-apply-btn"]').trigger('click')
     await flushPromises()
 
-    // Persistent outcome_unknown banner locks Apply even after refreshing preview!
+    // Persistent outcome_unknown banner auto-closes preview modal and hides bottom draft bar until verified & acknowledged!
+    expect(wrapper.find('[data-testid="designer-plan-modal"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="designer-draft-bar"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="designer-unknown-outcome-banner"]').exists()).toBe(true)
-    await wrapper.find('[data-testid="designer-refresh-preview-btn"]').trigger('click')
-    await flushPromises()
-    expect(wrapper.find('[data-testid="designer-unknown-outcome-banner"]').exists()).toBe(true)
-    expect((wrapper.find('[data-testid="designer-apply-btn"]').element as HTMLButtonElement).disabled).toBe(true)
     expect((wrapper.find('[data-testid="designer-unknown-ack-btn"]').element as HTMLButtonElement).disabled).toBe(true)
 
     // Reopen report button inside unknown banner works
@@ -1303,10 +1339,13 @@ describe('Phase 4 Transparent Table Designer UI (Gate 4)', () => {
     expect(wrapper.find('[data-testid="designer-unknown-inspect-msg"]').text()).toContain('未找到表')
     expect((wrapper.find('[data-testid="designer-unknown-ack-btn"]').element as HTMLButtonElement).disabled).toBe(false)
 
-    // Explicit acknowledgment clears lock so fresh preview can be applied
+    // Explicit acknowledgment clears lock, restores bottom draft bar, and allows fresh preview & apply
     await wrapper.find('[data-testid="designer-unknown-ack-btn"]').trigger('click')
     await nextTick()
     expect(wrapper.find('[data-testid="designer-unknown-outcome-banner"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="designer-draft-bar"]').exists()).toBe(true)
+    await wrapper.find('[data-testid="designer-preview-apply-btn"]').trigger('click')
+    await flushPromises()
     expect((wrapper.find('[data-testid="designer-apply-btn"]').element as HTMLButtonElement).disabled).toBe(false)
   })
 
@@ -1354,7 +1393,8 @@ describe('Phase 4 Transparent Table Designer UI (Gate 4)', () => {
     await flushPromises()
 
     // Start preview on epoch 0, then simulate connection epoch change (e.g. saveConnection) before response resolves
-    await wrapper.find('[data-testid="designer-tab-sql_preview"]').trigger('click')
+    await wrapper.find('[data-testid="designer-col-comment-1"]').setValue('pending')
+    await wrapper.find('[data-testid="designer-preview-apply-btn"]').trigger('click')
     await nextTick()
     const epochBefore = connStore.getConnectionEpoch('pg-race')
     vi.spyOn(api, 'saveConnection').mockResolvedValue(conn)
@@ -1385,6 +1425,8 @@ describe('Phase 4 Transparent Table Designer UI (Gate 4)', () => {
     await flushPromises()
     expect(wrapper.findAll('[data-testid="designer-plan-step"]')).toHaveLength(0)
     expect(tab!.loadedConnEpoch).toBe(epochBefore)
+    await wrapper.find('[data-testid="designer-preview-close-btn"]').trigger('click')
+    await nextTick()
 
     // Make draft dirty and trigger recovery reload -> canceling confirm keeps banner and skips loadTableDesign
     await wrapper.find('[data-testid="designer-tab-columns"]').trigger('click')
@@ -1636,7 +1678,7 @@ describe('Phase 4 Transparent Table Designer UI (Gate 4)', () => {
     await wrapper.find('[data-testid="designer-idx-add-col-0"]').setValue('slug')
     await nextTick()
 
-    await wrapper.find('[data-testid="designer-tab-sql_preview"]').trigger('click')
+    await wrapper.find('[data-testid="designer-preview-apply-btn"]').trigger('click')
     await flushPromises()
 
     expect(previewSpy).toHaveBeenCalledTimes(1)
@@ -1687,37 +1729,21 @@ describe('Phase 4 Transparent Table Designer UI (Gate 4)', () => {
       currentSchema: 'public',
     })
 
-    vi.spyOn(api, 'previewTableDesign')
-      .mockResolvedValueOnce({
-        mode: 'create',
-        engine: EngineType.EnginePostgres,
-        targetSnapshot: makeSnapshot({
-          connectionId: 'pg-unk-target',
-          configVersion: 1,
-          host: 'db-a.internal',
-          port: 5432,
-        }),
-        planAtomicity: DDLAtomicity.AtomicityTransactional,
-        requiresTableRebuild: false,
-        steps: [{ index: 0, title: '建表', sql: 'CREATE TABLE "public"."orders_a" ("id" BIGINT PRIMARY KEY)' }],
-        canApply: true,
-        confirmTarget: 'dev-pg/app_db/public/orders_a',
-      })
-      .mockResolvedValueOnce({
-        mode: 'create',
-        engine: EngineType.EnginePostgres,
-        targetSnapshot: makeSnapshot({
-          connectionId: 'pg-unk-target',
-          configVersion: 2,
-          host: 'db-b.internal',
-          port: 5432,
-        }),
-        planAtomicity: DDLAtomicity.AtomicityTransactional,
-        requiresTableRebuild: false,
-        steps: [{ index: 0, title: '建表', sql: 'CREATE TABLE "public"."orders_a" ("id" BIGINT PRIMARY KEY)' }],
-        canApply: true,
-        confirmTarget: 'dev-pg/app_db/public/orders_a',
-      })
+    vi.spyOn(api, 'previewTableDesign').mockResolvedValueOnce({
+      mode: 'create',
+      engine: EngineType.EnginePostgres,
+      targetSnapshot: makeSnapshot({
+        connectionId: 'pg-unk-target',
+        configVersion: 1,
+        host: 'db-a.internal',
+        port: 5432,
+      }),
+      planAtomicity: DDLAtomicity.AtomicityTransactional,
+      requiresTableRebuild: false,
+      steps: [{ index: 0, title: '建表', sql: 'CREATE TABLE "public"."orders_a" ("id" BIGINT PRIMARY KEY)' }],
+      canApply: true,
+      confirmTarget: 'dev-pg/app_db/public/orders_a',
+    })
     vi.spyOn(api, 'applyTableDesign').mockResolvedValueOnce({
       planAtomicity: DDLAtomicity.AtomicityTransactional,
       overallStatus: 'outcome_unknown',
@@ -1742,12 +1768,14 @@ describe('Phase 4 Transparent Table Designer UI (Gate 4)', () => {
     const wrapperA = mount(TableDesignerView, { props: { tab: tabA!, active: true } })
     await flushPromises()
     await wrapperA.find('[data-testid="designer-table-name-input"]').setValue('orders_a')
-    await wrapperA.find('[data-testid="designer-tab-sql_preview"]').trigger('click')
+    await wrapperA.find('[data-testid="designer-preview-apply-btn"]').trigger('click')
     await flushPromises()
     await wrapperA.find('[data-testid="designer-apply-btn"]').trigger('click')
     await flushPromises()
+    expect(wrapperA.find('[data-testid="designer-plan-modal"]').exists()).toBe(false)
+    expect(wrapperA.find('[data-testid="designer-draft-bar"]').exists()).toBe(false)
 
-    // Switch connection to Host B and refresh preview (which updates tabA.loadedConnEpoch to the new epoch!)
+    // Switch connection to Host B and bump loadedConnEpoch to the new epoch
     vi.spyOn(api, 'saveConnection').mockResolvedValueOnce(connB)
     vi.spyOn(api, 'listConnections').mockResolvedValueOnce([connB])
     await connStore.saveConnection({
@@ -1759,15 +1787,15 @@ describe('Phase 4 Transparent Table Designer UI (Gate 4)', () => {
       params: connB.params,
       updatePassword: false,
     })
-    await wrapperA.find('[data-testid="designer-refresh-preview-btn"]').trigger('click')
-    await flushPromises()
+    wsStore.setDesignerTabState(tabA!.id, { loadedConnEpoch: connStore.getConnectionEpoch('pg-unk-target') })
+    await nextTick()
 
     expect(tabA!.loadedConnEpoch).toBe(connStore.getConnectionEpoch('pg-unk-target'))
-    // Even though loadedConnEpoch was refreshed by Host B preview, Host A unknown gate MUST block verify & ack!
+    // Even though loadedConnEpoch matches the new epoch, Host A unknown gate MUST block verify, ack, and draft bar!
+    expect(wrapperA.find('[data-testid="designer-draft-bar"]').exists()).toBe(false)
     expect(wrapperA.find('[data-testid="designer-unknown-verify-btn"]').exists()).toBe(false)
     expect(wrapperA.find('[data-testid="designer-unknown-target-mismatch-msg"]').exists()).toBe(true)
     expect((wrapperA.find('[data-testid="designer-unknown-ack-btn"]').element as HTMLButtonElement).disabled).toBe(true)
-    expect((wrapperA.find('[data-testid="designer-apply-btn"]').element as HTMLButtonElement).disabled).toBe(true)
     expect(loadSpyA).not.toHaveBeenCalled()
 
     // Original Host A report stays accessible
@@ -1838,7 +1866,7 @@ describe('Phase 4 Transparent Table Designer UI (Gate 4)', () => {
     const wrapperRen = mount(TableDesignerView, { props: { tab: tabRen!, active: true } })
     await flushPromises()
     await wrapperRen.find('[data-testid="designer-table-name-input"]').setValue('items_v2')
-    await wrapperRen.find('[data-testid="designer-tab-sql_preview"]').trigger('click')
+    await wrapperRen.find('[data-testid="designer-preview-apply-btn"]').trigger('click')
     await flushPromises()
     await wrapperRen.find('[data-testid="designer-apply-btn"]').trigger('click')
     await flushPromises()
@@ -1926,7 +1954,7 @@ describe('Phase 4 Transparent Table Designer UI (Gate 4)', () => {
     expect(loadSpy).toHaveBeenCalledTimes(1)
 
     await wrapperA.find('[data-testid="designer-col-name-1"]').setValue('unit_price')
-    await wrapperA.find('[data-testid="designer-tab-sql_preview"]').trigger('click')
+    await wrapperA.find('[data-testid="designer-preview-apply-btn"]').trigger('click')
     await flushPromises()
     const applyClick = wrapperA.find('[data-testid="designer-apply-btn"]').trigger('click')
     await nextTick()
@@ -1965,13 +1993,14 @@ describe('Phase 4 Transparent Table Designer UI (Gate 4)', () => {
     await applyClick
     await flushPromises()
 
-    // Original Host A report preserved, auto-reload skipped (still 1 load call), baselineJson untouched (dirty stays true)
+    // Original Host A report preserved, auto-reload skipped (still 1 load call), baselineJson untouched (dirty stays true), modal closed & draft bar gated behind reload
     expect(uiStore.ddlReportModal?.targetSnapshot?.host).toBe('host-a.local')
     expect(uiStore.ddlReportModal?.targetSummary).toContain('host-a.local')
     expect(loadSpy).toHaveBeenCalledTimes(1)
     expect(tabA!.dirty).toBe(true)
+    expect(wrapperA.find('[data-testid="designer-plan-modal"]').exists()).toBe(false)
+    expect(wrapperA.find('[data-testid="designer-draft-bar"]').exists()).toBe(false)
     expect(wrapperA.find('[data-testid="designer-schema-changed-banner"]').text()).toContain('连接目标已变化')
-    expect((wrapperA.find('[data-testid="designer-apply-btn"]').element as HTMLButtonElement).disabled).toBe(true)
 
     // Part B: Error-banner Retry button guards dirty draft via confirmDiscardDirtyForReload and reloads clean directly
     const connRetry = makeConn({ id: 'pg-retry', name: 'retry-pg', driver: EngineType.EnginePostgres, envColor: 'green' })
@@ -2173,9 +2202,10 @@ describe('Phase 4 Transparent Table Designer UI (Gate 4)', () => {
     const wrapper = mount(TableDesignerView, { props: { tab: tab!, active: true } })
     await flushPromises()
 
-    // Uncheck PK on id -> payload MUST omit primaryKeyDesc & primaryKeyTableLevel, while preserving FK & view metadata
+    // Uncheck PK on id -> bottom bar appears; payload MUST omit primaryKeyDesc & primaryKeyTableLevel, while preserving FK & view metadata
     await wrapper.find('[data-testid="designer-col-pk-0"]').setValue(false)
-    await wrapper.find('[data-testid="designer-tab-sql_preview"]').trigger('click')
+    expect(wrapper.find('[data-testid="designer-draft-bar"]').exists()).toBe(true)
+    await wrapper.find('[data-testid="designer-preview-apply-btn"]').trigger('click')
     await flushPromises()
     expect(previewSpy).toHaveBeenCalledTimes(1)
     const uncheckedDraft = previewSpy.mock.calls[0][0].draft
@@ -2185,35 +2215,41 @@ describe('Phase 4 Transparent Table Designer UI (Gate 4)', () => {
     expect(uncheckedDraft.foreignKeys?.[0]?.onDeleteColumns).toEqual(['org_id'])
     expect(uncheckedDraft.foreignKeys?.[0]?.modifier).toBe('NOT VALID')
     expect(uncheckedDraft.dependentViews?.[0]?.bequeath).toBe('CURRENT_USER')
+    await wrapper.find('[data-testid="designer-preview-close-btn"]').trigger('click')
+    await nextTick()
 
-    // Re-check PK on id -> in-memory metadata primaryKeyDesc & primaryKeyTableLevel MUST be restored cleanly!
+    // Re-check PK on id -> draft matches originalSpec again so isDirty returns to false and bottom bar hides!
     await wrapper.find('[data-testid="designer-tab-columns"]').trigger('click')
     await wrapper.find('[data-testid="designer-col-pk-0"]').setValue(true)
-    await wrapper.find('[data-testid="designer-tab-sql_preview"]').trigger('click')
-    await flushPromises()
-    expect(previewSpy).toHaveBeenCalledTimes(2)
-    const recheckedDraft = previewSpy.mock.calls[1][0].draft
-    expect(recheckedDraft.columns?.[0]?.primaryKey).toBe(true)
-    expect(recheckedDraft.columns?.[0]?.primaryKeyDesc).toBe(true)
-    expect(recheckedDraft.columns?.[0]?.primaryKeyTableLevel).toBe(true)
+    await nextTick()
+    expect(tab!.dirty).toBe(false)
+    expect(wrapper.find('[data-testid="designer-draft-bar"]').exists()).toBe(false)
 
-    // Switch FK ON DELETE from SET NULL -> CASCADE: payload MUST omit onDeleteColumns!
+    // Switch FK ON DELETE from SET NULL -> CASCADE: bar reappears; payload restores preserved PK metadata AND omits onDeleteColumns!
     await wrapper.find('[data-testid="designer-tab-foreign_keys"]').trigger('click')
     await wrapper.find('[data-testid="designer-fk-on-delete-0"]').setValue('CASCADE')
-    await wrapper.find('[data-testid="designer-tab-sql_preview"]').trigger('click')
+    expect(wrapper.find('[data-testid="designer-draft-bar"]').exists()).toBe(true)
+    await wrapper.find('[data-testid="designer-preview-apply-btn"]').trigger('click')
     await flushPromises()
-    expect(previewSpy).toHaveBeenCalledTimes(3)
-    const cascadeDraft = previewSpy.mock.calls[2][0].draft
+    expect(previewSpy).toHaveBeenCalledTimes(2)
+    const cascadeDraft = previewSpy.mock.calls[1][0].draft
+    expect(cascadeDraft.columns?.[0]?.primaryKey).toBe(true)
+    expect(cascadeDraft.columns?.[0]?.primaryKeyDesc).toBe(true)
+    expect(cascadeDraft.columns?.[0]?.primaryKeyTableLevel).toBe(true)
     expect(cascadeDraft.foreignKeys?.[0]?.onDelete).toBe('CASCADE')
     expect(cascadeDraft.foreignKeys?.[0]?.onDeleteColumns).toBeUndefined()
+    await wrapper.find('[data-testid="designer-preview-close-btn"]').trigger('click')
+    await nextTick()
 
-    // Switch FK ON DELETE to SET DEFAULT: payload restores preserved onDeleteColumns!
+    // Switch FK ON DELETE to SET DEFAULT: payload restores preserved onDeleteColumns while retaining PK metadata!
     await wrapper.find('[data-testid="designer-tab-foreign_keys"]').trigger('click')
     await wrapper.find('[data-testid="designer-fk-on-delete-0"]').setValue('SET DEFAULT')
-    await wrapper.find('[data-testid="designer-tab-sql_preview"]').trigger('click')
+    await wrapper.find('[data-testid="designer-preview-apply-btn"]').trigger('click')
     await flushPromises()
-    expect(previewSpy).toHaveBeenCalledTimes(4)
-    const setDefaultDraft = previewSpy.mock.calls[3][0].draft
+    expect(previewSpy).toHaveBeenCalledTimes(3)
+    const setDefaultDraft = previewSpy.mock.calls[2][0].draft
+    expect(setDefaultDraft.columns?.[0]?.primaryKeyDesc).toBe(true)
+    expect(setDefaultDraft.columns?.[0]?.primaryKeyTableLevel).toBe(true)
     expect(setDefaultDraft.foreignKeys?.[0]?.onDelete).toBe('SET DEFAULT')
     expect(setDefaultDraft.foreignKeys?.[0]?.onDeleteColumns).toEqual(['org_id'])
 
@@ -2340,7 +2376,7 @@ describe('Phase 4 Transparent Table Designer UI (Gate 4)', () => {
     const wrapper = mount(TableDesignerView, { props: { tab: tab!, active: true } })
     await flushPromises()
     await wrapper.find('[data-testid="designer-table-name-input"]').setValue('reconn_orders')
-    await wrapper.find('[data-testid="designer-tab-sql_preview"]').trigger('click')
+    await wrapper.find('[data-testid="designer-preview-apply-btn"]').trigger('click')
     await flushPromises()
     await wrapper.find('[data-testid="designer-apply-btn"]').trigger('click')
     await flushPromises()
@@ -2370,7 +2406,7 @@ describe('Phase 4 Transparent Table Designer UI (Gate 4)', () => {
     expect(wrapper.find('[data-testid="designer-unknown-outcome-banner"]').exists()).toBe(false)
 
     // Contrast: trigger outcome_unknown again, then switch endpoint Host A -> Host B -> MUST remain strictly blocked!
-    await wrapper.find('[data-testid="designer-refresh-preview-btn"]').trigger('click')
+    await wrapper.find('[data-testid="designer-preview-apply-btn"]').trigger('click')
     await flushPromises()
     await wrapper.find('[data-testid="designer-apply-btn"]').trigger('click')
     await flushPromises()
@@ -2430,7 +2466,7 @@ describe('Phase 4 Transparent Table Designer UI (Gate 4)', () => {
     const dWrapper = mount(TableDesignerView, { props: { tab: dTab!, active: true } })
     await flushPromises()
     await dWrapper.find('[data-testid="designer-table-name-input"]').setValue('t1')
-    await dWrapper.find('[data-testid="designer-tab-sql_preview"]').trigger('click')
+    await dWrapper.find('[data-testid="designer-preview-apply-btn"]').trigger('click')
     await flushPromises()
     expect((dWrapper.find('[data-testid="designer-apply-btn"]').element as HTMLButtonElement).disabled).toBe(false)
 
@@ -2643,7 +2679,7 @@ describe('Phase 4 Transparent Table Designer UI (Gate 4)', () => {
     await flushPromises()
 
     await dWrapper.find('[data-testid="designer-table-name-input"]').setValue('exp_orders')
-    await dWrapper.find('[data-testid="designer-tab-sql_preview"]').trigger('click')
+    await dWrapper.find('[data-testid="designer-preview-apply-btn"]').trigger('click')
     await flushPromises()
     await dWrapper.find('[data-testid="designer-apply-btn"]').trigger('click')
     await flushPromises()
@@ -2677,7 +2713,7 @@ describe('Phase 4 Transparent Table Designer UI (Gate 4)', () => {
     expect(dWrapper.find('[data-testid="designer-unknown-outcome-banner"]').exists()).toBe(false)
 
     // Trigger outcome_unknown again, disconnect (kept open), then deleteConnection via Explorer -> MUST close ALL tabs!
-    await dWrapper.find('[data-testid="designer-refresh-preview-btn"]').trigger('click')
+    await dWrapper.find('[data-testid="designer-preview-apply-btn"]').trigger('click')
     await flushPromises()
     await dWrapper.find('[data-testid="designer-apply-btn"]').trigger('click')
     await flushPromises()
@@ -2953,5 +2989,322 @@ describe('Phase 4 Transparent Table Designer UI (Gate 4)', () => {
     expect(mergedOpts.message).toContain('核对摘要')
     expect(mergedOpts.message).toContain('表设计器迁移报告')
     expect(mergedOpts.message).toContain('同端点核实恢复入口')
+  })
+
+  it('unifies PendingChangesBar styling across TableBrowseView & TableDesignerView, discards drafts cleanly, and locks TableDesignPlanModal during apply', async () => {
+    const connStore = useConnectionsStore()
+    const wsStore = useWorkspaceStore()
+    const uiStore = useUiStore()
+    const gridEdit = useGridEditStore()
+
+    const conn = makeConn({ id: 'pg-ux', name: 'ux-pg', driver: EngineType.EnginePostgres, envColor: 'green' })
+    connStore.connections = [conn]
+    connStore.activeMap['pg-ux'] = makeConnectResult({
+      connectionId: 'pg-ux',
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'app_db',
+      currentSchema: 'public',
+    })
+
+    const loadSpy = vi.spyOn(api, 'loadTableDesign').mockResolvedValue(makeAlterSpec())
+    vi.spyOn(api, 'previewTableDesign').mockResolvedValue({
+      mode: 'alter',
+      engine: EngineType.EnginePostgres,
+      targetSnapshot: makeSnapshot({ connectionId: 'pg-ux' }),
+      planAtomicity: DDLAtomicity.AtomicityTransactional,
+      requiresTableRebuild: false,
+      steps: [{ index: 0, title: '新增列', sql: 'ALTER TABLE "public"."items" ADD COLUMN "note" TEXT' }],
+      canApply: true,
+      confirmTarget: 'ux-pg/app_db/public/items',
+      originalFingerprint: 'fp-items-v1',
+    })
+    let resolveApply!: (r: MigrationReport) => void
+    vi.spyOn(api, 'applyTableDesign').mockImplementationOnce(
+      () =>
+        new Promise<MigrationReport>((resolve) => {
+          resolveApply = resolve
+        }),
+    )
+
+    // 1. TableDesignerView alter mode: 5 tabs only, bar hidden while clean, appears on edit, local discard restores originalSpec without extra RPC
+    const alterTab = await wsStore.openTableDesigner('pg-ux', 'app_db', 'public', 'items')
+    const designerWrapper = mount(TableDesignerView, { props: { tab: alterTab!, active: true } })
+    await flushPromises()
+
+    expect(designerWrapper.findAll('[role="tab"]')).toHaveLength(5)
+    expect(designerWrapper.find('[data-testid="designer-tab-sql_preview"]').exists()).toBe(false)
+    expect(designerWrapper.find('[data-testid="designer-goto-preview-btn"]').exists()).toBe(false)
+    expect(designerWrapper.find('[data-testid="designer-draft-bar"]').exists()).toBe(false)
+
+    await designerWrapper.find('[data-testid="designer-col-name-1"]').setValue('unit_price')
+    await nextTick()
+    const designerBar = designerWrapper.find('[data-testid="designer-draft-bar"]')
+    expect(designerBar.exists()).toBe(true)
+    expect(designerBar.classes()).toEqual(expect.arrayContaining(['border-warning/50', 'bg-warning-soft/75']))
+    expect(designerWrapper.find('[data-testid="designer-draft-summary"]').text()).toContain('待应用表结构变更')
+    expect(designerWrapper.find('[data-testid="designer-draft-summary"]').text()).toContain('列')
+
+    // Compare shared PendingChangesBar classes with TableBrowseView
+    const browseTab = makeBrowseTab({ id: 'browse-ux-bar', connectionId: 'pg-ux' })
+    wsStore.tabs.push(browseTab)
+    gridEdit.addInsertRow(browseTab.id)
+    const browseWrapper = mount(TableBrowseView, { props: { tab: browseTab, active: true } })
+    await flushPromises()
+    const browseBar = browseWrapper.find('[data-testid="browse-draft-bar"]')
+    expect(browseBar.exists()).toBe(true)
+    expect(browseBar.classes()).toEqual(expect.arrayContaining(['border-warning/50', 'bg-warning-soft/75']))
+    expect(designerBar.classes()).toEqual(browseBar.classes())
+
+    // Discard drafts: cancel keeps edit & bar; confirm reverts locally to originalSpec (no extra loadTableDesign call!) & hides bar
+    const confirmSpy = vi.spyOn(uiStore, 'requestConfirm').mockResolvedValueOnce(false).mockResolvedValueOnce(true)
+    await designerWrapper.find('[data-testid="designer-discard-drafts-btn"]').trigger('click')
+    await flushPromises()
+    expect(confirmSpy).toHaveBeenCalledTimes(1)
+    expect((designerWrapper.find('[data-testid="designer-col-name-1"]').element as HTMLInputElement).value).toBe('unit_price')
+    expect(designerWrapper.find('[data-testid="designer-draft-bar"]').exists()).toBe(true)
+
+    await designerWrapper.find('[data-testid="designer-discard-drafts-btn"]').trigger('click')
+    await flushPromises()
+    expect(confirmSpy).toHaveBeenCalledTimes(2)
+    expect(loadSpy).toHaveBeenCalledTimes(1)
+    expect((designerWrapper.find('[data-testid="designer-col-name-1"]').element as HTMLInputElement).value).toBe('price')
+    expect(alterTab!.dirty).toBe(false)
+    expect(designerWrapper.find('[data-testid="designer-draft-bar"]').exists()).toBe(false)
+
+    // 2. TableDesignPlanModal closes on Esc when idle, and stays strictly locked on Esc & close button while applying
+    await designerWrapper.find('[data-testid="designer-add-column-btn"]').trigger('click')
+    await designerWrapper.find('[data-testid="designer-preview-apply-btn"]').trigger('click')
+    await flushPromises()
+    expect(designerWrapper.find('[data-testid="designer-plan-modal"]').exists()).toBe(true)
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    await nextTick()
+    expect(designerWrapper.find('[data-testid="designer-plan-modal"]').exists()).toBe(false)
+
+    // Reopen and start Apply -> close button & Esc must NOT dismiss modal while applying
+    await designerWrapper.find('[data-testid="designer-preview-apply-btn"]').trigger('click')
+    await flushPromises()
+    const applyPromise = designerWrapper.find('[data-testid="designer-apply-btn"]').trigger('click')
+    await nextTick()
+    expect((designerWrapper.find('[data-testid="designer-preview-close-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    await nextTick()
+    expect(designerWrapper.find('[data-testid="designer-plan-modal"]').exists()).toBe(true)
+
+    // Resolve Apply with rolled_back report -> DDLReportModal opens & TableDesignPlanModal auto-closes!
+    resolveApply({
+      planAtomicity: DDLAtomicity.AtomicityTransactional,
+      overallStatus: 'rolled_back',
+      stepResults: [
+        {
+          index: 0,
+          targets: ['items'],
+          title: '新增列',
+          sql: 'ALTER TABLE "public"."items" ADD COLUMN "note" TEXT',
+          outcome: StepOutcome.StepRolledBack,
+        },
+      ],
+      requireInspectDdl: false,
+      succeededCount: 0,
+      failedCount: 1,
+      unknownCount: 0,
+    })
+    await applyPromise
+    await flushPromises()
+    expect(uiStore.ddlReportModal?.report.overallStatus).toBe('rolled_back')
+    expect(designerWrapper.find('[data-testid="designer-plan-modal"]').exists()).toBe(false)
+
+    // 3. Create mode: bottom bar visible immediately, reset button resets back to starter draft after confirmation
+    const createTab = await wsStore.openTableDesigner('pg-ux', 'app_db', 'public', '')
+    const createWrapper = mount(TableDesignerView, { props: { tab: createTab!, active: true } })
+    await flushPromises()
+    expect(createWrapper.find('[data-testid="designer-draft-bar"]').exists()).toBe(true)
+    expect((createWrapper.find('[data-testid="designer-discard-drafts-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+    await createWrapper.find('[data-testid="designer-table-name-input"]').setValue('temp_orders')
+    await nextTick()
+    expect((createWrapper.find('[data-testid="designer-discard-drafts-btn"]').element as HTMLButtonElement).disabled).toBe(false)
+    confirmSpy.mockResolvedValueOnce(true)
+    await createWrapper.find('[data-testid="designer-discard-drafts-btn"]').trigger('click')
+    await flushPromises()
+    expect((createWrapper.find('[data-testid="designer-table-name-input"]').element as HTMLInputElement).value).toBe('')
+    expect(createTab!.dirty).toBe(false)
+    expect((createWrapper.find('[data-testid="designer-discard-drafts-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+  })
+
+  it('registers TableDesignPlanModal / prodConfirmOpen in uiStore modal stack, blocks Mod+K, prioritizes global dialogs on Escape even while applying, and unregisters cleanly', async () => {
+    const connStore = useConnectionsStore()
+    const wsStore = useWorkspaceStore()
+    const uiStore = useUiStore()
+
+    const prodConn = makeConn({
+      id: 'pg-stack',
+      name: 'prod-stack-pg',
+      driver: EngineType.EnginePostgres,
+      envColor: 'red',
+      readOnly: false,
+    })
+    connStore.connections = [prodConn]
+    connStore.activeMap['pg-stack'] = makeConnectResult({
+      connectionId: 'pg-stack',
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'app_db',
+      currentSchema: 'public',
+    })
+
+    vi.spyOn(api, 'previewTableDesign').mockResolvedValue({
+      mode: 'create',
+      engine: EngineType.EnginePostgres,
+      targetSnapshot: makeSnapshot({ connectionId: 'pg-stack' }),
+      planAtomicity: DDLAtomicity.AtomicityTransactional,
+      requiresTableRebuild: false,
+      steps: [{ index: 0, title: '建表', sql: 'CREATE TABLE "public"."stack_tbl" ("id" BIGINT PRIMARY KEY)' }],
+      canApply: true,
+      confirmTarget: 'prod-stack-pg/app_db/public/stack_tbl',
+    })
+    let resolveApply!: (r: MigrationReport) => void
+    vi.spyOn(api, 'applyTableDesign').mockImplementationOnce(
+      () =>
+        new Promise<MigrationReport>((resolve) => {
+          resolveApply = resolve
+        }),
+    )
+
+    // Mount global shortcut host first (matching App.vue lifecycle)
+    const ShortcutHost = defineComponent({
+      setup() {
+        useShortcuts()
+        return () => null
+      },
+    })
+    mount(ShortcutHost)
+
+    const tab = await wsStore.openTableDesigner('pg-stack', 'app_db', 'public', '')
+    const wrapper = mount(TableDesignerView, { props: { tab: tab!, active: true } })
+    await flushPromises()
+    expect(uiStore.designerModal).toBeNull()
+
+    // Open TableDesignPlanModal -> registered in uiStore and blocks Mod+K
+    await wrapper.find('[data-testid="designer-table-name-input"]').setValue('stack_tbl')
+    await wrapper.find('[data-testid="designer-preview-apply-btn"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="designer-plan-modal"]').exists()).toBe(true)
+    expect(uiStore.designerModal?.tabId).toBe(tab!.id)
+    expect(uiStore.hasOpenModal).toBe(true)
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true }))
+    await nextTick()
+    expect(uiStore.commandPaletteOpen).toBe(false)
+
+    // Open production confirm modal on top -> Mod+K stays blocked
+    await wrapper.find('[data-testid="designer-apply-btn"]').trigger('click')
+    await nextTick()
+    expect(wrapper.find('[data-testid="designer-prod-confirm-modal"]').exists()).toBe(true)
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true }))
+    await nextTick()
+    expect(uiStore.commandPaletteOpen).toBe(false)
+
+    // If a global dialog (CommandPalette) is opened above designer modals, Escape closes it FIRST
+    uiStore.openCommandPalette()
+    await nextTick()
+    expect(uiStore.commandPaletteOpen).toBe(true)
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    await nextTick()
+    expect(uiStore.commandPaletteOpen).toBe(false)
+    expect(wrapper.find('[data-testid="designer-prod-confirm-modal"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="designer-plan-modal"]').exists()).toBe(true)
+
+    // Next Escape closes prodConfirmOpen ONLY, leaving TableDesignPlanModal open
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    await nextTick()
+    expect(wrapper.find('[data-testid="designer-prod-confirm-modal"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="designer-plan-modal"]').exists()).toBe(true)
+
+    // Re-open prod confirm, start in-flight apply, then open CommandPalette -> Escape MUST close CommandPalette (not swallow it!) while keeping preview modal locked
+    await wrapper.find('[data-testid="designer-apply-btn"]').trigger('click')
+    await nextTick()
+    await wrapper.find('[data-testid="designer-prod-confirm-input"]').setValue('prod-stack-pg/app_db/public/stack_tbl')
+    const applyClick = wrapper.find('[data-testid="designer-prod-confirm-submit"]').trigger('click')
+    await nextTick()
+    expect(wrapper.find('[data-testid="designer-plan-modal"]').exists()).toBe(true)
+    expect((wrapper.find('[data-testid="designer-preview-close-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    uiStore.openCommandPalette()
+    await nextTick()
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    await nextTick()
+    expect(uiStore.commandPaletteOpen).toBe(false)
+    expect(wrapper.find('[data-testid="designer-plan-modal"]').exists()).toBe(true)
+
+    // Pressing Escape again while still applying MUST keep TableDesignPlanModal locked open
+    const lockedEsc = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+    window.dispatchEvent(lockedEsc)
+    await nextTick()
+    expect(lockedEsc.defaultPrevented).toBe(true)
+    expect(wrapper.find('[data-testid="designer-plan-modal"]').exists()).toBe(true)
+
+    // Finish apply with rolled_back -> modal closes & unregisters cleanly
+    resolveApply({
+      planAtomicity: DDLAtomicity.AtomicityTransactional,
+      overallStatus: 'rolled_back',
+      stepResults: [
+        {
+          index: 0,
+          targets: ['stack_tbl'],
+          title: '建表',
+          sql: 'CREATE TABLE "public"."stack_tbl" ("id" BIGINT PRIMARY KEY)',
+          outcome: StepOutcome.StepRolledBack,
+        },
+      ],
+      requireInspectDdl: false,
+      succeededCount: 0,
+      failedCount: 1,
+      unknownCount: 0,
+    })
+    await applyClick
+    await flushPromises()
+    uiStore.closeDdlReportModal()
+    await nextTick()
+    expect(wrapper.find('[data-testid="designer-plan-modal"]').exists()).toBe(false)
+    expect(uiStore.designerModal).toBeNull()
+    expect(uiStore.hasOpenModal).toBe(false)
+
+    // Reopen preview modal: tab switch (active -> false) unregisters cleanly; active -> true re-registers; Escape closes & unregisters
+    await wrapper.find('[data-testid="designer-preview-apply-btn"]').trigger('click')
+    await flushPromises()
+    expect(uiStore.designerModal?.tabId).toBe(tab!.id)
+
+    await wrapper.setProps({ active: false })
+    await nextTick()
+    expect(uiStore.designerModal).toBeNull()
+
+    await wrapper.setProps({ active: true })
+    await nextTick()
+    expect(uiStore.designerModal?.tabId).toBe(tab!.id)
+
+    // Unmount while modal is open unregisters cleanly
+    wrapper.unmount()
+    await nextTick()
+    expect(uiStore.designerModal).toBeNull()
+    expect(uiStore.hasOpenModal).toBe(false)
+
+    // Reverse mount order (TableDesignerView mounted BEFORE ShortcutHost): global dialog still closes first on Escape
+    const tab2 = await wsStore.openTableDesigner('pg-stack', 'app_db', 'public', '')
+    const wrapper2 = mount(TableDesignerView, { props: { tab: tab2!, active: true } })
+    mount(ShortcutHost)
+    await flushPromises()
+    await wrapper2.find('[data-testid="designer-table-name-input"]').setValue('stack_tbl_2')
+    await wrapper2.find('[data-testid="designer-preview-apply-btn"]').trigger('click')
+    await flushPromises()
+    uiStore.openCommandPalette()
+    await nextTick()
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    await nextTick()
+    expect(uiStore.commandPaletteOpen).toBe(false)
+    expect(wrapper2.find('[data-testid="designer-plan-modal"]').exists()).toBe(true)
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    await nextTick()
+    expect(wrapper2.find('[data-testid="designer-plan-modal"]').exists()).toBe(false)
+    expect(uiStore.designerModal).toBeNull()
   })
 })
