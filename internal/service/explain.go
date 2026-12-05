@@ -94,16 +94,16 @@ func (s *QueryService) ExplainSQL(ctx context.Context, req dto.ExplainSQLRequest
 		if engine == dto.EnginePostgres && schema == "" {
 			if tabID := strings.TrimSpace(req.TabID); tabID != "" {
 				if ts, exists := s.sessMgr.GetTabSession(tabID); exists && ts.ConnectionID() == connID {
-					// Read Track B tab session state purely in memory (ZERO queries on Track B).
-					info := ts.Info()
-					pathSig := ts.CurrentSearchPath()
+					// Atomically read Track B tab session state purely in memory (ZERO queries on Track B).
+					info, pathSig := ts.InfoAndSearchPath()
 					sameDB := req.Database == "" || !info.CurrentDBKnown || info.CurrentDB == "" || info.CurrentDB == req.Database
 					if sameDB {
-						if !info.CurrentSchemaKnown || info.SessionState == dto.SessionAliveFailedTx {
+						spExplainer, hasSP := conn.(driver.SearchPathQueryExplainer)
+						if !info.CurrentSchemaKnown || info.SessionState == dto.SessionAliveFailedTx || (hasSP && pathSig == "") {
 							return dto.NewAppError(
 								dto.ErrSchemaChanged,
 								"当前标签页的 PostgreSQL search_path 状态未知或处于中止事务中，无法在独立分析连接上可靠复现，请使用 schema.table 限定表名或恢复会话后重试",
-								fmt.Sprintf("tabId=%s sessionState=%s schemaKnown=%v", tabID, info.SessionState, info.CurrentSchemaKnown),
+								fmt.Sprintf("tabId=%s sessionState=%s schemaKnown=%v hasPathSig=%v", tabID, info.SessionState, info.CurrentSchemaKnown, pathSig != ""),
 							)
 						}
 						if pathSig != "" {
@@ -115,9 +115,16 @@ func (s *QueryService) ExplainSQL(ctx context.Context, req dto.ExplainSQLRequest
 									fmt.Sprintf("tabId=%s pathSig=%q", tabID, pathSig),
 								)
 							}
-							if spExplainer, hasSP := conn.(driver.SearchPathQueryExplainer); hasSP {
-								userSchemas := filterPGUserSearchPath(rawSchemas)
-								res, eerr = spExplainer.ExplainQueryWithSearchPath(ctx, userSchemas, stmtSQL)
+							if hasPGTempSchema(rawSchemas) {
+								return dto.NewAppError(
+									dto.ErrSchemaChanged,
+									"当前标签页会话包含临时表 Schema (pg_temp)，独立的只读分析连接无法复现临时表遮蔽关系，请使用 schema.table 限定表名或显式选择 Schema 后重试",
+									fmt.Sprintf("tabId=%s schemas=%v", tabID, rawSchemas),
+								)
+							}
+							if hasSP {
+								orderedSchemas := preservePGSearchPathOrder(rawSchemas)
+								res, eerr = spExplainer.ExplainQueryWithSearchPath(ctx, orderedSchemas, stmtSQL)
 							} else {
 								res, eerr = explainer.ExplainQuery(ctx, schema, stmtSQL)
 							}
@@ -153,10 +160,21 @@ func (s *QueryService) ExplainSQL(ctx context.Context, req dto.ExplainSQLRequest
 	return result, nil
 }
 
-func filterPGUserSearchPath(raw []string) []string {
+func hasPGTempSchema(schemas []string) bool {
+	for _, s := range schemas {
+		if s == "pg_temp" || strings.HasPrefix(s, "pg_temp_") {
+			return true
+		}
+	}
+	return false
+}
+
+// preservePGSearchPathOrder preserves every non-empty schema in its exact original order,
+// including pg_catalog (so paths like "public, pg_catalog" keep their exact resolution priority).
+func preservePGSearchPathOrder(raw []string) []string {
 	out := make([]string, 0, len(raw))
 	for _, s := range raw {
-		if s == "" || s == "pg_catalog" || s == "pg_temp" || strings.HasPrefix(s, "pg_temp_") {
+		if s == "" {
 			continue
 		}
 		out = append(out, s)

@@ -448,7 +448,7 @@ func TestSchemaDiffService_SingleTablePairAndCrossEngineAndCancel(t *testing.T) 
 			t.Fatalf(`expected single-pair table " " identical, got: %+v`, res.Tables)
 		}
 
-		// Schema-level filterTableNames MUST NOT strip or skip " " when filtering discovered tables!
+		// Schema-level filterTableNames + SQLite InspectTableDesign MUST preserve " " verbatim!
 		sqWSPath := filepath.Join(wsStack.tmpDir, "ws_only.db")
 		seedSQLiteFile(t, sqWSPath, `CREATE TABLE " " (id INTEGER PRIMARY KEY); CREATE TABLE other (id INTEGER PRIMARY KEY);`)
 		sqWSConn, err := wsStack.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
@@ -459,18 +459,18 @@ func TestSchemaDiffService_SingleTablePairAndCrossEngineAndCancel(t *testing.T) 
 		if err != nil {
 			t.Fatal(err)
 		}
-		// SQLite InspectTableDesign itself rejects TrimSpace(table)=="", so receiving ErrInvalidArgument
-		// (rather than silently returning 0 tables) proves filterTableNames preserved " " verbatim!
-		_, err = wsStack.schemaDiffSvc.CompareSchemas(ctx, dto.SchemaDiffRequest{
+		sqRes, err := wsStack.schemaDiffSvc.CompareSchemas(ctx, dto.SchemaDiffRequest{
 			SourceConnectionID: sqWSConn.ID,
 			SourceDatabase:     "main",
 			TargetConnectionID: sqWSConn.ID,
 			TargetDatabase:     "main",
 			Tables:             []string{" "},
 		})
-		var ae *dto.AppError
-		if !errors.As(err, &ae) || ae.Code != dto.ErrInvalidArgument {
-			t.Fatalf(`expected filterTableNames to preserve " " and forward it to InspectTableDesign, got err=%v`, err)
+		if err != nil {
+			t.Fatalf(`CompareSchemas on SQLite whitespace-only table " " failed: %v`, err)
+		}
+		if len(sqRes.Tables) != 1 || sqRes.Tables[0].TableName != " " || sqRes.Tables[0].Status != dto.SchemaDiffStatusIdentical {
+			t.Fatalf(`expected exactly 1 identical table named " ", got: %+v`, sqRes.Tables)
 		}
 	})
 }

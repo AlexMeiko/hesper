@@ -243,11 +243,13 @@ func TestPostgres16_RealExplainPreservesInheritedSearchPath(t *testing.T) {
 		}
 	})
 
-	// Provision three isolated disposable schemas: expA (empty), expB (indexed events), expC (unindexed events).
+	// Provision three isolated disposable schemas: expA (shadows pg_class to test pg_catalog ordering),
+	// expB (indexed events), expC (unindexed events).
 	setupSQLs := []string{
 		fmt.Sprintf("CREATE SCHEMA %s", postgres.QuoteIdent(expA)),
 		fmt.Sprintf("CREATE SCHEMA %s", postgres.QuoteIdent(expB)),
 		fmt.Sprintf("CREATE SCHEMA %s", postgres.QuoteIdent(expC)),
+		fmt.Sprintf("CREATE TABLE %s.pg_class (custom_marker TEXT NOT NULL)", postgres.QuoteIdent(expA)),
 		fmt.Sprintf("CREATE TABLE %s.events (id BIGINT PRIMARY KEY, code TEXT NOT NULL)", postgres.QuoteIdent(expB)),
 		fmt.Sprintf("CREATE INDEX %s ON %s.events (code)", postgres.QuoteIdent(idxName), postgres.QuoteIdent(expB)),
 		fmt.Sprintf("INSERT INTO %s.events (id, code) SELECT g, 'code_' || g FROM generate_series(1, 500) AS g", postgres.QuoteIdent(expB)),
@@ -333,6 +335,18 @@ func TestPostgres16_RealExplainPreservesInheritedSearchPath(t *testing.T) {
 	}
 	if afterEmptyPath := readSearchPath(execConn); afterEmptyPath != beforePath {
 		t.Fatalf("ExplainQueryWithSearchPath([]) leaked search_path: before=%q after=%q", beforePath, afterEmptyPath)
+	}
+
+	// Preserves exact pg_catalog position: [expA, pg_catalog] resolves expA.pg_class (has custom_marker),
+	// whereas [pg_catalog, expA] resolves pg_catalog.pg_class (no custom_marker column).
+	if _, err := spExplainer.ExplainQueryWithSearchPath(ctx, []string{expA, "pg_catalog"}, "SELECT custom_marker FROM pg_class"); err != nil {
+		t.Fatalf("ExplainQueryWithSearchPath([%s, pg_catalog]) should resolve %s.pg_class before pg_catalog.pg_class: %v", expA, expA, err)
+	}
+	if _, err := spExplainer.ExplainQueryWithSearchPath(ctx, []string{"pg_catalog", expA}, "SELECT custom_marker FROM pg_class"); err == nil {
+		t.Fatalf("ExplainQueryWithSearchPath([pg_catalog, %s]) should resolve pg_catalog.pg_class first and fail on custom_marker", expA)
+	}
+	if afterCatPath := readSearchPath(execConn); afterCatPath != beforePath {
+		t.Fatalf("ExplainQueryWithSearchPath pg_catalog order test leaked search_path: before=%q after=%q", beforePath, afterCatPath)
 	}
 
 	// 4. End-to-end QueryService.ExplainSQL with TabID reproduces Track B's SET search_path on Track A!

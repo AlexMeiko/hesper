@@ -94,13 +94,13 @@ func (c *Conn) explainQueryInternal(ctx context.Context, schema string, useExpli
 	}
 
 	if useExplicitSearchPath {
-		expected := normalizePGExplainUserSearchPath(searchPath)
+		ordered, expectedEffective := normalizePGExplainSearchPath(searchPath)
 		var setSQL string
-		if len(expected) == 0 {
+		if len(ordered) == 0 {
 			setSQL = "SET LOCAL search_path TO ''"
 		} else {
-			quoted := make([]string, len(expected))
-			for i, s := range expected {
+			quoted := make([]string, len(ordered))
+			for i, s := range ordered {
 				quoted[i] = QuoteIdent(s)
 			}
 			setSQL = fmt.Sprintf("SET LOCAL search_path TO %s", strings.Join(quoted, ", "))
@@ -109,19 +109,20 @@ func (c *Conn) explainQueryInternal(ctx context.Context, schema string, useExpli
 			return nil, c.classifyError(err)
 		}
 		var actualJSON string
-		if err := c.conn.QueryRow(ctx, "SELECT COALESCE(pg_catalog.array_to_json(pg_catalog.current_schemas(false))::text, '[]')").Scan(&actualJSON); err != nil {
+		if err := c.conn.QueryRow(ctx, "SELECT COALESCE(pg_catalog.array_to_json(pg_catalog.current_schemas(true))::text, '[]')").Scan(&actualJSON); err != nil {
 			return nil, c.classifyError(err)
 		}
-		var actual []string
-		if err := json.Unmarshal([]byte(actualJSON), &actual); err != nil {
-			return nil, dto.NewAppError(dto.ErrInternal, "解析 PostgreSQL current_schemas(false) 失败", err.Error())
+		var actualRaw []string
+		if err := json.Unmarshal([]byte(actualJSON), &actualRaw); err != nil {
+			return nil, dto.NewAppError(dto.ErrInternal, "解析 PostgreSQL current_schemas(true) 失败", err.Error())
 		}
-		if !slices.Equal(actual, expected) {
+		actual := stripPGTempSchemas(actualRaw)
+		if !slices.Equal(actual, expectedEffective) {
 			return nil, dto.NewAppError(
 				dto.ErrSchemaChanged,
 				fmt.Sprintf("无法在分析连接上复现会话 search_path (%s): 实际解析为 (%s)，请使用 schema.table 限定表名或重新选择 Schema",
-					formatPGSearchPathList(expected), formatPGSearchPathList(actual)),
-				fmt.Sprintf("expected=%v actual=%v", expected, actual),
+					formatPGSearchPathList(expectedEffective), formatPGSearchPathList(actual)),
+				fmt.Sprintf("expected=%v actual=%v", expectedEffective, actual),
 			)
 		}
 	} else if schema != "" {
@@ -160,17 +161,43 @@ func (c *Conn) explainQueryInternal(ctx context.Context, schema string, useExpli
 	return res, nil
 }
 
-func normalizePGExplainUserSearchPath(raw []string) []string {
-	out := make([]string, 0, len(raw))
+// normalizePGExplainSearchPath deduplicates searchPath while preserving pg_catalog in its exact
+// position (stripping empty and pg_temp* entries), returning:
+//   - ordered: exact schema list to pass to SET LOCAL search_path
+//   - expectedEffective: expected current_schemas(true) minus pg_temp* (prepending implicit pg_catalog
+//     when pg_catalog was not explicitly present in ordered)
+func normalizePGExplainSearchPath(raw []string) (ordered []string, expectedEffective []string) {
+	ordered = make([]string, 0, len(raw))
 	seen := make(map[string]struct{}, len(raw))
+	hasPGCatalog := false
 	for _, s := range raw {
-		if s == "" || s == "pg_catalog" || s == "pg_temp" || strings.HasPrefix(s, "pg_temp_") {
+		if s == "" || s == "pg_temp" || strings.HasPrefix(s, "pg_temp_") {
 			continue
 		}
 		if _, dup := seen[s]; dup {
 			continue
 		}
 		seen[s] = struct{}{}
+		if s == "pg_catalog" {
+			hasPGCatalog = true
+		}
+		ordered = append(ordered, s)
+	}
+	if hasPGCatalog {
+		return ordered, ordered
+	}
+	expectedEffective = make([]string, 0, len(ordered)+1)
+	expectedEffective = append(expectedEffective, "pg_catalog")
+	expectedEffective = append(expectedEffective, ordered...)
+	return ordered, expectedEffective
+}
+
+func stripPGTempSchemas(raw []string) []string {
+	out := make([]string, 0, len(raw))
+	for _, s := range raw {
+		if s == "pg_temp" || strings.HasPrefix(s, "pg_temp_") {
+			continue
+		}
 		out = append(out, s)
 	}
 	return out

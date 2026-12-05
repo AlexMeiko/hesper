@@ -187,10 +187,10 @@ type matchedTableEntry struct {
 }
 
 type deferredFKJob struct {
-	entryIdx    int
-	tableName   string
-	adaptedBase dto.TableDesignSpec
-	deferredFKs []dto.DesignerForeignKey
+	entryIdx  int
+	tableName string
+	sqlText   string
+	warnings  []string
 }
 
 func compareSchemaTables(in CompareInput, res *dto.SchemaDiffResult) {
@@ -286,6 +286,24 @@ func compareSchemaTables(in CompareInput, res *dto.SchemaDiffResult) {
 				}
 			}
 
+			var prePlannedFKSQL string
+			var prePlannedFKWarns []string
+			if len(deferredFKs) > 0 {
+				adaptedBase := adaptSourceForTargetCreate(in, specForCreate)
+				fkSQL, fkWarns, fkUnsup := buildDeferredFKsSyncSQL(in, adaptedBase, deferredFKs)
+				if len(fkUnsup) > 0 {
+					skipSQL := fmt.Sprintf("-- [跳过创建表 %s] %s", sanitizeCommentInline(e.src.Table), sanitizeCommentInline(strings.Join(fkUnsup, "; ")))
+					res.Tables[e.itemIdx].SyncSQL = skipSQL
+					res.Tables[e.itemIdx].SyncWarnings = appendUniqueStrings(res.Tables[e.itemIdx].SyncWarnings, fkWarns...)
+					res.Tables[e.itemIdx].UnsupportedReasons = appendUniqueStrings(res.Tables[e.itemIdx].UnsupportedReasons, fkUnsup...)
+					res.Warnings = appendUniqueStrings(res.Warnings, fmt.Sprintf("表 %s 的延迟外键无法自动生成同步语句，已跳过建表以避免产生不完整约束: %s", e.src.Table, strings.Join(fkUnsup, "; ")))
+					createBlocks = append(createBlocks, skipSQL)
+					continue
+				}
+				prePlannedFKSQL = fkSQL
+				prePlannedFKWarns = fkWarns
+			}
+
 			sqlText, warns, unsup := buildCreateSyncSQL(in, specForCreate)
 			res.Tables[e.itemIdx].SyncSQL = sqlText
 			res.Tables[e.itemIdx].SyncWarnings = appendUniqueStrings(res.Tables[e.itemIdx].SyncWarnings, warns...)
@@ -293,12 +311,11 @@ func compareSchemaTables(in CompareInput, res *dto.SchemaDiffResult) {
 				res.Tables[e.itemIdx].UnsupportedReasons = appendUniqueStrings(res.Tables[e.itemIdx].UnsupportedReasons, unsup...)
 				res.Warnings = appendUniqueStrings(res.Warnings, fmt.Sprintf("表 %s 无法自动生成 CREATE 同步语句: %s", e.src.Table, strings.Join(unsup, "; ")))
 			} else if len(deferredFKs) > 0 {
-				adaptedBase := adaptSourceForTargetCreate(in, specForCreate)
 				deferredFKJobs = append(deferredFKJobs, deferredFKJob{
-					entryIdx:    e.itemIdx,
-					tableName:   e.src.Table,
-					adaptedBase: adaptedBase,
-					deferredFKs: deferredFKs,
+					entryIdx:  e.itemIdx,
+					tableName: e.src.Table,
+					sqlText:   prePlannedFKSQL,
+					warnings:  prePlannedFKWarns,
 				})
 			}
 			if sqlText != "" {
@@ -311,22 +328,35 @@ func compareSchemaTables(in CompareInput, res *dto.SchemaDiffResult) {
 	}
 
 	// 2. ALTER TABLE / SQLite safe rebuild for modified tables.
+	skippedModifiedParents := make([]*dto.TableDesignSpec, 0)
 	if len(modifiedEntries) > 0 {
 		dstScope := effectiveOwnerScope(in.TargetEngine, in.TargetDatabase, in.TargetSchema)
 		orderedModified := modifiedEntries
+		var modCyclicSet map[*matchedTableEntry]bool
+		var modCyclicNames []string
 		if in.TargetEngine == dto.EngineSQLite && len(modifiedEntries) > 1 {
-			var modCyclic []string
-			orderedModified, modCyclic = topoSortModifiedSQLiteEntries(in, srcScope, dstScope, modifiedEntries)
-			if len(modCyclic) > 0 {
+			orderedModified, modCyclicSet, modCyclicNames = topoSortModifiedSQLiteEntries(in, srcScope, dstScope, modifiedEntries)
+			if len(modCyclicNames) > 0 {
 				res.Warnings = appendUniqueStrings(
 					res.Warnings,
-					fmt.Sprintf("检测到待修改表之间存在循环外键约束依赖 (%s)，重建顺序已按名称排序；执行前请人工核对约束变更顺序", strings.Join(modCyclic, ", ")),
+					fmt.Sprintf("检测到待修改 SQLite 表之间存在循环外键约束依赖 (%s)，无法确定安全的单步重建顺序，已跳过这些表的自动同步 DDL 生成，请人工分步迁移", strings.Join(modCyclicNames, ", ")),
 				)
 			}
 		}
 
 		var alterBlocks []string
 		for _, e := range orderedModified {
+			if modCyclicSet[e] {
+				reason := fmt.Sprintf("SQLite 表 %s 参与循环外键约束变更 (%s)，无法通过单表重建按安全顺序同步，请人工分步迁移", e.dst.Table, strings.Join(modCyclicNames, ", "))
+				skipSQL := fmt.Sprintf("-- [跳过修改表 %s] %s", sanitizeCommentInline(e.dst.Table), sanitizeCommentInline(reason))
+				res.Tables[e.itemIdx].SyncSQL = skipSQL
+				res.Tables[e.itemIdx].RequiresRebuild = false
+				res.Tables[e.itemIdx].UnsupportedReasons = appendUniqueStrings(res.Tables[e.itemIdx].UnsupportedReasons, reason)
+				alterBlocks = append(alterBlocks, skipSQL)
+				skippedModifiedParents = append(skippedModifiedParents, e.dst)
+				continue
+			}
+
 			srcForAlter := e.src
 			var deferredFKs []dto.DesignerForeignKey
 			if in.TargetEngine != dto.EngineSQLite && len(modifiedDstSpecs) > 1 && len(e.src.ForeignKeys) > 0 {
@@ -361,6 +391,38 @@ func compareSchemaTables(in CompareInput, res *dto.SchemaDiffResult) {
 				}
 			}
 
+			// Pre-validate Stage 2b deferred FKs BEFORE emitting Stage 2 ALTER TABLE so a failing
+			// replacement FK never causes Stage 2 to destructively drop an existing FK without re-adding it!
+			var prePlannedFKSQL string
+			var prePlannedFKWarns []string
+			if len(deferredFKs) > 0 {
+				adaptedBase, adaptWarns, adaptUnsup := adaptSourceForTargetAlter(in, srcForAlter, e.dst)
+				if len(adaptUnsup) > 0 {
+					skipSQL := fmt.Sprintf("-- [跳过修改表 %s] %s", sanitizeCommentInline(e.dst.Table), sanitizeCommentInline(strings.Join(adaptUnsup, "; ")))
+					res.Tables[e.itemIdx].SyncSQL = skipSQL
+					res.Tables[e.itemIdx].SyncWarnings = appendUniqueStrings(res.Tables[e.itemIdx].SyncWarnings, adaptWarns...)
+					res.Tables[e.itemIdx].UnsupportedReasons = appendUniqueStrings(res.Tables[e.itemIdx].UnsupportedReasons, adaptUnsup...)
+					res.Warnings = appendUniqueStrings(res.Warnings, fmt.Sprintf("表 %s 无法自动生成 ALTER 同步语句: %s", res.Tables[e.itemIdx].TableName, strings.Join(adaptUnsup, "; ")))
+					alterBlocks = append(alterBlocks, skipSQL)
+					skippedModifiedParents = append(skippedModifiedParents, e.dst)
+					continue
+				}
+				fkSQL, fkWarns, fkUnsup := buildDeferredFKsSyncSQL(in, adaptedBase, deferredFKs)
+				if len(fkUnsup) > 0 {
+					skipSQL := fmt.Sprintf("-- [跳过修改表 %s] %s", sanitizeCommentInline(e.dst.Table), sanitizeCommentInline(strings.Join(fkUnsup, "; ")))
+					res.Tables[e.itemIdx].SyncSQL = skipSQL
+					res.Tables[e.itemIdx].SyncWarnings = appendUniqueStrings(res.Tables[e.itemIdx].SyncWarnings, adaptWarns...)
+					res.Tables[e.itemIdx].SyncWarnings = appendUniqueStrings(res.Tables[e.itemIdx].SyncWarnings, fkWarns...)
+					res.Tables[e.itemIdx].UnsupportedReasons = appendUniqueStrings(res.Tables[e.itemIdx].UnsupportedReasons, fkUnsup...)
+					res.Warnings = appendUniqueStrings(res.Warnings, fmt.Sprintf("表 %s 的延迟外键无法自动生成同步语句，已跳过原表修改以避免丢失现有外键: %s", res.Tables[e.itemIdx].TableName, strings.Join(fkUnsup, "; ")))
+					alterBlocks = append(alterBlocks, skipSQL)
+					skippedModifiedParents = append(skippedModifiedParents, e.dst)
+					continue
+				}
+				prePlannedFKSQL = fkSQL
+				prePlannedFKWarns = fkWarns
+			}
+
 			sqlText, rebuild, warns, unsup := buildAlterSyncSQL(in, srcForAlter, e.dst)
 			res.Tables[e.itemIdx].SyncSQL = sqlText
 			res.Tables[e.itemIdx].RequiresRebuild = rebuild
@@ -368,13 +430,13 @@ func compareSchemaTables(in CompareInput, res *dto.SchemaDiffResult) {
 			if len(unsup) > 0 {
 				res.Tables[e.itemIdx].UnsupportedReasons = appendUniqueStrings(res.Tables[e.itemIdx].UnsupportedReasons, unsup...)
 				res.Warnings = appendUniqueStrings(res.Warnings, fmt.Sprintf("表 %s 无法自动生成 ALTER 同步语句: %s", res.Tables[e.itemIdx].TableName, strings.Join(unsup, "; ")))
+				skippedModifiedParents = append(skippedModifiedParents, e.dst)
 			} else if len(deferredFKs) > 0 {
-				adaptedBase, _ := adaptSourceForTargetAlter(in, srcForAlter, e.dst)
 				deferredFKJobs = append(deferredFKJobs, deferredFKJob{
-					entryIdx:    e.itemIdx,
-					tableName:   e.dst.Table,
-					adaptedBase: adaptedBase,
-					deferredFKs: deferredFKs,
+					entryIdx:  e.itemIdx,
+					tableName: e.dst.Table,
+					sqlText:   prePlannedFKSQL,
+					warnings:  prePlannedFKWarns,
 				})
 			}
 			if sqlText != "" {
@@ -395,6 +457,24 @@ func compareSchemaTables(in CompareInput, res *dto.SchemaDiffResult) {
 		}
 		var deferredBlocks []string
 		for _, e := range orderedDeferred {
+			blockedBySkippedParent := false
+			if len(skippedModifiedParents) > 0 {
+				for _, fk := range e.src.ForeignKeys {
+					if fkDependsOnModifiedParentConstraint(in, srcScope, fk, skippedModifiedParents) {
+						reason := fmt.Sprintf("表 %s 的外键依赖父表 %s 的新增约束，但父表因循环依赖或不支持变更已被跳过，已跳过建表", e.src.Table, fk.RefTable)
+						skipSQL := fmt.Sprintf("-- [跳过创建表 %s] %s", sanitizeCommentInline(e.src.Table), sanitizeCommentInline(reason))
+						res.Tables[e.itemIdx].SyncSQL = skipSQL
+						res.Tables[e.itemIdx].UnsupportedReasons = appendUniqueStrings(res.Tables[e.itemIdx].UnsupportedReasons, reason)
+						res.Warnings = appendUniqueStrings(res.Warnings, reason)
+						deferredBlocks = append(deferredBlocks, skipSQL)
+						blockedBySkippedParent = true
+						break
+					}
+				}
+			}
+			if blockedBySkippedParent {
+				continue
+			}
 			sqlText, warns, unsup := buildCreateSyncSQL(in, e.src)
 			res.Tables[e.itemIdx].SyncSQL = sqlText
 			res.Tables[e.itemIdx].SyncWarnings = appendUniqueStrings(res.Tables[e.itemIdx].SyncWarnings, warns...)
@@ -416,20 +496,15 @@ func compareSchemaTables(in CompareInput, res *dto.SchemaDiffResult) {
 	if len(deferredFKJobs) > 0 {
 		var fkBlocks []string
 		for _, job := range deferredFKJobs {
-			fkSQL, warns, unsup := buildDeferredFKsSyncSQL(in, job.adaptedBase, job.deferredFKs)
-			res.Tables[job.entryIdx].SyncWarnings = appendUniqueStrings(res.Tables[job.entryIdx].SyncWarnings, warns...)
+			res.Tables[job.entryIdx].SyncWarnings = appendUniqueStrings(res.Tables[job.entryIdx].SyncWarnings, job.warnings...)
 			res.Tables[job.entryIdx].SyncWarnings = appendUniqueStrings(res.Tables[job.entryIdx].SyncWarnings, "部分外键依赖已修改父表的新增主键或唯一约束，已延后至父表变更后添加")
-			if len(unsup) > 0 {
-				res.Tables[job.entryIdx].UnsupportedReasons = appendUniqueStrings(res.Tables[job.entryIdx].UnsupportedReasons, unsup...)
-				res.Warnings = appendUniqueStrings(res.Warnings, fmt.Sprintf("表 %s 无法自动生成延迟外键语句: %s", job.tableName, strings.Join(unsup, "; ")))
-			}
-			if fkSQL != "" {
+			if job.sqlText != "" {
 				if res.Tables[job.entryIdx].SyncSQL != "" {
-					res.Tables[job.entryIdx].SyncSQL += "\n\n" + fkSQL
+					res.Tables[job.entryIdx].SyncSQL += "\n\n" + job.sqlText
 				} else {
-					res.Tables[job.entryIdx].SyncSQL = fkSQL
+					res.Tables[job.entryIdx].SyncSQL = job.sqlText
 				}
-				fkBlocks = append(fkBlocks, fkSQL)
+				fkBlocks = append(fkBlocks, job.sqlText)
 			}
 		}
 		if len(fkBlocks) > 0 {
@@ -2001,9 +2076,9 @@ func topoSortModifiedSQLiteEntries(
 	in CompareInput,
 	srcScope, dstScope string,
 	entries []*matchedTableEntry,
-) ([]*matchedTableEntry, []string) {
+) ([]*matchedTableEntry, map[*matchedTableEntry]bool, []string) {
 	if len(entries) <= 1 {
-		return append([]*matchedTableEntry(nil), entries...), nil
+		return append([]*matchedTableEntry(nil), entries...), nil, nil
 	}
 
 	dstSpecs := make([]*dto.TableDesignSpec, len(entries))
@@ -2091,7 +2166,9 @@ func topoSortModifiedSQLiteEntries(
 	}
 
 	var cyclic []string
+	var cyclicSet map[*matchedTableEntry]bool
 	if len(ordered) < len(entries) {
+		cyclicSet = make(map[*matchedTableEntry]bool)
 		var rem []int
 		for i := range entries {
 			if !visited[i] {
@@ -2101,10 +2178,11 @@ func topoSortModifiedSQLiteEntries(
 		sortEntryIndices(rem, entries)
 		for _, i := range rem {
 			ordered = append(ordered, entries[i])
+			cyclicSet[entries[i]] = true
 			cyclic = append(cyclic, entries[i].dst.Table)
 		}
 	}
-	return ordered, cyclic
+	return ordered, cyclicSet, cyclic
 }
 
 func sortEntryIndices(indices []int, entries []*matchedTableEntry) {
@@ -2217,7 +2295,13 @@ func buildDeferredFKsSyncSQL(in CompareInput, adaptedBase dto.TableDesignSpec, d
 }
 
 func buildAlterSyncSQL(in CompareInput, src, dst *dto.TableDesignSpec) (string, bool, []string, []string) {
-	draft, adaptWarnings := adaptSourceForTargetAlter(in, src, dst)
+	draft, adaptWarnings, adaptUnsupported := adaptSourceForTargetAlter(in, src, dst)
+	if len(adaptUnsupported) > 0 {
+		return fmt.Sprintf("-- [跳过修改表 %s] %s", sanitizeCommentInline(dst.Table), sanitizeCommentInline(strings.Join(adaptUnsupported, "; "))),
+			false,
+			adaptWarnings,
+			adaptUnsupported
+	}
 	origCopy := cloneTableDesignSpec(dst)
 	origCopy.Database = in.TargetDatabase
 	origCopy.Schema = in.TargetSchema
@@ -2302,8 +2386,9 @@ func adaptSourceForTargetCreate(in CompareInput, src *dto.TableDesignSpec) dto.T
 	return draft
 }
 
-func adaptSourceForTargetAlter(in CompareInput, src, dst *dto.TableDesignSpec) (dto.TableDesignSpec, []string) {
+func adaptSourceForTargetAlter(in CompareInput, src, dst *dto.TableDesignSpec) (dto.TableDesignSpec, []string, []string) {
 	var warnings []string
+	var unsupported []string
 	draft := cloneTableDesignSpec(dst)
 	draft.Database = in.TargetDatabase
 	draft.Schema = in.TargetSchema
@@ -2479,15 +2564,21 @@ func adaptSourceForTargetAlter(in CompareInput, src, dst *dto.TableDesignSpec) (
 	for i, sfk := range src.ForeignKeys {
 		fk := cloneDesignerFK(sfk)
 		fk.OriginalName = ""
-		if isLocalSelfRefFK(in.SourceEngine, in.TargetEngine, srcScope, src.Table, sfk) {
-			fk.RefTable = dst.Table
-		}
+		srcIsSelf := isLocalSelfRefFK(in.SourceEngine, in.TargetEngine, srcScope, src.Table, sfk)
 		fk.RefSchema = rewriteFKRefSchema(
 			in.SourceEngine, in.TargetEngine,
 			in.SourceDatabase, in.SourceSchema,
 			in.TargetDatabase, in.TargetSchema,
 			fk.RefSchema,
 		)
+		if srcIsSelf {
+			fk.RefTable = dst.Table
+		} else if isLocalSelfRefFK(in.SourceEngine, in.TargetEngine, dstScope, dst.Table, fk) {
+			unsupported = append(unsupported, fmt.Sprintf(
+				"源表外键 %s 引用外部表 %s，与目标表同名，自动同步会将其误转为自引用外键；请人工确认并调整外键目标",
+				fkDisplayName(sfk), sfk.RefTable,
+			))
+		}
 		if dj := fkMatches[i]; dj >= 0 {
 			fk.OriginalName = dst.ForeignKeys[dj].Name
 		}
@@ -2527,7 +2618,7 @@ func adaptSourceForTargetAlter(in CompareInput, src, dst *dto.TableDesignSpec) (
 	}
 	draft.Checks = mappedChecks
 
-	return draft, warnings
+	return draft, warnings, unsupported
 }
 
 func effectiveOwnerScope(engine dto.EngineType, db, schema string) string {
@@ -2584,7 +2675,10 @@ func renderBuiltPlanSQL(dialect dto.EngineType, built *designer.BuiltPlan) strin
 	}
 	var lines []string
 	if dialect == dto.EngineSQLite && built.SQLiteRebuild {
-		lines = append(lines, "-- 注意: 若脚本中途失败或中止，请手工执行 PRAGMA foreign_keys = ON; 或重新建立连接后再继续操作")
+		lines = append(lines,
+			"-- 注意: 若重建事务仍处于活动状态时脚本中途失败，请先执行 ROLLBACK; 再执行 PRAGMA foreign_keys = ON; 与 PRAGMA foreign_key_check;",
+			"-- 若已由 INSERT OR ROLLBACK 自动回滚结束事务，可直接执行 PRAGMA foreign_keys = ON; (或重新建立连接) 后再继续操作",
+		)
 		lines = append(lines, "PRAGMA foreign_keys = OFF;")
 		lines = append(lines, "BEGIN IMMEDIATE;")
 	}

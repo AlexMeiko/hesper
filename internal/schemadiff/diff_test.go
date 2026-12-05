@@ -1,6 +1,7 @@
 package schemadiff_test
 
 import (
+	"regexp"
 	"strings"
 	"testing"
 
@@ -1312,12 +1313,16 @@ func TestCompare_ModifiedToModifiedFKOrdering_PG_MySQL_SQLite(t *testing.T) {
 			t.Fatalf("expected SQLite modified parent rebuild (%d) before modified child rebuild (%d):\n%s",
 				parentRebuildPos, childRebuildPos, res.SyncSQL)
 		}
-		// Verify unique randomized temp guard table names are emitted for each rebuild!
+		// Verify unique randomized temp guard table names are emitted and distinct across rebuilds!
 		if strings.Contains(res.SyncSQL, `"__hesper_fk_check_guard"`) {
 			t.Fatalf("expected unique randomized __hesper_fk_guard_<hex> name, not static __hesper_fk_check_guard:\n%s", res.SyncSQL)
 		}
-		if strings.Count(res.SyncSQL, `CREATE TEMP TABLE "__hesper_fk_guard_`) != 2 {
-			t.Fatalf("expected 2 unique randomized SQLite FK guard tables:\n%s", res.SyncSQL)
+		guardMatches := regexp.MustCompile(`CREATE TEMP TABLE "(__hesper_fk_guard_[0-9a-f]{16})"`).FindAllStringSubmatch(res.SyncSQL, -1)
+		if len(guardMatches) != 2 {
+			t.Fatalf("expected exactly 2 randomized SQLite FK guard tables, got %d:\n%s", len(guardMatches), res.SyncSQL)
+		}
+		if guardMatches[0][1] == guardMatches[1][1] {
+			t.Fatalf("expected distinct SQLite FK guard table names across rebuilds, both were %q", guardMatches[0][1])
 		}
 	})
 }
@@ -1325,7 +1330,8 @@ func TestCompare_ModifiedToModifiedFKOrdering_PG_MySQL_SQLite(t *testing.T) {
 func TestCompare_SinglePairSelfRefVsExternalSameLiteralName(t *testing.T) {
 	// source.org_v2 references external table `org_v1` (NOT self-reference!),
 	// while target.org_v1 references ITSELF `org_v1` (self-reference!).
-	// Even though both have literal RefTable == "org_v1", aSelf != bSelf MUST report a refTable change!
+	// Even though both have literal RefTable == "org_v1", aSelf != bSelf MUST report a refTable change,
+	// AND automatic sync MUST mark it unsupported instead of silently turning an external FK into a self-ref!
 	src := &dto.TableDesignSpec{
 		Database: "app", Schema: "public", Table: "org_v2", Dialect: dto.EnginePostgres,
 		Columns: []dto.DesignerColumn{
@@ -1358,4 +1364,171 @@ func TestCompare_SinglePairSelfRefVsExternalSameLiteralName(t *testing.T) {
 		t.Fatalf("expected modified FK diff when aSelf != bSelf with same literal RefTable, got: %+v", item)
 	}
 	assertFieldChangesContain(t, "fk_parent", item.FKDiffs[0].Changes, "refTable")
+	if len(item.UnsupportedReasons) == 0 {
+		t.Fatalf("expected UnsupportedReasons blocking external FK collision with target table name, got: %+v", item)
+	}
+	if strings.Contains(res.SyncSQL, "ALTER TABLE") {
+		t.Fatalf("must NOT emit executable ALTER TABLE converting external FK into self-ref:\n%s", res.SyncSQL)
+	}
+}
+
+func TestCompare_DeferredFKPlanFailureNeverDropsExistingFKInStage2(t *testing.T) {
+	// `children` currently has valid `fk_child_p` referencing `parents(id)`.
+	// In source, `children` replaces `fk_child_p` with an unplannable deferred FK referencing `parents(code)`
+	// (e.g. invalid PG FK modifier "BOGUS_STATE") while `parents` adds UNIQUE(code).
+	// Stage 2 MUST NOT emit DROP CONSTRAINT "fk_child_p" when Stage 2b fails planning!
+	srcChildren := &dto.TableDesignSpec{
+		Database: "app", Schema: "public", Table: "children", Dialect: dto.EnginePostgres,
+		Columns: []dto.DesignerColumn{
+			{Name: "id", DataType: "BIGINT", PrimaryKey: true},
+			{Name: "parent_id", DataType: "BIGINT", Nullable: false},
+			{Name: "parent_code", DataType: "VARCHAR(32)", Nullable: false},
+		},
+		ForeignKeys: []dto.DesignerForeignKey{
+			{Name: "fk_child_p", Columns: []string{"parent_code"}, RefSchema: "public", RefTable: "parents", RefColumns: []string{"code"}, Modifier: "BOGUS_STATE"},
+		},
+	}
+	dstChildren := &dto.TableDesignSpec{
+		Database: "app", Schema: "public", Table: "children", Dialect: dto.EnginePostgres,
+		Columns: []dto.DesignerColumn{
+			{Name: "id", DataType: "BIGINT", PrimaryKey: true},
+			{Name: "parent_id", DataType: "BIGINT", Nullable: false},
+			{Name: "parent_code", DataType: "VARCHAR(32)", Nullable: false},
+		},
+		ForeignKeys: []dto.DesignerForeignKey{
+			{Name: "fk_child_p", Columns: []string{"parent_id"}, RefSchema: "public", RefTable: "parents", RefColumns: []string{"id"}},
+		},
+	}
+	srcParents := &dto.TableDesignSpec{
+		Database: "app", Schema: "public", Table: "parents", Dialect: dto.EnginePostgres,
+		Columns: []dto.DesignerColumn{
+			{Name: "id", DataType: "BIGINT", PrimaryKey: true},
+			{Name: "code", DataType: "VARCHAR(32)", Nullable: false},
+		},
+		Indexes: []dto.DesignerIndex{
+			{Name: "uq_parents_code", Unique: true, Columns: []string{"code"}},
+		},
+	}
+	dstParents := &dto.TableDesignSpec{
+		Database: "app", Schema: "public", Table: "parents", Dialect: dto.EnginePostgres,
+		Columns: []dto.DesignerColumn{
+			{Name: "id", DataType: "BIGINT", PrimaryKey: true},
+			{Name: "code", DataType: "VARCHAR(32)", Nullable: false},
+		},
+	}
+
+	res := schemadiff.Compare(schemadiff.CompareInput{
+		SourceEngine: dto.EnginePostgres, TargetEngine: dto.EnginePostgres,
+		SourceDatabase: "app", SourceSchema: "public", TargetDatabase: "app", TargetSchema: "public",
+		SourceTables: []*dto.TableDesignSpec{srcChildren, srcParents},
+		TargetTables: []*dto.TableDesignSpec{dstChildren, dstParents},
+	})
+	childItem := findTable(t, res, "children")
+	if len(childItem.UnsupportedReasons) == 0 {
+		t.Fatalf("expected UnsupportedReasons on children when deferred FK fails planning, got: %+v", childItem)
+	}
+	if strings.Contains(res.SyncSQL, `DROP CONSTRAINT "fk_child_p"`) {
+		t.Fatalf("Stage 2 MUST NOT drop existing fk_child_p when Stage 2b replacement FK fails planning:\n%s", res.SyncSQL)
+	}
+	if !strings.Contains(childItem.SyncSQL, "-- [跳过修改表 children]") {
+		t.Fatalf("expected skip comment for children, got:\n%s", childItem.SyncSQL)
+	}
+	if !strings.Contains(res.SyncSQL, `CREATE UNIQUE INDEX "uq_parents_code"`) {
+		t.Fatalf("unrelated modified table parents should still emit its valid ALTER DDL:\n%s", res.SyncSQL)
+	}
+}
+
+func TestCompare_SQLiteCyclicModifiedFKMovesSkippedCleanly(t *testing.T) {
+	// t_alpha and t_beta form a 2-table FK dependency cycle in Section 2:
+	// - t_alpha adds FK -> t_beta(new_key) while t_beta adds UNIQUE(new_key)
+	// - t_beta adds FK -> t_alpha(new_key) while t_alpha adds UNIQUE(new_key)
+	// Neither single-table rebuild order keeps every intermediate schema valid, so both MUST be skipped
+	// with UnsupportedReasons + skip comment, while an independent modified table `t_ok` still rebuilds!
+	srcAlpha := &dto.TableDesignSpec{
+		Database: "main", Table: "t_alpha", Dialect: dto.EngineSQLite,
+		Columns: []dto.DesignerColumn{
+			{Name: "id", DataType: "INTEGER", PrimaryKey: true},
+			{Name: "new_key", DataType: "TEXT", Nullable: false},
+			{Name: "beta_key", DataType: "TEXT"},
+		},
+		Indexes:     []dto.DesignerIndex{{Name: "uq_alpha_new", Unique: true, Columns: []string{"new_key"}}},
+		ForeignKeys: []dto.DesignerForeignKey{{Columns: []string{"beta_key"}, RefTable: "t_beta", RefColumns: []string{"new_key"}}},
+	}
+	dstAlpha := &dto.TableDesignSpec{
+		Database: "main", Table: "t_alpha", Dialect: dto.EngineSQLite,
+		Columns: []dto.DesignerColumn{
+			{Name: "id", DataType: "INTEGER", PrimaryKey: true},
+			{Name: "new_key", DataType: "TEXT", Nullable: false},
+			{Name: "beta_key", DataType: "TEXT"},
+		},
+	}
+	srcBeta := &dto.TableDesignSpec{
+		Database: "main", Table: "t_beta", Dialect: dto.EngineSQLite,
+		Columns: []dto.DesignerColumn{
+			{Name: "id", DataType: "INTEGER", PrimaryKey: true},
+			{Name: "new_key", DataType: "TEXT", Nullable: false},
+			{Name: "alpha_key", DataType: "TEXT"},
+		},
+		Indexes:     []dto.DesignerIndex{{Name: "uq_beta_new", Unique: true, Columns: []string{"new_key"}}},
+		ForeignKeys: []dto.DesignerForeignKey{{Columns: []string{"alpha_key"}, RefTable: "t_alpha", RefColumns: []string{"new_key"}}},
+	}
+	dstBeta := &dto.TableDesignSpec{
+		Database: "main", Table: "t_beta", Dialect: dto.EngineSQLite,
+		Columns: []dto.DesignerColumn{
+			{Name: "id", DataType: "INTEGER", PrimaryKey: true},
+			{Name: "new_key", DataType: "TEXT", Nullable: false},
+			{Name: "alpha_key", DataType: "TEXT"},
+		},
+	}
+	srcOK := &dto.TableDesignSpec{
+		Database: "main", Table: "t_ok", Dialect: dto.EngineSQLite,
+		Columns: []dto.DesignerColumn{
+			{Name: "id", DataType: "INTEGER", PrimaryKey: true},
+			{Name: "label", DataType: "TEXT", Nullable: false},
+		},
+	}
+	dstOK := &dto.TableDesignSpec{
+		Database: "main", Table: "t_ok", Dialect: dto.EngineSQLite,
+		Columns: []dto.DesignerColumn{
+			{Name: "id", DataType: "INTEGER", PrimaryKey: true},
+			{Name: "label", DataType: "TEXT", Nullable: true},
+		},
+	}
+
+	res := schemadiff.Compare(schemadiff.CompareInput{
+		SourceEngine: dto.EngineSQLite, TargetEngine: dto.EngineSQLite,
+		SourceDatabase: "main", TargetDatabase: "main",
+		SourceTables: []*dto.TableDesignSpec{srcAlpha, srcBeta, srcOK},
+		TargetTables: []*dto.TableDesignSpec{dstAlpha, dstBeta, dstOK},
+	})
+
+	for _, name := range []string{"t_alpha", "t_beta"} {
+		item := findTable(t, res, name)
+		if len(item.UnsupportedReasons) == 0 {
+			t.Fatalf("expected UnsupportedReasons for cyclic SQLite table %s", name)
+		}
+		if item.RequiresRebuild {
+			t.Fatalf("cyclic skipped table %s must not claim RequiresRebuild=true", name)
+		}
+		if !strings.HasPrefix(item.SyncSQL, "-- [跳过修改表 "+name+"]") {
+			t.Fatalf("expected skip comment for cyclic table %s, got:\n%s", name, item.SyncSQL)
+		}
+		if stmts := sqlsplit.Split(item.SyncSQL, sqlsplit.DialectSQLite); len(stmts) != 0 {
+			t.Fatalf("cyclic table %s must not emit executable SQL statements, got: %+v", name, stmts)
+		}
+	}
+	okItem := findTable(t, res, "t_ok")
+	if !okItem.RequiresRebuild || !strings.Contains(okItem.SyncSQL, "BEGIN IMMEDIATE;") {
+		t.Fatalf("independent modified table t_ok must still emit rebuild SQL, got:\n%s", okItem.SyncSQL)
+	}
+	hasCycleWarn := false
+	for _, w := range res.Warnings {
+		if strings.Contains(w, "循环外键约束依赖") {
+			hasCycleWarn = true
+			break
+		}
+	}
+	if !hasCycleWarn {
+		t.Fatalf("expected top-level cyclic warning, got: %v", res.Warnings)
+	}
 }

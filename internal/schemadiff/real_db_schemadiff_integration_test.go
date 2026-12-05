@@ -506,9 +506,10 @@ func TestRealDBSchemaDiff_SQLiteRebuildOrphanRowAbortsAndRollsBack(t *testing.T)
 			}
 			defer func() { _ = sqlConn.Close() }()
 
-			// Pre-create decoy temp table "__hesper_fk_check_guard" before replay!
-			if _, err := sqlConn.ExecContext(ctx, `CREATE TEMP TABLE "__hesper_fk_check_guard" ("fk_violation" INTEGER); INSERT INTO "temp"."__hesper_fk_check_guard" VALUES (42);`); err != nil {
-				t.Fatalf("create decoy temp table: %v", err)
+			// Enable PRAGMA foreign_keys = ON on this pinned connection before replay, and pre-create
+			// decoy temp table "__hesper_fk_check_guard" to prove it is never touched or dropped!
+			if _, err := sqlConn.ExecContext(ctx, `PRAGMA foreign_keys = ON; CREATE TEMP TABLE "__hesper_fk_check_guard" ("fk_violation" INTEGER); INSERT INTO "temp"."__hesper_fk_check_guard" VALUES (42);`); err != nil {
+				t.Fatalf("setup pinned sqlite conn: %v", err)
 			}
 
 			guardFailed := false
@@ -534,8 +535,14 @@ func TestRealDBSchemaDiff_SQLiteRebuildOrphanRowAbortsAndRollsBack(t *testing.T)
 			if !guardFailed {
 				t.Fatalf("expected INSERT OR ROLLBACK guard to fail on orphan row! SyncSQL:\n%s", res.SyncSQL)
 			}
-			if !stopOnErr && !commitFailed {
-				t.Fatalf("expected COMMIT to fail because INSERT OR ROLLBACK already rolled back the tx! SyncSQL:\n%s", res.SyncSQL)
+			if !stopOnErr {
+				if !commitFailed {
+					t.Fatalf("expected COMMIT to fail because INSERT OR ROLLBACK already rolled back the tx! SyncSQL:\n%s", res.SyncSQL)
+				}
+				var fkEnabled int
+				if err := sqlConn.QueryRowContext(ctx, `PRAGMA foreign_keys;`).Scan(&fkEnabled); err != nil || fkEnabled != 1 {
+					t.Fatalf("expected PRAGMA foreign_keys restored to 1 on same conn after continue_to_commit, got %d err=%v", fkEnabled, err)
+				}
 			}
 
 			// Decoy temp table "__hesper_fk_check_guard" must remain intact and untouched!
