@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { computed, markRaw, reactive, ref, watch } from 'vue'
+import { computed, markRaw, reactive, ref, toRaw, watch } from 'vue'
 import { api, parseAppError } from '@/api/client'
 import {
   CleanupAction,
@@ -33,6 +33,18 @@ import { t, type MessageKey, type MessageParams } from '@/i18n'
 export interface TabTitleI18n {
   key: MessageKey
   params?: MessageParams
+  paramKeys?: Record<string, MessageKey>
+}
+
+function formatTabI18n(spec: TabTitleI18n): string {
+  if (!spec.paramKeys) {
+    return t(spec.key, spec.params)
+  }
+  const merged: MessageParams = { ...(spec.params ?? {}) }
+  for (const [paramName, msgKey] of Object.entries(spec.paramKeys)) {
+    merged[paramName] = t(msgKey)
+  }
+  return t(spec.key, merged)
 }
 
 export interface BrowseTab {
@@ -209,13 +221,59 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   const browseLoadSeq: Record<string, number> = {}
   const queryExecSeq: Record<string, number> = {}
   const queryExplainSeq: Record<string, number> = {}
+  const syntheticBannerErrors = new WeakMap<AppError, TabTitleI18n>()
+  const syntheticQueryNotices = new WeakMap<QueryTab, { spec: TabTitleI18n; rendered: string }>()
+
+  function makeSyntheticBannerError(base: Omit<AppError, 'message'>, spec: TabTitleI18n): AppError {
+    const err: AppError = { ...base, message: formatTabI18n(spec) }
+    syntheticBannerErrors.set(err, spec)
+    return err
+  }
+
+  function cloneBannerErrorWithState(err: AppError, sessionState: SessionState): AppError {
+    const raw = toRaw(err)
+    const cloned: AppError = { ...raw, sessionState }
+    const spec = syntheticBannerErrors.get(raw)
+    if (spec) {
+      syntheticBannerErrors.set(cloned, spec)
+    }
+    return cloned
+  }
+
+  function setSyntheticQueryNotice(tab: QueryTab, spec: TabTitleI18n) {
+    const rendered = formatTabI18n(spec)
+    syntheticQueryNotices.set(toRaw(tab), { spec, rendered })
+    tab.noticeMessage = rendered
+  }
+
+  function clearOrSetRawQueryNotice(tab: QueryTab, message: string) {
+    syntheticQueryNotices.delete(toRaw(tab))
+    tab.noticeMessage = message
+  }
 
   watch(
     () => settingsStore.locale,
     () => {
       for (const tab of tabs.value) {
         if ('titleI18n' in tab && tab.titleI18n) {
-          tab.title = t(tab.titleI18n.key, tab.titleI18n.params)
+          tab.title = formatTabI18n(tab.titleI18n)
+        }
+        if (tab.kind === 'query') {
+          if (tab.bannerError) {
+            const rawErr = toRaw(tab.bannerError)
+            const spec = syntheticBannerErrors.get(rawErr)
+            if (spec) {
+              const nextErr: AppError = { ...rawErr, message: formatTabI18n(spec) }
+              syntheticBannerErrors.set(nextErr, spec)
+              tab.bannerError = nextErr
+            }
+          }
+          const noticeMeta = syntheticQueryNotices.get(toRaw(tab))
+          if (noticeMeta && tab.noticeMessage === noticeMeta.rendered) {
+            const nextNotice = formatTabI18n(noticeMeta.spec)
+            noticeMeta.rendered = nextNotice
+            tab.noticeMessage = nextNotice
+          }
         }
       }
     },
@@ -282,21 +340,25 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     if (!tab) return
     let banner: AppError | null = null
     if (evt.sessionState === SessionState.SessionCommitUnknown) {
-      banner = {
-        code: ErrorCode.ErrCommitOutcomeUnknown,
-        message: t('wb.workspace.eventCommitUnknown'),
-        retrySafe: false,
-        sessionState: SessionState.SessionCommitUnknown,
-        sessionEpoch: evt.sessionEpoch,
-      }
+      banner = makeSyntheticBannerError(
+        {
+          code: ErrorCode.ErrCommitOutcomeUnknown,
+          retrySafe: false,
+          sessionState: SessionState.SessionCommitUnknown,
+          sessionEpoch: evt.sessionEpoch,
+        },
+        { key: 'wb.workspace.eventCommitUnknown' },
+      )
     } else if (evt.sessionState === SessionState.SessionLost) {
-      banner = {
-        code: ErrorCode.ErrSessionLost,
-        message: t('wb.workspace.eventSessionLost'),
-        retrySafe: false,
-        sessionState: SessionState.SessionLost,
-        sessionEpoch: evt.sessionEpoch,
-      }
+      banner = makeSyntheticBannerError(
+        {
+          code: ErrorCode.ErrSessionLost,
+          retrySafe: false,
+          sessionState: SessionState.SessionLost,
+          sessionEpoch: evt.sessionEpoch,
+        },
+        { key: 'wb.workspace.eventSessionLost' },
+      )
     }
     applySessionState(tab, evt.sessionState, evt.sessionEpoch, {
       sessionBannerError: banner,
@@ -1010,13 +1072,15 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
     const id = makeId('query')
     const hasSchemasInitial = Boolean(active.capabilities.hasSchemas)
-    const titleI18n: TabTitleI18n | undefined = customTitle
-      ? opts?.titleI18n
-      : { key: 'wb.workspace.defaultQueryTitle', params: { seq: querySeq++ } }
+    const titleI18n: TabTitleI18n | undefined = opts?.titleI18n
+      ? opts.titleI18n
+      : customTitle
+        ? undefined
+        : { key: 'wb.workspace.defaultQueryTitle', params: { seq: querySeq++ } }
     const tab: QueryTab = reactive({
       id,
       kind: 'query',
-      title: customTitle || t(titleI18n!.key, titleI18n!.params),
+      title: titleI18n ? formatTabI18n(titleI18n) : customTitle,
       titleI18n,
       connectionId,
       database: targetDb,
@@ -1072,7 +1136,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         tab.schema = ''
       }
       applySessionState(tab, SessionState.SessionLost, tab.sessionEpoch || undefined, {
-        sessionBannerError: { ...appErr, sessionState: SessionState.SessionLost },
+        sessionBannerError: cloneBannerErrorWithState(appErr, SessionState.SessionLost),
       })
     }
 
@@ -1124,15 +1188,21 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         ) {
           await api.closeTab(tab.id).catch(() => {})
           tab.sessionEstablished = false
-          const mismatchErr: AppError = {
-            code: ErrorCode.ErrSchemaChanged,
-            message: t('wb.workspace.openSchemaMismatchMsg', {
-              actual: info.currentSchema || t('wb.common.emptyValue'),
-              target: targetSchema,
-            }),
-            retrySafe: false,
-            sessionState: SessionState.SessionLost,
-          }
+          const mismatchErr = makeSyntheticBannerError(
+            {
+              code: ErrorCode.ErrSchemaChanged,
+              retrySafe: false,
+              sessionState: SessionState.SessionLost,
+            },
+            {
+              key: 'wb.workspace.openSchemaMismatchMsg',
+              params: {
+                target: targetSchema,
+                ...(info.currentSchema ? { actual: info.currentSchema } : {}),
+              },
+              paramKeys: info.currentSchema ? undefined : { actual: 'wb.common.emptyValue' },
+            },
+          )
           useUiStore().notify('error', t('wb.workspace.openSchemaFailedTitle', { schema: targetSchema }), mismatchErr.message)
           if (tab.sql !== tab.cleanSql) {
             keepDisconnectedEditedTab(mismatchErr)
@@ -1199,12 +1269,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         }
         if (openOutcome.canceled) {
           applySessionState(tab, SessionState.SessionLost, tab.sessionEpoch || undefined, {
-            sessionBannerError: {
-              code: ErrorCode.ErrSessionLost,
-              message: t('wb.workspace.sshAuthCanceled'),
-              retrySafe: false,
-              sessionState: SessionState.SessionLost,
-            },
+            sessionBannerError: makeSyntheticBannerError(
+              {
+                code: ErrorCode.ErrSessionLost,
+                retrySafe: false,
+                sessionState: SessionState.SessionLost,
+              },
+              { key: 'wb.workspace.sshAuthCanceled' },
+            ),
           })
         } else if (openOutcome.error) {
           const appErr = openOutcome.error
@@ -1400,7 +1472,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       if (!isTerminalSessionState(tab.sessionState)) {
         tab.bannerError = null
       }
-      tab.noticeMessage = ''
+      clearOrSetRawQueryNotice(tab, '')
 
       const ownsExecution = () =>
         findQueryTab(tabId) === tab &&
@@ -1580,7 +1652,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       const liveTab = findQueryTab(tabId)
       if (!liveTab) return
       if (!confirmed) {
-        liveTab.noticeMessage = t('wb.workspace.prodSqlCanceledNotice')
+        setSyntheticQueryNotice(liveTab, { key: 'wb.workspace.prodSqlCanceledNotice' })
         return
       }
       // Abort if the tab switched DB/Schema, reconnected, or started another op while the confirm dialog was open.
@@ -1758,17 +1830,19 @@ export const useWorkspaceStore = defineStore('workspace', () => {
           return
         }
         const isUnknown = res.sessionState === SessionState.SessionCommitUnknown
-        const banner: AppError = {
+        const bannerBase = {
           code: isUnknown ? ErrorCode.ErrCommitOutcomeUnknown : ErrorCode.ErrSessionLost,
-          message:
-            res.message ||
-            (supportsGracefulCancel
-              ? t('wb.workspace.cancelUnconfirmedLost')
-              : t('wb.workspace.interruptDisconnected')),
           retrySafe: false,
           sessionState: res.sessionState || SessionState.SessionLost,
           sessionEpoch: res.sessionEpoch,
         }
+        const banner: AppError = res.message
+          ? { ...bannerBase, message: res.message }
+          : makeSyntheticBannerError(bannerBase, {
+              key: supportsGracefulCancel
+                ? 'wb.workspace.cancelUnconfirmedLost'
+                : 'wb.workspace.interruptDisconnected',
+            })
         const accepted = applySessionState(tab, res.sessionState || SessionState.SessionLost, res.sessionEpoch, {
           sessionBannerError: banner,
         })
@@ -1785,7 +1859,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             tab.running = false
             tab.activeExecId = ''
             tab.cancelPending = false
-            tab.noticeMessage = ''
+            clearOrSetRawQueryNotice(tab, '')
           } else if (!tab.activeExecId) {
             tab.cancelPending = false
           }
@@ -1803,7 +1877,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       if (tab.activeExecId !== targetExecId || (queryExecSeq[tab.id] ?? 0) !== targetSeq) {
         return
       }
-      tab.noticeMessage = res.message
+      clearOrSetRawQueryNotice(tab, res.message)
       if (res.status === 'noop') {
         tab.cancelPending = false
       }
@@ -1838,20 +1912,24 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       if (findQueryTab(tabId) !== tab) return
       const isUnknown = info.sessionState === SessionState.SessionCommitUnknown
       const banner: AppError = isUnknown
-        ? {
-            code: ErrorCode.ErrCommitOutcomeUnknown,
-            message: t('wb.workspace.forceAbortUnknown'),
-            retrySafe: false,
-            sessionState: SessionState.SessionCommitUnknown,
-            sessionEpoch: info.sessionEpoch,
-          }
-        : {
-            code: ErrorCode.ErrSessionLost,
-            message: t('wb.workspace.forceAbortLost'),
-            retrySafe: false,
-            sessionState: SessionState.SessionLost,
-            sessionEpoch: info.sessionEpoch,
-          }
+        ? makeSyntheticBannerError(
+            {
+              code: ErrorCode.ErrCommitOutcomeUnknown,
+              retrySafe: false,
+              sessionState: SessionState.SessionCommitUnknown,
+              sessionEpoch: info.sessionEpoch,
+            },
+            { key: 'wb.workspace.forceAbortUnknown' },
+          )
+        : makeSyntheticBannerError(
+            {
+              code: ErrorCode.ErrSessionLost,
+              retrySafe: false,
+              sessionState: SessionState.SessionLost,
+              sessionEpoch: info.sessionEpoch,
+            },
+            { key: 'wb.workspace.forceAbortLost' },
+          )
       const accepted = applySessionState(tab, info.sessionState, info.sessionEpoch, { sessionBannerError: banner })
       if (!accepted) {
         return
@@ -1947,15 +2025,21 @@ export const useWorkspaceStore = defineStore('workspace', () => {
           tab.desiredSchema = requestedSchema
           tab.schema = ''
           tab.schemaKnown = false
-          const mismatchErr: AppError = {
-            code: ErrorCode.ErrSchemaChanged,
-            message: t('wb.workspace.reconnectSchemaMismatch', {
-              target: requestedSchema,
-              actual: info.currentSchema || t('wb.common.emptyValue'),
-            }),
-            retrySafe: false,
-            sessionState: SessionState.SessionLost,
-          }
+          const mismatchErr = makeSyntheticBannerError(
+            {
+              code: ErrorCode.ErrSchemaChanged,
+              retrySafe: false,
+              sessionState: SessionState.SessionLost,
+            },
+            {
+              key: 'wb.workspace.reconnectSchemaMismatch',
+              params: {
+                target: requestedSchema,
+                ...(info.currentSchema ? { actual: info.currentSchema } : {}),
+              },
+              paramKeys: info.currentSchema ? undefined : { actual: 'wb.common.emptyValue' },
+            },
+          )
           applySessionState(tab, SessionState.SessionLost, info.sessionEpoch || tab.sessionEpoch || undefined, {
             sessionBannerError: mismatchErr,
           })
@@ -1983,7 +2067,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         tab.serverService = info.serverService || active?.serverService || ''
         tab.serverPdb = info.serverPdb || active?.serverPdb || ''
         tab.transportMode = info.transportMode || active?.transportMode || ''
-        tab.noticeMessage = t('wb.workspace.reconnectedNotice')
+        setSyntheticQueryNotice(tab, { key: 'wb.workspace.reconnectedNotice' })
         if (hasSchemas && tab.database) {
           void loadSchemaOptionsForTab(tab, hasSchemas, connEpoch)
         }
@@ -2123,14 +2207,20 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       }
       if (hasSchemas && info.currentSchema !== targetSchema) {
         applyQuerySchemaFromInfo(tab, hasSchemas, info.currentSchema, info.currentSchemaKnown)
-        const mismatchErr: AppError = {
-          code: ErrorCode.ErrSchemaChanged,
-          message: t('wb.workspace.switchSchemaMismatch', {
-            target: targetSchema,
-            actual: info.currentSchema || t('wb.common.emptyValue'),
-          }),
-          retrySafe: false,
-        }
+        const mismatchErr = makeSyntheticBannerError(
+          {
+            code: ErrorCode.ErrSchemaChanged,
+            retrySafe: false,
+          },
+          {
+            key: 'wb.workspace.switchSchemaMismatch',
+            params: {
+              target: targetSchema,
+              ...(info.currentSchema ? { actual: info.currentSchema } : {}),
+            },
+            paramKeys: info.currentSchema ? undefined : { actual: 'wb.common.emptyValue' },
+          },
+        )
         tab.bannerError = mismatchErr
         uiStore.notify('warning', t('wb.workspace.switchSchemaFailedTitle'), mismatchErr.message)
         return
