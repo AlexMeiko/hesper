@@ -35,6 +35,8 @@ export const ER_CARDINALITY = {
   OneToMany: '1:N',
 } as const
 
+export const UPDATE_DOWNLOAD_PROGRESS_EVENT = 'updater:progress' as const
+
 export function streamUrl(ref: string, download = false): string {
   return `/stream/${encodeURIComponent(ref)}${download ? '?download=1' : ''}`
 }

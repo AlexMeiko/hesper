@@ -74,6 +74,11 @@
 - **五引擎统一流式数据导出 (`CSV` / `JSON Array` / `NDJSON`)**：覆盖 MySQL / MariaDB / PostgreSQL / SQLite / Oracle 五引擎 (只读与可写连接均可导出)。支持自定义列子集、CSV 分隔符 (`,` / `;` / `Tab`)、首行列名、UTF-8 BOM、`NULL` 标记、LF/CRLF 换行符及 JSON 缩进美化；采用单连接一致性读快照、超过 `2^53` 的大整数与 38 位小数无损序列化 (绝不经过 `float64`)、按行完整抓回 BLOB/长文本 (截断无流引用 fail-closed)，先写目标目录唯一临时文件并 `Sync` 后原子替换原文件，支持实时行/字节进度与运行中取消。
 - **流式数据导入与 PostgreSQL `pgx.CopyFrom` 高速通道**：前段采样预览 (`PreviewImportData`) 严格限制读取前 64 KiB / 20 行且离线不拨号不读密，提供交互式列映射 (自动禁用并标示 `VIRTUAL`/`STORED` 生成列与 `GENERATED ALWAYS` 身份列)。支持单事务原子导入 (遇错整体回滚，PostgreSQL 下自动启用 `pgx.CopyFrom` 二进制高速流式通道) 与非原子遇错继续模式 (`ContinueOnError`，PG 切入 Savepoint 行隔离参数化 INSERT，记录前 200 条 1-based 行号错误明细)；Oracle 走独立可写参数化批量导入器 (`LOCK TABLE ... IN ROW SHARE MODE NOWAIT` + `:1`/`:2` + 无损 `NUMBER`)，保持自由 SQL 编辑器只读边界不变。全链路强制 `OperationTargetSnapshot` 防错库校验、文件变更检测、只读拦截、生产环境目标名确认及 `WriteSent()` `outcome_unknown` 保护，完成后自动刷新关联 `BrowseTab` 与目录缓存。
 
+### 应用内更新检查与 SHA-256 校验下载
+
+- **静默检查与 SemVer 2.0.0 版本比对**：应用启动时默认按「启动时自动检查更新」偏好静默查询 GitHub Releases (离线或网络受限时静默吞掉错误，绝不弹窗或弹 Toast 打扰)，也可在「偏好设置 -> 应用版本与更新」随时手动触发检查；检测到新版本时在顶部工具栏展示可点击更新徽标，并支持一键忽略指定版本或随时恢复提醒。
+- **HTTPS 白名单与强制 SHA-256 校验下载**：后端对 API 请求、校验和清单 (`SHA256SUMS` / `SHA256SUMS-windows.txt`)、安装包下载以及每一次 HTTP 重定向均严格限制 HTTPS 与 GitHub 官方域名白名单，并在应用内提供带实时进度与取消按钮的下载体验；下载内容先写入目标目录唯一临时文件并强制完成 SHA-256 校验后再原子替换保存，校验失败或取消时自动清理临时文件、绝不覆写已有文件，且**绝不自动执行下载的安装包** (由用户手动解压或替换运行)。发布页跳转同样经后端白名单校验，仅允许打开官方仓库 `https://github.com/AlexMeiko/hesper/...` 链接。
+
 ---
 
 ## 常用快捷键
@@ -131,7 +136,7 @@ go build -tags server -trimpath -ldflags="-s -w" -o bin/hesper-server .
 >
 > **Linux 图形兼容**：如在 Wayland 或 NVIDIA 环境下遇到渲染异常，可使用 `--disable-dmabuf` 或 `--software-gl` 启动参数。
 >
-> **发布运维说明**：当前已完成全部计划中的多引擎桌面工作台核心软件阶段；客户端自动更新器 (Auto-Updater) 与 macOS `.dmg` 代码签名/公证仍属后续发布运维规划项。
+> **发布运维说明**：已内置基于 GitHub Releases 的应用内版本检查与 SHA-256 校验下载 (下载后由用户手动替换运行，绝不自动执行)；就地静默自替换热更新与 macOS `.dmg` 代码签名/公证仍属后续发布运维规划项。
 
 ---
 
@@ -177,7 +182,9 @@ hesper/
 │   ├── resultbuf/          # 查询结果快照与磁盘溢写缓存
 │   ├── sqlsplit/           # 多方言 SQL 切分与高危语句识别
 │   ├── repository/         # 本地 SQLite 配置与历史存储
-│   └── secret/             # 系统钥匙串与加密回退凭据库
+│   ├── secret/             # 系统钥匙串与加密回退凭据库
+│   ├── updater/            # GitHub Releases 更新检查、SemVer 2.0.0 比对与 SHA-256 校验下载器
+│   └── version/            # 编译期 ldflags 注入的版本号、Commit 与构建时间元数据
 ├── frontend/               # Vue 3 + TypeScript + Pinia + CodeMirror 6
 ├── scripts/                # AppImage 打包、测试证书与端到端验收脚本
 └── docs/                   # 系统架构、引擎契约、交互规范与支持版本

@@ -1,7 +1,9 @@
 import {
   ErrorCode,
+  UPDATE_DOWNLOAD_PROGRESS_EVENT,
   streamUrl,
   type AppError,
+  type AppInfo,
   type ApplyGridChangesRequest,
   type ApplyGridChangesResponse,
   type ApplyTableDesignRequest,
@@ -60,6 +62,10 @@ import {
   type TransferProgressEvent,
   type TransferResult,
   type TruncateTablesRequest,
+  type UpdateCheckResult,
+  type UpdateDownloadProgress,
+  type UpdateDownloadRequest,
+  type UpdateDownloadResult,
   type ViewDefinition,
 } from './types'
 
@@ -75,6 +81,7 @@ const designerBinding = () => import('@bindings/hesper/internal/binding/designer
 const erBinding = () => import('@bindings/hesper/internal/binding/erbinding')
 const schemaDiffBinding = () => import('@bindings/hesper/internal/binding/schemadiffbinding')
 const transferBinding = () => import('@bindings/hesper/internal/binding/transferbinding')
+const updaterBinding = () => import('@bindings/hesper/internal/binding/updaterbinding')
 
 export function isAppError(err: unknown): err is AppError {
   if (!err || typeof err !== 'object') return false
@@ -564,7 +571,62 @@ export const api = {
     }
   },
 
+  // --- In-App Update Checker & SHA-256 Verified Release Download (PR #21) ---
+  getAppInfo(): Promise<AppInfo> {
+    return call(async () => (await updaterBinding()).GetAppInfo())
+  },
+  async checkForUpdates(): Promise<UpdateCheckResult> {
+    const res = await call(async () => (await updaterBinding()).CheckForUpdates())
+    if (!res) {
+      throw { code: ErrorCode.ErrInternal, message: '未获取到更新检查结果', retrySafe: true } satisfies AppError
+    }
+    return res
+  },
+  pickUpdateSavePath(defaultName: string): Promise<string> {
+    return call(async () => (await updaterBinding()).PickUpdateSavePath(defaultName))
+  },
+  async downloadUpdate(req: UpdateDownloadRequest): Promise<UpdateDownloadResult> {
+    const res = await call(async () => (await updaterBinding()).DownloadUpdate(req))
+    if (!res) {
+      throw { code: ErrorCode.ErrInternal, message: '未获取到更新包下载结果', retrySafe: false } satisfies AppError
+    }
+    return res
+  },
+  cancelUpdateDownload(taskID: string): Promise<boolean> {
+    return call(async () => (await updaterBinding()).CancelUpdateDownload(taskID))
+  },
+  openReleaseURL(rawURL: string): Promise<void> {
+    return call(async () => (await updaterBinding()).OpenReleaseURL(rawURL))
+  },
+
   // --- Background Wails Events ---
+  onUpdateDownloadProgress(handler: (evt: UpdateDownloadProgress) => void): () => void {
+    // Avoid booting @wailsio/runtime background timers/fetches in headless unit tests.
+    if ((import.meta as { env?: { MODE?: string } }).env?.MODE === 'test') {
+      return () => {}
+    }
+    let canceled = false
+    let unsub: (() => void) | null = null
+    void import('@wailsio/runtime')
+      .then(({ Events }) => {
+        if (canceled) return
+        unsub = Events.On(UPDATE_DOWNLOAD_PROGRESS_EVENT, (ev: { data?: UpdateDownloadProgress }) => {
+          if (ev?.data && typeof ev.data.taskId === 'string') {
+            handler(ev.data)
+          }
+        })
+      })
+      .catch(() => {
+        // Ignore in non-Wails preview environments
+      })
+    return () => {
+      canceled = true
+      if (unsub) {
+        unsub()
+        unsub = null
+      }
+    }
+  },
   onTransferProgress(handler: (evt: TransferProgressEvent) => void): () => void {
     // Avoid booting @wailsio/runtime background timers/fetches in headless unit tests.
     if ((import.meta as { env?: { MODE?: string } }).env?.MODE === 'test') {
@@ -621,6 +683,13 @@ export const api = {
   },
 
   // --- Desktop Frameless Window Controls ---
+  isWailsRuntime(): boolean {
+    if (typeof window === 'undefined') return false
+    if (api.hasDesktopWindowControls()) return true
+    const w = window as unknown as { _wails?: unknown; wails?: unknown }
+    if (w._wails || w.wails) return true
+    return (import.meta as { env?: { MODE?: string } }).env?.MODE !== 'test'
+  },
   hasDesktopWindowControls(): boolean {
     if (typeof window === 'undefined') return false
     const w = window as unknown as {
