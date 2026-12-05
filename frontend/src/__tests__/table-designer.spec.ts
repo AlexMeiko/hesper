@@ -3041,8 +3041,7 @@ describe('Phase 4 Transparent Table Designer UI (Gate 4)', () => {
     const designerBar = designerWrapper.find('[data-testid="designer-draft-bar"]')
     expect(designerBar.exists()).toBe(true)
     expect(designerBar.classes()).toEqual(expect.arrayContaining(['border-warning/50', 'bg-warning-soft/75']))
-    expect(designerWrapper.find('[data-testid="designer-draft-summary"]').text()).toContain('待应用表结构变更')
-    expect(designerWrapper.find('[data-testid="designer-draft-summary"]').text()).toContain('列')
+    expect(designerWrapper.find('[data-testid="designer-draft-summary"]').text()).toBe('待提交表结构变更')
 
     // Compare shared PendingChangesBar classes with TableBrowseView
     const browseTab = makeBrowseTab({ id: 'browse-ux-bar', connectionId: 'pg-ux' })
