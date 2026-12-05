@@ -1038,7 +1038,7 @@ func ImportTableData(ctx context.Context, conn driver.Conn, opts ImportDataOptio
 	// Validate target columns against live table metadata BEFORE starting any write transaction!
 	// Rejects missing tables, views, read-only tables, non-transactional tables in atomic mode,
 	// generated columns (VIRTUAL/STORED), and GENERATED ALWAYS identity columns upfront.
-	targetCols, metaErr := inspectAndValidateImportTargetColumns(ctx, conn, dialect, db, schema, opts.Table, activeMappings, opts.ContinueOnError)
+	targetCols, isTransactional, metaErr := inspectAndValidateImportTargetColumns(ctx, conn, dialect, db, schema, opts.Table, activeMappings, opts.ContinueOnError)
 	if metaErr != nil {
 		if isCanceled() {
 			result.Status = dto.TransferStatusCanceled
@@ -1214,6 +1214,33 @@ func ImportTableData(ctx context.Context, conn driver.Conn, opts ImportDataOptio
 		return rbErr == nil
 	}
 
+	// rollbackAndMarkError closes any open tx on fatal error. For nontransactional engines
+	// (e.g. MyISAM under ContinueOnError=true), earlier rows are already persisted non-transactionally,
+	// so we still close the session tx cleanly without claiming rollback or zeroing rowsImported.
+	rollbackAndMarkError := func() dto.StepOutcome {
+		rolledBack := rollbackTx()
+		if isTransactional {
+			rowsImported = 0
+			if rolledBack {
+				result.TxRolledBackOnError = true
+				return dto.StepRolledBack
+			}
+		}
+		return dto.StepFailed
+	}
+
+	// rollbackAndMarkCancel closes any open tx on cancellation without falsely reporting
+	// UncommittedTxRolledBack or resetting rowsImported on nontransactional targets.
+	rollbackAndMarkCancel := func() {
+		rolledBack := rollbackTx()
+		if isTransactional {
+			rowsImported = 0
+			if rolledBack {
+				result.UncommittedTxRolledBack = true
+			}
+		}
+	}
+
 	defer func() {
 		if !committed {
 			if inTx {
@@ -1356,10 +1383,13 @@ func ImportTableData(ctx context.Context, conn driver.Conn, opts ImportDataOptio
 
 		// Priority 2: canceled (pre-send cancel or server-confirmed cancel e.g. PG 57014 / MySQL 1317 / SQLite interrupt).
 		if isCanceled() && (!writeSent || (definitive && classified != nil && classified.Code == dto.ErrStatementCanceled)) {
-			if rollbackTx() {
-				result.TxRolledBackOnError = true
+			rolledBack := rollbackTx()
+			if isTransactional {
+				if rolledBack {
+					result.TxRolledBackOnError = true
+				}
+				rowsImported = 0
 			}
-			rowsImported = 0
 			result.Status = dto.TransferStatusCanceled
 			stopped = true
 			return errStopDataImport
@@ -1369,12 +1399,7 @@ func ImportTableData(ctx context.Context, conn driver.Conn, opts ImportDataOptio
 		errCode, errMsg := extractImportErrorInfo(execErr, classified)
 		failedRows++
 		if !opts.ContinueOnError {
-			outcome := dto.StepFailed
-			if rollbackTx() {
-				result.TxRolledBackOnError = true
-				outcome = dto.StepRolledBack
-			}
-			rowsImported = 0
+			outcome := rollbackAndMarkError()
 			appendRowErr(meta.RowNumber, meta.Line, errCode, errMsg, outcome)
 			result.Status = dto.TransferStatusFailed
 			stopped = true
@@ -1390,11 +1415,11 @@ func ImportTableData(ctx context.Context, conn driver.Conn, opts ImportDataOptio
 
 		if !connHealthy || !definitive || isCanceled() {
 			outcome := dto.StepFailed
-			if connHealthy && rollbackTx() {
-				result.TxRolledBackOnError = true
-				outcome = dto.StepRolledBack
+			if connHealthy {
+				outcome = rollbackAndMarkError()
+			} else if isTransactional {
+				rowsImported = 0
 			}
-			rowsImported = 0
 			appendRowErr(meta.RowNumber, meta.Line, errCode, errMsg, outcome)
 			result.Status = dto.TransferStatusFailed
 			stopped = true
@@ -1435,10 +1460,7 @@ func ImportTableData(ctx context.Context, conn driver.Conn, opts ImportDataOptio
 
 		// Priority 2: canceled (pre-send cancel or server-confirmed cancel).
 		if isCanceled() && (!writeSent || (definitive && classified != nil && classified.Code == dto.ErrStatementCanceled)) {
-			if rollbackTx() {
-				result.UncommittedTxRolledBack = true
-			}
-			rowsImported = 0
+			rollbackAndMarkCancel()
 			result.Status = dto.TransferStatusCanceled
 			stopped = true
 			return errStopDataImport
@@ -1455,13 +1477,14 @@ func ImportTableData(ctx context.Context, conn driver.Conn, opts ImportDataOptio
 			errCode != dto.ErrTunnelFailed &&
 			errCode != dto.ErrCommitOutcomeUnknown
 		outcome := dto.StepFailed
-		if connHealthy && rollbackTx() {
-			result.TxRolledBackOnError = true
-			outcome = dto.StepRolledBack
+		if connHealthy {
+			outcome = rollbackAndMarkError()
 		} else {
 			inTx = false
+			if isTransactional {
+				rowsImported = 0
+			}
 		}
-		rowsImported = 0
 		appendRowErr(meta.RowNumber, meta.Line, errCode, errMsg, outcome)
 		result.Status = dto.TransferStatusFailed
 		stopped = true
@@ -1473,10 +1496,7 @@ func ImportTableData(ctx context.Context, conn driver.Conn, opts ImportDataOptio
 			return nil
 		}
 		if isCanceled() {
-			if rollbackTx() {
-				result.UncommittedTxRolledBack = true
-			}
-			rowsImported = 0
+			rollbackAndMarkCancel()
 			result.Status = dto.TransferStatusCanceled
 			stopped = true
 			return errStopDataImport
@@ -1521,10 +1541,7 @@ func ImportTableData(ctx context.Context, conn driver.Conn, opts ImportDataOptio
 
 	insertSingleContinueRow := func(meta importRowMeta, vals []any) error {
 		if isCanceled() {
-			if rollbackTx() {
-				result.UncommittedTxRolledBack = true
-			}
-			rowsImported = 0
+			rollbackAndMarkCancel()
 			result.Status = dto.TransferStatusCanceled
 			stopped = true
 			return errStopDataImport
@@ -1592,8 +1609,10 @@ func ImportTableData(ctx context.Context, conn driver.Conn, opts ImportDataOptio
 			// or SQLite ON CONFLICT ROLLBACK trigger).
 			if hasRBCounter && rbCounter.RollbackCount() != rbBefore {
 				inTx = false
-				rowsImported = 0
-				result.TxRolledBackOnError = true
+				if isTransactional {
+					rowsImported = 0
+					result.TxRolledBackOnError = true
+				}
 				result.Status = dto.TransferStatusFailed
 				stopped = true
 				return errStopDataImport
@@ -1605,9 +1624,13 @@ func ImportTableData(ctx context.Context, conn driver.Conn, opts ImportDataOptio
 				if stErr != nil || txState != driver.ConnTxInTx {
 					if txState == driver.ConnTxIdle {
 						inTx = false
-						result.TxRolledBackOnError = true
+						if isTransactional {
+							result.TxRolledBackOnError = true
+						}
 					}
-					rowsImported = 0
+					if isTransactional {
+						rowsImported = 0
+					}
 					result.Status = dto.TransferStatusFailed
 					stopped = true
 					return errStopDataImport
@@ -1625,12 +1648,7 @@ func ImportTableData(ctx context.Context, conn driver.Conn, opts ImportDataOptio
 	handleRowParseError := func(meta importRowMeta, code dto.ErrorCode, msg string, fatal bool) error {
 		failedRows++
 		if !opts.ContinueOnError || fatal {
-			outcome := dto.StepFailed
-			if rollbackTx() {
-				result.TxRolledBackOnError = true
-				outcome = dto.StepRolledBack
-			}
-			rowsImported = 0
+			outcome := rollbackAndMarkError()
 			appendRowErr(meta.RowNumber, meta.Line, code, msg, outcome)
 			result.Status = dto.TransferStatusFailed
 			stopped = true
@@ -1713,10 +1731,7 @@ func ImportTableData(ctx context.Context, conn driver.Conn, opts ImportDataOptio
 
 	if streamErr != nil && !errors.Is(streamErr, errStopDataImport) {
 		if isCanceled() && !stopped {
-			if rollbackTx() {
-				result.UncommittedTxRolledBack = true
-			}
-			rowsImported = 0
+			rollbackAndMarkCancel()
 			result.Status = dto.TransferStatusCanceled
 			stopped = true
 		} else if !stopped {
@@ -1731,10 +1746,7 @@ func ImportTableData(ctx context.Context, conn driver.Conn, opts ImportDataOptio
 
 	if !stopped {
 		if isCanceled() {
-			if rollbackTx() {
-				result.UncommittedTxRolledBack = true
-			}
-			rowsImported = 0
+			rollbackAndMarkCancel()
 			result.Status = dto.TransferStatusCanceled
 			stopped = true
 		}
@@ -1750,10 +1762,7 @@ func ImportTableData(ctx context.Context, conn driver.Conn, opts ImportDataOptio
 	// Commit transaction (unless already stopped or canceled).
 	if !stopped {
 		if isCanceled() {
-			if rollbackTx() {
-				result.UncommittedTxRolledBack = true
-			}
-			rowsImported = 0
+			rollbackAndMarkCancel()
 			result.Status = dto.TransferStatusCanceled
 			stopped = true
 		} else if inTx {
@@ -1833,21 +1842,15 @@ func ImportTableData(ctx context.Context, conn driver.Conn, opts ImportDataOptio
 						appendRowErr(rowsProcessed, currentLine, dto.ErrCommitOutcomeUnknown, msg, dto.StepOutcomeUnknown)
 						stopped = true
 					} else if isCanceled() && !commitWriteSent {
-						if rollbackTx() {
-							result.UncommittedTxRolledBack = true
-						}
-						rowsImported = 0
+						rollbackAndMarkCancel()
 						result.Status = dto.TransferStatusCanceled
 						stopped = true
 					} else {
-						if rollbackTx() {
-							result.TxRolledBackOnError = true
-						}
+						outcome := rollbackAndMarkError()
 						inTx = false
-						rowsImported = 0
 						failedRows++
 						code, msg := extractImportErrorInfo(commitErr, classified)
-						appendRowErr(rowsProcessed, currentLine, code, msg, dto.StepRolledBack)
+						appendRowErr(rowsProcessed, currentLine, code, msg, outcome)
 						result.Status = dto.TransferStatusFailed
 						stopped = true
 					}
@@ -2249,13 +2252,14 @@ func inspectAndValidateImportTargetColumns(
 	db, schema, table string,
 	activeMappings []dto.DataColumnMapping,
 	continueOnError bool,
-) ([]importTargetCol, error) {
+) ([]importTargetCol, bool, error) {
 	type colInfo struct {
 		col           importTargetCol
 		generatedKind string
 		identityKind  string
 	}
 	byName := make(map[string]colInfo)
+	isTransactional := true
 
 	if writeInsp, ok := conn.(driver.TableWriteInspector); ok {
 		ws, err := writeInsp.InspectWriteSchema(ctx, driver.WriteTarget{
@@ -2264,21 +2268,24 @@ func inspectAndValidateImportTargetColumns(
 			Table:    table,
 		}, false)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		for _, reason := range ws.Editability.Reasons {
 			if strings.HasPrefix(reason, "non_base_table:") {
-				return nil, dto.NewAppError(dto.ErrUnsupported, fmt.Sprintf("目标对象 %s 不是可写入的普通基表 (%s)", table, reason), reason)
+				return nil, false, dto.NewAppError(dto.ErrUnsupported, fmt.Sprintf("目标对象 %s 不是可写入的普通基表 (%s)", table, reason), reason)
 			}
 			if reason == "read_only_connection" || reason == "table_read_only" {
-				return nil, dto.NewAppError(dto.ErrReadOnlyDenied, "目标表或当前连接为只读状态，禁止导入写入", reason)
+				return nil, false, dto.NewAppError(dto.ErrReadOnlyDenied, "目标表或当前连接为只读状态，禁止导入写入", reason)
 			}
-			if !continueOnError && strings.HasPrefix(reason, "non_transactional_engine:") {
-				return nil, dto.NewAppError(
-					dto.ErrUnsupported,
-					fmt.Sprintf("目标表 %s 使用非事务存储引擎 (%s)，无法保证原子回滚；请迁移至事务引擎或勾选“遇错继续”后再导入", table, reason),
-					reason,
-				)
+			if strings.HasPrefix(reason, "non_transactional_engine:") {
+				isTransactional = false
+				if !continueOnError {
+					return nil, false, dto.NewAppError(
+						dto.ErrUnsupported,
+						fmt.Sprintf("目标表 %s 使用非事务存储引擎 (%s)，无法保证原子回滚；请迁移至事务引擎或勾选“遇错继续”后再导入", table, reason),
+						reason,
+					)
+				}
 			}
 		}
 		for _, wc := range ws.Columns {
@@ -2299,10 +2306,10 @@ func inspectAndValidateImportTargetColumns(
 	} else if metaInsp, ok := conn.(driver.MetaInspector); ok {
 		detail, err := metaInsp.GetTableDetail(ctx, db, schema, table)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if detail == nil {
-			return nil, dto.NewAppError(dto.ErrNotFound, fmt.Sprintf("表 %s 不存在", table), table)
+			return nil, false, dto.NewAppError(dto.ErrNotFound, fmt.Sprintf("表 %s 不存在", table), table)
 		}
 		for _, c := range detail.Columns {
 			byName[c.Name] = colInfo{
@@ -2322,18 +2329,21 @@ func inspectAndValidateImportTargetColumns(
 	} else if expInsp, ok := conn.(driver.TableExportInspector); ok {
 		spec, err := expInsp.InspectTableForExport(ctx, db, schema, table)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if spec == nil {
-			return nil, dto.NewAppError(dto.ErrNotFound, fmt.Sprintf("表 %s 不存在", table), table)
+			return nil, false, dto.NewAppError(dto.ErrNotFound, fmt.Sprintf("表 %s 不存在", table), table)
 		}
-		if !continueOnError && !spec.IsTransactional && strings.TrimSpace(spec.StorageEngine) != "" {
-			reason := "non_transactional_engine:" + strings.TrimSpace(spec.StorageEngine)
-			return nil, dto.NewAppError(
-				dto.ErrUnsupported,
-				fmt.Sprintf("目标表 %s 使用非事务存储引擎 (%s)，无法保证原子回滚；请迁移至事务引擎或勾选“遇错继续”后再导入", table, reason),
-				reason,
-			)
+		if !spec.IsTransactional && strings.TrimSpace(spec.StorageEngine) != "" {
+			isTransactional = false
+			if !continueOnError {
+				reason := "non_transactional_engine:" + strings.TrimSpace(spec.StorageEngine)
+				return nil, false, dto.NewAppError(
+					dto.ErrUnsupported,
+					fmt.Sprintf("目标表 %s 使用非事务存储引擎 (%s)，无法保证原子回滚；请迁移至事务引擎或勾选“遇错继续”后再导入", table, reason),
+					reason,
+				)
+			}
 		}
 		for _, c := range spec.Columns {
 			genKind := ""
@@ -2355,32 +2365,32 @@ func inspectAndValidateImportTargetColumns(
 			}
 		}
 	} else {
-		return nil, dto.NewAppError(dto.ErrUnsupported, "当前数据库驱动不支持导入目标表列元数据校验", string(dialect))
+		return nil, false, dto.NewAppError(dto.ErrUnsupported, "当前数据库驱动不支持导入目标表列元数据校验", string(dialect))
 	}
 
 	if len(byName) == 0 {
-		return nil, dto.NewAppError(dto.ErrNotFound, fmt.Sprintf("目标表 %s 不存在或不包含列元数据", table), table)
+		return nil, false, dto.NewAppError(dto.ErrNotFound, fmt.Sprintf("目标表 %s 不存在或不包含列元数据", table), table)
 	}
 
 	resolved := make([]importTargetCol, 0, len(activeMappings))
 	for _, m := range activeMappings {
 		info, ok := byName[m.TargetColumn]
 		if !ok {
-			return nil, dto.NewAppError(
+			return nil, false, dto.NewAppError(
 				dto.ErrSchemaChanged,
 				fmt.Sprintf("目标列 %q 在表 %s 中不存在，请重新预览表结构", m.TargetColumn, table),
 				m.TargetColumn,
 			)
 		}
 		if strings.TrimSpace(info.generatedKind) != "" {
-			return nil, dto.NewAppError(
+			return nil, false, dto.NewAppError(
 				dto.ErrInvalidArgument,
 				fmt.Sprintf("目标列 %q 为生成列 (%s)，禁止写入数据", m.TargetColumn, info.generatedKind),
 				m.TargetColumn,
 			)
 		}
 		if strings.EqualFold(strings.TrimSpace(info.identityKind), "always") {
-			return nil, dto.NewAppError(
+			return nil, false, dto.NewAppError(
 				dto.ErrInvalidArgument,
 				fmt.Sprintf("目标列 %q 为 GENERATED ALWAYS 身份列，禁止直接导入写入", m.TargetColumn),
 				m.TargetColumn,
@@ -2388,7 +2398,7 @@ func inspectAndValidateImportTargetColumns(
 		}
 		resolved = append(resolved, info.col)
 	}
-	return resolved, nil
+	return resolved, isTransactional, nil
 }
 
 func inferSQLiteAffinityFromType(decl string) string {

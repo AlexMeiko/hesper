@@ -61,6 +61,7 @@ const result = ref<TransferResult | null>(null)
 const runError = ref<AppError | null>(null)
 
 let previewSeq = 0
+let pickSeq = 0
 let modalConnEpoch = 0
 
 const activeTask = computed(() => (activeTaskId.value ? transferStore.getTask(activeTaskId.value) : undefined))
@@ -139,7 +140,7 @@ function clearAllColumns() {
 }
 
 function setFormat(nextFmt: DataFileFormat) {
-  if (isRunning.value || format.value === nextFmt) return
+  if (isRunning.value || pickingPath.value || format.value === nextFmt) return
   format.value = nextFmt
   filePath.value = ''
   result.value = null
@@ -147,20 +148,27 @@ function setFormat(nextFmt: DataFileFormat) {
 }
 
 async function pickSavePath() {
-  if (!req.value || isRunning.value || pickingPath.value) return
+  const pickedReq = req.value
+  if (!pickedReq || isRunning.value || pickingPath.value) return
+  const pickedFormat = format.value
+  const seq = ++pickSeq
   pickingPath.value = true
   try {
-    const base = req.value.table || 'export'
+    const base = pickedReq.table || 'export'
     const safeBase = base.replace(/[^a-zA-Z0-9._-]+/g, '_')
-    const picked = await api.pickExportDataPath(`${safeBase}.${formatExtension.value}`, format.value)
+    const picked = await api.pickExportDataPath(`${safeBase}.${formatExtension.value}`, pickedFormat)
+    if (seq !== pickSeq || req.value !== pickedReq || format.value !== pickedFormat) return
     if (picked && picked.trim()) {
       filePath.value = picked.trim()
     }
   } catch (err) {
+    if (seq !== pickSeq || req.value !== pickedReq) return
     const appErr = parseAppError(err)
     uiStore.notify('warning', '选择导出路径失败', appErr.message)
   } finally {
-    pickingPath.value = false
+    if (seq === pickSeq) {
+      pickingPath.value = false
+    }
   }
 }
 
@@ -221,6 +229,8 @@ watch(
   req,
   (nextReq) => {
     previewSeq++
+    pickSeq++
+    pickingPath.value = false
     preview.value = null
     previewError.value = null
     invalidatedNotice.value = ''
@@ -430,7 +440,7 @@ function handleClose() {
                 ? 'border-accent bg-accent-soft text-accent-text font-medium'
                 : 'border-border bg-surface text-ink-secondary hover:bg-subtle'
             "
-            :disabled="isRunning"
+            :disabled="isRunning || pickingPath"
             @click="setFormat(DataFileFormat.DataFormatCSV)"
           >
             <div class="text-xs font-semibold">CSV</div>
@@ -445,7 +455,7 @@ function handleClose() {
                 ? 'border-accent bg-accent-soft text-accent-text font-medium'
                 : 'border-border bg-surface text-ink-secondary hover:bg-subtle'
             "
-            :disabled="isRunning"
+            :disabled="isRunning || pickingPath"
             @click="setFormat(DataFileFormat.DataFormatJSONArray)"
           >
             <div class="text-xs font-semibold">JSON Array</div>
@@ -460,7 +470,7 @@ function handleClose() {
                 ? 'border-accent bg-accent-soft text-accent-text font-medium'
                 : 'border-border bg-surface text-ink-secondary hover:bg-subtle'
             "
-            :disabled="isRunning"
+            :disabled="isRunning || pickingPath"
             @click="setFormat(DataFileFormat.DataFormatNDJSON)"
           >
             <div class="text-xs font-semibold">NDJSON</div>

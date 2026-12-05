@@ -957,6 +957,35 @@ describe('Phase 4 Streaming CSV/JSON Export & Import UI', () => {
     expect((expModal.get('[data-testid="data-export-col-check-id"]').element as HTMLInputElement).checked).toBe(false)
     expect((expModal.get('[data-testid="data-export-col-check-secret"]').element as HTMLInputElement).checked).toBe(false)
     expect((expModal.get('[data-testid="data-export-submit-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    // 1b. pickSavePath disables format buttons while pending & discards stale path if modal closes/reopens
+    let resolveDeferredPick!: (path: string) => void
+    vi.spyOn(api, 'pickExportDataPath').mockImplementationOnce(
+      () =>
+        new Promise<string>((resolve) => {
+          resolveDeferredPick = resolve
+        }),
+    )
+    vi.spyOn(api, 'previewExportData').mockResolvedValueOnce({
+      targetSnapshot: pgSnapshot({ connectionId: connId, configVersion: 3 }),
+      columns: [makeColumn({ name: 'id', dataType: 'bigint', ordinalPos: 1 })],
+      canExport: true,
+    })
+    const pickClick = expModal.get('[data-testid="data-export-pick-path-btn"]').trigger('click')
+    await nextTick()
+    expect((expModal.get('[data-testid="data-export-fmt-json-array"]').element as HTMLButtonElement).disabled).toBe(true)
+    expect((expModal.get('[data-testid="data-export-fmt-ndjson"]').element as HTMLButtonElement).disabled).toBe(true)
+    // Close & reopen modal for another table before picker resolves -> stale path must NOT land in new modal
+    ui.closeDataExportModal()
+    await nextTick()
+    ui.openDataExportModal({ connectionId: connId, database: 'app_db', schema: 'app', table: 'other_items' })
+    await flushPromises()
+    resolveDeferredPick('/tmp/stale_items.csv')
+    await pickClick
+    await flushPromises()
+    expect((expModal.get('[data-testid="data-export-file-path-input"]').element as HTMLInputElement).value).toBe('')
+    expect((expModal.get('[data-testid="data-export-fmt-json-array"]').element as HTMLButtonElement).disabled).toBe(false)
+
     ui.closeDataExportModal()
     expModal.unmount()
 
@@ -1089,7 +1118,7 @@ describe('Phase 4 Streaming CSV/JSON Export & Import UI', () => {
     ui.closeDataImportModal()
     impModal.unmount()
 
-    // 3. TableBrowseView disables Import CSV/JSON when droppedNotice is set (even on RW) while Export stays enabled
+    // 3. TableBrowseView disables Import CSV/JSON when droppedNotice OR isTabStale is set (even on RW) while Export stays enabled
     const droppedBrowseTab = makeBrowseTab({
       id: 'browse-dropped',
       connectionId: connId,
@@ -1107,6 +1136,26 @@ describe('Phase 4 Streaming CSV/JSON Export & Import UI', () => {
     expect((droppedImportBtn.element as HTMLButtonElement).disabled).toBe(true)
     expect(droppedImportBtn.attributes('title')).toContain('重新读取')
     droppedBrowse.unmount()
+
+    const staleBrowseTab = makeBrowseTab({
+      id: 'browse-stale',
+      connectionId: connId,
+      database: 'app_db',
+      schema: 'app',
+      table: 'items',
+      staleConnectionNotice: '连接配置已更新，请重新读取表数据后再导入',
+    })
+    const staleBrowse = mount(TableBrowseView, {
+      props: { tab: staleBrowseTab, active: true },
+      global: { stubs: { DataGrid: true, PaginationBar: true, SessionBanner: true } },
+    })
+    expect((staleBrowse.get('[data-testid="browse-export-data-btn"]').element as HTMLButtonElement).disabled).toBe(false)
+    const staleImportBtn = staleBrowse.get('[data-testid="browse-import-data-btn"]')
+    expect((staleImportBtn.element as HTMLButtonElement).disabled).toBe(true)
+    expect(staleImportBtn.attributes('title')).toContain('重新读取')
+    await staleImportBtn.trigger('click')
+    expect(ui.dataImportModal).toBeNull()
+    staleBrowse.unmount()
 
     // 4. ExplorerSidebar disables Import CSV/JSON during catalog refreshing while keeping Export CSV/JSON enabled
     schemaStore.setDatabases(connId, [{ name: 'app_db', isSystem: false }])

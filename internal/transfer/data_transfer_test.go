@@ -1959,5 +1959,74 @@ func TestDataTransfer_CodeRabbitReviewFixes(t *testing.T) {
 		if err != nil || res.Status != dto.TransferStatusSucceeded || res.RowsImported != 1 {
 			t.Fatalf("MyISAM with ContinueOnError=true should succeed, got res=%+v err=%v", res, err)
 		}
+
+		// ContinueOnError == true on MyISAM hitting a fatal parse error after row 1 was already
+		// persisted MUST close the session tx via ROLLBACK while honestly reporting RowsImported=1,
+		// TxRolledBackOnError=false, UncommittedTxRolledBack=false, and Outcome=StepFailed.
+		badJSON := filepath.Join(dir, "myisam_fatal_parse.json")
+		if err := os.WriteFile(badJSON, []byte(`[{"id":1}, {broken]`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cFatal := newMockDataConn(dto.EngineMySQL)
+		cFatal.writeSchema = c.writeSchema
+		fatalRes, err := ImportTableData(context.Background(), cFatal, ImportDataOptions{
+			Dialect:         dto.EngineMySQL,
+			Database:        "app",
+			Table:           "legacy_myisam",
+			FilePath:        badJSON,
+			Format:          dto.DataFormatJSONArray,
+			ContinueOnError: true,
+			Mappings:        []dto.DataColumnMapping{{SourceColumn: "id", TargetColumn: "id"}},
+		})
+		if err != nil {
+			t.Fatalf("MyISAM fatal abort returned unexpected error: %v", err)
+		}
+		if fatalRes.Status != dto.TransferStatusFailed || fatalRes.RowsImported != 1 || fatalRes.FailedRows != 1 ||
+			fatalRes.TxRolledBackOnError || fatalRes.UncommittedTxRolledBack {
+			t.Fatalf("MyISAM fatal abort must preserve RowsImported=1 and NOT claim rollback, got %+v", fatalRes)
+		}
+		if len(fatalRes.RowErrors) != 1 || fatalRes.RowErrors[0].Outcome != dto.StepFailed {
+			t.Fatalf("MyISAM fatal abort must record StepFailed (not StepRolledBack), got %+v", fatalRes.RowErrors)
+		}
+		if !slices.Contains(cFatal.executed, "ROLLBACK AND NO CHAIN NO RELEASE") {
+			t.Fatalf("MyISAM fatal abort must still close open MySQL tx cleanly, executed=%v", cFatal.executed)
+		}
+
+		// ContinueOnError == true on MyISAM canceled mid-import after row 1 was persisted MUST
+		// close the session tx while honestly reporting RowsImported=1 and UncommittedTxRolledBack=false.
+		twoRowCSV := filepath.Join(dir, "myisam_cancel.csv")
+		if err := os.WriteFile(twoRowCSV, []byte("id\n1\n2\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var cancelFlag atomic.Bool
+		cCancel := newMockDataConn(dto.EngineMySQL)
+		cCancel.writeSchema = c.writeSchema
+		cCancel.execWithArgsFn = func(stmt driver.BoundStatement) (driver.ExecFact, bool, error) {
+			if strings.HasPrefix(stmt.SQL, "INSERT INTO ") {
+				cancelFlag.Store(true)
+			}
+			return driver.ExecFact{AffectedRows: 1}, true, nil
+		}
+		cancelRes, err := ImportTableData(context.Background(), cCancel, ImportDataOptions{
+			Dialect:         dto.EngineMySQL,
+			Database:        "app",
+			Table:           "legacy_myisam",
+			FilePath:        twoRowCSV,
+			Format:          dto.DataFormatCSV,
+			HasHeader:       true,
+			ContinueOnError: true,
+			CancelRequested: &cancelFlag,
+			Mappings:        []dto.DataColumnMapping{{SourceColumn: "id", TargetColumn: "id"}},
+		})
+		if err != nil {
+			t.Fatalf("MyISAM mid-import cancel returned unexpected error: %v", err)
+		}
+		if cancelRes.Status != dto.TransferStatusCanceled || cancelRes.RowsImported != 1 ||
+			cancelRes.UncommittedTxRolledBack || cancelRes.TxRolledBackOnError {
+			t.Fatalf("MyISAM mid-import cancel must preserve RowsImported=1 and NOT claim rollback, got %+v", cancelRes)
+		}
+		if !slices.Contains(cCancel.executed, "ROLLBACK AND NO CHAIN NO RELEASE") {
+			t.Fatalf("MyISAM mid-import cancel must still close open MySQL tx cleanly, executed=%v", cCancel.executed)
+		}
 	})
 }

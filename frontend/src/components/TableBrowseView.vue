@@ -58,12 +58,6 @@ const isDrawerOpen = computed(() => gridEdit.isDrawerOpen(props.tab.id))
 const conn = computed(() => connStore.getConnection(props.tab.connectionId))
 const activeConn = computed(() => connStore.getActive(props.tab.connectionId))
 const isReadOnly = computed(() => Boolean(conn.value?.readOnly))
-const isDataImportDisabled = computed(() => isReadOnly.value || Boolean(props.tab.droppedNotice))
-const dataImportDisabledTitle = computed(() => {
-  if (isReadOnly.value) return '当前连接处于只读模式，已禁用 CSV/JSON 数据导入'
-  if (props.tab.droppedNotice) return '当前表对象状态已失效，请先重新读取表数据后再执行导入'
-  return '从本地 CSV / JSON / NDJSON 文件流式导入数据到当前表'
-})
 const isRestrictedReadOnly = computed(() => Boolean(activeConn.value?.capabilities.restrictedReadOnlyQuery))
 const dialect = computed<EngineType>(
   () => activeConn.value?.detectedType ?? conn.value?.driver ?? EngineType.EngineMySQL,
@@ -78,6 +72,17 @@ const isSubmitting = computed(() => gridEdit.isSubmitting(props.tab.id))
 const unknownCtx = computed(() => draft.value?.commitUnknown ?? null)
 const postCommitRefreshError = computed(() => draft.value?.postCommitRefreshError ?? null)
 const isTabStale = computed(() => wsStore.isBrowseTabStale(props.tab))
+const isDataImportDisabled = computed(
+  () => isReadOnly.value || Boolean(props.tab.droppedNotice) || isTabStale.value,
+)
+const dataImportDisabledTitle = computed(() => {
+  if (isReadOnly.value) return '当前连接处于只读模式，已禁用 CSV/JSON 数据导入'
+  if (props.tab.droppedNotice) return props.tab.droppedNotice
+  if (isTabStale.value) {
+    return props.tab.staleConnectionNotice || '连接配置或目标表状态已变化，请先重新读取表数据后再导入'
+  }
+  return '从本地 CSV / JSON / NDJSON 文件流式导入数据到当前表'
+})
 const isSavingConn = computed(() => connStore.isSavingConnection(props.tab.connectionId))
 
 const isUnknownConnChanged = computed(() => {
