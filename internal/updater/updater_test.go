@@ -171,6 +171,51 @@ func (rt *recordingRoundTripper) Visited() []string {
 	return append([]string(nil), rt.visited...)
 }
 
+type stalledReadCloser struct {
+	ctx         context.Context
+	readEntered chan struct{}
+	enterOnce   sync.Once
+}
+
+func (s *stalledReadCloser) Read(p []byte) (int, error) {
+	s.enterOnce.Do(func() { close(s.readEntered) })
+	<-s.ctx.Done()
+	return 0, s.ctx.Err()
+}
+
+func (s *stalledReadCloser) Close() error { return nil }
+
+type steppedChunkBody struct {
+	ctx    context.Context
+	chunks [][]byte
+	delay  time.Duration
+	idx    int
+}
+
+func (s *steppedChunkBody) Read(p []byte) (int, error) {
+	if s.idx >= len(s.chunks) {
+		return 0, io.EOF
+	}
+	if s.delay > 0 {
+		timer := time.NewTimer(s.delay)
+		select {
+		case <-s.ctx.Done():
+			timer.Stop()
+			return 0, s.ctx.Err()
+		case <-timer.C:
+		}
+	}
+	n := copy(p, s.chunks[s.idx])
+	if n < len(s.chunks[s.idx]) {
+		s.chunks[s.idx] = s.chunks[s.idx][n:]
+	} else {
+		s.idx++
+	}
+	return n, nil
+}
+
+func (s *steppedChunkBody) Close() error { return nil }
+
 func TestCheckerUpdateAvailableAndPlatformMatching(t *testing.T) {
 	winHash := strings.Repeat("a", 64)
 	linuxHash := strings.Repeat("b", 64)
@@ -1273,26 +1318,25 @@ func TestDownloaderIdleTimeoutAndPostEOFCancel(t *testing.T) {
 	})
 
 	t.Run("stalled_redirect_body_hits_acquire_timeout", func(t *testing.T) {
-		releaseServer := make(chan struct{})
-		var srv *httptest.Server
-		srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			flusher, _ := w.(http.Flusher)
-			w.Header().Set("Location", srv.URL+"/final.zip")
-			w.Header().Set("Content-Length", "1024")
-			w.WriteHeader(http.StatusFound)
-			_, _ = w.Write([]byte("stalled-redirect-body"))
-			if flusher != nil {
-				flusher.Flush()
-			}
-			select {
-			case <-r.Context().Done():
-			case <-releaseServer:
-			}
-		}))
-		defer func() {
-			close(releaseServer)
-			srv.Close()
-		}()
+		readEntered := make(chan struct{})
+		rt := &recordingRoundTripper{
+			fn: func(req *http.Request) (*http.Response, error) {
+				if req.URL.String() != "https://github.com/AlexMeiko/hesper/releases/download/v0.6.0/redir.zip" {
+					return nil, fmt.Errorf("unexpected outbound request to %s", req.URL.String())
+				}
+				return &http.Response{
+					StatusCode:    http.StatusFound,
+					ContentLength: 1024,
+					Header: http.Header{
+						"Location": []string{"https://objects.githubusercontent.com/github-production-release-asset-123/final.zip"},
+					},
+					Body: &stalledReadCloser{
+						ctx:         req.Context(),
+						readEntered: readEntered,
+					},
+				}, nil
+			},
+		}
 
 		dir := t.TempDir()
 		destPath := filepath.Join(dir, "stalled-redir.zip")
@@ -1304,15 +1348,14 @@ func TestDownloaderIdleTimeoutAndPostEOFCancel(t *testing.T) {
 		var mu sync.Mutex
 		var lastStatus dto.UpdateDownloadStatus
 		dl := NewDownloader(DownloaderConfig{
-			AllowedDownloadHosts: []string{"127.0.0.1"},
-			HTTPClient:           srv.Client(),
-			AcquireTimeout:       60 * time.Millisecond,
+			HTTPClient:     &http.Client{Transport: rt},
+			AcquireTimeout: 60 * time.Millisecond,
 		})
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
 		_, err := dl.DownloadAndVerify(ctx, dto.UpdateDownloadRequest{
-			AssetURL:       srv.URL + "/redir",
+			AssetURL:       "https://github.com/AlexMeiko/hesper/releases/download/v0.6.0/redir.zip",
 			ExpectedSHA256: strings.Repeat("a", 64),
 			DestPath:       destPath,
 		}, func(evt dto.UpdateDownloadProgress) {
@@ -1321,6 +1364,11 @@ func TestDownloaderIdleTimeoutAndPostEOFCancel(t *testing.T) {
 			mu.Unlock()
 		})
 
+		select {
+		case <-readEntered:
+		default:
+			t.Fatalf("expected net/http redirect body drain to enter Read()")
+		}
 		if ctx.Err() != nil {
 			t.Fatalf("outer test deadline expired unexpectedly: %v", ctx.Err())
 		}
@@ -1347,33 +1395,32 @@ func TestDownloaderIdleTimeoutAndPostEOFCancel(t *testing.T) {
 		payload := append(append([]byte(nil), chunk1...), chunk2...)
 		wantHash := sha256Hex(payload)
 
-		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			flusher, _ := w.(http.Flusher)
-			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(payload)))
-			_, _ = w.Write(chunk1)
-			if flusher != nil {
-				flusher.Flush()
-			}
-			time.Sleep(10 * time.Millisecond)
-			_, _ = w.Write(chunk2)
-			if flusher != nil {
-				flusher.Flush()
-			}
-		}))
-		defer srv.Close()
+		rt := &recordingRoundTripper{
+			fn: func(req *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					ContentLength: int64(len(payload)),
+					Header:        http.Header{},
+					Body: &steppedChunkBody{
+						ctx:    req.Context(),
+						chunks: [][]byte{chunk1, chunk2},
+						delay:  5 * time.Millisecond,
+					},
+				}, nil
+			},
+		}
 
 		dir := t.TempDir()
 		destPath := filepath.Join(dir, "slow-cb.zip")
 		dl := NewDownloader(DownloaderConfig{
-			AllowedDownloadHosts: []string{"127.0.0.1"},
-			HTTPClient:           srv.Client(),
-			ProgressInterval:     time.Millisecond,
-			IdleTimeout:          50 * time.Millisecond,
+			HTTPClient:       &http.Client{Transport: rt},
+			ProgressInterval: time.Millisecond,
+			IdleTimeout:      50 * time.Millisecond,
 		})
 
 		var paused atomic.Bool
 		res, err := dl.DownloadAndVerify(context.Background(), dto.UpdateDownloadRequest{
-			AssetURL:       srv.URL + "/fast.zip",
+			AssetURL:       "https://github.com/AlexMeiko/hesper/releases/download/v0.6.0/fast.zip",
 			ExpectedSHA256: wantHash,
 			DestPath:       destPath,
 		}, func(evt dto.UpdateDownloadProgress) {

@@ -28,11 +28,19 @@ jobs:
         if: github.ref_type == 'tag'
         shell: bash
         run: |
+          export LC_ALL=C
           semver_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)(\.(0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*))*))?(\+([0-9a-zA-Z-]+(\.[0-9a-zA-Z-]+)*))?$'
           if [[ ! "${GITHUB_REF_NAME}" =~ ${semver_re} ]]; then
             echo "::error::Invalid SemVer 2.0.0 release tag: ${GITHUB_REF_NAME}"
             exit 1
           fi
+          max_u64="18446744073709551615"
+          for part in "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}"; do
+            if (( ${#part} > 20 )) || { (( ${#part} == 20 )) && [[ "${part}" > "${max_u64}" ]]; }; then
+              echo "::error::Release tag version component exceeds uint64: ${GITHUB_REF_NAME}"
+              exit 1
+            fi
+          done
 
       - name: Set up pnpm
         uses: pnpm/action-setup@v6
@@ -118,9 +126,16 @@ jobs:
         shell: pwsh
         run: |
           $semverRe = '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)(\.(0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*))*))?(\+([0-9a-zA-Z-]+(\.[0-9a-zA-Z-]+)*))?$'
-          if ($env:GITHUB_REF_NAME -cnotmatch $semverRe) {
+          if (-not ($env:GITHUB_REF_NAME -cmatch $semverRe)) {
             Write-Error "Invalid SemVer 2.0.0 release tag: $env:GITHUB_REF_NAME"
             exit 1
+          }
+          foreach ($idx in 1..3) {
+            [uint64]$parsed = 0
+            if (-not [uint64]::TryParse($Matches[$idx], [ref]$parsed)) {
+              Write-Error "Release tag version component exceeds uint64: $env:GITHUB_REF_NAME"
+              exit 1
+            }
           }
 
       - name: Set up pnpm
