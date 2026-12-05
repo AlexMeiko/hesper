@@ -9,6 +9,7 @@ import {
   Eye,
   FileCode2,
   FileUp,
+  GitCompareArrows,
   Hash,
   Layers,
   Loader2,
@@ -360,6 +361,15 @@ function openTableDesigner(name: string) {
   void wsStore.openTableDesigner(props.tab.connectionId, props.tab.database, props.tab.schema, name)
 }
 
+function openSchemaDiff() {
+  if (Boolean(caps.value?.viewDefinitionsOnly)) return
+  wsStore.openSchemaDiff({
+    sourceConnectionId: props.tab.connectionId,
+    sourceDatabase: props.tab.database,
+    sourceSchema: isSchemaConfirmed.value ? props.tab.schema : '',
+  })
+}
+
 function openSqlExport(tables?: string[]) {
   if (sqlTransferDisabled.value) return
   const storedSelectedTables =
@@ -635,6 +645,17 @@ onBeforeUnmount(() => {
         >
           <Play class="w-3.5 h-3.5" />
           新建查询
+        </button>
+        <button
+          type="button"
+          data-testid="overview-schema-diff-btn"
+          class="btn btn-sm"
+          :disabled="Boolean(caps?.viewDefinitionsOnly)"
+          :title="caps?.viewDefinitionsOnly ? '当前连接仅支持只读视图声明' : '以当前库/Schema 为源打开只读结构对比'"
+          @click="openSchemaDiff"
+        >
+          <GitCompareArrows class="w-3.5 h-3.5" />
+          结构对比
         </button>
         <button
           type="button"

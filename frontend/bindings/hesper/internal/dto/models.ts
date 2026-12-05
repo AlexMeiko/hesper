@@ -1947,3 +1947,209 @@ export interface ApplyTableDesignRequest {
     "targetSnapshot": OperationTargetSnapshot;
     "confirmText"?: string;
 }
+
+/**
+ * ExplainSQLRequest requests a plan-only EXPLAIN execution plan for one read-only SQL statement.
+ * Execution runs on a Track A metadata connection so it never disturbs an active Track B tab transaction.
+ */
+export interface ExplainSQLRequest {
+    "connectionId": string;
+    "tabId"?: string;
+    "database"?: string;
+    "schema"?: string;
+    "sql": string;
+
+    /**
+     * UTF-8 byte offset >=0 when RunMode == "current"
+     */
+    "cursorOffset": number;
+
+    /**
+     * "current" | "all" | "selection"
+     */
+    "runMode": string;
+}
+
+/**
+ * ExplainNode is one normalized node in a hierarchical execution plan tree.
+ */
+export interface ExplainNode {
+    "id": string;
+    "nodeType": string;
+    "relation"?: string;
+    "alias"?: string;
+    "indexName"?: string;
+    "accessType"?: string;
+    "startupCost"?: number | null;
+    "totalCost"?: number | null;
+    "planRows"?: number | null;
+    "planWidth"?: number | null;
+    "filter"?: string;
+    "joinCondition"?: string;
+    "extra"?: string[] | null;
+    "warnings"?: string[] | null;
+    "children"?: ExplainNode[] | null;
+}
+
+/**
+ * ExplainResult carries the normalized execution plan tree, raw engine plan output,
+ * aggregated warnings, and elapsed planning duration.
+ */
+export interface ExplainResult {
+    "engine": EngineType;
+    "sql": string;
+    "summary": string;
+    "root": ExplainNode;
+    "rawPlan": string;
+    "warnings"?: string[] | null;
+    "durationMs": number;
+}
+
+/**
+ * SchemaDiffRequest configures a read-only structural comparison between a source
+ * and target database/schema (or a single source/target table pair).
+ */
+export interface SchemaDiffRequest {
+    "sourceConnectionId": string;
+    "sourceDatabase": string;
+    "sourceSchema"?: string;
+    "sourceTable"?: string;
+    "targetConnectionId": string;
+    "targetDatabase": string;
+    "targetSchema"?: string;
+    "targetTable"?: string;
+    "tables"?: string[] | null;
+}
+
+/**
+ * FieldChange captures one normalized structural attribute difference between source and target.
+ */
+export interface FieldChange {
+    "field": string;
+    "sourceValue": string;
+    "targetValue": string;
+}
+
+/**
+ * ColumnDiff describes a column added, removed, or modified relative to target.
+ */
+export interface ColumnDiff {
+    "name": string;
+
+    /**
+     * "added" | "removed" | "modified"
+     */
+    "kind": string;
+    "source"?: DesignerColumn | null;
+    "target"?: DesignerColumn | null;
+    "changes"?: FieldChange[] | null;
+}
+
+/**
+ * IndexDiff describes a non-primary index added, removed, or modified relative to target.
+ */
+export interface IndexDiff {
+    "name": string;
+
+    /**
+     * "added" | "removed" | "modified"
+     */
+    "kind": string;
+    "source"?: DesignerIndex | null;
+    "target"?: DesignerIndex | null;
+    "changes"?: FieldChange[] | null;
+}
+
+/**
+ * FKDiff describes a foreign key constraint added, removed, or modified relative to target.
+ */
+export interface FKDiff {
+    "name": string;
+
+    /**
+     * "added" | "removed" | "modified"
+     */
+    "kind": string;
+    "source"?: DesignerForeignKey | null;
+    "target"?: DesignerForeignKey | null;
+    "changes"?: FieldChange[] | null;
+}
+
+/**
+ * CheckDiff describes a CHECK constraint added, removed, or modified relative to target.
+ */
+export interface CheckDiff {
+    "name": string;
+
+    /**
+     * "added" | "removed" | "modified"
+     */
+    "kind": string;
+    "source"?: DesignerCheck | null;
+    "target"?: DesignerCheck | null;
+    "changes"?: FieldChange[] | null;
+}
+
+/**
+ * OptionDiff describes a table-level option difference (Engine, Charset, Collation, Comment, WithoutRowID, Strict).
+ */
+export interface OptionDiff {
+    "option": string;
+    "sourceValue": string;
+    "targetValue": string;
+}
+
+/**
+ * TableDiffItem represents the complete comparison result for one table (or single table pair).
+ */
+export interface TableDiffItem {
+    "tableName": string;
+    "sourceTable"?: string;
+    "targetTable"?: string;
+
+    /**
+     * "identical" | "only_in_source" | "only_in_target" | "modified" | "unsupported"
+     */
+    "status": string;
+    "columnDiffs"?: ColumnDiff[] | null;
+    "indexDiffs"?: IndexDiff[] | null;
+    "fkDiffs"?: FKDiff[] | null;
+    "checkDiffs"?: CheckDiff[] | null;
+    "optionDiffs"?: OptionDiff[] | null;
+    "syncSql"?: string;
+    "syncWarnings"?: string[] | null;
+    "unsupportedReasons"?: string[] | null;
+    "requiresRebuild"?: boolean;
+}
+
+/**
+ * SchemaDiffSummary counts compared tables by classification status.
+ */
+export interface SchemaDiffSummary {
+    "totalTables": number;
+    "identical": number;
+    "onlyInSource": number;
+    "onlyInTarget": number;
+    "modified": number;
+    "unsupported": number;
+}
+
+/**
+ * SchemaDiffResult is the complete read-only comparison output and preview-only Sync SQL script.
+ */
+export interface SchemaDiffResult {
+    "sourceEngine": EngineType;
+    "targetEngine": EngineType;
+    "sourceLabel": string;
+    "targetLabel": string;
+    "sourceDatabase": string;
+    "sourceSchema"?: string;
+    "targetDatabase": string;
+    "targetSchema"?: string;
+    "sameEngine": boolean;
+    "summary": SchemaDiffSummary;
+    "tables": TableDiffItem[] | null;
+    "syncSql": string;
+    "warnings"?: string[] | null;
+    "durationMs": number;
+}

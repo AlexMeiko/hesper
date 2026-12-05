@@ -10,6 +10,7 @@ import {
   type AppError,
   type BrowseTableResponse,
   type ExecuteSQLResponse,
+  type ExplainResult,
   type MigrationReport,
   type QueryHistoryItem,
   type SessionStateEvent,
@@ -87,6 +88,8 @@ export interface QueryTab {
   schema: string
   /** Explicit user-requested schema preserved across failed initial open / reconnect until physically verified. */
   desiredSchema?: string
+  /** True when the user explicitly scoped this query tab to a single schema (openSchemaQuery or switchQuerySchema); false preserves inherited multi-schema search_path. */
+  schemaExplicit?: boolean
   /** True when backend confirmed the active schema (including confirmed empty ""); false when unknown (e.g. FailedTx or chained tx). */
   schemaKnown: boolean
   /** Backend monotonic DB/Schema context version; guards against executing stale SQL after a concurrent switch. */
@@ -111,7 +114,10 @@ export interface QueryTab {
   startedAt: number
   totalMs: number
   statements: QueryStatementView[]
-  activeResultIdx: number // -1 = Messages/Summary tab, >=0 = statement index
+  activeResultIdx: number // -2 = EXPLAIN plan view, -1 = Messages/Summary tab, >=0 = statement index
+  explainLoading?: boolean
+  explainResult?: ExplainResult | null
+  explainError?: AppError | null
   bannerError: AppError | null
   noticeMessage: string
   historyOpen: boolean
@@ -137,7 +143,22 @@ export interface DesignerTab {
   loadedConnEpoch: number
 }
 
-export type WorkspaceTab = BrowseTab | QueryTab | OverviewTab | DesignerTab
+export interface SchemaDiffTab {
+  id: string
+  kind: 'schema_diff'
+  title: string
+  connectionId: string
+  database: string
+  schema: string
+  sourceConnectionId: string
+  sourceDatabase: string
+  sourceSchema: string
+  targetConnectionId: string
+  targetDatabase: string
+  targetSchema: string
+}
+
+export type WorkspaceTab = BrowseTab | QueryTab | OverviewTab | DesignerTab | SchemaDiffTab
 
 function makeId(prefix: string): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -166,6 +187,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   let querySeq = 1
   const browseLoadSeq: Record<string, number> = {}
   const queryExecSeq: Record<string, number> = {}
+  const queryExplainSeq: Record<string, number> = {}
 
   const activeTab = computed<WorkspaceTab | null>(() => {
     return tabs.value.find((t) => t.id === activeTabId.value) ?? null
@@ -262,6 +284,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   function findDesignerTab(tabId: string): DesignerTab | undefined {
     return tabs.value.find((t): t is DesignerTab => t.id === tabId && t.kind === 'designer')
+  }
+
+  function findSchemaDiffTab(tabId: string): SchemaDiffTab | undefined {
+    return tabs.value.find((t): t is SchemaDiffTab => t.id === tabId && t.kind === 'schema_diff')
   }
 
   function isQueryTabDirty(tab: QueryTab): boolean {
@@ -952,6 +978,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       database: targetDb,
       schema: targetSchema,
       desiredSchema: hasSchemasInitial && targetSchema ? targetSchema : '',
+      schemaExplicit: Boolean(opts?.explicitSchema && targetSchema),
       schemaKnown: !hasSchemasInitial || Boolean(targetSchema),
       contextVersion: 0,
       pendingOp: 'opening',
@@ -969,6 +996,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       totalMs: 0,
       statements: [],
       activeResultIdx: 0,
+      explainLoading: false,
+      explainResult: null,
+      explainError: null,
       bannerError: null,
       noticeMessage: '',
       historyOpen: false,
@@ -1273,6 +1303,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     // Refresh autocomplete catalog & schema list when SQL execution switched DB/Schema (e.g. USE other_db).
     // Never request completion catalog for PG when schema is confirmed empty or unknown.
     if (tab.database !== prevDb || tab.schema !== prevSchema || tab.schemaKnown !== prevSchemaKnown) {
+      if (tab.database !== prevDb) {
+        tab.schemaExplicit = false
+      }
+      clearQueryExplainState(tab)
       if (!active) return
       if (tab.database !== prevDb && hasSchemas && tab.database) {
         void schemaStore.loadSchemas(tab.connectionId, tab.database)
@@ -1523,6 +1557,95 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
 
     applyExecutionResponse(tab, resp, executedBufferSql, initialConnEpoch)
+  }
+
+  function clearQueryExplainState(tab: QueryTab) {
+    queryExplainSeq[tab.id] = (queryExplainSeq[tab.id] ?? 0) + 1
+    tab.explainLoading = false
+    tab.explainResult = null
+    tab.explainError = null
+    if (tab.activeResultIdx === -2) {
+      const firstResultIdx = tab.statements.findIndex((s) => s.isResultSet)
+      tab.activeResultIdx = firstResultIdx >= 0 ? firstResultIdx : 0
+    }
+  }
+
+  /**
+   * Runs a plan-only EXPLAIN on Track A metadata connection for the active statement or selection.
+   * Never mutates data and never disturbs an open Track B transaction on this QueryTab.
+   */
+  async function explainQuery(
+    tabId: string,
+    opts: { sqlOverride?: string; runMode: 'current' | 'all' | 'selection'; cursorOffset: number },
+  ): Promise<ExplainResult | null> {
+    const tab = findQueryTab(tabId)
+    if (!tab || tab.explainLoading) return null
+
+    const connStore = useConnectionsStore()
+    const active = connStore.getActive(tab.connectionId)
+    const conn = connStore.getConnection(tab.connectionId)
+    const explainUnsupported = active
+      ? active.capabilities.supportsExplain === false
+      : conn?.driver === EngineType.EngineOracle
+    if (explainUnsupported) {
+      const err: AppError = {
+        code: ErrorCode.ErrUnsupported,
+        message: 'Oracle EXPLAIN PLAN 可能写入 PLAN_TABLE，受限查询模式已禁用',
+        retrySafe: false,
+      }
+      tab.explainError = err
+      tab.activeResultIdx = -2
+      return null
+    }
+
+    const rawSql = opts.sqlOverride ?? tab.sql
+    if (!rawSql.trim()) return null
+
+    const reqConnEpoch = connStore.getConnectionEpoch(tab.connectionId)
+    const reqDb = tab.database
+    const reqSchema = tab.schema
+    const reqSchemaExplicit = Boolean(tab.schemaExplicit)
+    const effectiveExplainSchema = reqSchemaExplicit && tab.schemaKnown ? reqSchema : ''
+
+    const seq = (queryExplainSeq[tab.id] ?? 0) + 1
+    queryExplainSeq[tab.id] = seq
+    tab.explainLoading = true
+    tab.explainError = null
+    tab.activeResultIdx = -2
+
+    const isOwner = () => findQueryTab(tabId) === tab && queryExplainSeq[tab.id] === seq
+    const canPublish = () =>
+      isOwner() &&
+      connStore.getConnectionEpoch(tab.connectionId) === reqConnEpoch &&
+      tab.database === reqDb &&
+      tab.schema === reqSchema &&
+      Boolean(tab.schemaExplicit) === reqSchemaExplicit
+
+    try {
+      const res = await api.explainSQL({
+        connectionId: tab.connectionId,
+        tabId: tab.id,
+        database: reqDb,
+        schema: effectiveExplainSchema,
+        sql: rawSql,
+        cursorOffset: opts.cursorOffset,
+        runMode: opts.runMode,
+      })
+      if (!canPublish()) return null
+      tab.explainResult = markRaw(res)
+      tab.explainError = null
+      tab.activeResultIdx = -2
+      return res
+    } catch (err) {
+      if (!canPublish()) return null
+      tab.explainError = parseAppError(err)
+      tab.activeResultIdx = -2
+      return null
+    } finally {
+      if (isOwner()) {
+        tab.explainLoading = false
+      }
+    }
   }
 
   /**
@@ -1862,6 +1985,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         return
       }
       tab.desiredSchema = ''
+      tab.schemaExplicit = false
       applyQueryDatabaseFromInfo(
         tab,
         active?.capabilities.hasDatabases !== false,
@@ -1870,6 +1994,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         targetDb,
       )
       applyQuerySchemaFromInfo(tab, hasSchemas, info.currentSchema, info.currentSchemaKnown)
+      clearQueryExplainState(tab)
       if (info.contextVersion) {
         tab.contextVersion = info.contextVersion
       }
@@ -1949,7 +2074,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         return
       }
       tab.desiredSchema = ''
+      tab.schemaExplicit = true
       applyQuerySchemaFromInfo(tab, hasSchemas, info.currentSchema, info.currentSchemaKnown, targetSchema)
+      clearQueryExplainState(tab)
       if (shouldLoadCompletionCatalog(tab, active?.capabilities.hasDatabases !== false, hasSchemas)) {
         void schemaStore.loadCompletionCatalog(tab.connectionId, tab.database, tab.schema)
       }
@@ -2078,6 +2205,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     // Release dedicated physical connection + ResultBuffer snapshots or local grid drafts
     if (tab.kind === 'query') {
       delete queryExecSeq[tab.id]
+      delete queryExplainSeq[tab.id]
       try {
         await api.closeTab(tab.id)
       } catch {
@@ -2966,6 +3094,97 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     return schemaStore.refreshSchemaAfterDDL(connectionId, effectiveDb, schema, { reloadObjects: true })
   }
 
+  /**
+   * Opens or reuses a read-only 5-engine Schema Diff workspace tab.
+   */
+  function openSchemaDiff(opts?: {
+    sourceConnectionId?: string
+    sourceDatabase?: string
+    sourceSchema?: string
+    targetConnectionId?: string
+    targetDatabase?: string
+    targetSchema?: string
+  }): SchemaDiffTab {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const srcConnId = opts?.sourceConnectionId ?? ''
+    const srcDb = srcConnId ? schemaStore.resolveEffectiveDatabase(srcConnId, opts?.sourceDatabase ?? '') : ''
+    const srcSchema = opts?.sourceSchema ?? ''
+    const tgtConnId = opts?.targetConnectionId ?? ''
+    const tgtDb = tgtConnId ? schemaStore.resolveEffectiveDatabase(tgtConnId, opts?.targetDatabase ?? '') : ''
+    const tgtSchema = opts?.targetSchema ?? ''
+
+    const existing = tabs.value.find(
+      (t): t is SchemaDiffTab =>
+        t.kind === 'schema_diff' &&
+        t.sourceConnectionId === srcConnId &&
+        t.sourceDatabase === srcDb &&
+        t.sourceSchema === srcSchema &&
+        (!tgtConnId || (t.targetConnectionId === tgtConnId && t.targetDatabase === tgtDb && t.targetSchema === tgtSchema)),
+    )
+    if (existing) {
+      setActiveTab(existing.id)
+      return existing
+    }
+
+    const srcConn = srcConnId ? connStore.getConnection(srcConnId) : undefined
+    const scopeLabel = [srcDb || srcConn?.name || '', srcSchema].filter(Boolean).join('.')
+    const tab: SchemaDiffTab = reactive({
+      id: makeId('schemadiff'),
+      kind: 'schema_diff',
+      title: scopeLabel ? `结构对比 · ${scopeLabel}` : '结构对比',
+      connectionId: srcConnId,
+      database: srcDb,
+      schema: srcSchema,
+      sourceConnectionId: srcConnId,
+      sourceDatabase: srcDb,
+      sourceSchema: srcSchema,
+      targetConnectionId: tgtConnId,
+      targetDatabase: tgtDb,
+      targetSchema: tgtSchema,
+    })
+    tabs.value.push(tab)
+    setActiveTab(tab.id)
+    return tab
+  }
+
+  function setSchemaDiffTabState(
+    tabId: string,
+    patch: Partial<
+      Pick<
+        SchemaDiffTab,
+        | 'title'
+        | 'connectionId'
+        | 'sourceConnectionId'
+        | 'sourceDatabase'
+        | 'sourceSchema'
+        | 'targetConnectionId'
+        | 'targetDatabase'
+        | 'targetSchema'
+      >
+    >,
+  ) {
+    const tab = findSchemaDiffTab(tabId)
+    if (!tab) return
+    if (patch.title !== undefined) tab.title = patch.title
+    if (patch.connectionId !== undefined) tab.connectionId = patch.connectionId
+    if (patch.sourceConnectionId !== undefined) {
+      tab.sourceConnectionId = patch.sourceConnectionId
+      if (patch.connectionId === undefined) tab.connectionId = patch.sourceConnectionId
+    }
+    if (patch.sourceDatabase !== undefined) {
+      tab.sourceDatabase = patch.sourceDatabase
+      tab.database = patch.sourceDatabase
+    }
+    if (patch.sourceSchema !== undefined) {
+      tab.sourceSchema = patch.sourceSchema
+      tab.schema = patch.sourceSchema
+    }
+    if (patch.targetConnectionId !== undefined) tab.targetConnectionId = patch.targetConnectionId
+    if (patch.targetDatabase !== undefined) tab.targetDatabase = patch.targetDatabase
+    if (patch.targetSchema !== undefined) tab.targetSchema = patch.targetSchema
+  }
+
   async function closeTabsByConnection(
     connectionId: string,
     opts?: { keepUnresolvedDesigner?: boolean },
@@ -3126,19 +3345,30 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         void openOverviewQuery(tab.id)
         return
       }
-      if (tab.schema) {
-        // Always delegate explicit-schema tabs through openSchemaQuery so even when `active` is temporarily
-        // absent, we connect first, re-confirm the catalog, and preserve the explicit target schema.
-        void openSchemaQuery(tab.connectionId, tab.database, tab.schema)
+      if (tab.kind === 'schema_diff') {
+        if (tab.sourceConnectionId) {
+          if (tab.sourceSchema) {
+            void openSchemaQuery(tab.sourceConnectionId, tab.sourceDatabase, tab.sourceSchema)
+          } else {
+            void openQueryTab(tab.sourceConnectionId, tab.sourceDatabase, '')
+          }
+          return
+        }
+      } else {
+        if (tab.schema) {
+          // Always delegate explicit-schema tabs through openSchemaQuery so even when `active` is temporarily
+          // absent, we connect first, re-confirm the catalog, and preserve the explicit target schema.
+          void openSchemaQuery(tab.connectionId, tab.database, tab.schema)
+          return
+        }
+        const active = connStore.getActive(tab.connectionId)
+        if (active?.capabilities.hasSchemas && tab.database && (tab.kind === 'browse' || tab.kind === 'designer')) {
+          notifySchemaReselectRequired()
+          return
+        }
+        void openQueryTab(tab.connectionId, tab.database, '')
         return
       }
-      const active = connStore.getActive(tab.connectionId)
-      if (active?.capabilities.hasSchemas && tab.database && (tab.kind === 'browse' || tab.kind === 'designer')) {
-        notifySchemaReselectRequired()
-        return
-      }
-      void openQueryTab(tab.connectionId, tab.database, '')
-      return
     }
     const firstActive = Object.values(connStore.activeMap).find((conn) => !conn.capabilities.viewDefinitionsOnly)
     if (firstActive) {
@@ -3166,6 +3396,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     findBrowseTab,
     findOverviewTab,
     findDesignerTab,
+    findSchemaDiffTab,
     isQueryTabDirty,
     isQueryTabReady,
     isBrowseTabDirty,
@@ -3184,6 +3415,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     openTableDesigner,
     setDesignerTabState,
     applyTableDesignResult,
+    openSchemaDiff,
+    setSchemaDiffTabState,
     openDatabaseOverview,
     refreshOverviewTab,
     handleInvalidatedSchemas,
@@ -3215,6 +3448,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     setQueryHistoryOpen,
     applyHistorySql,
     executeQuery,
+    explainQuery,
     fetchSnapshotPage,
     cancelQuery,
     forceAbortQuery,

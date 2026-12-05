@@ -27,7 +27,7 @@ func (c *Conn) InspectTableDesign(ctx context.Context, db, _, table string) (*dt
 	if db == "" {
 		db = "main"
 	}
-	if strings.TrimSpace(table) == "" {
+	if table == "" {
 		return nil, dto.NewAppError(dto.ErrInvalidArgument, "SQLite 表设计器缺少目标表名", "")
 	}
 

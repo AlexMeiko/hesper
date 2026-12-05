@@ -22,6 +22,8 @@ import {
   type DropVerifyResult,
   type ExecuteSQLRequest,
   type ExecuteSQLResponse,
+  type ExplainResult,
+  type ExplainSQLRequest,
   type ExportDataPreview,
   type ExportDataPreviewRequest,
   type ExportDataRequest,
@@ -42,6 +44,8 @@ import {
   type PreviewGridChangesResponse,
   type QueryHistoryItem,
   type SaveConnectionRequest,
+  type SchemaDiffRequest,
+  type SchemaDiffResult,
   type SchemaInfo,
   type SessionStateEvent,
   type TableDesignPlan,
@@ -66,6 +70,7 @@ const schemaBinding = () => import('@bindings/hesper/internal/binding/schemabind
 const queryBinding = () => import('@bindings/hesper/internal/binding/querybinding')
 const changeBinding = () => import('@bindings/hesper/internal/binding/changebinding')
 const designerBinding = () => import('@bindings/hesper/internal/binding/designerbinding')
+const schemaDiffBinding = () => import('@bindings/hesper/internal/binding/schemadiffbinding')
 const transferBinding = () => import('@bindings/hesper/internal/binding/transferbinding')
 
 export function isAppError(err: unknown): err is AppError {
@@ -334,6 +339,13 @@ export const api = {
   executeSQL(req: ExecuteSQLRequest): Promise<ExecuteSQLResponse | null> {
     return call(async () => (await queryBinding()).ExecuteSQL(req))
   },
+  async explainSQL(req: ExplainSQLRequest): Promise<ExplainResult> {
+    const res = await call(async () => (await queryBinding()).ExplainSQL(req))
+    if (!res) {
+      throw { code: ErrorCode.ErrInternal, message: '未获取到执行计划结果', retrySafe: false } satisfies AppError
+    }
+    return res
+  },
   fetchResultPage(req: FetchResultPageRequest): Promise<FetchResultPageResponse | null> {
     return call(async () => (await queryBinding()).FetchResultPage(req))
   },
@@ -515,6 +527,15 @@ export const api = {
     )
     if (!res) {
       throw { code: ErrorCode.ErrInternal, message: '未获取到表结构变更执行报告', retrySafe: false } satisfies AppError
+    }
+    return res
+  },
+
+  // --- 5-Engine Schema Diff (PR #19) ---
+  async compareSchemas(req: SchemaDiffRequest): Promise<SchemaDiffResult> {
+    const res = await call(async () => (await schemaDiffBinding()).CompareSchemas(req))
+    if (!res) {
+      throw { code: ErrorCode.ErrInternal, message: '未获取到结构对比结果', retrySafe: false } satisfies AppError
     }
     return res
   },

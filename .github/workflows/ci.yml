@@ -264,7 +264,7 @@ jobs:
           HESPER_ORACLE_EXPECT_KIND: "query_text"
           HESPER_ORACLE_INVISIBLE_VIEW: "SECRET_UNGRANTED_VIEW"
         run: |
-          go test -tags "server purego" -v -race -count=1 ./internal/driver/oracle ./internal/changeset ./internal/sqlsplit ./internal/session ./internal/service ./internal/transfer ./internal/designer
+          go test -tags "server purego" -v -race -count=1 ./internal/driver/oracle ./internal/changeset ./internal/sqlsplit ./internal/session ./internal/service ./internal/transfer ./internal/designer ./internal/schemadiff
 
       - name: Verify Oracle owner full GET_DDL view declaration (-race)
         env:

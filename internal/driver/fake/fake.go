@@ -127,6 +127,23 @@ type FaultBehavior struct {
 	DesignInspectErr        error
 	OnInspectDesign         func(ctx context.Context, db, schema, table string) (*dto.TableDesignSpec, error)
 	OnExecOracleDesignerDDL func(ctx context.Context, sql string) error
+	// EXPLAIN Tree Analyzer (PR #19) QueryExplainer mock hooks:
+	SupportsExplain              *bool
+	CurrentSchema                string
+	CurrentSearchPath            string
+	ExplainResult                *dto.ExplainResult
+	ExplainErr                   error
+	OnExplainQuery               func(ctx context.Context, schema, querySQL string) (*dto.ExplainResult, error)
+	OnExplainQueryWithSearchPath func(ctx context.Context, searchPath []string, querySQL string) (*dto.ExplainResult, error)
+}
+
+// ExplainCall records one QueryExplainer.ExplainQuery or SearchPathQueryExplainer.ExplainQueryWithSearchPath invocation.
+type ExplainCall struct {
+	Database      string
+	Schema        string
+	UseSearchPath bool
+	SearchPath    []string
+	SQL           string
 }
 
 // CopyFromCall records one BulkCopyImporter.CopyFromRows invocation.
@@ -146,20 +163,36 @@ type OracleDataImportCall struct {
 }
 
 type Opener struct {
-	mu                  sync.Mutex
-	Behavior            FaultBehavior
-	Opened              atomic.Int32
-	Closed              atomic.Int32
-	AbortCount          atomic.Int32
-	ExecLog             []driver.BoundStatement
-	QueryLog            []driver.BoundStatement
-	GuardLog            []GuardedDropCall
-	RowCheckLog         []string
-	CatalogCheckLog     [][]string
-	CatalogCheckItemLog []string
+	mu                   sync.Mutex
+	Behavior             FaultBehavior
+	Opened               atomic.Int32
+	Closed               atomic.Int32
+	AbortCount           atomic.Int32
+	ExecLog              []driver.BoundStatement
+	QueryLog             []driver.BoundStatement
+	GuardLog             []GuardedDropCall
+	RowCheckLog          []string
+	CatalogCheckLog      [][]string
+	CatalogCheckItemLog  []string
 	CopyFromLog          []CopyFromCall
 	OracleDataImportLog  []*OracleDataImportCall
 	OracleDesignerDDLLog []string
+	ExplainLog           []ExplainCall
+}
+
+// ExplainCalls returns every recorded QueryExplainer.ExplainQuery invocation, in order.
+func (o *Opener) ExplainCalls() []ExplainCall {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	out := make([]ExplainCall, len(o.ExplainLog))
+	for i, c := range o.ExplainLog {
+		cp := c
+		if c.SearchPath != nil {
+			cp.SearchPath = append([]string(nil), c.SearchPath...)
+		}
+		out[i] = cp
+	}
+	return out
 }
 
 // OracleDesignerDDLCalls returns every recorded ExecOracleDesignerDDL statement, in order.
@@ -303,17 +336,17 @@ func (o *Opener) Open(ctx context.Context, cfg driver.ResolvedConfig) (driver.Co
 }
 
 type Conn struct {
-	mu          sync.Mutex
-	opener      *Opener
-	behavior    FaultBehavior
-	dbName      string
-	readOnly    bool
-	closed      bool
-	aborted     bool
-	writeSent   bool
-	partialResp bool
-	cancelCh    chan struct{}
-	abortCh     chan struct{}
+	mu            sync.Mutex
+	opener        *Opener
+	behavior      FaultBehavior
+	dbName        string
+	readOnly      bool
+	closed        bool
+	aborted       bool
+	writeSent     bool
+	partialResp   bool
+	cancelCh      chan struct{}
+	abortCh       chan struct{}
 	QueryCount    atomic.Int32
 	ExecCount     atomic.Int32
 	CopyFromCount atomic.Int32
@@ -347,28 +380,42 @@ func (c *Conn) Close() error {
 func (c *Conn) ServerFact(_ context.Context) (driver.ServerFact, error) {
 	c.mu.Lock()
 	detected := c.behavior.DetectedType
+	curSchema := c.behavior.CurrentSchema
+	curSearchPath := c.behavior.CurrentSearchPath
 	c.mu.Unlock()
 	if detected == "" {
 		detected = dto.EngineFake
 	}
 	return driver.ServerFact{
-		DetectedType:  detected,
-		ServerVersion: "fake-1.0.0",
-		CurrentDB:     c.dbName,
-		ServerConnID:  "fake-1",
+		DetectedType:      detected,
+		ServerVersion:     "fake-1.0.0",
+		CurrentDB:         c.dbName,
+		CurrentSchema:     curSchema,
+		CurrentSearchPath: curSearchPath,
+		ServerConnID:      "fake-1",
 	}, nil
 }
 
 func (c *Conn) Dialect() dto.EngineType { return dto.EngineFake }
 
 func (c *Conn) Capabilities(_ string) dto.Capabilities {
+	c.mu.Lock()
+	supportsExplainOverride := c.behavior.SupportsExplain
+	detected := c.behavior.DetectedType
+	c.mu.Unlock()
+	supportsExplain := detected != dto.EngineOracle
+	if supportsExplainOverride != nil {
+		supportsExplain = *supportsExplainOverride
+	}
 	return dto.Capabilities{
 		FixedDatabase:           false,
 		ViewsDefinitionOnly:     false,
 		RestrictedReadOnlyQuery: false,
 		HasDatabases:            true,
+		HasSchemas:              detected == dto.EnginePostgres || detected == dto.EngineOracle,
 		SupportsCancel:          true,
 		SupportsViews:           true,
+		SupportsExplain:         supportsExplain,
 	}
 }
 
@@ -1639,4 +1686,103 @@ func (s *fakeStream) Next(_ driver.BlobRegistrar) ([]dto.CellValue, bool, error)
 	r := s.rows[s.idx]
 	s.idx++
 	return r, true, nil
+}
+
+var (
+	_ driver.QueryExplainer           = (*Conn)(nil)
+	_ driver.SearchPathQueryExplainer = (*Conn)(nil)
+)
+
+// ExplainQueryWithSearchPath implements driver.SearchPathQueryExplainer for deterministic unit testing in internal/service.
+func (c *Conn) ExplainQueryWithSearchPath(ctx context.Context, searchPath []string, querySQL string) (*dto.ExplainResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	spCopy := append([]string(nil), searchPath...)
+	c.opener.mu.Lock()
+	c.opener.ExplainLog = append(c.opener.ExplainLog, ExplainCall{
+		Database:      c.dbName,
+		UseSearchPath: true,
+		SearchPath:    spCopy,
+		SQL:           querySQL,
+	})
+	c.opener.mu.Unlock()
+
+	c.mu.Lock()
+	b := c.behavior
+	c.mu.Unlock()
+
+	if b.OnExplainQueryWithSearchPath != nil {
+		return b.OnExplainQueryWithSearchPath(ctx, spCopy, querySQL)
+	}
+	if b.ExplainErr != nil {
+		return nil, b.ExplainErr
+	}
+	if b.ExplainResult != nil {
+		cp := *b.ExplainResult
+		if cp.SQL == "" {
+			cp.SQL = querySQL
+		}
+		return &cp, nil
+	}
+	engine := b.DetectedType
+	if engine == "" {
+		engine = dto.EngineFake
+	}
+	return &dto.ExplainResult{
+		Engine:  engine,
+		SQL:     querySQL,
+		Summary: "Fake 执行计划 · 1 个节点",
+		Root: dto.ExplainNode{
+			ID:       "n1",
+			NodeType: "Fake Plan",
+		},
+		RawPlan: `{"plan":"fake"}`,
+	}, nil
+}
+
+// ExplainQuery implements driver.QueryExplainer for deterministic unit testing in internal/service.
+func (c *Conn) ExplainQuery(ctx context.Context, schema string, querySQL string) (*dto.ExplainResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	c.opener.mu.Lock()
+	c.opener.ExplainLog = append(c.opener.ExplainLog, ExplainCall{
+		Database: c.dbName,
+		Schema:   schema,
+		SQL:      querySQL,
+	})
+	c.opener.mu.Unlock()
+
+	c.mu.Lock()
+	b := c.behavior
+	c.mu.Unlock()
+
+	if b.OnExplainQuery != nil {
+		return b.OnExplainQuery(ctx, schema, querySQL)
+	}
+	if b.ExplainErr != nil {
+		return nil, b.ExplainErr
+	}
+	if b.ExplainResult != nil {
+		cp := *b.ExplainResult
+		if cp.SQL == "" {
+			cp.SQL = querySQL
+		}
+		return &cp, nil
+	}
+	engine := b.DetectedType
+	if engine == "" {
+		engine = dto.EngineFake
+	}
+	return &dto.ExplainResult{
+		Engine:  engine,
+		SQL:     querySQL,
+		Summary: "Fake 执行计划 · 1 个节点",
+		Root: dto.ExplainNode{
+			ID:       "n1",
+			NodeType: "Fake Plan",
+		},
+		RawPlan: `{"plan":"fake"}`,
+	}, nil
 }

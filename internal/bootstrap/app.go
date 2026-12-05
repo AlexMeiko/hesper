@@ -86,6 +86,9 @@ func Run(paths config.Paths, assets fs.FS) error {
 	designerSvc := service.NewDesignerService(sessMgr)
 	designerSvc.SetTargetSnapshotInspector(connSvc.InspectTargetSnapshot)
 	designerSvc.SetSSHSecretPreparer(connSvc.PrepareRuntimeSSHCredential)
+	schemaDiffSvc := service.NewSchemaDiffService(sessMgr)
+	schemaDiffSvc.SetTargetSnapshotInspector(connSvc.InspectTargetSnapshot)
+	schemaDiffSvc.SetSSHSecretPreparer(connSvc.PrepareRuntimeSSHCredential)
 
 	// 6. Thin Wails v3 boundary adapters.
 	connBinding := binding.NewConnectionBinding(connSvc)
@@ -94,6 +97,7 @@ func Run(paths config.Paths, assets fs.FS) error {
 	changeBinding := binding.NewChangeBinding(changeSvc)
 	transferBinding := binding.NewTransferBinding(transferSvc)
 	designerBinding := binding.NewDesignerBinding(designerSvc)
+	schemaDiffBinding := binding.NewSchemaDiffBinding(schemaDiffSvc)
 	streamBinding := binding.NewStreamBinding(querySvc)
 
 	// Optional port override for headless `-tags server` mode.
@@ -116,6 +120,7 @@ func Run(paths config.Paths, assets fs.FS) error {
 			application.NewService(changeBinding),
 			application.NewService(transferBinding),
 			application.NewService(designerBinding),
+			application.NewService(schemaDiffBinding),
 			application.NewServiceWithOptions(streamBinding, application.ServiceOptions{
 				Route: "/stream",
 			}),

@@ -946,6 +946,14 @@ func (ts *TabSession) CurrentSearchPath() string {
 	return ts.currentSearchPath
 }
 
+// InfoAndSearchPath atomically reads both TabSessionInfo and the effective search_path signature
+// under a single stateMu acquisition so callers observe a consistent snapshot.
+func (ts *TabSession) InfoAndSearchPath() (dto.TabSessionInfo, string) {
+	ts.stateMu.Lock()
+	defer ts.stateMu.Unlock()
+	return ts.infoLocked(), ts.currentSearchPath
+}
+
 // asciiEqualFold compares two strings with ASCII-only case folding (matching SQLite sqlite3StrICmp,
 // where 'A'..'Z' == 'a'..'z' while non-ASCII characters such as 'Ä' vs 'ä' remain distinct).
 func asciiEqualFold(a, b string) bool {

@@ -9,6 +9,7 @@ import {
   Edit3,
   Eye,
   FileCode2,
+  GitCompareArrows,
   Hash,
   Layers,
   Loader2,
@@ -67,6 +68,17 @@ const ctxMenu = ref<{
   table: string
 } | null>(null)
 
+// Context menu for databases, schemas, and single-file SQLite connections
+const scopeCtxMenu = ref<{
+  x: number
+  y: number
+  scope: 'database' | 'schema' | 'sqlite'
+  connId: string
+  db: string
+  schema: string
+} | null>(null)
+const scopeCtxMenuRef = ref<HTMLElement | null>(null)
+
 const filterQuery = computed(() => filterText.value.trim().toLowerCase())
 
 type TreeNode =
@@ -101,6 +113,13 @@ function viewsDefinitionOnly(connId: string): boolean {
 
 function isFixedDatabase(connId: string): boolean {
   return Boolean(connStore.getActive(connId)?.capabilities.fixedDatabase)
+}
+
+function scopeHasSchemas(connId: string): boolean {
+  const active = connStore.getActive(connId)
+  if (active) return Boolean(active.capabilities.hasSchemas)
+  const driver = connStore.getConnection(connId)?.driver
+  return driver === 'postgres' || driver === 'oracle'
 }
 
 function formatActiveEndpointTooltip(conn: ConnectionDTO, active?: ConnectResult): string {
@@ -713,6 +732,7 @@ let ctxMenuTableOid: number | undefined
 
 function openTableContextMenu(ev: MouseEvent, connId: string, db: string, schema: string, table: string) {
   ev.preventDefault()
+  scopeCtxMenu.value = null
   const effectiveDb = schemaStore.resolveEffectiveDatabase(connId, db)
   ctxMenuSchemaInvalidationVer = schemaStore.getSchemaInvalidationVer(connId, effectiveDb, schema)
   ctxMenuTableOid = schemaStore.findCatalogObject(connId, effectiveDb, schema, ObjectKind.ObjectTable, table).oid
@@ -730,8 +750,44 @@ function openTableContextMenu(ev: MouseEvent, connId: string, db: string, schema
   })
 }
 
+function openScopeContextMenu(
+  ev: MouseEvent,
+  scope: 'database' | 'schema' | 'sqlite',
+  connId: string,
+  db: string,
+  schema: string,
+) {
+  ev.preventDefault()
+  ctxMenu.value = null
+  ctxMenuTableOid = undefined
+  scopeCtxMenu.value = { x: ev.clientX, y: ev.clientY, scope, connId, db, schema }
+  void nextTick(() => {
+    const el = scopeCtxMenuRef.value
+    const cur = scopeCtxMenu.value
+    if (!el || !cur) return
+    const margin = 8
+    const rect = el.getBoundingClientRect()
+    const maxX = Math.max(margin, window.innerWidth - rect.width - margin)
+    const maxY = Math.max(margin, window.innerHeight - rect.height - margin)
+    cur.x = Math.min(Math.max(margin, cur.x), maxX)
+    cur.y = Math.min(Math.max(margin, cur.y), maxY)
+  })
+}
+
+function openSchemaDiffFromScopeMenu() {
+  if (!scopeCtxMenu.value) return
+  const { connId, db, schema } = scopeCtxMenu.value
+  wsStore.openSchemaDiff({
+    sourceConnectionId: connId,
+    sourceDatabase: db,
+    sourceSchema: schema,
+  })
+  closeContextMenu()
+}
+
 function closeContextMenu() {
   ctxMenu.value = null
+  scopeCtxMenu.value = null
   ctxMenuTableOid = undefined
 }
 
@@ -951,6 +1007,11 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
             class="group w-full h-full flex items-center gap-1.5 px-2 rounded-md transition-colors"
             :class="isActiveOverviewNode(node) ? 'bg-accent-soft text-accent-text' : 'hover:bg-subtle'"
             @click="onClickConnNode(node.conn)"
+            @contextmenu="
+              node.active && !node.active.capabilities.hasDatabases
+                ? openScopeContextMenu($event, 'sqlite', node.conn.id, schemaStore.resolveEffectiveDatabase(node.conn.id), '')
+                : undefined
+            "
           >
             <span class="w-1.5 h-4 rounded-full shrink-0" :style="{ background: envColorHex(node.conn.envColor) }" />
 
@@ -1078,6 +1139,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
             :class="isActiveOverviewNode(node) ? 'bg-accent-soft text-accent-text font-medium' : 'hover:bg-subtle'"
             :style="{ paddingLeft: `${indentPx(node.depth)}px` }"
             @click="openDatabaseNode(node.connId, node.db.name)"
+            @contextmenu="openScopeContextMenu($event, 'database', node.connId, node.db.name, '')"
           >
             <button
               type="button"
@@ -1158,6 +1220,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
             :class="isActiveOverviewNode(node) ? 'bg-accent-soft text-accent-text font-medium' : 'hover:bg-subtle'"
             :style="{ paddingLeft: `${indentPx(node.depth)}px` }"
             @click="openSchemaNode(node.connId, node.db, node.schema)"
+            @contextmenu="openScopeContextMenu($event, 'schema', node.connId, node.db, node.schema)"
           >
             <button
               type="button"
@@ -1348,6 +1411,84 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
           </div>
         </div>
       </div>
+    </div>
+
+    <!-- Database / Schema Scope Context Menu -->
+    <div
+      v-if="scopeCtxMenu"
+      ref="scopeCtxMenuRef"
+      data-testid="explorer-scope-ctx-menu"
+      class="fixed z-50 w-44 max-h-[calc(100vh-16px)] overflow-y-auto rounded-lg border border-border-strong bg-elevated py-1 shadow-xl"
+      :style="{ left: `${scopeCtxMenu.x}px`, top: `${scopeCtxMenu.y}px` }"
+      @click.stop
+    >
+      <button
+        type="button"
+        data-testid="explorer-ctx-schema-diff"
+        class="w-full text-left px-3 py-1.5 text-xs text-ink hover:bg-subtle border-0 bg-transparent cursor-pointer flex items-center gap-1.5"
+        @click="openSchemaDiffFromScopeMenu"
+      >
+        <GitCompareArrows class="w-3.5 h-3.5 text-accent shrink-0" />
+        结构对比
+      </button>
+      <div class="my-1 border-t border-border" />
+      <button
+        v-if="!viewDefinitionsOnly(scopeCtxMenu.connId)"
+        type="button"
+        class="w-full text-left px-3 py-1.5 text-xs text-ink hover:bg-subtle border-0 bg-transparent cursor-pointer"
+        @click="
+          scopeCtxMenu.scope === 'schema'
+            ? openSchemaNode(scopeCtxMenu.connId, scopeCtxMenu.db, scopeCtxMenu.schema)
+            : scopeCtxMenu.scope === 'database'
+              ? openDatabaseNode(scopeCtxMenu.connId, scopeCtxMenu.db)
+              : wsStore.openDatabaseOverview(scopeCtxMenu.connId, scopeCtxMenu.db);
+          closeContextMenu()
+        "
+      >
+        {{ scopeCtxMenu.scope === 'schema' ? '打开 Schema 总览' : '打开库总览' }}
+      </button>
+      <button
+        v-if="!viewDefinitionsOnly(scopeCtxMenu.connId)"
+        type="button"
+        class="w-full text-left px-3 py-1.5 text-xs text-ink hover:bg-subtle border-0 bg-transparent cursor-pointer"
+        @click="
+          scopeCtxMenu.scope === 'schema'
+            ? wsStore.openSchemaQuery(scopeCtxMenu.connId, scopeCtxMenu.db, scopeCtxMenu.schema)
+            : scopeCtxMenu.scope === 'database'
+              ? wsStore.openDatabaseQuery(scopeCtxMenu.connId, scopeCtxMenu.db)
+              : wsStore.openQueryTab(scopeCtxMenu.connId);
+          closeContextMenu()
+        "
+      >
+        新建查询
+      </button>
+      <button
+        v-if="!viewDefinitionsOnly(scopeCtxMenu.connId) && !(scopeCtxMenu.scope === 'database' && scopeHasSchemas(scopeCtxMenu.connId))"
+        type="button"
+        data-testid="explorer-ctx-new-table"
+        class="w-full text-left px-3 py-1.5 text-xs text-ink hover:bg-subtle border-0 bg-transparent cursor-pointer"
+        @click="
+          wsStore.openTableDesigner(scopeCtxMenu.connId, scopeCtxMenu.db, scopeCtxMenu.schema, '');
+          closeContextMenu()
+        "
+      >
+        新建表
+      </button>
+      <div class="my-1 border-t border-border" />
+      <button
+        type="button"
+        class="w-full text-left px-3 py-1.5 text-xs text-ink-secondary hover:bg-subtle border-0 bg-transparent cursor-pointer"
+        @click="
+          scopeCtxMenu.scope === 'schema'
+            ? refreshSchema(scopeCtxMenu.connId, scopeCtxMenu.db, scopeCtxMenu.schema)
+            : scopeCtxMenu.scope === 'database'
+              ? refreshDatabase(scopeCtxMenu.connId, scopeCtxMenu.db)
+              : refreshSingleFileObjects(scopeCtxMenu.connId);
+          closeContextMenu()
+        "
+      >
+        刷新对象列表
+      </button>
     </div>
 
     <!-- Table Context Menu -->

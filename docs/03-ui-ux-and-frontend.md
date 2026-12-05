@@ -60,7 +60,7 @@
 | :--- | :--- |
 | `useConnectionsStore` | 连接列表、在线态（`activeMap`）、并发连接去重与后端下发的 `Capabilities` |
 | `useSchemaStore` | 左侧虚拟树已加载库/Schema/表对象与补全字典缓存，含在途请求去重及按连接代次/请求序号防乱序覆写 |
-| `useWorkspaceStore` | 打开的 Tab (`BrowseTab` / `QueryTab` / `OverviewTab` / `DesignerTab`)、统一 Tab 修改 Actions、未保存草稿关闭门禁、当前在途 `execID`、只读快照行 (`markRaw`)、以及**后端权威回报的 `SessionState`** (前端严禁自行推断事务是否已结束) |
+| `useWorkspaceStore` | 打开的 Tab (`BrowseTab` / `QueryTab` / `OverviewTab` / `DesignerTab` / `SchemaDiffTab`)、统一 Tab 修改 Actions、未保存草稿关闭门禁、当前在途 `execID`、EXPLAIN 执行计划态、只读快照行 (`markRaw`)、以及**后端权威回报的 `SessionState`** (前端严禁自行推断事务是否已结束) |
 | `useUiStore` | 全局 Toast 通知与全部浮窗状态（连接/设置/DDL/值预览/快速跳转/二次确认框），统一管理 `Esc` 关闭层级栈 |
 | `useSettingsStore` | 外观主题 (跟随系统/亮色/暗色)、字号缩放与统一行高指标 (`densityMetrics`)、侧栏宽度、默认页大小、不可见空白符显示开关、单元格编辑方式 (`gridEditSurface`: 默认贴附气泡 / 可切右侧常驻可关闭面板) 及面板宽度、草稿新增行位置 (`draftInsertPosition`: 默认置顶 / 可切置底) |
 | `useGridEditStore` | 按 `tabId` 绑定读取页连接代次的未提交草稿 (增/改/删单元格)、Undo/Redo 栈、单飞行提交门禁、`unknown` 冻结摘要与原目标核对状态、分标签右侧编辑面板开关状态、以及气泡 / 右侧面板 / `ValueInspector` 三端共享编辑缓冲 |
@@ -96,7 +96,7 @@
       - **② 若存在可能外溢 (`MayAffectOtherTables === true`) 的步骤已生效或结果未知**：同库中**其余尚未核实的所有已打开 `BrowseTab` (包括显式目标里处于 `failed` / `not_run` / `rolled_back` 的表，以及未选中的其他表)** 一律**保留普通未提交草稿并标记待刷新 (`stale`)**，绝不直接认定其已被删除，也不查依赖图。
 
 ### 4.2 SQL 编辑器（CodeMirror 6）
-- **日常短路径**：自动按当前连接加载 PG / MySQL / MariaDB / SQLite 方言高亮；打开标签、切换库/Schema 或在编辑器内执行 `USE` 切库后自动刷新补全字典；选中文本执行选中，未选中将光标位置转为 UTF-8 字节偏移交由后端 `sqlsplit.StatementAtCursor` 定位单条执行（`Ctrl+Enter`），`Ctrl+Shift+Enter` 执行全部。
+- **日常短路径**：自动按当前连接加载 PG / MySQL / MariaDB / SQLite 方言高亮；打开标签、切换库/Schema 或在编辑器内执行 `USE` 切库后自动刷新补全字典；选中文本执行选中，未选中将光标位置转为 UTF-8 字节偏移交由后端 `sqlsplit.StatementAtCursor` 定位单条执行 (`Ctrl+Enter`)，`Ctrl+Shift+Enter` 执行全部。工具栏提供 `[执行计划 (EXPLAIN)]` 按钮：当 `capabilities.supportsExplain === true` (MySQL / MariaDB / PostgreSQL / SQLite) 时在 Track A 元数据连接上生成只读估算计划并于结果区新增「执行计划」子标签，以 `ExplainPlanTree` 呈现可折叠节点树、命中索引徽标、代价/估算行数、过滤与连接条件、琥珀色性能警示胶囊 (`全表扫描` / `Using filesort` / `Using temporary` / `TEMP B-TREE`)、全部展开/折叠及 `树形视图`/`原始计划` 切换与一键复制；当 `capabilities.supportsExplain === false` (Oracle) 时禁用按钮并明示 `Oracle EXPLAIN PLAN 可能写入 PLAN_TABLE，受限查询模式已禁用`。
 - **高危 SQL 保护 (后端单一事实来源)**：对生产色标 (`red`) 连接执行无 `WHERE` 的 `UPDATE`/`DELETE`、`DROP`、`TRUNCATE` (含 `EXPLAIN ANALYZE`、MariaDB `ANALYZE <DML>`、MySQL/MariaDB `/*! ... */` / `/*M! ... */` 可执行注释及 PostgreSQL `WITH d AS (DELETE ...)` 数据修改 CTE) 时，由后端 `QueryService.ExecuteSQL` 在标签操作锁内对实际将运行的同一批解析语句及实时目标上下文做校验 (读取连接安全配置失败时 fail-closed 中止执行；MySQL/MariaDB 优先通过协议层 `CLIENT_SESSION_TRACK` / `SESSION_TRACK_SCHEMA` / `SESSION_TRACK_STATE_CHANGE` 直接从原语句 OK/EOF 包跟踪当前数据库、受护系统变量与 `sql_mode` 状态，不向用户连接插入合成 `SELECT DATABASE()`，从而完全保持 `ROW_COUNT()` / `LAST_INSERT_ID()` / `FOUND_ROWS()` 与告警语义与原生连接一致；当协议跟踪不可用、被会话关闭、修改 `session_track_system_variables` 移出受护监控列表、或 `CALL` / 动态 `EXECUTE` 报告会话状态变化且当前引擎与权限无法经独立控制连接 (在单次快照中同时核对物理实例 `@@server_uuid`、目标线程 `PROCESSLIST_ID` / `PS_CURRENT_THREAD_ID()` / 连接属性 `hesper_sid`、实时 `PROCESSLIST_DB` 与 `performance_schema.variables_by_thread` 受护变量，库名变化时同步并推进上下文版本，实例/会话不匹配、缺行或证据矛盾时 fail-closed；会话在保持基础守卫有效的前提下重新开启 `session_track_state_change` 并恢复监控名单后，自动恢复持续状态跟踪) 核实受护变量仍有效时 (保留该语句本身成功结果并立即作废上下文以拦截同批次及后续普通/高危查询)、MySQL/MariaDB 失败的 `CALL` (无论同库或跨库均因 ERR 包无法证明退出后的最终数据库而保留原始 SQL 错误并置未知)、或可就地切库引擎 (`MySQL/MariaDB`) 切库/删库后核实失败/取消时，均立即推进上下文版本并将当前库置为未核实 `currentDbKnown=false`、阻断后续 SQL 直到在工具栏重新切换数据库或重新连接恢复 (PostgreSQL 取消删除其他数据库不影响当前物理连接所绑定的库)；PostgreSQL 在签发与消费确认时均向同一物理连接实查当前 Schema 与含隐式 `pg_temp` 的有效 `search_path`)，返回 `requiresConfirm`、命中语句、按实际执行顺序排列的完整待执行语句列表 (`confirmStatements`)、实时数据库 (`currentDb` 显式为空串时视为当前无数据库)/Schema/有序有效 `search_path` (含上下文是否变化标记与变更前数据库/有效路径) 及与连接/标签/库/Schema/有效 `search_path`/单调上下文版本/语句绑定的 `confirmToken`。前端先按 `sessionEpoch` 核实并同步最新上下文 (包括显式清空后的空库状态与 `currentDbKnown=false`，仅在字段未返回时保留旧值) 后再弹出 `ConfirmDialog` (默认聚焦取消按钮并锁定 Tab 焦点)，对库名、Schema 名及当前/历史路径项保留完整空白字符 (不折叠连续空格)；单句执行保留单句预览并展示实时数据库/Schema/有效 `search_path`，多语句批次则明确标示“批次开始时的数据库 / Schema”，按后端选定的实际顺序展示完整批次 (长批次与长语句支持折叠展开，每条均可查看) 并突出高危项，若检测到签发前执行上下文变化则在框内显式提示并展示变更前后信息，供用户知情核对后再原样携带 `confirmToken` 重新发送；若确认期间上下文或有效 `search_path` 发生变化，后端仅返回 `ERR_PLAN_INVALIDATED` 且不自动附带新令牌、不执行 SQL，前端同步最新上下文并展示错误，须由用户核对目标后重新运行并确认。若 PostgreSQL 事务尚未执行首次取快照查询或处于失败态 (`SessionAliveFailedTx`)，后端为避免提前占用事务首快照或误用未核实上下文，会以 `ERR_PLAN_INVALIDATED` 拒绝签发或消费生产高危确认；用户可先执行一条常规查询核实上下文，或先执行 `ROLLBACK` / 结束当前事务后再重新运行确认。
 - **停止执行与三类异常的落点区分**（底层语义见 [02 第 2 节](./02-database-engine-design.md#2-权威规则一取消执行断线与重连internalsession)）：
 
@@ -139,6 +139,11 @@
   5. **`选项` (`options`)**：表名编辑 (创建/重命名)、MySQL/MariaDB 存储引擎/字符集/排序规则、SQLite `STRICT`/`WITHOUT ROWID`、表注释，以及底部只读面板展示当前表的全部触发器与依赖视图 (醒目标注 SQLite 依赖视图上的 `INSTEAD OF` 触发器)。
   6. **`SQL 预览` (`sql_preview`)**：调用 `PreviewTableDesign` 展示与执行严格同源的分步 DDL、`PlanAtomicity` 徽标 (`事务原子` / `单条语句` / `非原子多步`)、**SQLite `RequiresTableRebuild` 横幅** (列出所有受影响并原样重建的依赖视图与含 `INSTEAD OF` 在内的触发器)、`warnings` 警告、`unsupportedReasons` 阻断项、`[复制 SQL]` 与 `[应用变更]`。
 - **安全应用与五态结果联动**：生产色标 (`red`) 连接点击 `[应用变更]` 时弹出二次确认框，强制逐字输入后端签发的 `confirmTarget` 且默认聚焦 `[取消]`；遇 `ERR_SCHEMA_CHANGED` 或 `ERR_PLAN_INVALIDATED` 时置顶提示并引导点击 `[重新加载最新表结构]`；执行完成后统一经共享 `DDLReportModal` 展示五态结果 (`全部生效` / `已全部回滚` / `部分已生效` / `执行失败` / `存在结果未知步骤` + `requireInspectDdl` 结构核对指引)，同步刷新 `schemaStore` 目录缓存、将受影响的已打开 `BrowseTab` 标为待重载 (保留本地草稿)，并在成功应用后将 `create` 标签平滑切换为 `alter` 模式并重载最新表结构。
+
+### 4.7 五引擎结构对比 (`SchemaDiffView`)
+- **多入口直达与只读工作区 (`SchemaDiffTab`)**：在库管理总览顶部提供 `[结构对比]`、对象浏览器库/Schema/SQLite 节点右键菜单提供 `结构对比`、`Ctrl+K` 命令面板提供 `结构对比 (Schema Diff)`，点击即打开或复用 `kind: 'schema_diff'` 标签页 (五引擎只读与可写连接均开放)。
+- **源/目标选择与五态筛选**：顶部提供源端与目标端级联选择器 (连接 -> 数据库 -> PG/Oracle Schema) 与一键 `[互换]`，点击 `[开始对比]` 调用 `api.compareSchemas`；结果顶部展示五态统计卡片 (`仅源库` / `仅目标库` / `有差异` / `一致` / `不支持`)、状态筛选胶囊与表名搜索。
+- **细粒度并排差异与同步 DDL 预览**：左侧列出筛选后的表清单及差异计数/SQLite `需重建` 标识；右侧主区并排展示列、索引、外键、检查约束与表选项的具体字段变更 (`targetValue -> sourceValue`)、不支持原因及本表同步 SQL 片段；底部可折叠「同步 DDL 预览」面板提供 `[复制同步 SQL]` 与 `[在查询标签打开]`——非 Oracle 同方言目标可一键打开至目标查询标签审阅，Oracle 目标保持只读复制并禁用打开至查询标签 (明示自由 SQL 编辑器为受限只读)，跨引擎对比清晰提示仅同方言目标自动生成同步 DDL。
 
 ---
 
