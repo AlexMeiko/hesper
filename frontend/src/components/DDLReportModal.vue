@@ -74,7 +74,9 @@ const displayTargetSummary = computed(() => {
 
 const modalTitle = computed(() => {
   if (!report.value) return '执行报告'
-  return report.value.action === CleanupAction.CleanupActionTruncate ? '清空表执行报告' : '删除对象执行报告'
+  if (report.value.action === CleanupAction.CleanupActionTruncate) return '清空表执行报告'
+  if (report.value.action === CleanupAction.CleanupActionDrop) return '删除对象执行报告'
+  return '表结构变更执行报告'
 })
 
 const overallBadge = computed(() => {
@@ -113,17 +115,24 @@ const unknownSteps = computed<MigrationStepResult[]>(() =>
   (report.value?.stepResults ?? []).filter((s) => s.outcome === StepOutcome.StepOutcomeUnknown),
 )
 
-const verifyActionKind = computed<'verify_table_data' | 'verify_object_exists' | null>(() => {
+const verifyActionKind = computed<'verify_table_data' | 'verify_object_exists' | 'verify_table_ddl' | null>(() => {
   if (!report.value?.requireInspectDdl) return null
+  if (unknownSteps.value.some((s) => s.recoveryFact === 'verify_table_ddl')) {
+    return 'verify_table_ddl'
+  }
   if (unknownSteps.value.some((s) => s.recoveryFact === 'verify_table_data')) {
     return 'verify_table_data'
   }
   if (unknownSteps.value.some((s) => s.recoveryFact === 'verify_object_exists')) {
     return 'verify_object_exists'
   }
-  return report.value.action === CleanupAction.CleanupActionTruncate
-    ? 'verify_table_data'
-    : 'verify_object_exists'
+  if (report.value.action === CleanupAction.CleanupActionTruncate) {
+    return 'verify_table_data'
+  }
+  if (report.value.action === CleanupAction.CleanupActionDrop) {
+    return 'verify_object_exists'
+  }
+  return 'verify_table_ddl'
 })
 
 function stepBadge(outcome: StepOutcome) {
@@ -359,6 +368,7 @@ async function handleVerifyTableData() {
     <template #header>
       <div class="flex items-center gap-2 min-w-0">
         <AlertOctagon v-if="report?.requireInspectDdl" class="w-4 h-4 shrink-0 text-danger" />
+        <CheckCircle2 v-else-if="report?.overallStatus === 'succeeded'" class="w-4 h-4 shrink-0 text-success" />
         <AlertTriangle v-else class="w-4 h-4 shrink-0 text-warning" />
         <span class="font-semibold text-sm text-ink truncate">{{ modalTitle }}</span>
         <span
@@ -419,10 +429,20 @@ async function handleVerifyTableData() {
             >
               点击核对后，将在原执行目标上逐表只读检查是否还有当前账号可见的行：先确认该名称仍是一张表，再从这张表最多读取一行常量，不读取业务列，也不改动已打开的标签、筛选和草稿。
             </p>
+            <p
+              v-else-if="verifyActionKind === 'verify_table_ddl'"
+              data-testid="ddl-verify-designer-note"
+              class="m-0 font-medium"
+            >
+              请在表设计器中点击「重新加载」或通过「结构 / DDL」核实目标表的当前列、索引、约束与触发器现状，确认实际生效状态后再决定后续操作，切勿直接重试。
+            </p>
           </div>
         </div>
 
-        <div v-if="!isTargetChanged" class="flex flex-wrap items-center gap-2 pt-0.5">
+        <div
+          v-if="!isTargetChanged && (verifyActionKind === 'verify_object_exists' || verifyActionKind === 'verify_table_data')"
+          class="flex flex-wrap items-center gap-2 pt-0.5"
+        >
           <button
             v-if="verifyActionKind === 'verify_object_exists'"
             type="button"
@@ -543,6 +563,21 @@ async function handleVerifyTableData() {
               </span>
             </li>
           </ul>
+        </div>
+      </div>
+
+      <!-- Prominent Post-Execution / Diagnostic Warning (shown for ALL overallStatus values) -->
+      <div
+        v-if="report.saveWarning"
+        data-testid="ddl-report-save-warning"
+        class="rounded-lg border border-warning bg-warning-soft text-warning p-3 flex items-start gap-2"
+      >
+        <AlertTriangle class="w-4 h-4 shrink-0 mt-0.5" />
+        <div class="space-y-0.5 min-w-0">
+          <div class="font-semibold">执行告警 / 恢复提示</div>
+          <p class="m-0 leading-relaxed whitespace-pre-wrap break-all select-text">
+            {{ report.saveWarning }}
+          </p>
         </div>
       </div>
 

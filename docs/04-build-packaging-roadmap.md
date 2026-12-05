@@ -36,10 +36,10 @@ GitHub Actions 工作流 `Build Desktop Clients` (`.github/workflows/go.yml`) �
 
 | 数据库 | 支持版本 | 已知限制 |
 | :--- | :--- | :--- |
-| **MySQL** | 5.7 / 8.0 / 8.4 | MyISAM 等非事务存储引擎的表不支持网格整批提交，流式 SQL 导出含 MyISAM 时提示非事务快照边界；MySQL 没有序列对象，不提供序列浏览。 |
-| **PostgreSQL** | 12+ | 流式 SQL 导出当前仅支持普通基表 (分区表 `relkind='p'`、表继承、自定义域/枚举/复合类型、排他约束与依赖外部函数的触发器在导出预览前明确阻断)；流式 SQL 导入拒绝 `COPY ... FROM stdin` 与 `psql` 元命令；流式 CSV / JSON 导入在单事务原子模式下自动启用 `pgx.CopyFrom` 二进制高速通道 (`continueOnError=true` 时自动切换 Savepoint 行隔离参数化 INSERT)。 |
-| **MariaDB** | 10.5+ / 11.x | MyISAM 等非事务存储引擎的表不支持网格整批提交，流式 SQL 导出含 MyISAM 时提示非事务快照边界。 |
-| **SQLite** | 内嵌 `modernc.org/sqlite v1.63.0` (SQLite 3.54.1) | 只使用内嵌的这一个版本，不使用系统 SQLite；没有 Schema 与序列层级。 |
-| **Oracle** | 23ai / 26ai Free (19c 待后续实库认证) | 单固定 `service` 业务 PDB，自由 SQL 编辑器仅支持受限只读 `SELECT` (`SupportsCancel=false`)；新建连接默认只读 (支持浏览、受限查询与流式 `.sql` / CSV / JSON 导出)，显式取消只读后开放参数化事务网格编辑、对象清理、流式 `.sql` 导入 (支持独立 `/` 终结的 PL/SQL 块，拒绝 SQL*Plus 指令与活跃事务内隐式提交 DDL；非普通表及 `BFILE`/`LONG`/`XMLTYPE`/`UDT`/`VECTOR` 在导出预览阻断) 与流式 CSV / JSON 导入 (`LOCK TABLE ... IN ROW SHARE MODE NOWAIT` + `:1`/`:2` 参数化无损 `NUMBER` 批量写入)；自由 SQL 编辑器写入/DDL/PL/SQL 留待后续版本开放。 |
+| **MySQL** | 5.7 / 8.0 / 8.4 | MyISAM 等非事务存储引擎的表不支持网格整批提交，流式 SQL 导出含 MyISAM 时提示非事务快照边界；MySQL DDL 会隐式提交，透明表设计器在多步变更时诚实标注 `non_atomic` 与五态结果；MySQL 没有序列对象，不提供序列浏览。 |
+| **PostgreSQL** | 12+ | 流式 SQL 导出当前仅支持普通基表 (分区表 `relkind='p'`、表继承、自定义域/枚举/复合类型、排他约束与依赖外部函数的触发器在导出预览前明确阻断)；流式 SQL 导入拒绝 `COPY ... FROM stdin` 与 `psql` 元命令；流式 CSV / JSON 导入在单事务原子模式下自动启用 `pgx.CopyFrom` 二进制高速通道 (`continueOnError=true` 时自动切换 Savepoint 行隔离参数化 INSERT)；透明表设计器支持事务级原子建表与改表 (`transactional`)。 |
+| **MariaDB** | 10.5+ / 11.x | MyISAM 等非事务存储引擎的表不支持网格整批提交，流式 SQL 导出含 MyISAM 时提示非事务快照边界；透明表设计器在多步 DDL 变更时诚实标注 `non_atomic` 与隐式提交边界。 |
+| **SQLite** | 内嵌 `modernc.org/sqlite v1.63.0` (SQLite 3.54.1) | 只使用内嵌的这一个版本，不使用系统 SQLite；没有 Schema 与序列层级；透明表设计器超出原生 `ALTER TABLE` 能力的修改通过 12 步安全表重建 (`BEGIN IMMEDIATE` + 原样重建依赖视图与 `INSTEAD OF` 触发器 + `PRAGMA foreign_key_check`) 实现原子迁移与失败回滚。 |
+| **Oracle** | 23ai / 26ai Free (19c 待后续实库认证) | 单固定 `service` 业务 PDB，自由 SQL 编辑器仅支持受限只读 `SELECT` (`SupportsCancel=false`)；新建连接默认只读 (支持浏览、受限查询、表设计器只读检查与 SQL 预览以及流式 `.sql` / CSV / JSON 导出)，显式取消只读后开放参数化事务网格编辑、对象清理、透明表设计器 (独立 `OracleDesignerExecutor` 通道，禁用 `ON UPDATE` 级联，多步 DDL 诚实标注非原子隐式提交)、流式 `.sql` 导入 (支持独立 `/` 终结的 PL/SQL 块，拒绝 SQL*Plus 指令与活跃事务内隐式提交 DDL；非普通表及 `BFILE`/`LONG`/`XMLTYPE`/`UDT`/`VECTOR` 在导出预览阻断) 与流式 CSV / JSON 导入 (`LOCK TABLE ... IN ROW SHARE MODE NOWAIT` + `:1`/`:2` 参数化无损 `NUMBER` 批量写入)；自由 SQL 编辑器写入/DDL/PL/SQL 留待后续版本开放。 |
 
-各数据库在分页、可编辑性、事务、对象清理与流式 SQL / CSV / JSON 导入导出上的行为边界以 [02](./02-database-engine-design.md) 为准。
+各数据库在分页、可编辑性、事务、对象清理、透明表设计器与流式 SQL / CSV / JSON 导入导出上的行为边界以 [02](./02-database-engine-design.md) 为准。

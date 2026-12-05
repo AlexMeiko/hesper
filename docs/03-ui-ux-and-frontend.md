@@ -60,7 +60,7 @@
 | :--- | :--- |
 | `useConnectionsStore` | 连接列表、在线态（`activeMap`）、并发连接去重与后端下发的 `Capabilities` |
 | `useSchemaStore` | 左侧虚拟树已加载库/Schema/表对象与补全字典缓存，含在途请求去重及按连接代次/请求序号防乱序覆写 |
-| `useWorkspaceStore` | 打开的 Tab、统一 Tab 修改 Actions、当前在途 `execID`、只读快照行（`markRaw`）、以及**后端权威回报的 `SessionState`**（前端严禁自行推断事务是否已结束） |
+| `useWorkspaceStore` | 打开的 Tab (`BrowseTab` / `QueryTab` / `OverviewTab` / `DesignerTab`)、统一 Tab 修改 Actions、未保存草稿关闭门禁、当前在途 `execID`、只读快照行 (`markRaw`)、以及**后端权威回报的 `SessionState`** (前端严禁自行推断事务是否已结束) |
 | `useUiStore` | 全局 Toast 通知与全部浮窗状态（连接/设置/DDL/值预览/快速跳转/二次确认框），统一管理 `Esc` 关闭层级栈 |
 | `useSettingsStore` | 外观主题 (跟随系统/亮色/暗色)、字号缩放与统一行高指标 (`densityMetrics`)、侧栏宽度、默认页大小、不可见空白符显示开关、单元格编辑方式 (`gridEditSurface`: 默认贴附气泡 / 可切右侧常驻可关闭面板) 及面板宽度、草稿新增行位置 (`draftInsertPosition`: 默认置顶 / 可切置底) |
 | `useGridEditStore` | 按 `tabId` 绑定读取页连接代次的未提交草稿 (增/改/删单元格)、Undo/Redo 栈、单飞行提交门禁、`unknown` 冻结摘要与原目标核对状态、分标签右侧编辑面板开关状态、以及气泡 / 右侧面板 / `ValueInspector` 三端共享编辑缓冲 |
@@ -128,6 +128,17 @@
 - **统一入口**：在实时表浏览工具栏 (`TableBrowseView.vue`)、库管理表行溢出菜单 (`DatabaseOverviewView.vue`) 与对象树表右键菜单 (`ExplorerSidebar.vue`) 同步提供 `[导出 CSV/JSON]` (五引擎只读与可写均开放) 与 `[导入 CSV/JSON]` (五引擎可写连接开放，只读连接禁用并附明确只读提示)。
 - **数据导出弹窗 (`DataExportModal.vue`)**：支持 `CSV` / `JSON Array` / `NDJSON` 格式切换，按格式展示 CSV 分隔符 (`,`/`;`/`\t`)、首行列名、UTF-8 BOM、`NULL` 标记、LF/CRLF 换行符与 JSON 美化开关；打开时调用 `PreviewExportData` 展示列勾选清单 (支持全选/清空/自定义子集)、阻断原因 (`unsupportedReasons`) 与快照边界提示 (`snapshotWarnings`)；携带 `targetSnapshot` 流式导出并实时显示已处理行数、已写入字节与 `[取消]` 按钮 (运行期间拦截 `Esc` 误关)，收到 `ERR_PLAN_INVALIDATED` 时清空旧预览并引导点击 `[重新预览]`。
 - **数据导入弹窗 (`DataImportModal.vue`)**：选文件后调用离线 `PreviewImportData` 展示前段有界采样表 (<= 20 行 / 64 KiB) 与**交互式列映射表** (源列 → 目标表列下拉选择 + 跳过复选框，自动标示并禁用 `VIRTUAL`/`STORED` 生成列与 `GENERATED ALWAYS` 身份列，校验重复映射与空映射)；`continueOnError` 明确区分单事务原子回滚 (PostgreSQL 下自动启用 `pgx.CopyFrom` 高速通道并显示提示) 与非原子逐行容错继续；只读连接顶部红框明确阻断，生产色标 (`red`) 连接强制逐字输入 `confirmTarget` 解锁且默认聚焦 `[取消]`；运行中展示实时字节/行进度与 `[取消导入]`；结果面板呈现已导入行数、失败行数、PostgreSQL `pgx.CopyFrom` 徽标、1-based `rowErrors` 行级错误明细表 (含一键复制错误明细) 及 `outcome_unknown` 高危红条 (需勾选人工核对后方可重试)，并在导入完成后自动刷新目标表对应的干净 `BrowseTab` (含草稿的标签仅标为待刷新以防覆盖本地草稿) 与 `schemaStore` 对象列表。
+
+### 4.6 透明表设计器 (`TableDesignerView`)
+- **统一入口与一等标签页 (`DesignerTab`)**：在库管理总览顶部提供 `[新建表]`、表行与溢出菜单提供 `[设计表]`，对象浏览器树在库/Schema/单文件连接节点提供 `[新建表]`、表节点及右键菜单提供 `[设计表]`，实时表浏览工具栏同步提供 `[设计表]`。支持 `create` (`新建表`) 与 `alter` (`设计表: <table>`) 双模式，同 `(connId, db, schema, table)` 自动复用已有标签，存在未应用修改时在标签栏显示脏标记并在关闭前二次确认；只读连接允许以「只读检查模式」打开并完整查看 6 个页签及预览 SQL，同时禁用 `[应用变更]` 并展示只读提示。
+- **固定 6 页签结构**：
+  1. **`列` (`columns`)**：新增/删除/上下重排列，提供按方言定制的数据类型预设与自由输入、可空/主键/复合主键序、按引擎映射的 `AUTO_INCREMENT`/`AUTOINCREMENT`/`IDENTITY` 选择器、默认值表达式与列注释；生成列 (`VIRTUAL`/`STORED`) 明确标示只读徽标与生成表达式并锁定编辑。
+  2. **`索引` (`indexes`)**：新增/删除索引，支持 `UNIQUE` 开关、基于当前列定义的有序多列选择器、方言索引方法与 PG/SQLite 部分索引 `WHERE` 条件；主键索引与表达式索引以只读方式展示。
+  3. **`外键` (`foreign_keys`)**：新增/删除外键，支持本表多列选择、引用 Schema/父表/父表列以及 `ON UPDATE`/`ON DELETE` 选择器；Oracle 连接下明确提示并禁用 `ON UPDATE`。
+  4. **`检查约束` (`checks`)**：新增/删除命名 `CHECK` 表达式。
+  5. **`选项` (`options`)**：表名编辑 (创建/重命名)、MySQL/MariaDB 存储引擎/字符集/排序规则、SQLite `STRICT`/`WITHOUT ROWID`、表注释，以及底部只读面板展示当前表的全部触发器与依赖视图 (醒目标注 SQLite 依赖视图上的 `INSTEAD OF` 触发器)。
+  6. **`SQL 预览` (`sql_preview`)**：调用 `PreviewTableDesign` 展示与执行严格同源的分步 DDL、`PlanAtomicity` 徽标 (`事务原子` / `单条语句` / `非原子多步`)、**SQLite `RequiresTableRebuild` 横幅** (列出所有受影响并原样重建的依赖视图与含 `INSTEAD OF` 在内的触发器)、`warnings` 警告、`unsupportedReasons` 阻断项、`[复制 SQL]` 与 `[应用变更]`。
+- **安全应用与五态结果联动**：生产色标 (`red`) 连接点击 `[应用变更]` 时弹出二次确认框，强制逐字输入后端签发的 `confirmTarget` 且默认聚焦 `[取消]`；遇 `ERR_SCHEMA_CHANGED` 或 `ERR_PLAN_INVALIDATED` 时置顶提示并引导点击 `[重新加载最新表结构]`；执行完成后统一经共享 `DDLReportModal` 展示五态结果 (`全部生效` / `已全部回滚` / `部分已生效` / `执行失败` / `存在结果未知步骤` + `requireInspectDdl` 结构核对指引)，同步刷新 `schemaStore` 目录缓存、将受影响的已打开 `BrowseTab` 标为待重载 (保留本地草稿)，并在成功应用后将 `create` 标签平滑切换为 `alter` 模式并重载最新表结构。
 
 ---
 

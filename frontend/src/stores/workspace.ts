@@ -14,6 +14,7 @@ import {
   type QueryHistoryItem,
   type SessionStateEvent,
   type StatementResult,
+  type TableDesignMode,
   type TableDetail,
   type TableIdentity,
   type TabSessionInfo,
@@ -35,6 +36,7 @@ export interface BrowseTab {
   database: string
   schema: string
   table: string
+  objectKind?: 'table' | 'view' | 'mview'
   page: number
   pageSize: number
   sortColumn: string
@@ -116,7 +118,26 @@ export interface QueryTab {
   history: QueryHistoryItem[]
 }
 
-export type WorkspaceTab = BrowseTab | QueryTab | OverviewTab
+export type DesignerSection = 'columns' | 'indexes' | 'foreign_keys' | 'checks' | 'options' | 'sql_preview'
+
+export interface DesignerTab {
+  id: string
+  kind: 'designer'
+  mode: TableDesignMode
+  title: string
+  connectionId: string
+  database: string
+  schema: string
+  table: string
+  activeSection: DesignerSection
+  dirty: boolean
+  applying: boolean
+  hasUnknownOutcome?: boolean
+  staleNotice: string
+  loadedConnEpoch: number
+}
+
+export type WorkspaceTab = BrowseTab | QueryTab | OverviewTab | DesignerTab
 
 function makeId(prefix: string): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -239,6 +260,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     return tabs.value.find((t): t is OverviewTab => t.id === tabId && t.kind === 'overview')
   }
 
+  function findDesignerTab(tabId: string): DesignerTab | undefined {
+    return tabs.value.find((t): t is DesignerTab => t.id === tabId && t.kind === 'designer')
+  }
+
   function isQueryTabDirty(tab: QueryTab): boolean {
     return tab.running || tab.sql !== tab.cleanSql
   }
@@ -248,11 +273,16 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     return gridEdit.hasChanges(tab.id) || gridEdit.isCommitUnknown(tab.id)
   }
 
+  function isDesignerTabDirty(tab: DesignerTab): boolean {
+    return tab.dirty || tab.applying || Boolean(tab.hasUnknownOutcome)
+  }
+
   function hasSubmittingTabs(connectionId?: string): boolean {
     const gridEdit = useGridEditStore()
     return tabs.value.some((t) => {
-      if (t.kind !== 'browse') return false
       if (connectionId && t.connectionId !== connectionId) return false
+      if (t.kind === 'designer') return t.applying
+      if (t.kind !== 'browse') return false
       return gridEdit.isSubmitting(t.id)
     })
   }
@@ -263,6 +293,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       if (t.kind !== 'browse') return false
       if (connectionId && t.connectionId !== connectionId) return false
       return gridEdit.isCommitUnknown(t.id)
+    })
+  }
+
+  function hasUnresolvedDesignerTabs(connectionId?: string): boolean {
+    return tabs.value.some((t) => {
+      if (t.kind !== 'designer') return false
+      if (connectionId && t.connectionId !== connectionId) return false
+      return Boolean(t.hasUnknownOutcome)
     })
   }
 
@@ -288,6 +326,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       if (t.connectionId !== connectionId) return false
       if (t.kind === 'query') return isQueryTabDirty(t)
       if (t.kind === 'browse') return isBrowseTabDirty(t)
+      if (t.kind === 'designer') return isDesignerTabDirty(t)
       return false
     })
   }
@@ -339,7 +378,12 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const gridEdit = useGridEditStore()
     const uiStore = useUiStore()
     for (const t of tabs.value) {
-      if (t.kind !== 'browse' || t.connectionId !== connectionId) continue
+      if (t.connectionId !== connectionId) continue
+      if (t.kind === 'designer') {
+        t.staleNotice = '连接配置已更新，旧预览已失效，请重新加载结构或重新预览后再应用'
+        continue
+      }
+      if (t.kind !== 'browse') continue
       // Cancel any in-flight browse load started before config update so it cannot resurrect old data
       browseLoadSeq[t.id] = (browseLoadSeq[t.id] ?? 0) + 1
       t.loading = false
@@ -389,9 +433,20 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   // --- Live Table Browse Tab (Track A, separate from Execute-Once SQL snapshots) ---
 
-  async function openTableBrowse(connectionId: string, database: string, schema: string, table: string) {
+  async function openTableBrowse(
+    connectionId: string,
+    database: string,
+    schema: string,
+    table: string,
+    objectKind?: 'table' | 'view' | 'mview',
+  ): Promise<BrowseTab> {
     const settings = useSettingsStore()
     const connStore = useConnectionsStore()
+    if (connStore.isPendingTeardown(connectionId)) {
+      // Early-exit without mutating tabs when connection teardown is in progress;
+      // keep Promise<BrowseTab> return type for existing callers/tests.
+      return null as unknown as BrowseTab
+    }
     const existing = tabs.value.find(
       (t): t is BrowseTab =>
         t.kind === 'browse' &&
@@ -401,6 +456,11 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         t.table === table,
     )
     if (existing) {
+      if (objectKind !== undefined) {
+        existing.objectKind = objectKind
+      } else if (!existing.objectKind) {
+        existing.objectKind = 'table'
+      }
       setActiveTab(existing.id)
       const gridEdit = useGridEditStore()
       if (isBrowseTabStale(existing) && !gridEdit.hasChanges(existing.id) && !gridEdit.isCommitUnknown(existing.id)) {
@@ -417,6 +477,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       database,
       schema,
       table,
+      objectKind: objectKind ?? 'table',
       page: 1,
       pageSize: settings.defaultPageSize,
       sortColumn: '',
@@ -857,6 +918,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   ): Promise<QueryTab | null> {
     const connStore = useConnectionsStore()
     const schemaStore = useSchemaStore()
+    if (connStore.isPendingTeardown(connectionId)) {
+      return null
+    }
 
     let active = connStore.getActive(connectionId)
     if (!active) {
@@ -1933,6 +1997,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       uiStore.notify('warning', '该表有变更正在提交中', '请等待当前提交结果返回后再关闭标签页')
       return
     }
+    if (tab.kind === 'designer' && tab.applying) {
+      uiStore.notify('warning', '表结构变更正在执行中', '请等待当前迁移执行结果返回后再关闭标签页')
+      return
+    }
 
     if (opts?.confirmDirty && tab.kind === 'query' && isQueryTabDirty(tab)) {
       const msg = tab.running
@@ -1971,11 +2039,30 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         cancelLabel: '保留',
       })
       if (!ok) return
+    } else if (opts?.confirmDirty && tab.kind === 'designer' && tab.hasUnknownOutcome) {
+      const ok = await uiStore.requestConfirm({
+        title: '关闭含结果未知变更的表设计标签',
+        message: `表设计标签「${tab.title}」存在结果未知的结构变更尚未完成核实。关闭标签将丢失本地保留的草稿、执行报告与同端点核实入口 (不会改变数据库实际结果)，确认关闭吗？`,
+        tone: 'danger',
+        confirmLabel: '仍要关闭',
+        cancelLabel: '保留核实',
+      })
+      if (!ok) return
+    } else if (opts?.confirmDirty && tab.kind === 'designer' && tab.dirty) {
+      const ok = await uiStore.requestConfirm({
+        title: '关闭未保存的表设计标签',
+        message: `表设计标签「${tab.title}」存在尚未应用的结构修改草稿，关闭后草稿将丢失，确认关闭吗？`,
+        tone: 'warning',
+        confirmLabel: '放弃草稿并关闭',
+        cancelLabel: '保留',
+      })
+      if (!ok) return
     }
 
     const currentIdx = tabs.value.findIndex((t) => t.id === tabId)
     if (currentIdx < 0) return
     if (tab.kind === 'browse' && gridEdit.isSubmitting(tab.id)) return
+    if (tab.kind === 'designer' && tab.applying) return
     tabs.value.splice(currentIdx, 1)
 
     if (activeTabId.value === tabId) {
@@ -2235,6 +2322,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   ): Promise<OverviewTab | null> {
     const connStore = useConnectionsStore()
     const schemaStore = useSchemaStore()
+    if (connStore.isPendingTeardown(connectionId)) {
+      return null
+    }
     const openToken = ++overviewOpenSeq
     const isLatestSelection = () => overviewOpenSeq === openToken
 
@@ -2333,7 +2423,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       return existing
     }
 
-    if (!isLatestSelection()) {
+    if (!isLatestSelection() || connStore.isPendingTeardown(connectionId)) {
       return null
     }
 
@@ -2684,17 +2774,223 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
   }
 
-  async function closeTabsByConnection(connectionId: string) {
-    const toClose = tabs.value.filter((t) => t.connectionId === connectionId).map((t) => t.id)
+  /**
+   * Opens or reuses a first-class Transparent Table Designer tab for creating a new table
+   * (mode='create', table='') or altering an existing table (mode='alter', table='...').
+   * Read-only connections are allowed to open the designer for inspection & SQL preview.
+   */
+  async function openTableDesigner(
+    connectionId: string,
+    database = '',
+    schema = '',
+    table = '',
+  ): Promise<DesignerTab | null> {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const uiStore = useUiStore()
+    if (connStore.isPendingTeardown(connectionId)) {
+      return null
+    }
+    let active = connStore.getActive(connectionId)
+    if (!active) {
+      const connected = await connStore.connect(connectionId)
+      if (!connected) return null
+      active = connected
+    }
+    if (active.capabilities.viewDefinitionsOnly) {
+      uiStore.notify('info', '当前连接仅支持只读视图声明，不支持表设计器')
+      return null
+    }
+    const effectiveDb = schemaStore.resolveEffectiveDatabase(connectionId, database)
+    const connEpoch = connStore.getConnectionEpoch(connectionId)
+    let effectiveSchema = schema
+    if (active.capabilities.hasSchemas && !effectiveSchema) {
+      const existingOverview = tabs.value.find(
+        (t): t is OverviewTab =>
+          t.kind === 'overview' && t.connectionId === connectionId && t.database === effectiveDb && Boolean(t.schema),
+      )
+      if (existingOverview?.schema) {
+        effectiveSchema = existingOverview.schema
+      } else {
+        const dKey = schemaStore.dbKey(connectionId, effectiveDb)
+        let dbSchemas = schemaStore.schemasMap[dKey]
+        if (!dbSchemas || dbSchemas.length === 0) {
+          try {
+            const loaded = await schemaStore.loadSchemas(connectionId, effectiveDb)
+            if (!connStore.isConnectionCurrent(connectionId, connEpoch)) {
+              return null
+            }
+            dbSchemas = loaded ?? schemaStore.schemasMap[dKey] ?? []
+          } catch (err) {
+            if (!connStore.isConnectionCurrent(connectionId, connEpoch)) {
+              return null
+            }
+            const appErr = parseAppError(err)
+            uiStore.notify('warning', '请先选择有效的 Schema', appErr.message || '加载目标库 Schema 列表失败')
+            return null
+          }
+        }
+        effectiveSchema = schemaStore.resolveDefaultSchema(dbSchemas ?? [])
+        if (!effectiveSchema) {
+          uiStore.notify(
+            'warning',
+            '请先选择有效的 Schema',
+            '目标库未返回可用的默认 Schema，请展开数据库并选择具体 Schema 后再新建表',
+          )
+          return null
+        }
+      }
+    }
+    const isCreate = table === '' || table.trim() === ''
+    const targetTable = isCreate ? '' : table
+    const mode: TableDesignMode = isCreate ? 'create' : 'alter'
+
+    const existing = tabs.value.find(
+      (t): t is DesignerTab =>
+        t.kind === 'designer' &&
+        t.mode === mode &&
+        t.connectionId === connectionId &&
+        (!active?.capabilities.hasDatabases ? true : t.database === effectiveDb) &&
+        t.schema === effectiveSchema &&
+        t.table === targetTable,
+    )
+    if (existing) {
+      setActiveTab(existing.id)
+      return existing
+    }
+
+    if (connStore.isPendingTeardown(connectionId)) {
+      return null
+    }
+    const tab: DesignerTab = reactive({
+      id: makeId('designer'),
+      kind: 'designer',
+      mode,
+      title: mode === 'create' ? '新建表' : `设计表: ${targetTable}`,
+      connectionId,
+      database: effectiveDb,
+      schema: effectiveSchema,
+      table: targetTable,
+      activeSection: 'columns',
+      dirty: false,
+      applying: false,
+      hasUnknownOutcome: false,
+      staleNotice: '',
+      loadedConnEpoch: connStore.getConnectionEpoch(connectionId),
+    })
+    tabs.value.push(tab)
+    setActiveTab(tab.id)
+    return tab
+  }
+
+  function setDesignerTabState(
+    tabId: string,
+    patch: Partial<
+      Pick<
+        DesignerTab,
+        'mode' | 'title' | 'table' | 'activeSection' | 'dirty' | 'applying' | 'hasUnknownOutcome' | 'staleNotice' | 'loadedConnEpoch'
+      >
+    >,
+  ) {
+    const tab = findDesignerTab(tabId)
+    if (!tab) return
+    if (patch.mode !== undefined) tab.mode = patch.mode
+    if (patch.title !== undefined) tab.title = patch.title
+    if (patch.table !== undefined) tab.table = patch.table
+    if (patch.activeSection !== undefined) tab.activeSection = patch.activeSection
+    if (patch.dirty !== undefined) tab.dirty = patch.dirty
+    if (patch.applying !== undefined) tab.applying = patch.applying
+    if (patch.hasUnknownOutcome !== undefined) tab.hasUnknownOutcome = patch.hasUnknownOutcome
+    if (patch.staleNotice !== undefined) tab.staleNotice = patch.staleNotice
+    if (patch.loadedConnEpoch !== undefined) tab.loadedConnEpoch = patch.loadedConnEpoch
+  }
+
+  /**
+   * Synchronizes open BrowseTabs and schemaStore after a Table Designer migration finishes.
+   * Marks affected BrowseTabs stale (preserving local drafts) and refreshes cached schema objects
+   * whenever the migration succeeded, partially applied, or ended with an unknown outcome.
+   */
+  function applyTableDesignResult(
+    connectionId: string,
+    database: string,
+    schema: string,
+    opts: { originalTable?: string; newTable?: string; report: MigrationReport },
+  ): Promise<SchemaRefreshResult> {
+    const schemaStore = useSchemaStore()
+    const { originalTable = '', newTable = '', report } = opts
+    const anyAppliedOrUnknown =
+      report.overallStatus === 'succeeded' ||
+      report.overallStatus === 'partial_applied' ||
+      report.overallStatus === 'outcome_unknown' ||
+      report.requireInspectDdl ||
+      (report.stepResults ?? []).some(
+        (s) => s.outcome === StepOutcome.StepApplied || s.outcome === StepOutcome.StepOutcomeUnknown,
+      )
+
+    if (!anyAppliedOrUnknown) {
+      const skipped = { objects: 'skipped', catalog: 'skipped' } as const
+      return Promise.resolve({ ...skipped, current: () => skipped })
+    }
+
+    const targetNames = new Set<string>()
+    if (originalTable) targetNames.add(originalTable)
+    if (newTable) targetNames.add(newTable)
+
+    const isUnknown = report.overallStatus === 'outcome_unknown' || report.requireInspectDdl
+    const renamed = Boolean(originalTable && newTable && originalTable !== newTable)
+
+    for (const t of tabs.value) {
+      if (t.kind !== 'browse') continue
+      if (!isSameDatabaseBrowseTab(t, connectionId, database)) continue
+      const isDirectTarget = t.schema === schema && targetNames.has(t.table)
+      if (!isDirectTarget && !report.mayAffectOtherTables) continue
+      if (isUnknown) {
+        markBrowseTabStale(
+          t.id,
+          `表「${t.table}」结构变更结果未知，本地草稿已保留，请先核对数据库现状后重新读取表数据。`,
+        )
+      } else if (renamed && t.table === originalTable) {
+        markBrowseTabStale(
+          t.id,
+          `表「${originalTable}」已通过表设计器重命名为「${newTable}」，当前浏览页数据已过期，请重新读取或打开新表。`,
+        )
+      } else {
+        markBrowseTabStale(
+          t.id,
+          `表「${t.table}」结构已通过表设计器更新，当前浏览页数据已过期，请重新读取表数据后再编辑。`,
+        )
+      }
+    }
+
+    const effectiveDb = schemaStore.resolveEffectiveDatabase(connectionId, database)
+    return schemaStore.refreshSchemaAfterDDL(connectionId, effectiveDb, schema, { reloadObjects: true })
+  }
+
+  async function closeTabsByConnection(
+    connectionId: string,
+    opts?: { keepUnresolvedDesigner?: boolean },
+  ): Promise<boolean> {
+    // Atomic all-or-nothing guard: if any tab on this connection is currently applying/submitting,
+    // reject immediately without closing ANY tab.
+    if (hasSubmittingTabs(connectionId)) {
+      return false
+    }
+    const shouldKeep = (t: WorkspaceTab) =>
+      Boolean(opts?.keepUnresolvedDesigner && t.kind === 'designer' && t.hasUnknownOutcome)
+    const toClose = tabs.value
+      .filter((t) => t.connectionId === connectionId && !shouldKeep(t))
+      .map((t) => t.id)
     for (const id of toClose) {
       await closeTab(id)
     }
+    return !tabs.value.some((t) => t.connectionId === connectionId && !shouldKeep(t))
   }
 
   async function openOverviewQuery(tabId: string, objectName?: string): Promise<QueryTab | null> {
     const tab = findOverviewTab(tabId)
     if (!tab) return null
     const connStore = useConnectionsStore()
+    if (connStore.isPendingTeardown(tab.connectionId)) return null
     let active = connStore.getActive(tab.connectionId)
     if (!active) {
       const connected = await connStore.connect(tab.connectionId)
@@ -2752,6 +3048,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   ): Promise<QueryTab | null> {
     const connStore = useConnectionsStore()
     const schemaStore = useSchemaStore()
+    if (connStore.isPendingTeardown(connectionId)) return null
     let active = connStore.getActive(connectionId)
     if (!active) {
       const connected = await connStore.connect(connectionId)
@@ -2793,6 +3090,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   async function openDatabaseQuery(connectionId: string, database: string): Promise<QueryTab | null> {
     const connStore = useConnectionsStore()
     const schemaStore = useSchemaStore()
+    if (connStore.isPendingTeardown(connectionId)) return null
     let active = connStore.getActive(connectionId)
     if (!active) {
       const connected = await connStore.connect(connectionId)
@@ -2835,7 +3133,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         return
       }
       const active = connStore.getActive(tab.connectionId)
-      if (active?.capabilities.hasSchemas && tab.database && tab.kind === 'browse') {
+      if (active?.capabilities.hasSchemas && tab.database && (tab.kind === 'browse' || tab.kind === 'designer')) {
         notifySchemaReselectRequired()
         return
       }
@@ -2867,11 +3165,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     activeTab,
     findBrowseTab,
     findOverviewTab,
+    findDesignerTab,
     isQueryTabDirty,
     isQueryTabReady,
     isBrowseTabDirty,
+    isDesignerTabDirty,
     hasSubmittingTabs,
     hasCommitUnknownTabs,
+    hasUnresolvedDesignerTabs,
     hasBrowseDraftsForConnection,
     isBrowseTabStale,
     hasDirtyOrRunningTabs,
@@ -2880,6 +3181,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     markBrowseTabStale,
     applySessionStateEvent,
     openTableBrowse,
+    openTableDesigner,
+    setDesignerTabState,
+    applyTableDesignResult,
     openDatabaseOverview,
     refreshOverviewTab,
     handleInvalidatedSchemas,

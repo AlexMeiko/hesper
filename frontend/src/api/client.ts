@@ -4,6 +4,7 @@ import {
   type AppError,
   type ApplyGridChangesRequest,
   type ApplyGridChangesResponse,
+  type ApplyTableDesignRequest,
   type BrowseTableRequest,
   type BrowseTableResponse,
   type CancelExecutionResponse,
@@ -43,6 +44,9 @@ import {
   type SaveConnectionRequest,
   type SchemaInfo,
   type SessionStateEvent,
+  type TableDesignPlan,
+  type TableDesignPlanRequest,
+  type TableDesignSpec,
   type TableDetail,
   type TableSummary,
   type TabSessionInfo,
@@ -61,6 +65,7 @@ const connBinding = () => import('@bindings/hesper/internal/binding/connectionbi
 const schemaBinding = () => import('@bindings/hesper/internal/binding/schemabinding')
 const queryBinding = () => import('@bindings/hesper/internal/binding/querybinding')
 const changeBinding = () => import('@bindings/hesper/internal/binding/changebinding')
+const designerBinding = () => import('@bindings/hesper/internal/binding/designerbinding')
 const transferBinding = () => import('@bindings/hesper/internal/binding/transferbinding')
 
 export function isAppError(err: unknown): err is AppError {
@@ -447,6 +452,71 @@ export const api = {
     saveSecret: boolean,
   ): Promise<TransferResult> {
     return call(async () => (await transferBinding()).ImportTableDataWithSSHSecret(req, sshSecret, saveSecret))
+  },
+
+  // --- Transparent Table Designer (PR #18) ---
+  async loadTableDesign(connID: string, db: string, schema: string, table: string): Promise<TableDesignSpec> {
+    const res = await call(async () => (await designerBinding()).LoadTableDesign(connID, db, schema, table))
+    if (!res) {
+      throw { code: ErrorCode.ErrInternal, message: '未获取到表结构设计数据', retrySafe: false } satisfies AppError
+    }
+    return res
+  },
+  async loadTableDesignWithSSHSecret(
+    connID: string,
+    db: string,
+    schema: string,
+    table: string,
+    sshSecret: string,
+    saveSecret: boolean,
+  ): Promise<TableDesignSpec> {
+    const res = await call(async () =>
+      (await designerBinding()).LoadTableDesignWithSSHSecret(connID, db, schema, table, sshSecret, saveSecret),
+    )
+    if (!res) {
+      throw { code: ErrorCode.ErrInternal, message: '未获取到表结构设计数据', retrySafe: false } satisfies AppError
+    }
+    return res
+  },
+  async previewTableDesign(req: TableDesignPlanRequest): Promise<TableDesignPlan> {
+    const res = await call(async () => (await designerBinding()).PreviewTableDesign(req))
+    if (!res) {
+      throw { code: ErrorCode.ErrInternal, message: '未获取到迁移计划预览', retrySafe: false } satisfies AppError
+    }
+    return res
+  },
+  async previewTableDesignWithSSHSecret(
+    req: TableDesignPlanRequest,
+    sshSecret: string,
+    saveSecret: boolean,
+  ): Promise<TableDesignPlan> {
+    const res = await call(async () =>
+      (await designerBinding()).PreviewTableDesignWithSSHSecret(req, sshSecret, saveSecret),
+    )
+    if (!res) {
+      throw { code: ErrorCode.ErrInternal, message: '未获取到迁移计划预览', retrySafe: false } satisfies AppError
+    }
+    return res
+  },
+  async applyTableDesign(req: ApplyTableDesignRequest): Promise<MigrationReport> {
+    const res = await call(async () => (await designerBinding()).ApplyTableDesign(req))
+    if (!res) {
+      throw { code: ErrorCode.ErrInternal, message: '未获取到表结构变更执行报告', retrySafe: false } satisfies AppError
+    }
+    return res
+  },
+  async applyTableDesignWithSSHSecret(
+    req: ApplyTableDesignRequest,
+    sshSecret: string,
+    saveSecret: boolean,
+  ): Promise<MigrationReport> {
+    const res = await call(async () =>
+      (await designerBinding()).ApplyTableDesignWithSSHSecret(req, sshSecret, saveSecret),
+    )
+    if (!res) {
+      throw { code: ErrorCode.ErrInternal, message: '未获取到表结构变更执行报告', retrySafe: false } satisfies AppError
+    }
+    return res
   },
 
   // --- Background Wails Events ---

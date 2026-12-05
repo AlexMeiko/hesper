@@ -21,6 +21,7 @@ import {
   Shield,
   Table2,
   Trash2,
+  Wrench,
 } from 'lucide-vue-next'
 import { parseAppError } from '@/api/client'
 import {
@@ -125,7 +126,8 @@ function openView(node: Extract<TreeNode, { kind: 'view' }>) {
     })
     return
   }
-  void wsStore.openTableBrowse(node.connId, node.db, node.schema, node.view.name)
+  const objectKind = node.view.kind === 'matview' ? 'mview' : 'view'
+  void wsStore.openTableBrowse(node.connId, node.db, node.schema, node.view.name, objectKind)
 }
 
 function pushObjectNodes(
@@ -621,14 +623,29 @@ async function onDisconnect(connId: string) {
       cancelLabel: '保留连接',
     })
     if (!confirmed) return
-    if (hasActiveTransfer) {
-      await transferStore.cancelActiveTransfers(connId)
-    }
   }
-  expandedConns.value[connId] = false
-  await connStore.disconnect(connId, {
-    beforeClose: () => wsStore.closeTabsByConnection(connId),
+  const disconnected = await connStore.disconnect(connId, {
+    canProceed: () => !wsStore.hasSubmittingTabs(connId),
+    beforeClose: async () => {
+      // Runs AFTER pendingTeardown is set (preventing new TableDesigner Apply from starting):
+      // check submitting/applying tabs BEFORE canceling any transfer or closing any tab!
+      if (wsStore.hasSubmittingTabs(connId)) {
+        uiStore.notify('warning', '该连接有变更正在提交中', '请等待当前提交结果返回后再断开连接')
+        return false
+      }
+      if (hasActiveTransfer || transferStore.hasActiveTransfers(connId)) {
+        await transferStore.cancelActiveTransfers(connId)
+      }
+      if (wsStore.hasSubmittingTabs(connId)) {
+        uiStore.notify('warning', '该连接有变更正在提交中', '请等待当前提交结果返回后再断开连接')
+        return false
+      }
+      return wsStore.closeTabsByConnection(connId, { keepUnresolvedDesigner: true })
+    },
   })
+  if (disconnected) {
+    expandedConns.value[connId] = false
+  }
 }
 
 async function onDelete(conn: ConnectionDTO) {
@@ -637,33 +654,57 @@ async function onDelete(conn: ConnectionDTO) {
     return
   }
   const hasUnknown = wsStore.hasCommitUnknownTabs(conn.id)
+  const hasUnresolvedDesigner = wsStore.hasUnresolvedDesignerTabs(conn.id)
   const hasActiveTransfer = transferStore.hasActiveTransfers(conn.id)
   const hasDirty = wsStore.hasDirtyOrRunningTabs(conn.id)
   const confirmed = await uiStore.requestConfirm({
-    title: hasUnknown
-      ? '删除含待核对批次的连接'
-      : hasActiveTransfer
-        ? '删除含运行中 SQL 传输的连接'
-        : '删除连接配置',
-    message: hasUnknown
-      ? `确定删除连接「${conn.name}」吗？该连接存在提交结果未知的待核对批次，数据库可能已提交，删除并关闭标签后将丢失本地冻结的核对摘要 (不会影响目标数据库数据)。`
-      : hasActiveTransfer
-        ? `确定删除连接「${conn.name}」吗？该连接存在正在进行的 SQL 导出或导入任务，删除前将请求取消并中断传输 (不会影响已写入的目标数据库数据)。`
-        : hasDirty
-          ? `确定删除连接「${conn.name}」吗？该连接下仍有运行中查询或未提交的编辑草稿将被一并关闭 (不会影响目标数据库数据)。`
-          : `确定删除连接「${conn.name}」吗？ (仅删除本地配置，不会影响目标数据库数据)`,
+    title:
+      hasUnknown && hasUnresolvedDesigner
+        ? '删除含待核对批次与未知表变更的连接'
+        : hasUnknown
+          ? '删除含待核对批次的连接'
+          : hasUnresolvedDesigner
+            ? '删除含结果未知表设计变更的连接'
+            : hasActiveTransfer
+              ? '删除含运行中 SQL 传输的连接'
+              : '删除连接配置',
+    message:
+      hasUnknown && hasUnresolvedDesigner
+        ? `确定删除连接「${conn.name}」吗？该连接同时存在提交结果未知的网格待核对批次与表设计器未知变更，删除并关闭全部标签后将丢失本地冻结的网格核对摘要，以及表设计器迁移报告与同端点核实恢复入口 (不会影响目标数据库数据)。`
+        : hasUnknown
+          ? `确定删除连接「${conn.name}」吗？该连接存在提交结果未知的待核对批次，数据库可能已提交，删除并关闭标签后将丢失本地冻结的核对摘要 (不会影响目标数据库数据)。`
+          : hasUnresolvedDesigner
+            ? `确定删除连接「${conn.name}」吗？该连接存在尚未完成核实的表设计器结果未知变更，删除并关闭标签后将丢弃表设计器迁移报告、草稿与同端点核实恢复入口 (不会影响目标数据库数据)。`
+            : hasActiveTransfer
+              ? `确定删除连接「${conn.name}」吗？该连接存在正在进行的 SQL 导出或导入任务，删除前将请求取消并中断传输 (不会影响已写入的目标数据库数据)。`
+              : hasDirty
+                ? `确定删除连接「${conn.name}」吗？该连接下仍有运行中查询或未提交的编辑草稿将被一并关闭 (不会影响目标数据库数据)。`
+                : `确定删除连接「${conn.name}」吗？ (仅删除本地配置，不会影响目标数据库数据)`,
     tone: 'danger',
     confirmLabel: '删除连接',
     cancelLabel: '取消',
   })
   if (!confirmed) return
-  if (hasActiveTransfer) {
-    await transferStore.cancelActiveTransfers(conn.id)
-  }
-  expandedConns.value[conn.id] = false
-  await connStore.deleteConnection(conn.id, {
-    beforeDelete: () => wsStore.closeTabsByConnection(conn.id),
+  const deleted = await connStore.deleteConnection(conn.id, {
+    canProceed: () => !wsStore.hasSubmittingTabs(conn.id),
+    beforeDelete: async () => {
+      if (wsStore.hasSubmittingTabs(conn.id)) {
+        uiStore.notify('warning', '该连接有变更正在提交中', '请等待当前提交结果返回后再删除连接')
+        return false
+      }
+      if (hasActiveTransfer || transferStore.hasActiveTransfers(conn.id)) {
+        await transferStore.cancelActiveTransfers(conn.id)
+      }
+      if (wsStore.hasSubmittingTabs(conn.id)) {
+        uiStore.notify('warning', '该连接有变更正在提交中', '请等待当前提交结果返回后再删除连接')
+        return false
+      }
+      return wsStore.closeTabsByConnection(conn.id)
+    },
   })
+  if (deleted) {
+    expandedConns.value[conn.id] = false
+  }
 }
 
 const ctxMenuRef = ref<HTMLElement | null>(null)
@@ -961,8 +1002,21 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
               </div>
             </button>
 
-            <!-- Hover Quick Actions -->
-            <div class="hidden group-hover:flex items-center gap-0.5 shrink-0" @click.stop>
+            <!-- Hover / Focus Quick Actions -->
+            <div
+              class="flex items-center gap-0.5 shrink-0 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity"
+              @click.stop
+            >
+              <button
+                v-if="node.active && !node.active.capabilities.hasDatabases && !viewDefinitionsOnly(node.conn.id)"
+                type="button"
+                data-testid="explorer-conn-new-table-btn"
+                class="btn btn-ghost btn-icon-xs focus-visible:opacity-100"
+                title="新建表"
+                @click="wsStore.openTableDesigner(node.conn.id, schemaStore.resolveEffectiveDatabase(node.conn.id), '', '')"
+              >
+                <Plus class="w-3 h-3" />
+              </button>
               <button
                 v-if="!viewDefinitionsOnly(node.conn.id)"
                 type="button"
@@ -1059,7 +1113,20 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
                 {{ node.db.name }}
               </span>
             </button>
-            <div class="hidden group-hover:flex items-center gap-0.5 shrink-0" @click.stop>
+            <div
+              class="flex items-center gap-0.5 shrink-0 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity"
+              @click.stop
+            >
+              <button
+                v-if="!viewDefinitionsOnly(node.connId)"
+                type="button"
+                data-testid="explorer-db-new-table-btn"
+                class="btn btn-ghost btn-icon-xs focus-visible:opacity-100"
+                title="在此库新建表"
+                @click="wsStore.openTableDesigner(node.connId, node.db.name, '', '')"
+              >
+                <Plus class="w-3 h-3" />
+              </button>
               <button
                 v-if="!viewDefinitionsOnly(node.connId)"
                 type="button"
@@ -1119,7 +1186,20 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
                 {{ node.schema }}
               </span>
             </button>
-            <div class="hidden group-hover:flex items-center gap-0.5 shrink-0" @click.stop>
+            <div
+              class="flex items-center gap-0.5 shrink-0 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity"
+              @click.stop
+            >
+              <button
+                v-if="!viewDefinitionsOnly(node.connId)"
+                type="button"
+                data-testid="explorer-schema-new-table-btn"
+                class="btn btn-ghost btn-icon-xs focus-visible:opacity-100"
+                title="在此 Schema 新建表"
+                @click="wsStore.openTableDesigner(node.connId, node.db, node.schema, '')"
+              >
+                <Plus class="w-3 h-3" />
+              </button>
               <button
                 v-if="!viewDefinitionsOnly(node.connId)"
                 type="button"
@@ -1149,7 +1229,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
             :class="isActiveBrowseNode(node) ? 'bg-accent-soft text-accent-text font-medium' : 'hover:bg-subtle'"
             :style="{ paddingLeft: `${indentPx(node.depth)}px` }"
             :title="`${node.table.name} - 双击实时浏览表数据，右键查看更多操作`"
-            @dblclick="wsStore.openTableBrowse(node.connId, node.db, node.schema, node.table.name)"
+            @dblclick="wsStore.openTableBrowse(node.connId, node.db, node.schema, node.table.name, 'table')"
             @contextmenu="openTableContextMenu($event, node.connId, node.db, node.schema, node.table.name)"
           >
             <Table2
@@ -1167,7 +1247,16 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
             </span>
             <button
               type="button"
-              class="hidden group-hover:inline-flex btn btn-ghost btn-icon-xs shrink-0"
+              data-testid="explorer-table-design-btn"
+              class="inline-flex opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus:opacity-100 focus-visible:opacity-100 transition-opacity btn btn-ghost btn-icon-xs shrink-0"
+              title="设计表"
+              @click.stop="wsStore.openTableDesigner(node.connId, node.db, node.schema, node.table.name)"
+            >
+              <Wrench class="w-3 h-3" />
+            </button>
+            <button
+              type="button"
+              class="inline-flex opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus:opacity-100 focus-visible:opacity-100 transition-opacity btn btn-ghost btn-icon-xs shrink-0"
               title="查看结构与 DDL"
               @click.stop="
                 uiStore.openTableDdl({
@@ -1272,9 +1361,17 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
       <button
         type="button"
         class="w-full text-left px-3 py-1.5 text-xs text-ink hover:bg-subtle border-0 bg-transparent cursor-pointer"
-        @click="wsStore.openTableBrowse(ctxMenu.connId, ctxMenu.db, ctxMenu.schema, ctxMenu.table); closeContextMenu()"
+        @click="wsStore.openTableBrowse(ctxMenu.connId, ctxMenu.db, ctxMenu.schema, ctxMenu.table, 'table'); closeContextMenu()"
       >
         实时浏览数据
+      </button>
+      <button
+        type="button"
+        data-testid="explorer-ctx-design-table"
+        class="w-full text-left px-3 py-1.5 text-xs text-ink hover:bg-subtle border-0 bg-transparent cursor-pointer"
+        @click="wsStore.openTableDesigner(ctxMenu.connId, ctxMenu.db, ctxMenu.schema, ctxMenu.table); closeContextMenu()"
+      >
+        设计表
       </button>
       <button
         type="button"

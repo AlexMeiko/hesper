@@ -122,6 +122,11 @@ type FaultBehavior struct {
 	OracleDataInsertErrAtRow map[int]error // 1-indexed row number across the tx
 	OracleDataDropAfterWrite bool
 	OracleDataDropAtRow      int // if > 0, drop after wire write on this 1-indexed row
+	// Table Designer (PR #18) inspection & Oracle DDL executor hooks:
+	DesignSpecs             map[string]*dto.TableDesignSpec
+	DesignInspectErr        error
+	OnInspectDesign         func(ctx context.Context, db, schema, table string) (*dto.TableDesignSpec, error)
+	OnExecOracleDesignerDDL func(ctx context.Context, sql string) error
 }
 
 // CopyFromCall records one BulkCopyImporter.CopyFromRows invocation.
@@ -152,8 +157,16 @@ type Opener struct {
 	RowCheckLog         []string
 	CatalogCheckLog     [][]string
 	CatalogCheckItemLog []string
-	CopyFromLog         []CopyFromCall
-	OracleDataImportLog []*OracleDataImportCall
+	CopyFromLog          []CopyFromCall
+	OracleDataImportLog  []*OracleDataImportCall
+	OracleDesignerDDLLog []string
+}
+
+// OracleDesignerDDLCalls returns every recorded ExecOracleDesignerDDL statement, in order.
+func (o *Opener) OracleDesignerDDLCalls() []string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return append([]string(nil), o.OracleDesignerDDLLog...)
 }
 
 // CopyFromCalls returns every recorded CopyFromRows invocation, in order.
@@ -693,6 +706,165 @@ func (c *Conn) RollbackImportTx(ctx context.Context) error {
 		return b.OnRollbackImportTx(ctx)
 	}
 	_, err := c.Exec(ctx, driver.BoundStatement{SQL: "ROLLBACK"})
+	return err
+}
+
+var (
+	_ driver.TableDesignInspector   = (*Conn)(nil)
+	_ driver.OracleDesignerExecutor = (*Conn)(nil)
+)
+
+// InspectTableDesign implements driver.TableDesignInspector for Table Designer unit & fault-injection tests.
+func (c *Conn) InspectTableDesign(ctx context.Context, db, schema, table string) (*dto.TableDesignSpec, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	c.opener.mu.Lock()
+	b := c.opener.Behavior
+	c.opener.mu.Unlock()
+	if b.OnInspectDesign != nil {
+		return b.OnInspectDesign(ctx, db, schema, table)
+	}
+	if b.DesignInspectErr != nil {
+		return nil, b.DesignInspectErr
+	}
+	if b.DesignSpecs != nil {
+		keys := []string{table}
+		if schema != "" {
+			keys = append([]string{schema + "." + table}, keys...)
+		}
+		if db != "" {
+			keys = append([]string{db + "." + table}, keys...)
+		}
+		for _, k := range keys {
+			if spec, ok := b.DesignSpecs[k]; ok && spec != nil {
+				cp := cloneFakeTableDesignSpec(spec)
+				if c.readOnly {
+					cp.ReadOnly = true
+				}
+				return cp, nil
+			}
+		}
+		return nil, dto.NewAppError(dto.ErrNotFound, "fake table not found", table)
+	}
+	dialect := b.DetectedType
+	if dialect == "" {
+		dialect = dto.EngineFake
+	}
+	return &dto.TableDesignSpec{
+		Database:       db,
+		Schema:         schema,
+		Table:          table,
+		Dialect:        dialect,
+		Engine:         "InnoDB",
+		CreateTableSQL: fmt.Sprintf("CREATE TABLE %s (id BIGINT PRIMARY KEY, name VARCHAR(64));", table),
+		Fingerprint:    fmt.Sprintf("fake-fp:%s:%s:%s", db, schema, table),
+		ReadOnly:       c.readOnly,
+		Columns: []dto.DesignerColumn{
+			{
+				OriginalName:      "id",
+				Name:              "id",
+				DataType:          "bigint",
+				Nullable:          false,
+				PrimaryKey:        true,
+				PrimaryKeyOrdinal: 1,
+				AutoIncrement:     true,
+			},
+			{
+				OriginalName: "name",
+				Name:         "name",
+				DataType:     "varchar(64)",
+				Nullable:     true,
+			},
+		},
+		Indexes:     []dto.DesignerIndex{},
+		ForeignKeys: []dto.DesignerForeignKey{},
+		Checks:      []dto.DesignerCheck{},
+	}, nil
+}
+
+func cloneFakeTableDesignSpec(in *dto.TableDesignSpec) *dto.TableDesignSpec {
+	cp := *in
+	if in.TableIdentity != nil {
+		id := *in.TableIdentity
+		cp.TableIdentity = &id
+	}
+	if in.Columns != nil {
+		cp.Columns = make([]dto.DesignerColumn, len(in.Columns))
+		for i, col := range in.Columns {
+			if col.DefaultExpr != nil {
+				v := *col.DefaultExpr
+				col.DefaultExpr = &v
+			}
+			cp.Columns[i] = col
+		}
+	}
+	if in.Indexes != nil {
+		cp.Indexes = make([]dto.DesignerIndex, len(in.Indexes))
+		for i, idx := range in.Indexes {
+			idx.Columns = append([]string(nil), idx.Columns...)
+			if idx.PrefixLengths != nil {
+				idx.PrefixLengths = append([]int(nil), idx.PrefixLengths...)
+			}
+			cp.Indexes[i] = idx
+		}
+	}
+	if in.ForeignKeys != nil {
+		cp.ForeignKeys = make([]dto.DesignerForeignKey, len(in.ForeignKeys))
+		for i, fk := range in.ForeignKeys {
+			fk.Columns = append([]string(nil), fk.Columns...)
+			fk.RefColumns = append([]string(nil), fk.RefColumns...)
+			if fk.OnDeleteColumns != nil {
+				fk.OnDeleteColumns = append([]string(nil), fk.OnDeleteColumns...)
+			}
+			cp.ForeignKeys[i] = fk
+		}
+	}
+	if in.Checks != nil {
+		cp.Checks = append([]dto.DesignerCheck(nil), in.Checks...)
+	}
+	if in.Triggers != nil {
+		cp.Triggers = append([]dto.DesignerTrigger(nil), in.Triggers...)
+	}
+	if in.DependentViews != nil {
+		cp.DependentViews = make([]dto.DesignerDependentView, len(in.DependentViews))
+		for i, dv := range in.DependentViews {
+			dv.InsteadOfTriggers = append([]dto.DesignerTrigger(nil), dv.InsteadOfTriggers...)
+			cp.DependentViews[i] = dv
+		}
+	}
+	if in.UnsupportedReasons != nil {
+		cp.UnsupportedReasons = append([]string(nil), in.UnsupportedReasons...)
+	}
+	return &cp
+}
+
+// ExecOracleDesignerDDL implements driver.OracleDesignerExecutor for Table Designer unit & fault-injection tests.
+func (c *Conn) ExecOracleDesignerDDL(ctx context.Context, sqlText string) error {
+	c.opener.mu.Lock()
+	b := c.opener.Behavior
+	c.opener.mu.Unlock()
+	if c.readOnly || b.ReturnReadOnlyErr {
+		c.ResetWireTracker()
+		return dto.NewAppError(dto.ErrReadOnlyDenied, "fake oracle read-only denied", "read_only_connection")
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			c.ResetWireTracker()
+			return err
+		}
+	}
+	c.opener.mu.Lock()
+	c.opener.OracleDesignerDDLLog = append(c.opener.OracleDesignerDDLLog, sqlText)
+	c.opener.mu.Unlock()
+	if b.OnExecOracleDesignerDDL != nil {
+		c.ResetWireTracker()
+		return b.OnExecOracleDesignerDDL(ctx, sqlText)
+	}
+	c.ResetWireTracker()
+	_, err := c.ExecWithContext(ctx, driver.BoundStatement{SQL: sqlText})
 	return err
 }
 

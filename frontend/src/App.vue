@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted } from 'vue'
-import { Database, FilePlus2, Loader2, Plus, Table2, TerminalSquare, X } from 'lucide-vue-next'
+import { Database, FilePlus2, Loader2, Plus, Table2, TerminalSquare, Wrench, X } from 'lucide-vue-next'
 import { api } from '@/api/client'
 import { useDragResize } from '@/composables/useDragResize'
 import { useShortcuts } from '@/composables/useShortcuts'
@@ -28,6 +28,7 @@ import SqlImportModal from './components/SqlImportModal.vue'
 import SSHSecretModal from './components/SSHSecretModal.vue'
 import TableBrowseView from './components/TableBrowseView.vue'
 import TableDdlModal from './components/TableDdlModal.vue'
+import TableDesignerView from './components/TableDesignerView.vue'
 import ToastHost from './components/ToastHost.vue'
 import TopBar from './components/TopBar.vue'
 import ValueInspector from './components/ValueInspector.vue'
@@ -66,6 +67,16 @@ function tabTooltip(tab: WorkspaceTab): string {
   if (tab.kind === 'overview') {
     const c = connStore.getConnection(tab.connectionId)
     return `库管理总览 · ${c?.name || tab.connectionId} · ${tab.title}`
+  }
+  if (tab.kind === 'designer') {
+    const active = connStore.getActive(tab.connectionId)
+    const target = formatTablePath(
+      tab.database,
+      tab.schema,
+      tab.table || '新建表',
+      active?.capabilities.hasDatabases !== false,
+    )
+    return `${tab.mode === 'create' ? '新建表' : '表设计器'} · ${target}`
   }
   return tab.title
 }
@@ -144,9 +155,13 @@ onUnmounted(() => {
               <!-- Environment Color Indicator -->
               <span class="w-1.5 h-3.5 rounded-full shrink-0" :style="{ background: tabEnvColor(tab.connectionId) }" />
 
-              <Loader2 v-if="tab.kind === 'query' && tab.running" class="w-3.5 h-3.5 shrink-0 animate-spin text-accent" />
+              <Loader2
+                v-if="(tab.kind === 'query' && tab.running) || (tab.kind === 'designer' && tab.applying)"
+                class="w-3.5 h-3.5 shrink-0 animate-spin text-accent"
+              />
               <Table2 v-else-if="tab.kind === 'browse'" class="w-3.5 h-3.5 shrink-0 text-success" />
               <Database v-else-if="tab.kind === 'overview'" class="w-3.5 h-3.5 shrink-0 text-accent" />
+              <Wrench v-else-if="tab.kind === 'designer'" class="w-3.5 h-3.5 shrink-0 text-warning" />
               <TerminalSquare v-else class="w-3.5 h-3.5 shrink-0 text-accent" />
 
               <span class="truncate font-medium">{{ tab.title }}</span>
@@ -156,6 +171,12 @@ onUnmounted(() => {
                 data-testid="browse-tab-dirty-dot"
                 class="w-2 h-2 rounded-full bg-warning shrink-0"
                 title="存在未提交或待核对的表格草稿"
+              />
+              <span
+                v-else-if="tab.kind === 'designer' && tab.dirty"
+                data-testid="designer-tab-dirty-dot"
+                class="w-2 h-2 rounded-full bg-warning shrink-0"
+                title="表结构设计存在未应用的修改"
               />
             </button>
 
@@ -186,6 +207,7 @@ onUnmounted(() => {
               >
                 <TableBrowseView v-if="tab.kind === 'browse'" :tab="tab" :active="wsStore.activeTabId === tab.id" />
                 <DatabaseOverviewView v-else-if="tab.kind === 'overview'" :tab="tab" :active="wsStore.activeTabId === tab.id" />
+                <TableDesignerView v-else-if="tab.kind === 'designer'" :tab="tab" :active="wsStore.activeTabId === tab.id" />
                 <QueryTabView v-else :tab="tab" :active="wsStore.activeTabId === tab.id" />
               </div>
             </template>
