@@ -1,0 +1,1030 @@
+package designer_test
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"net"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	_ "github.com/go-sql-driver/mysql"
+	"github.com/jackc/pgx/v5"
+	go_ora "github.com/sijms/go-ora/v3"
+	_ "modernc.org/sqlite"
+
+	"hesper/internal/designer"
+	"hesper/internal/driver"
+	mysqldrv "hesper/internal/driver/mysql"
+	oracledrv "hesper/internal/driver/oracle"
+	pgdrv "hesper/internal/driver/postgres"
+	sqlitedrv "hesper/internal/driver/sqlite"
+	"hesper/internal/dto"
+	"hesper/internal/repository"
+	"hesper/internal/resultbuf"
+	"hesper/internal/secret"
+	"hesper/internal/service"
+	"hesper/internal/session"
+	"hesper/internal/tunnel"
+)
+
+type realDesignerStack struct {
+	connSvc     *service.ConnectionService
+	designerSvc *service.DesignerService
+	sessMgr     *session.Manager
+	tmpDir      string
+}
+
+func newRealDesignerStack(t *testing.T) *realDesignerStack {
+	t.Helper()
+	dir := t.TempDir()
+	localDB, err := repository.OpenLocalDB(filepath.Join(dir, "app.db"))
+	if err != nil {
+		t.Fatalf("open local app.db: %v", err)
+	}
+	t.Cleanup(func() { _ = localDB.Close() })
+
+	reg := driver.NewRegistry()
+	reg.Register(sqlitedrv.NewOpener())
+	reg.Register(mysqldrv.NewOpener(dto.EngineMySQL))
+	reg.Register(mysqldrv.NewOpener(dto.EngineMariaDB))
+	reg.Register(pgdrv.NewOpener())
+	reg.Register(oracledrv.NewOpener())
+
+	resMgr := resultbuf.NewManager(resultbuf.Options{SpillDir: filepath.Join(dir, "spill")})
+	t.Cleanup(resMgr.CloseAll)
+
+	connSvc := service.NewConnectionService(localDB, secret.NewFileOnlyStore(dir), nil, resMgr)
+	sessMgr := session.NewManager(reg, connSvc.ResolveConfig)
+	tunnelMgr := tunnel.NewManager(localDB, sessMgr.MarkConnectionLost)
+	connSvc.SetSessionManager(sessMgr)
+	connSvc.SetTunnelManager(tunnelMgr)
+	t.Cleanup(func() {
+		sessMgr.CloseAll()
+		tunnelMgr.CloseAll()
+	})
+
+	designerSvc := service.NewDesignerService(sessMgr)
+	designerSvc.SetTargetSnapshotInspector(connSvc.InspectTargetSnapshot)
+	designerSvc.SetSSHSecretPreparer(connSvc.PrepareRuntimeSSHCredential)
+
+	return &realDesignerStack{
+		connSvc:     connSvc,
+		designerSvc: designerSvc,
+		sessMgr:     sessMgr,
+		tmpDir:      dir,
+	}
+}
+
+func saveDesignerConn(t *testing.T, svc *service.ConnectionService, req dto.SaveConnectionRequest) dto.ConnectionDTO {
+	t.Helper()
+	p, err := svc.SaveConnection(context.Background(), req)
+	if err != nil {
+		t.Fatalf("SaveConnection(%s): %v", req.Name, err)
+	}
+	return p
+}
+
+func designerSuffix() string {
+	return strconv.FormatInt(time.Now().UnixNano(), 36)
+}
+
+func strP(s string) *string { return &s }
+
+func requireRealDesignerEndpoint(t *testing.T, label, host string, port int) {
+	t.Helper()
+	strict := os.Getenv("HESPER_REQUIRE_REAL_DB") == "1"
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
+	conn, err := net.DialTimeout("tcp", addr, 1500*time.Millisecond)
+	if err != nil {
+		if strict {
+			t.Fatalf("%s at %s unreachable while HESPER_REQUIRE_REAL_DB=1: %v", label, addr, err)
+		}
+		t.Skipf("%s at %s unreachable (%v); start docker-compose.test.yml to run real DB designer tests", label, addr, err)
+	}
+	_ = conn.Close()
+}
+
+// =============================================================================
+// Gate 4 Real SQLite 3.54.1 Regression (ALWAYS runs locally & in CI!)
+// Exercises:
+//   - CREATE TABLE + native fast path (RequiresTableRebuild == false)
+//   - Full 12-Step Safe Table Rebuild preserving:
+//   - existing data + renamed column mapping + generated column skip
+//   - standalone indexes & table audit triggers
+//   - dependent writable view `v_items` + chained view `v_items_summary`
+//   - EVERY `INSTEAD OF INSERT` & `INSTEAD OF UPDATE` trigger on `v_items`
+//   - inserting & updating through `v_items` AFTER rebuild mutates rebuilt base table!
+//   - Failing rebuild #1 (NOT NULL without default) -> OverallStatus == "rolled_back",
+//     all prior steps StepRolledBack, original table + v_items + INSTEAD OF triggers 100% intact!
+//   - Failing rebuild #2 (PRAGMA foreign_key_check violation) -> OverallStatus == "rolled_back",
+//     all prior steps StepRolledBack, original table + v_items + INSTEAD OF triggers 100% intact!
+//
+// =============================================================================
+func TestRealDBDesigner_SQLiteWritableViewRebuildAndRollback(t *testing.T) {
+	ctx := context.Background()
+	st := newRealDesignerStack(t)
+
+	dbPath := filepath.Join(st.tmpDir, "gate4_sqlite.db")
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rawDB.Close() })
+
+	seedSQL := `
+		PRAGMA foreign_keys = ON;
+		CREATE TABLE categories (
+			id INTEGER PRIMARY KEY,
+			label TEXT NOT NULL
+		);
+		INSERT INTO categories (id, label) VALUES (1, 'Books'), (2, 'Hardware');
+
+		CREATE TABLE audit_log (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			item_name TEXT NOT NULL
+		);
+
+		CREATE TABLE items (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			cat_id INTEGER NOT NULL REFERENCES categories(id),
+			name TEXT,
+			note TEXT,
+			price REAL NOT NULL DEFAULT 0,
+			orphan_ref INTEGER,
+			doubled REAL GENERATED ALWAYS AS (price * 2) STORED
+		);
+		CREATE INDEX idx_items_cat ON items (cat_id);
+
+		CREATE TRIGGER trg_items_audit
+		AFTER INSERT ON items
+		BEGIN
+			INSERT INTO audit_log (item_name) VALUES (NEW.name);
+		END;
+
+		CREATE VIEW v_items AS
+		SELECT id, cat_id, name, price FROM items;
+
+		CREATE TRIGGER trg_v_items_ins
+		INSTEAD OF INSERT ON v_items
+		BEGIN
+			INSERT INTO items (cat_id, name, price) VALUES (NEW.cat_id, NEW.name, NEW.price);
+		END;
+
+		CREATE TRIGGER trg_v_items_upd
+		INSTEAD OF UPDATE ON v_items
+		BEGIN
+			UPDATE items SET name = NEW.name, price = NEW.price WHERE id = OLD.id;
+		END;
+
+		CREATE VIEW v_items_summary AS
+		SELECT cat_id, COUNT(*) AS cnt, SUM(price) AS total_price FROM v_items GROUP BY cat_id;
+
+		INSERT INTO items (cat_id, name, note, price, orphan_ref) VALUES
+			(1, 'Go Book', 'first edition', 49.5, 9999),
+			(2, 'SSD', 'nvme', 120.0, 9999);
+	`
+	if _, err := rawDB.Exec(seedSQL); err != nil {
+		t.Fatalf("seed SQLite fixture: %v", err)
+	}
+
+	connDTO := saveDesignerConn(t, st.connSvc, dto.SaveConnectionRequest{
+		Name:   "sqlite-gate4-rw",
+		Driver: dto.EngineSQLite,
+		Params: dto.ConnectionParams{FilePath: dbPath},
+	})
+
+	// 1. Load live table design and verify dependent views & INSTEAD OF triggers were captured!
+	spec, err := st.designerSvc.LoadTableDesign(ctx, connDTO.ID, "main", "", "items")
+	if err != nil {
+		t.Fatalf("LoadTableDesign(items): %v", err)
+	}
+	if len(spec.DependentViews) != 2 || spec.DependentViews[0].Name != "v_items" || spec.DependentViews[1].Name != "v_items_summary" {
+		t.Fatalf("expected dependent views [v_items, v_items_summary] in dependency order, got: %+v", spec.DependentViews)
+	}
+	if len(spec.DependentViews[0].InsteadOfTriggers) != 2 {
+		t.Fatalf("expected 2 INSTEAD OF triggers on v_items, got: %+v", spec.DependentViews[0].InsteadOfTriggers)
+	}
+	if len(spec.Triggers) != 1 || spec.Triggers[0].Name != "trg_items_audit" {
+		t.Fatalf("expected table trigger trg_items_audit, got: %+v", spec.Triggers)
+	}
+
+	// 2. Plan & apply 12-Step Safe Table Rebuild:
+	//    - Change `name` to NOT NULL
+	//    - Change `price` type REAL -> NUMERIC
+	//    - Rename `note` -> `remarks`
+	//    - Add new column `sku TEXT NOT NULL DEFAULT 'UNSET'`
+	//    - Add CHECK `price >= 0`
+	//    - Add standalone index `idx_items_sku`
+	draft := *spec
+	draft.Columns = append([]dto.DesignerColumn(nil), spec.Columns...)
+	draft.Indexes = append([]dto.DesignerIndex(nil), spec.Indexes...)
+	draft.ForeignKeys = append([]dto.DesignerForeignKey(nil), spec.ForeignKeys...)
+	draft.Checks = append([]dto.DesignerCheck(nil), spec.Checks...)
+
+	for i := range draft.Columns {
+		switch draft.Columns[i].Name {
+		case "name":
+			draft.Columns[i].Nullable = false
+		case "price":
+			draft.Columns[i].DataType = "NUMERIC"
+		case "note":
+			draft.Columns[i].Name = "remarks"
+		}
+	}
+	draft.Columns = append(draft.Columns, dto.DesignerColumn{
+		Name: "sku", DataType: "TEXT", Nullable: false, DefaultExpr: strP("'UNSET'"),
+	})
+	draft.Checks = append(draft.Checks, dto.DesignerCheck{
+		Name: "chk_items_price_nonneg", Expression: "price >= 0",
+	})
+	draft.Indexes = append(draft.Indexes, dto.DesignerIndex{
+		Name: "idx_items_sku", Columns: []string{"sku"},
+	})
+
+	plan, err := st.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+		ConnectionID:        connDTO.ID,
+		Database:            "main",
+		Mode:                dto.TableDesignModeAlter,
+		OriginalTable:       "items",
+		Draft:               draft,
+		OriginalFingerprint: spec.Fingerprint,
+	})
+	if err != nil {
+		t.Fatalf("PreviewTableDesign(rebuild): %v", err)
+	}
+	if !plan.CanApply || !plan.RequiresTableRebuild || plan.PlanAtomicity != dto.AtomicityTransactional {
+		t.Fatalf("expected CanApply=true, RequiresTableRebuild=true, Transactional: %+v", plan)
+	}
+	if !slices.Equal(plan.AffectedViews, []string{"v_items", "v_items_summary"}) {
+		t.Fatalf("unexpected AffectedViews: %v", plan.AffectedViews)
+	}
+	for _, wantTrig := range []string{"trg_items_audit", "trg_v_items_ins", "trg_v_items_upd"} {
+		if !slices.Contains(plan.AffectedTriggers, wantTrig) {
+			t.Fatalf("AffectedTriggers missing %q: %v", wantTrig, plan.AffectedTriggers)
+		}
+	}
+
+	rep, err := st.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+		ConnectionID:        connDTO.ID,
+		Database:            "main",
+		Mode:                dto.TableDesignModeAlter,
+		OriginalTable:       "items",
+		Draft:               draft,
+		OriginalFingerprint: plan.OriginalFingerprint,
+		TargetSnapshot:      plan.TargetSnapshot,
+	})
+	if err != nil {
+		t.Fatalf("ApplyTableDesign(rebuild): %v", err)
+	}
+	if rep.OverallStatus != "succeeded" || rep.SucceededCount != len(plan.Steps) || rep.RequireInspectDDL {
+		t.Fatalf("expected succeeded rebuild report, got: %+v", rep)
+	}
+
+	// Verify existing rows, renamed `remarks`, new default `sku`, and recomputed generated `doubled`!
+	var gotName, gotRemarks, gotSKU string
+	var gotPrice, gotDoubled float64
+	if err := rawDB.QueryRow(`SELECT name, remarks, sku, price, doubled FROM items WHERE id = 1`).
+		Scan(&gotName, &gotRemarks, &gotSKU, &gotPrice, &gotDoubled); err != nil {
+		t.Fatalf("query rebuilt row 1: %v", err)
+	}
+	if gotName != "Go Book" || gotRemarks != "first edition" || gotSKU != "UNSET" || gotPrice != 49.5 || gotDoubled != 99.0 {
+		t.Fatalf("rebuilt row 1 mismatch: name=%q remarks=%q sku=%q price=%v doubled=%v",
+			gotName, gotRemarks, gotSKU, gotPrice, gotDoubled)
+	}
+
+	// Verify chained view `v_items_summary` still queries accurately!
+	var sumCnt int
+	var sumPrice float64
+	if err := rawDB.QueryRow(`SELECT cnt, total_price FROM v_items_summary WHERE cat_id = 1`).Scan(&sumCnt, &sumPrice); err != nil {
+		t.Fatalf("query v_items_summary after rebuild: %v", err)
+	}
+	if sumCnt != 1 || sumPrice != 49.5 {
+		t.Fatalf("v_items_summary mismatch: cnt=%d total=%v", sumCnt, sumPrice)
+	}
+
+	// CRITICAL GATE 4 REGRESSION: INSERT & UPDATE directly through writable view `v_items`
+	// MUST STILL trigger `INSTEAD OF INSERT` & `INSTEAD OF UPDATE` and mutate rebuilt base table `items`!
+	if _, err := rawDB.Exec(`INSERT INTO v_items (cat_id, name, price) VALUES (1, 'Rust Book', 55.0)`); err != nil {
+		t.Fatalf("INSTEAD OF INSERT through v_items failed after rebuild: %v", err)
+	}
+	var insertedCount int
+	if err := rawDB.QueryRow(`SELECT COUNT(*) FROM items WHERE name = 'Rust Book' AND sku = 'UNSET'`).Scan(&insertedCount); err != nil || insertedCount != 1 {
+		t.Fatalf("expected Rust Book inserted into rebuilt items via v_items, cnt=%d err=%v", insertedCount, err)
+	}
+	// Table audit trigger `trg_items_audit` must also have fired on the rebuilt table!
+	var auditCnt int
+	if err := rawDB.QueryRow(`SELECT COUNT(*) FROM audit_log WHERE item_name = 'Rust Book'`).Scan(&auditCnt); err != nil || auditCnt != 1 {
+		t.Fatalf("expected trg_items_audit to fire after rebuild, auditCnt=%d err=%v", auditCnt, err)
+	}
+	if _, err := rawDB.Exec(`UPDATE v_items SET name = 'Rust Book 2e', price = 60.0 WHERE name = 'Rust Book'`); err != nil {
+		t.Fatalf("INSTEAD OF UPDATE through v_items failed after rebuild: %v", err)
+	}
+	var updPrice float64
+	if err := rawDB.QueryRow(`SELECT price FROM items WHERE name = 'Rust Book 2e'`).Scan(&updPrice); err != nil || updPrice != 60.0 {
+		t.Fatalf("expected v_items INSTEAD OF UPDATE to mutate rebuilt items, price=%v err=%v", updPrice, err)
+	}
+
+	// 3. Failing Rebuild #1: Add NOT NULL column with NO default on populated table -> atomic rollback!
+	specAfter, err := st.designerSvc.LoadTableDesign(ctx, connDTO.ID, "main", "", "items")
+	if err != nil {
+		t.Fatalf("reload items after rebuild: %v", err)
+	}
+	failNotNullDraft := *specAfter
+	failNotNullDraft.Columns = append([]dto.DesignerColumn(nil), specAfter.Columns...)
+	failNotNullDraft.Columns = append(failNotNullDraft.Columns, dto.DesignerColumn{
+		Name: "required_no_default", DataType: "TEXT", Nullable: false,
+	})
+	failPlan1, err := st.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+		ConnectionID: connDTO.ID, Database: "main", Mode: dto.TableDesignModeAlter,
+		OriginalTable: "items", Draft: failNotNullDraft, OriginalFingerprint: specAfter.Fingerprint,
+	})
+	if err != nil || !failPlan1.CanApply || !failPlan1.RequiresTableRebuild {
+		t.Fatalf("preview failNotNull failed: plan=%+v err=%v", failPlan1, err)
+	}
+	failRep1, err := st.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+		ConnectionID: connDTO.ID, Database: "main", Mode: dto.TableDesignModeAlter,
+		OriginalTable: "items", Draft: failNotNullDraft,
+		OriginalFingerprint: failPlan1.OriginalFingerprint, TargetSnapshot: failPlan1.TargetSnapshot,
+	})
+	if err != nil {
+		t.Fatalf("ApplyTableDesign(failNotNull) unexpected err: %v", err)
+	}
+	if failRep1.OverallStatus != "rolled_back" || failRep1.FailedCount != 1 || failRep1.RequireInspectDDL {
+		t.Fatalf("expected rolled_back on NOT NULL violation, got: %+v", failRep1)
+	}
+	failedIdx1 := -1
+	for i, s := range failRep1.StepResults {
+		if s.Outcome == dto.StepFailed {
+			failedIdx1 = i
+			break
+		}
+	}
+	if failedIdx1 <= 0 {
+		t.Fatalf("expected failure after at least step 0, got failedIdx=%d: %+v", failedIdx1, failRep1.StepResults)
+	}
+	for i := 0; i < failedIdx1; i++ {
+		if failRep1.StepResults[i].Outcome != dto.StepRolledBack {
+			t.Errorf("prior step %d outcome=%s, want rolled_back", i, failRep1.StepResults[i].Outcome)
+		}
+	}
+
+	// 4. Failing Rebuild #2: Add FK referencing categories(id) on `orphan_ref` (value 9999) ->
+	//    PRAGMA foreign_key_check catches violation & atomically rolls back entire rebuild!
+	failFKDraft := *specAfter
+	failFKDraft.ForeignKeys = append([]dto.DesignerForeignKey(nil), specAfter.ForeignKeys...)
+	failFKDraft.ForeignKeys = append(failFKDraft.ForeignKeys, dto.DesignerForeignKey{
+		Name: "fk_orphan_cat", Columns: []string{"orphan_ref"}, RefTable: "categories", RefColumns: []string{"id"},
+	})
+	failPlan2, err := st.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+		ConnectionID: connDTO.ID, Database: "main", Mode: dto.TableDesignModeAlter,
+		OriginalTable: "items", Draft: failFKDraft, OriginalFingerprint: specAfter.Fingerprint,
+	})
+	if err != nil || !failPlan2.CanApply || !failPlan2.RequiresTableRebuild {
+		t.Fatalf("preview failFK failed: plan=%+v err=%v", failPlan2, err)
+	}
+	failRep2, err := st.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+		ConnectionID: connDTO.ID, Database: "main", Mode: dto.TableDesignModeAlter,
+		OriginalTable: "items", Draft: failFKDraft,
+		OriginalFingerprint: failPlan2.OriginalFingerprint, TargetSnapshot: failPlan2.TargetSnapshot,
+	})
+	if err != nil {
+		t.Fatalf("ApplyTableDesign(failFK) unexpected err: %v", err)
+	}
+	if failRep2.OverallStatus != "rolled_back" || failRep2.FailedCount != 1 || failRep2.RequireInspectDDL {
+		t.Fatalf("expected rolled_back on PRAGMA foreign_key_check violation, got: %+v", failRep2)
+	}
+	lastStep := len(failRep2.StepResults) - 1
+	if failRep2.StepResults[lastStep].Outcome != dto.StepFailed {
+		t.Fatalf("expected final PRAGMA foreign_key_check step to fail, got: %+v", failRep2.StepResults[lastStep])
+	}
+	for i := 0; i < lastStep; i++ {
+		if failRep2.StepResults[i].Outcome != dto.StepRolledBack {
+			t.Errorf("prior step %d outcome=%s, want rolled_back", i, failRep2.StepResults[i].Outcome)
+		}
+	}
+
+	// Verify original table data, views, AND INSTEAD OF triggers remain 100% intact & writable after both rollbacks!
+	var rowCount int
+	if err := rawDB.QueryRow(`SELECT COUNT(*) FROM items`).Scan(&rowCount); err != nil || rowCount != 3 {
+		t.Fatalf("expected 3 intact rows after rollbacks, got %d err=%v", rowCount, err)
+	}
+	if _, err := rawDB.Exec(`INSERT INTO v_items (cat_id, name, price) VALUES (2, 'Monitor', 299.0)`); err != nil {
+		t.Fatalf("writable view v_items INSTEAD OF INSERT broke after rolled-back rebuilds: %v", err)
+	}
+
+	// 5. Verify SQLite CREATE TABLE + Native Fast Path (RequiresTableRebuild == false).
+	createDraft := dto.TableDesignSpec{
+		Table: "simple_notes",
+		Columns: []dto.DesignerColumn{
+			{Name: "id", DataType: "INTEGER", PrimaryKey: true, AutoIncrement: true},
+			{Name: "body", DataType: "TEXT", Nullable: true},
+		},
+	}
+	cPlan, err := st.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+		ConnectionID: connDTO.ID, Database: "main", Mode: dto.TableDesignModeCreate, Draft: createDraft,
+	})
+	if err != nil || !cPlan.CanApply {
+		t.Fatalf("SQLite create preview failed: %+v err=%v", cPlan, err)
+	}
+	cRep, err := st.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+		ConnectionID: connDTO.ID, Database: "main", Mode: dto.TableDesignModeCreate,
+		Draft: createDraft, TargetSnapshot: cPlan.TargetSnapshot,
+	})
+	if err != nil || cRep.OverallStatus != "succeeded" {
+		t.Fatalf("SQLite create apply failed: %+v err=%v", cRep, err)
+	}
+
+	noteSpec, err := st.designerSvc.LoadTableDesign(ctx, connDTO.ID, "main", "", "simple_notes")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fastDraft := *noteSpec
+	fastDraft.Columns = append([]dto.DesignerColumn(nil), noteSpec.Columns...)
+	fastDraft.Columns = append(fastDraft.Columns, dto.DesignerColumn{Name: "author", DataType: "TEXT", Nullable: true})
+	fastPlan, err := st.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+		ConnectionID: connDTO.ID, Database: "main", Mode: dto.TableDesignModeAlter,
+		OriginalTable: "simple_notes", Draft: fastDraft, OriginalFingerprint: noteSpec.Fingerprint,
+	})
+	if err != nil || !fastPlan.CanApply || fastPlan.RequiresTableRebuild {
+		t.Fatalf("expected SQLite native fast path (RequiresTableRebuild=false): plan=%+v err=%v", fastPlan, err)
+	}
+	fastRep, err := st.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+		ConnectionID: connDTO.ID, Database: "main", Mode: dto.TableDesignModeAlter,
+		OriginalTable: "simple_notes", Draft: fastDraft,
+		OriginalFingerprint: fastPlan.OriginalFingerprint, TargetSnapshot: fastPlan.TargetSnapshot,
+	})
+	if err != nil || fastRep.OverallStatus != "succeeded" {
+		t.Fatalf("SQLite native fast path apply failed: %+v err=%v", fastRep, err)
+	}
+
+	// 6. Verify rebuilding a PARENT table (`categories`) referenced by child FK (`items.cat_id`)
+	//    on a live SQLite connection with `PRAGMA foreign_keys = ON` succeeds (proving canonical
+	//    connection-level `PRAGMA foreign_keys = OFF` took effect outside tx) AND restores
+	//    `PRAGMA foreign_keys` to `1` afterwards!
+	sqConn, err := sqlitedrv.NewOpener().Open(ctx, driver.ResolvedConfig{
+		Engine:   dto.EngineSQLite,
+		FilePath: dbPath,
+		Database: "main",
+	})
+	if err != nil {
+		t.Fatalf("open direct sqlite.Conn: %v", err)
+	}
+	t.Cleanup(func() { _ = sqConn.Close() })
+
+	qExec := sqConn.(driver.QueryExecutor)
+	if _, err := qExec.Exec(ctx, driver.BoundStatement{SQL: `PRAGMA foreign_keys = ON`}); err != nil {
+		t.Fatalf("enable PRAGMA foreign_keys = ON: %v", err)
+	}
+
+	readFKPragma := func() string {
+		stream, qErr := qExec.Query(ctx, driver.BoundStatement{SQL: `PRAGMA foreign_keys`})
+		if qErr != nil {
+			t.Fatalf("query PRAGMA foreign_keys: %v", qErr)
+		}
+		defer func() { _ = stream.Close() }()
+		row, ok, nErr := stream.Next(nil)
+		if nErr != nil || !ok || len(row) == 0 {
+			t.Fatalf("read PRAGMA foreign_keys row: ok=%v err=%v", ok, nErr)
+		}
+		return strings.TrimSpace(row[0].Text)
+	}
+	if got := readFKPragma(); got != "1" {
+		t.Fatalf("expected PRAGMA foreign_keys = 1 before parent rebuild, got %q", got)
+	}
+
+	catSpec, err := sqConn.(driver.TableDesignInspector).InspectTableDesign(ctx, "main", "", "categories")
+	if err != nil {
+		t.Fatalf("InspectTableDesign(categories): %v", err)
+	}
+	catDraft := *catSpec
+	catDraft.Columns = append([]dto.DesignerColumn(nil), catSpec.Columns...)
+	catDraft.Columns = append(catDraft.Columns, dto.DesignerColumn{
+		Name: "code", DataType: "TEXT", Nullable: false, DefaultExpr: strP("'GEN'"),
+	})
+	catDraft.Checks = append([]dto.DesignerCheck(nil), catSpec.Checks...)
+	catDraft.Checks = append(catDraft.Checks, dto.DesignerCheck{
+		Name: "chk_cat_label", Expression: "(length(label) > 0) AND (length(code) > 0)",
+	})
+
+	parentRep, err := designer.NewMigrationExecutor().Execute(ctx, sqConn, designer.ExecuteInput{
+		PlanInput: designer.PlanInput{
+			Dialect:       dto.EngineSQLite,
+			Database:      "main",
+			Mode:          dto.TableDesignModeAlter,
+			OriginalTable: "categories",
+			Draft:         catDraft,
+		},
+		OriginalFingerprint: catSpec.Fingerprint,
+	})
+	if err != nil || parentRep.OverallStatus != "succeeded" {
+		t.Fatalf("rebuilding FK-referenced parent table `categories` failed: rep=%+v err=%v", parentRep, err)
+	}
+	if got := readFKPragma(); got != "1" {
+		t.Fatalf("PRAGMA foreign_keys MUST be restored to 1 after parent rebuild, got %q", got)
+	}
+	var catCode string
+	if err := rawDB.QueryRow(`SELECT code FROM categories WHERE id = 1`).Scan(&catCode); err != nil || catCode != "GEN" {
+		t.Fatalf("expected rebuilt parent table `categories` data intact with code='GEN', got %q err=%v", catCode, err)
+	}
+}
+
+// =============================================================================
+// Real MySQL 8.4 & MariaDB 11.4 Integration Tests (guarded by HESPER_REQUIRE_REAL_DB)
+// Exercises CREATE TABLE, single-stmt ALTER TABLE, and multi-step `partial_applied`!
+// =============================================================================
+func TestRealDBDesigner_MySQLAndMariaDB(t *testing.T) {
+	engines := []struct {
+		label  string
+		engine dto.EngineType
+		port   int
+	}{
+		{label: "MySQL 8.4", engine: dto.EngineMySQL, port: 13306},
+		{label: "MariaDB 11.4", engine: dto.EngineMariaDB, port: 13307},
+	}
+
+	for _, tc := range engines {
+		tc := tc
+		t.Run(string(tc.engine), func(t *testing.T) {
+			requireRealDesignerEndpoint(t, tc.label, "127.0.0.1", tc.port)
+			ctx := context.Background()
+			st := newRealDesignerStack(t)
+
+			suf := designerSuffix()
+			tblName := "dsgn_" + suf
+			colliderName := "dsgn_col_" + suf
+
+			adminDB, err := sql.Open("mysql", fmt.Sprintf("root:sqlm_root_pw@tcp(127.0.0.1:%d)/sqlm_demo", tc.port))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				_, _ = adminDB.Exec("DROP TABLE IF EXISTS `" + tblName + "`")
+				_, _ = adminDB.Exec("DROP TABLE IF EXISTS `" + colliderName + "`")
+				_ = adminDB.Close()
+			})
+
+			connDTO := saveDesignerConn(t, st.connSvc, dto.SaveConnectionRequest{
+				Name:   "real-" + string(tc.engine),
+				Driver: tc.engine,
+				Params: dto.ConnectionParams{
+					Host: "127.0.0.1", Port: tc.port, Username: "root", DefaultDatabase: "sqlm_demo",
+				},
+				Password:       "sqlm_root_pw",
+				UpdatePassword: true,
+			})
+
+			// 1. CREATE TABLE (SingleStmt)
+			createDraft := dto.TableDesignSpec{
+				Table:     tblName,
+				Engine:    "InnoDB",
+				Charset:   "utf8mb4",
+				Collation: "utf8mb4_unicode_ci",
+				Comment:   "Designer test table",
+				Columns: []dto.DesignerColumn{
+					{Name: "id", DataType: "BIGINT", Nullable: false, PrimaryKey: true, AutoIncrement: true},
+					{Name: "code", DataType: "VARCHAR(32)", Nullable: false},
+					{Name: "qty", DataType: "INT", Nullable: false, DefaultExpr: strP("1")},
+				},
+				Indexes: []dto.DesignerIndex{
+					{Name: "idx_" + suf + "_code", Columns: []string{"code"}, Unique: true},
+				},
+				Checks: []dto.DesignerCheck{
+					{Name: "chk_" + suf + "_qty", Expression: "qty >= 0"},
+				},
+			}
+			cPlan, err := st.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+				ConnectionID: connDTO.ID, Database: "sqlm_demo", Mode: dto.TableDesignModeCreate, Draft: createDraft,
+			})
+			if err != nil || !cPlan.CanApply || cPlan.PlanAtomicity != dto.AtomicitySingleStmt {
+				t.Fatalf("%s create preview failed: plan=%+v err=%v", tc.label, cPlan, err)
+			}
+			cRep, err := st.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+				ConnectionID: connDTO.ID, Database: "sqlm_demo", Mode: dto.TableDesignModeCreate,
+				Draft: createDraft, TargetSnapshot: cPlan.TargetSnapshot,
+			})
+			if err != nil || cRep.OverallStatus != "succeeded" {
+				t.Fatalf("%s create apply failed: rep=%+v err=%v", tc.label, cRep, err)
+			}
+
+			// 2. ALTER TABLE combined single statement (add col, rename col, modify comment)
+			spec, err := st.designerSvc.LoadTableDesign(ctx, connDTO.ID, "sqlm_demo", "", tblName)
+			if err != nil {
+				t.Fatalf("%s LoadTableDesign: %v", tc.label, err)
+			}
+			alterDraft := *spec
+			alterDraft.Columns = append([]dto.DesignerColumn(nil), spec.Columns...)
+			alterDraft.Columns[1].Name = "sku_code"
+			alterDraft.Columns[1].DataType = "VARCHAR(64)"
+			alterDraft.Columns = append(alterDraft.Columns, dto.DesignerColumn{
+				Name: "note", DataType: "VARCHAR(120)", Nullable: true, Comment: "Added note",
+			})
+			aPlan, err := st.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+				ConnectionID: connDTO.ID, Database: "sqlm_demo", Mode: dto.TableDesignModeAlter,
+				OriginalTable: tblName, Draft: alterDraft, OriginalFingerprint: spec.Fingerprint,
+			})
+			if err != nil || !aPlan.CanApply || aPlan.PlanAtomicity != dto.AtomicitySingleStmt {
+				t.Fatalf("%s alter preview failed: plan=%+v err=%v", tc.label, aPlan, err)
+			}
+			aRep, err := st.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+				ConnectionID: connDTO.ID, Database: "sqlm_demo", Mode: dto.TableDesignModeAlter,
+				OriginalTable: tblName, Draft: alterDraft,
+				OriginalFingerprint: aPlan.OriginalFingerprint, TargetSnapshot: aPlan.TargetSnapshot,
+			})
+			if err != nil || aRep.OverallStatus != "succeeded" {
+				t.Fatalf("%s alter apply failed: rep=%+v err=%v", tc.label, aRep, err)
+			}
+
+			// 3. Multi-step partial_applied: create colliding table, then alter + rename to collider ->
+			//    Step 0 (ALTER TABLE add column) succeeds, Step 1 (RENAME TABLE to existing collider) fails!
+			if _, err := adminDB.Exec("CREATE TABLE `" + colliderName + "` (id INT PRIMARY KEY)"); err != nil {
+				t.Fatalf("%s create collider: %v", tc.label, err)
+			}
+			spec2, err := st.designerSvc.LoadTableDesign(ctx, connDTO.ID, "sqlm_demo", "", tblName)
+			if err != nil {
+				t.Fatal(err)
+			}
+			partialDraft := *spec2
+			partialDraft.Table = colliderName
+			partialDraft.Columns = append([]dto.DesignerColumn(nil), spec2.Columns...)
+			partialDraft.Columns = append(partialDraft.Columns, dto.DesignerColumn{
+				Name: "partial_col", DataType: "INT", Nullable: true,
+			})
+			pPlan, err := st.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+				ConnectionID: connDTO.ID, Database: "sqlm_demo", Mode: dto.TableDesignModeAlter,
+				OriginalTable: tblName, Draft: partialDraft, OriginalFingerprint: spec2.Fingerprint,
+			})
+			if err != nil || !pPlan.CanApply || pPlan.PlanAtomicity != dto.AtomicityNonAtomic || len(pPlan.Steps) != 2 {
+				t.Fatalf("%s partial preview unexpected: plan=%+v err=%v", tc.label, pPlan, err)
+			}
+			pRep, err := st.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+				ConnectionID: connDTO.ID, Database: "sqlm_demo", Mode: dto.TableDesignModeAlter,
+				OriginalTable: tblName, Draft: partialDraft,
+				OriginalFingerprint: pPlan.OriginalFingerprint, TargetSnapshot: pPlan.TargetSnapshot,
+			})
+			if err != nil {
+				t.Fatalf("%s partial apply err: %v", tc.label, err)
+			}
+			if pRep.OverallStatus != "partial_applied" || pRep.SucceededCount != 1 || pRep.FailedCount != 1 {
+				t.Fatalf("%s expected partial_applied (step 0 applied, step 1 failed), got: %+v", tc.label, pRep)
+			}
+			if pRep.StepResults[0].Outcome != dto.StepApplied || pRep.StepResults[1].Outcome != dto.StepFailed {
+				t.Fatalf("%s unexpected step outcomes: %+v", tc.label, pRep.StepResults)
+			}
+		})
+	}
+}
+
+// =============================================================================
+// Real PostgreSQL 16 Integration Test (guarded by HESPER_REQUIRE_REAL_DB)
+// Exercises CREATE TABLE, ALTER TABLE, and transactional rollback (`rolled_back`)!
+// =============================================================================
+func TestRealDBDesigner_PostgreSQLCreateAlterAndRollback(t *testing.T) {
+	requireRealDesignerEndpoint(t, "PostgreSQL 16", "127.0.0.1", 15432)
+	ctx := context.Background()
+	st := newRealDesignerStack(t)
+
+	suf := designerSuffix()
+	tblName := "dsgn_pg_" + suf
+
+	pgConn, err := pgx.Connect(ctx, "postgres://postgres:sqlm_pg_pw@127.0.0.1:15432/sqlm_demo?sslmode=disable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = pgConn.Exec(context.Background(), fmt.Sprintf(`DROP TABLE IF EXISTS "public"."%s"`, tblName))
+		_ = pgConn.Close(context.Background())
+	})
+
+	connDTO := saveDesignerConn(t, st.connSvc, dto.SaveConnectionRequest{
+		Name:   "real-pg16",
+		Driver: dto.EnginePostgres,
+		Params: dto.ConnectionParams{
+			Host: "127.0.0.1", Port: 15432, Username: "postgres", DefaultDatabase: "sqlm_demo",
+			TLS: dto.TLSConfig{Mode: "disable"},
+		},
+		Password:       "sqlm_pg_pw",
+		UpdatePassword: true,
+	})
+
+	// 1. CREATE TABLE (transactional with index + comments)
+	createDraft := dto.TableDesignSpec{
+		Table:   tblName,
+		Comment: "PG designer table",
+		Columns: []dto.DesignerColumn{
+			{Name: "id", DataType: "BIGINT", Nullable: false, PrimaryKey: true, IdentityKind: "by_default"},
+			{Name: "raw_val", DataType: "TEXT", Nullable: false, Comment: "Raw text"},
+		},
+		Indexes: []dto.DesignerIndex{
+			{Name: "idx_" + suf + "_raw", Columns: []string{"raw_val"}},
+		},
+	}
+	cPlan, err := st.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+		ConnectionID: connDTO.ID, Database: "sqlm_demo", Schema: "public", Mode: dto.TableDesignModeCreate, Draft: createDraft,
+	})
+	if err != nil || !cPlan.CanApply || cPlan.PlanAtomicity != dto.AtomicityTransactional {
+		t.Fatalf("PG create preview failed: plan=%+v err=%v", cPlan, err)
+	}
+	cRep, err := st.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+		ConnectionID: connDTO.ID, Database: "sqlm_demo", Schema: "public", Mode: dto.TableDesignModeCreate,
+		Draft: createDraft, TargetSnapshot: cPlan.TargetSnapshot,
+	})
+	if err != nil || cRep.OverallStatus != "succeeded" {
+		t.Fatalf("PG create apply failed: rep=%+v err=%v", cRep, err)
+	}
+
+	// Seed a non-integer text row so converting `raw_val` TEXT -> INTEGER fails at step 1!
+	if _, err := pgConn.Exec(ctx, fmt.Sprintf(`INSERT INTO "public"."%s" ("raw_val") VALUES ('not-an-int')`, tblName)); err != nil {
+		t.Fatalf("seed PG row: %v", err)
+	}
+
+	// 2. Transactional ALTER TABLE rollback: Step 0 adds valid column `good_col`, Step 1 alters `raw_val` to INTEGER (fails!) ->
+	//    Assert OverallStatus == "rolled_back", Step 0 == StepRolledBack, Step 1 == StepFailed, AND `good_col` NOT present!
+	spec, err := st.designerSvc.LoadTableDesign(ctx, connDTO.ID, "sqlm_demo", "public", tblName)
+	if err != nil {
+		t.Fatalf("PG LoadTableDesign: %v", err)
+	}
+	rbDraft := *spec
+	rbDraft.Columns = append([]dto.DesignerColumn(nil), spec.Columns...)
+	// Put new valid column BEFORE modified column so Step 0 succeeds and Step 1 fails!
+	rbDraft.Columns = append(rbDraft.Columns, dto.DesignerColumn{Name: "good_col", DataType: "TEXT", Nullable: true})
+	rbDraft.Columns[1].DataType = "INTEGER" // raw_val -> INTEGER fails on 'not-an-int'!
+	// Put good_col at index 1 so ADD COLUMN runs before ALTER COLUMN raw_val TYPE INTEGER.
+	rbDraft.Columns[1], rbDraft.Columns[2] = rbDraft.Columns[2], rbDraft.Columns[1]
+
+	rbPlan, err := st.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+		ConnectionID: connDTO.ID, Database: "sqlm_demo", Schema: "public", Mode: dto.TableDesignModeAlter,
+		OriginalTable: tblName, Draft: rbDraft, OriginalFingerprint: spec.Fingerprint,
+	})
+	if err != nil || !rbPlan.CanApply || len(rbPlan.Steps) < 2 {
+		t.Fatalf("PG rollback preview failed: plan=%+v err=%v", rbPlan, err)
+	}
+	rbRep, err := st.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+		ConnectionID: connDTO.ID, Database: "sqlm_demo", Schema: "public", Mode: dto.TableDesignModeAlter,
+		OriginalTable: tblName, Draft: rbDraft,
+		OriginalFingerprint: rbPlan.OriginalFingerprint, TargetSnapshot: rbPlan.TargetSnapshot,
+	})
+	if err != nil {
+		t.Fatalf("PG rollback apply err: %v", err)
+	}
+	if rbRep.OverallStatus != "rolled_back" || rbRep.StepResults[0].Outcome != dto.StepRolledBack || rbRep.StepResults[1].Outcome != dto.StepFailed {
+		t.Fatalf("expected PG transactional rolled_back (step 0 rolled_back, step 1 failed), got: %+v", rbRep)
+	}
+
+	// Confirm `good_col` was completely rolled back!
+	specAfterRB, err := st.designerSvc.LoadTableDesign(ctx, connDTO.ID, "sqlm_demo", "public", tblName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range specAfterRB.Columns {
+		if c.Name == "good_col" {
+			t.Fatalf("PG transactional rollback failed: good_col leaked into table!")
+		}
+	}
+
+	// 3. Valid PG ALTER TABLE succeeds (add column, rename column, update comment).
+	okDraft := *specAfterRB
+	okDraft.Comment = "Updated PG comment"
+	okDraft.Columns = append([]dto.DesignerColumn(nil), specAfterRB.Columns...)
+	okDraft.Columns[1].Name = "payload_text"
+	okDraft.Columns = append(okDraft.Columns, dto.DesignerColumn{Name: "tag", DataType: "VARCHAR(50)", Nullable: true})
+	okPlan, err := st.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+		ConnectionID: connDTO.ID, Database: "sqlm_demo", Schema: "public", Mode: dto.TableDesignModeAlter,
+		OriginalTable: tblName, Draft: okDraft, OriginalFingerprint: specAfterRB.Fingerprint,
+	})
+	if err != nil || !okPlan.CanApply {
+		t.Fatalf("PG valid alter preview failed: %+v err=%v", okPlan, err)
+	}
+	okRep, err := st.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+		ConnectionID: connDTO.ID, Database: "sqlm_demo", Schema: "public", Mode: dto.TableDesignModeAlter,
+		OriginalTable: tblName, Draft: okDraft,
+		OriginalFingerprint: okPlan.OriginalFingerprint, TargetSnapshot: okPlan.TargetSnapshot,
+	})
+	if err != nil || okRep.OverallStatus != "succeeded" {
+		t.Fatalf("PG valid alter apply failed: %+v err=%v", okRep, err)
+	}
+}
+
+// =============================================================================
+// Real Oracle Free 23ai Integration Test (guarded by HESPER_REQUIRE_ORACLE)
+// Exercises CREATE TABLE, ALTER TABLE (add/modify/rename/drop col, index, comment),
+// ReadOnly=true fail-closed, and ErrSchemaChanged fingerprint guard on isolated scratch table!
+// =============================================================================
+func TestRealDBDesigner_OracleFreeCreateAlterAndSafety(t *testing.T) {
+	require := os.Getenv("HESPER_REQUIRE_ORACLE") == "1"
+	if !require && os.Getenv("ORACLE_HOST") == "" {
+		t.Skip("set ORACLE_HOST/ORACLE_PORT/ORACLE_SERVICE/ORACLE_OWNER_USER/ORACLE_OWNER_PASSWORD (or HESPER_REQUIRE_ORACLE=1) to run real Oracle designer tests")
+	}
+	host := os.Getenv("ORACLE_HOST")
+	portStr := os.Getenv("ORACLE_PORT")
+	svc := os.Getenv("ORACLE_SERVICE")
+	ownerUser := os.Getenv("ORACLE_OWNER_USER")
+	ownerPass := os.Getenv("ORACLE_OWNER_PASSWORD")
+	owner := os.Getenv("HESPER_ORACLE_FIXTURE_OWNER")
+	if owner == "" {
+		owner = strings.ToUpper(ownerUser)
+	}
+	if host == "" || portStr == "" || svc == "" || ownerUser == "" || ownerPass == "" || owner == "" {
+		if require {
+			t.Fatalf("HESPER_REQUIRE_ORACLE=1 but Oracle env vars incomplete")
+		}
+		t.Skip("Oracle env vars incomplete")
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		t.Fatalf("invalid ORACLE_PORT: %v", err)
+	}
+
+	ctx := context.Background()
+	st := newRealDesignerStack(t)
+
+	suf := strings.ToUpper(designerSuffix())
+	if len(suf) > 10 {
+		suf = suf[len(suf)-10:]
+	}
+	tblName := "HESPER_DSGN_" + suf
+	idxName := "IDX_DSGN_" + suf
+
+	// Admin DB connection for guaranteed t.Cleanup drop and concurrent DDL simulation.
+	u := url.URL{
+		Scheme:   "oracle",
+		User:     url.UserPassword(ownerUser, ownerPass),
+		Host:     net.JoinHostPort(host, strconv.Itoa(port)),
+		Path:     "/" + svc,
+		RawQuery: "FAST+LOGIN=FALSE&SERVER+LOCATION=UTC",
+	}
+	adminDB := sql.OpenDB(go_ora.NewConnector(u.String()))
+	adminDB.SetMaxOpenConns(2)
+	adminDB.SetMaxIdleConns(0)
+	t.Cleanup(func() {
+		_, _ = adminDB.Exec(fmt.Sprintf(`DROP TABLE "%s"."%s" PURGE`, owner, tblName))
+		_ = adminDB.Close()
+	})
+
+	rwConn := saveDesignerConn(t, st.connSvc, dto.SaveConnectionRequest{
+		Name:     "oracle-dsgn-rw",
+		Driver:   dto.EngineOracle,
+		ReadOnly: false,
+		Params: dto.ConnectionParams{
+			Host: host, Port: port, Username: ownerUser, DefaultDatabase: svc,
+			TLS: dto.TLSConfig{Mode: "disable"},
+		},
+		Password:       ownerPass,
+		UpdatePassword: true,
+	})
+	roConn := saveDesignerConn(t, st.connSvc, dto.SaveConnectionRequest{
+		Name:     "oracle-dsgn-ro",
+		Driver:   dto.EngineOracle,
+		ReadOnly: true,
+		Params: dto.ConnectionParams{
+			Host: host, Port: port, Username: ownerUser, DefaultDatabase: svc,
+			TLS: dto.TLSConfig{Mode: "disable"},
+		},
+		Password:       ownerPass,
+		UpdatePassword: true,
+	})
+
+	// 1. CREATE TABLE via DesignerService -> OracleDesignerExecutor
+	createDraft := dto.TableDesignSpec{
+		Table:   tblName,
+		Comment: "Oracle designer scratch table",
+		Columns: []dto.DesignerColumn{
+			{Name: "ID", DataType: "NUMBER(18)", Nullable: false, PrimaryKey: true},
+			{Name: "TITLE", DataType: "VARCHAR2(60 CHAR)", Nullable: false, DefaultExpr: strP("'INIT'"), Comment: "Title col"},
+			{Name: "LEGACY", DataType: "VARCHAR2(20 CHAR)", Nullable: true},
+		},
+		Checks: []dto.DesignerCheck{
+			{Name: "CHK_ID_" + suf, Expression: "ID > 0"},
+		},
+	}
+	cPlan, err := st.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+		ConnectionID: rwConn.ID, Database: svc, Schema: owner, Mode: dto.TableDesignModeCreate, Draft: createDraft,
+	})
+	if err != nil || !cPlan.CanApply {
+		t.Fatalf("Oracle create preview failed: plan=%+v err=%v", cPlan, err)
+	}
+	cRep, err := st.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+		ConnectionID: rwConn.ID, Database: svc, Schema: owner, Mode: dto.TableDesignModeCreate,
+		Draft: createDraft, TargetSnapshot: cPlan.TargetSnapshot,
+	})
+	if err != nil || cRep.OverallStatus != "succeeded" {
+		t.Fatalf("Oracle create apply failed: rep=%+v err=%v", cRep, err)
+	}
+
+	// 2. Load & ALTER TABLE (add column, modify column, rename column, drop column, add index, update comment)
+	spec, err := st.designerSvc.LoadTableDesign(ctx, rwConn.ID, svc, owner, tblName)
+	if err != nil {
+		t.Fatalf("Oracle LoadTableDesign: %v", err)
+	}
+	alterDraft := *spec
+	alterDraft.Comment = "Updated Oracle scratch comment"
+	alterDraft.Columns = []dto.DesignerColumn{
+		spec.Columns[0], // ID unchanged
+		{
+			OriginalName: spec.Columns[1].Name,
+			Name:         "HEADLINE",           // rename TITLE -> HEADLINE
+			DataType:     "VARCHAR2(120 CHAR)", // widen type
+			Nullable:     false,                // unchanged NOT NULL (must not emit redundant NOT NULL!)
+			DefaultExpr:  spec.Columns[1].DefaultExpr,
+			Comment:      "Renamed headline",
+		},
+		// LEGACY dropped!
+		{
+			Name:     "SCORE",
+			DataType: "NUMBER(10)",
+			Nullable: true,
+			Comment:  "Added score",
+		},
+	}
+	alterDraft.Indexes = append([]dto.DesignerIndex(nil), spec.Indexes...)
+	alterDraft.Indexes = append(alterDraft.Indexes, dto.DesignerIndex{
+		Name: idxName, Columns: []string{"HEADLINE"},
+	})
+
+	aPlan, err := st.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+		ConnectionID: rwConn.ID, Database: svc, Schema: owner, Mode: dto.TableDesignModeAlter,
+		OriginalTable: tblName, Draft: alterDraft, OriginalFingerprint: spec.Fingerprint,
+	})
+	if err != nil || !aPlan.CanApply {
+		t.Fatalf("Oracle alter preview failed: plan=%+v err=%v", aPlan, err)
+	}
+	aRep, err := st.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+		ConnectionID: rwConn.ID, Database: svc, Schema: owner, Mode: dto.TableDesignModeAlter,
+		OriginalTable: tblName, Draft: alterDraft,
+		OriginalFingerprint: aPlan.OriginalFingerprint, TargetSnapshot: aPlan.TargetSnapshot,
+	})
+	if err != nil || aRep.OverallStatus != "succeeded" {
+		t.Fatalf("Oracle alter apply failed: rep=%+v err=%v", aRep, err)
+	}
+
+	// Reload & verify altered schema live!
+	reloaded, err := st.designerSvc.LoadTableDesign(ctx, rwConn.ID, svc, owner, tblName)
+	if err != nil {
+		t.Fatalf("Oracle reload after alter: %v", err)
+	}
+	if reloaded.Comment != "Updated Oracle scratch comment" {
+		t.Fatalf("expected updated table comment, got %q", reloaded.Comment)
+	}
+	var colNames []string
+	for _, c := range reloaded.Columns {
+		colNames = append(colNames, c.Name)
+	}
+	if !slices.Contains(colNames, "HEADLINE") || !slices.Contains(colNames, "SCORE") || slices.Contains(colNames, "LEGACY") {
+		t.Fatalf("unexpected Oracle columns after alter: %v", colNames)
+	}
+
+	// 3. ReadOnly=true fail-closed on Oracle!
+	roSpec, err := st.designerSvc.LoadTableDesign(ctx, roConn.ID, svc, owner, tblName)
+	if err != nil || !roSpec.ReadOnly {
+		t.Fatalf("Oracle RO LoadTableDesign failed: spec=%+v err=%v", roSpec, err)
+	}
+	roDraft := *roSpec
+	roDraft.Columns = append([]dto.DesignerColumn(nil), roSpec.Columns...)
+	roDraft.Columns = append(roDraft.Columns, dto.DesignerColumn{Name: "RO_BLOCKED", DataType: "NUMBER(5)", Nullable: true})
+	roPlan, err := st.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+		ConnectionID: roConn.ID, Database: svc, Schema: owner, Mode: dto.TableDesignModeAlter,
+		OriginalTable: tblName, Draft: roDraft, OriginalFingerprint: roSpec.Fingerprint,
+	})
+	if err != nil || roPlan.CanApply {
+		t.Fatalf("Oracle RO preview should succeed with CanApply=false: plan=%+v err=%v", roPlan, err)
+	}
+	_, err = st.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+		ConnectionID: roConn.ID, Database: svc, Schema: owner, Mode: dto.TableDesignModeAlter,
+		OriginalTable: tblName, Draft: roDraft,
+		OriginalFingerprint: roPlan.OriginalFingerprint, TargetSnapshot: roPlan.TargetSnapshot,
+	})
+	var ae *dto.AppError
+	if !errors.As(err, &ae) || ae.Code != dto.ErrReadOnlyDenied {
+		t.Fatalf("expected Oracle ErrReadOnlyDenied on RO apply, got %v", err)
+	}
+
+	// 4. ErrSchemaChanged fingerprint guard on Oracle after concurrent DDL!
+	driftDraft := *reloaded
+	driftDraft.Columns = append([]dto.DesignerColumn(nil), reloaded.Columns...)
+	driftDraft.Columns = append(driftDraft.Columns, dto.DesignerColumn{Name: "DESIGNER_COL", DataType: "NUMBER(5)", Nullable: true})
+	driftPlan, err := st.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+		ConnectionID: rwConn.ID, Database: svc, Schema: owner, Mode: dto.TableDesignModeAlter,
+		OriginalTable: tblName, Draft: driftDraft, OriginalFingerprint: reloaded.Fingerprint,
+	})
+	if err != nil || !driftPlan.CanApply {
+		t.Fatalf("Oracle drift preview failed: %+v err=%v", driftPlan, err)
+	}
+	if _, err := adminDB.Exec(fmt.Sprintf(`ALTER TABLE "%s"."%s" ADD ("EXT_DDL_COL" NUMBER(5))`, owner, tblName)); err != nil {
+		t.Fatalf("concurrent Oracle DDL failed: %v", err)
+	}
+	_, err = st.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+		ConnectionID: rwConn.ID, Database: svc, Schema: owner, Mode: dto.TableDesignModeAlter,
+		OriginalTable: tblName, Draft: driftDraft,
+		OriginalFingerprint: driftPlan.OriginalFingerprint, TargetSnapshot: driftPlan.TargetSnapshot,
+	})
+	if !errors.As(err, &ae) || ae.Code != dto.ErrSchemaChanged {
+		t.Fatalf("expected Oracle ErrSchemaChanged after concurrent DDL, got %v", err)
+	}
+}

@@ -1,0 +1,480 @@
+package service
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"sync"
+
+	"hesper/internal/designer"
+	"hesper/internal/driver"
+	"hesper/internal/dto"
+	"hesper/internal/session"
+)
+
+// DesignerService orchestrates Table Designer inspection, single-source SQL migration planning,
+// and five-state execution over dedicated OperationLeases with OperationTargetSnapshot verification.
+type DesignerService struct {
+	sessMgr          *session.Manager
+	inspectSnapshot  func(ctx context.Context, connID, overrideDB, schema string) (TargetSnapshotInfo, error)
+	prepareSSHSecret func(ctx context.Context, connID string, carrier *runtimeSSHSecret)
+	executor         *designer.MigrationExecutor
+
+	opMu     sync.Mutex
+	activeOp map[string]struct{}
+}
+
+func NewDesignerService(sessMgr *session.Manager) *DesignerService {
+	return &DesignerService{
+		sessMgr:  sessMgr,
+		executor: designer.NewMigrationExecutor(),
+	}
+}
+
+// SetTargetSnapshotInspector wires ConnectionService.InspectTargetSnapshot so PreviewTableDesign
+// and ApplyTableDesign verify physical target metadata without reading secrets on create preview.
+func (s *DesignerService) SetTargetSnapshotInspector(fn func(ctx context.Context, connID, overrideDB, schema string) (TargetSnapshotInfo, error)) {
+	s.inspectSnapshot = fn
+}
+
+// SetSSHSecretPreparer wires ConnectionService.PrepareRuntimeSSHCredential for SSH-tunneled sessions.
+func (s *DesignerService) SetSSHSecretPreparer(fn func(ctx context.Context, connID string, carrier *runtimeSSHSecret)) {
+	s.prepareSSHSecret = fn
+}
+
+func (s *DesignerService) tryAcquireDesignerScope(connID, database string) (func(), bool) {
+	key := connID + "\x00" + database
+	s.opMu.Lock()
+	if s.activeOp == nil {
+		s.activeOp = make(map[string]struct{})
+	}
+	if _, busy := s.activeOp[key]; busy {
+		s.opMu.Unlock()
+		return nil, false
+	}
+	s.activeOp[key] = struct{}{}
+	s.opMu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.opMu.Lock()
+			delete(s.activeOp, key)
+			s.opMu.Unlock()
+		})
+	}, true
+}
+
+// LoadTableDesign inspects the live structural metadata of an existing table for the Table Designer.
+func (s *DesignerService) LoadTableDesign(ctx context.Context, connID, db, schema, table string) (*dto.TableDesignSpec, error) {
+	return s.loadTableDesignInternal(ctx, connID, db, schema, table, nil)
+}
+
+// LoadTableDesignWithSSHSecret loads live table structure supplying a runtime SSH password or passphrase.
+func (s *DesignerService) LoadTableDesignWithSSHSecret(
+	ctx context.Context,
+	connID, db, schema, table, sshSecret string,
+	saveSecret bool,
+) (*dto.TableDesignSpec, error) {
+	reqCtx, carrier := withRuntimeSSHSecret(ctx, sshSecret, saveSecret)
+	return s.loadTableDesignInternal(reqCtx, connID, db, schema, table, carrier)
+}
+
+func (s *DesignerService) loadTableDesignInternal(
+	ctx context.Context,
+	connID, db, schema, table string,
+	carrier *runtimeSSHSecret,
+) (*dto.TableDesignSpec, error) {
+	if strings.TrimSpace(connID) == "" || strings.TrimSpace(table) == "" {
+		appErr := dto.NewAppError(dto.ErrInvalidArgument, "连接 ID 与表名不能为空", "")
+		attachSaveOutcomeToError(appErr, carrier)
+		return nil, appErr
+	}
+
+	effectiveDB := db
+	effectiveSchema := schema
+	isConnReadOnly := false
+	if s.inspectSnapshot != nil {
+		info, err := s.inspectSnapshot(ctx, connID, db, schema)
+		if err != nil {
+			appErr := asAppError(err, dto.ErrInternal, "读取连接配置失败")
+			attachSaveOutcomeToError(appErr, carrier)
+			return nil, appErr
+		}
+		if info.Snapshot.Engine == dto.EngineSQLite || info.EffectiveDialect == dto.EngineSQLite {
+			if dbErr := validateSQLiteCleanupDB(db); dbErr != nil {
+				attachSaveOutcomeToError(dbErr, carrier)
+				return nil, dbErr
+			}
+			if dbErr := validateSQLiteCleanupDB(info.Snapshot.Database); dbErr != nil {
+				attachSaveOutcomeToError(dbErr, carrier)
+				return nil, dbErr
+			}
+		}
+		effectiveDB = info.Snapshot.Database
+		effectiveSchema = info.Snapshot.Schema
+		isConnReadOnly = info.Snapshot.ReadOnly
+	}
+
+	if s.prepareSSHSecret != nil {
+		s.prepareSSHSecret(ctx, connID, carrier)
+	}
+
+	var spec *dto.TableDesignSpec
+	err := s.sessMgr.WithMetaConn(ctx, connID, effectiveDB, func(conn driver.Conn) error {
+		insp, ok := conn.(driver.TableDesignInspector)
+		if !ok {
+			return dto.NewAppError(dto.ErrUnsupported, "当前数据库驱动不支持表结构设计器探测", string(conn.Dialect()))
+		}
+		loaded, ierr := insp.InspectTableDesign(ctx, effectiveDB, effectiveSchema, table)
+		if ierr != nil {
+			return ierr
+		}
+		if loaded == nil {
+			return dto.NewAppError(dto.ErrNotFound, "目标表不存在或不可见", table)
+		}
+		if loaded.Dialect == "" {
+			dialect := conn.Dialect()
+			if fact, ferr := conn.ServerFact(ctx); ferr == nil && fact.DetectedType != "" {
+				dialect = fact.DetectedType
+			}
+			loaded.Dialect = dialect
+		}
+		if isConnReadOnly {
+			loaded.ReadOnly = true
+		}
+		spec = loaded
+		return nil
+	})
+	if err != nil {
+		appErr := asAppError(err, dto.ErrInternal, "加载表结构设计信息失败")
+		attachSaveOutcomeToError(appErr, carrier)
+		return nil, appErr
+	}
+	return spec, nil
+}
+
+// PreviewTableDesign builds an authoritative single-source migration preview via designer.BuildPlan.
+// In create mode, it stays strictly local (no secret reading, no SSH dialing, no DB connection).
+// In alter mode, it inspects the live target table via WithMetaConn and checks OriginalFingerprint.
+func (s *DesignerService) PreviewTableDesign(ctx context.Context, req dto.TableDesignPlanRequest) (*dto.TableDesignPlan, error) {
+	return s.previewTableDesignInternal(ctx, req, nil)
+}
+
+// PreviewTableDesignWithSSHSecret previews a table design plan supplying a runtime SSH secret.
+func (s *DesignerService) PreviewTableDesignWithSSHSecret(
+	ctx context.Context,
+	req dto.TableDesignPlanRequest,
+	sshSecret string,
+	saveSecret bool,
+) (*dto.TableDesignPlan, error) {
+	reqCtx, carrier := withRuntimeSSHSecret(ctx, sshSecret, saveSecret)
+	return s.previewTableDesignInternal(reqCtx, req, carrier)
+}
+
+func (s *DesignerService) previewTableDesignInternal(
+	ctx context.Context,
+	req dto.TableDesignPlanRequest,
+	carrier *runtimeSSHSecret,
+) (*dto.TableDesignPlan, error) {
+	if s.inspectSnapshot == nil {
+		appErr := dto.NewAppError(dto.ErrInternal, "目标快照服务未初始化", "")
+		attachSaveOutcomeToError(appErr, carrier)
+		return nil, appErr
+	}
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	if mode != dto.TableDesignModeCreate && mode != dto.TableDesignModeAlter {
+		appErr := dto.NewAppError(dto.ErrInvalidArgument, fmt.Sprintf("无效的表设计模式: %q", req.Mode), "")
+		attachSaveOutcomeToError(appErr, carrier)
+		return nil, appErr
+	}
+
+	info, err := s.inspectSnapshot(ctx, req.ConnectionID, req.Database, req.Schema)
+	if err != nil {
+		appErr := asAppError(err, dto.ErrInternal, "读取目标快照失败")
+		attachSaveOutcomeToError(appErr, carrier)
+		return nil, appErr
+	}
+	if info.Snapshot.Engine == dto.EngineSQLite || info.EffectiveDialect == dto.EngineSQLite {
+		if dbErr := validateSQLiteCleanupDB(req.Database); dbErr != nil {
+			attachSaveOutcomeToError(dbErr, carrier)
+			return nil, dbErr
+		}
+		if dbErr := validateSQLiteCleanupDB(info.Snapshot.Database); dbErr != nil {
+			attachSaveOutcomeToError(dbErr, carrier)
+			return nil, dbErr
+		}
+	}
+
+	effectiveDialect := info.EffectiveDialect
+	effectiveDB := info.Snapshot.Database
+	effectiveSchema := info.Snapshot.Schema
+
+	// Create mode: strictly local, no secret reading, no SSH dialing, no DB connection!
+	if mode == dto.TableDesignModeCreate {
+		built, berr := designer.BuildPlan(designer.PlanInput{
+			Dialect:        effectiveDialect,
+			Database:       effectiveDB,
+			Schema:         effectiveSchema,
+			Mode:           mode,
+			Draft:          req.Draft,
+			TargetSnapshot: info.Snapshot,
+			ConnectionName: info.ConnectionName,
+			ReadOnly:       info.Snapshot.ReadOnly,
+		})
+		if berr != nil {
+			appErr := asAppError(berr, dto.ErrInvalidArgument, "生成建表 SQL 预览失败")
+			attachSaveOutcomeToError(appErr, carrier)
+			return nil, appErr
+		}
+		return &built.Plan, nil
+	}
+
+	// Alter mode: inspect live table via WithMetaConn pinned to info.Snapshot.ConfigVersion.
+	origTable := strings.TrimSpace(req.OriginalTable)
+	if origTable == "" {
+		origTable = strings.TrimSpace(req.Draft.Table)
+	}
+	if origTable == "" {
+		appErr := dto.NewAppError(dto.ErrInvalidArgument, "修改表结构必须指定原表名", "")
+		attachSaveOutcomeToError(appErr, carrier)
+		return nil, appErr
+	}
+
+	ctx = withExpectedConfigVersion(ctx, info.Snapshot.ConfigVersion)
+	if carrier != nil {
+		carrier.expectedCfgVer = info.Snapshot.ConfigVersion
+	}
+	if s.prepareSSHSecret != nil {
+		s.prepareSSHSecret(ctx, req.ConnectionID, carrier)
+	}
+
+	var liveSpec *dto.TableDesignSpec
+	err = s.sessMgr.WithMetaConn(ctx, req.ConnectionID, effectiveDB, func(conn driver.Conn) error {
+		if fact, ferr := conn.ServerFact(ctx); ferr == nil && fact.DetectedType != "" {
+			effectiveDialect = fact.DetectedType
+		} else if conn.Dialect() != "" && conn.Dialect() != dto.EngineFake {
+			effectiveDialect = conn.Dialect()
+		}
+		insp, ok := conn.(driver.TableDesignInspector)
+		if !ok {
+			return dto.NewAppError(dto.ErrUnsupported, "当前数据库驱动不支持表结构设计器探测", string(conn.Dialect()))
+		}
+		loaded, ierr := insp.InspectTableDesign(ctx, effectiveDB, effectiveSchema, origTable)
+		if ierr != nil {
+			return ierr
+		}
+		if loaded == nil {
+			return dto.NewAppError(dto.ErrSchemaChanged, "目标表已不存在，无法生成修改预览，请刷新对象列表", origTable)
+		}
+		liveSpec = loaded
+		return nil
+	})
+	if err != nil {
+		appErr := asAppError(err, dto.ErrInternal, "预览前读取目标表结构失败")
+		attachSaveOutcomeToError(appErr, carrier)
+		return nil, appErr
+	}
+
+	expectedFP := strings.TrimSpace(req.OriginalFingerprint)
+	if expectedFP != "" && liveSpec.Fingerprint != expectedFP {
+		appErr := dto.NewAppError(
+			dto.ErrSchemaChanged,
+			"目标表结构已发生外部变更，请重新加载最新表结构后再预览",
+			fmt.Sprintf("expected=%s live=%s", expectedFP, liveSpec.Fingerprint),
+		)
+		attachSaveOutcomeToError(appErr, carrier)
+		return nil, appErr
+	}
+
+	built, berr := designer.BuildPlan(designer.PlanInput{
+		Dialect:        effectiveDialect,
+		Database:       effectiveDB,
+		Schema:         effectiveSchema,
+		Mode:           mode,
+		OriginalTable:  origTable,
+		Original:       liveSpec,
+		Draft:          req.Draft,
+		TargetSnapshot: info.Snapshot,
+		ConnectionName: info.ConnectionName,
+		ReadOnly:       info.Snapshot.ReadOnly || liveSpec.ReadOnly,
+	})
+	if berr != nil {
+		appErr := asAppError(berr, dto.ErrInvalidArgument, "生成改表 SQL 预览失败")
+		attachSaveOutcomeToError(appErr, carrier)
+		return nil, appErr
+	}
+	return &built.Plan, nil
+}
+
+// ApplyTableDesign executes a planned create or alter migration on a dedicated OperationLease,
+// verifying TargetSnapshot, ReadOnly, red-production ConfirmText, and live OriginalFingerprint.
+func (s *DesignerService) ApplyTableDesign(ctx context.Context, req dto.ApplyTableDesignRequest) (*dto.MigrationReport, error) {
+	return s.applyTableDesignInternal(ctx, req, nil)
+}
+
+// ApplyTableDesignWithSSHSecret executes ApplyTableDesign supplying a runtime SSH secret.
+func (s *DesignerService) ApplyTableDesignWithSSHSecret(
+	ctx context.Context,
+	req dto.ApplyTableDesignRequest,
+	sshSecret string,
+	saveSecret bool,
+) (*dto.MigrationReport, error) {
+	reqCtx, carrier := withRuntimeSSHSecret(ctx, sshSecret, saveSecret)
+	return s.applyTableDesignInternal(reqCtx, req, carrier)
+}
+
+func (s *DesignerService) applyTableDesignInternal(
+	ctx context.Context,
+	req dto.ApplyTableDesignRequest,
+	carrier *runtimeSSHSecret,
+) (*dto.MigrationReport, error) {
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	if mode != dto.TableDesignModeCreate && mode != dto.TableDesignModeAlter {
+		appErr := dto.NewAppError(dto.ErrInvalidArgument, fmt.Sprintf("无效的表设计模式: %q", req.Mode), "")
+		attachSaveOutcomeToError(appErr, carrier)
+		return nil, appErr
+	}
+
+	expected, snapErr := validateTargetSnapshot(req.ConnectionID, req.Database, req.Schema, req.TargetSnapshot)
+	if snapErr != nil {
+		attachSaveOutcomeToError(snapErr, carrier)
+		return nil, snapErr
+	}
+	if req.TargetSnapshot.ReadOnly {
+		appErr := dto.NewAppError(dto.ErrReadOnlyDenied, "当前连接处于只读模式，已拦截表结构变更", "")
+		attachSaveOutcomeToError(appErr, carrier)
+		return nil, appErr
+	}
+	if req.TargetSnapshot.Engine == dto.EngineSQLite {
+		if dbErr := validateSQLiteCleanupDB(req.Database); dbErr != nil {
+			attachSaveOutcomeToError(dbErr, carrier)
+			return nil, dbErr
+		}
+		if dbErr := validateSQLiteCleanupDB(req.TargetSnapshot.Database); dbErr != nil {
+			attachSaveOutcomeToError(dbErr, carrier)
+			return nil, dbErr
+		}
+	}
+
+	isProduction := false
+	connName := ""
+	effectiveDialect := req.TargetSnapshot.Engine
+	if s.inspectSnapshot != nil {
+		liveInfo, err := s.inspectSnapshot(ctx, req.ConnectionID, req.Database, req.Schema)
+		if err != nil {
+			appErr := asAppError(err, dto.ErrInternal, "读取连接配置失败")
+			attachSaveOutcomeToError(appErr, carrier)
+			return nil, appErr
+		}
+		if liveInfo.Snapshot.ReadOnly {
+			appErr := dto.NewAppError(dto.ErrReadOnlyDenied, "当前连接处于只读模式，已拦截表结构变更", "")
+			attachSaveOutcomeToError(appErr, carrier)
+			return nil, appErr
+		}
+		if liveInfo.Snapshot.Engine == dto.EngineSQLite || liveInfo.EffectiveDialect == dto.EngineSQLite {
+			if dbErr := validateSQLiteCleanupDB(liveInfo.Snapshot.Database); dbErr != nil {
+				attachSaveOutcomeToError(dbErr, carrier)
+				return nil, dbErr
+			}
+		}
+		if liveInfo.Snapshot.ConfigVersion != expected.ConfigVersion {
+			appErr := dto.NewAppError(dto.ErrPlanInvalidated, "连接配置在预览后已被修改，为确保目标安全已拒绝执行，请重新预览", "")
+			attachSaveOutcomeToError(appErr, carrier)
+			return nil, appErr
+		}
+		isProduction = strings.EqualFold(strings.TrimSpace(liveInfo.EnvColor), "red")
+		connName = liveInfo.ConnectionName
+		effectiveDialect = liveInfo.EffectiveDialect
+		if isProduction {
+			expectedConfirm := designer.ComputeConfirmTarget(mode, req.OriginalTable, req.Draft.Table, liveInfo.Snapshot.Database, liveInfo.Snapshot.Schema, connName)
+			if expectedConfirm == "" || req.ConfirmText != expectedConfirm {
+				appErr := dto.NewAppError(
+					dto.ErrInvalidArgument,
+					fmt.Sprintf("生产环境连接必须准确输入确认文本 (%s) 才能执行表结构变更", expectedConfirm),
+					"",
+				)
+				attachSaveOutcomeToError(appErr, carrier)
+				return nil, appErr
+			}
+		}
+	}
+
+	// Pin expectedConfigVersion BEFORE preparing SSH secrets or dialing so stale snapshots fail closed
+	// before accessing stored credentials or opening a tunnel to an edited host.
+	ctx = withExpectedConfigVersion(ctx, expected.ConfigVersion)
+	if carrier != nil {
+		carrier.expectedCfgVer = expected.ConfigVersion
+	}
+	if s.prepareSSHSecret != nil {
+		s.prepareSSHSecret(ctx, req.ConnectionID, carrier)
+	}
+
+	effectiveDB := req.Database
+	if effectiveDB == "" {
+		effectiveDB = expected.Target.Database
+	}
+	effectiveSchema := req.Schema
+	if effectiveSchema == "" {
+		effectiveSchema = req.TargetSnapshot.Schema
+	}
+
+	releaseScope, acquired := s.tryAcquireDesignerScope(req.ConnectionID, effectiveDB)
+	if !acquired {
+		appErr := dto.NewAppError(
+			dto.ErrConcurrencyConflict,
+			"当前数据库已有正在执行的表结构变更，请等待完成并刷新核对后再试",
+			fmt.Sprintf("conn=%s db=%s", req.ConnectionID, effectiveDB),
+		)
+		attachSaveOutcomeToError(appErr, carrier)
+		return nil, appErr
+	}
+	defer releaseScope()
+
+	lease, err := s.sessMgr.AcquireOperation(ctx, req.ConnectionID, effectiveDB, &expected)
+	if err != nil {
+		appErr := asAppError(err, dto.ErrConnectionFailed, "建立表结构变更执行连接失败")
+		attachSaveOutcomeToError(appErr, carrier)
+		return nil, appErr
+	}
+	defer lease.Release()
+
+	if lease.ReadOnly() {
+		appErr := dto.NewAppError(dto.ErrReadOnlyDenied, "当前连接处于只读模式，已拦截表结构变更", "")
+		attachSaveOutcomeToError(appErr, carrier)
+		return nil, appErr
+	}
+
+	execDB := lease.SourceRef().Target.Database
+	if execDB == "" {
+		execDB = effectiveDB
+	}
+
+	report, execErr := s.executor.Execute(lease.Context(), lease.Conn(), designer.ExecuteInput{
+		PlanInput: designer.PlanInput{
+			Dialect:        effectiveDialect,
+			Database:       execDB,
+			Schema:         effectiveSchema,
+			Mode:           mode,
+			OriginalTable:  req.OriginalTable,
+			Draft:          req.Draft,
+			TargetSnapshot: req.TargetSnapshot,
+			ConnectionName: connName,
+			ReadOnly:       lease.ReadOnly(),
+		},
+		OriginalFingerprint: req.OriginalFingerprint,
+		ConfirmText:         req.ConfirmText,
+		IsProduction:        isProduction,
+	})
+	if execErr != nil {
+		appErr := asAppError(execErr, dto.ErrInternal, "执行表结构变更失败")
+		attachSaveOutcomeToError(appErr, carrier)
+		return nil, appErr
+	}
+
+	if carrier != nil && report != nil {
+		report.CredentialSaved = carrier.credentialSaved.Load()
+		report.SaveWarning = carrier.getSaveWarning()
+	}
+	return report, nil
+}

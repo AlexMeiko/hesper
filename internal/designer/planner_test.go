@@ -1,0 +1,751 @@
+package designer
+
+import (
+	"slices"
+	"strings"
+	"testing"
+
+	"hesper/internal/dto"
+)
+
+func strPtr(s string) *string { return &s }
+
+func TestBuildPlan_CreateTableAllFiveEngines(t *testing.T) {
+	t.Run("MySQL_SingleStmt_FullFeatures", func(t *testing.T) {
+		built, err := BuildPlan(PlanInput{
+			Dialect:        dto.EngineMySQL,
+			Database:       "app_db",
+			Mode:           dto.TableDesignModeCreate,
+			ConnectionName: "prod-mysql",
+			Draft: dto.TableDesignSpec{
+				Table:     "orders",
+				Engine:    "InnoDB",
+				Charset:   "utf8mb4",
+				Collation: "utf8mb4_0900_ai_ci",
+				Comment:   "Order header's table",
+				Columns: []dto.DesignerColumn{
+					{Name: "id", DataType: "BIGINT", Nullable: false, PrimaryKey: true, PrimaryKeyOrdinal: 1, AutoIncrement: true, Comment: "PK"},
+					{Name: "customer_id", DataType: "BIGINT", Nullable: false},
+					{Name: "status", DataType: "VARCHAR(32)", Nullable: false, DefaultExpr: strPtr("'pending'")},
+					{Name: "amount", DataType: "DECIMAL(12,2)", Nullable: false, DefaultExpr: strPtr("0.00")},
+					{Name: "doubled", DataType: "DECIMAL(12,2)", Nullable: true, IsGenerated: true, GeneratedExpr: "amount * 2", GeneratedStored: true},
+				},
+				Indexes: []dto.DesignerIndex{
+					{Name: "idx_orders_status", Columns: []string{"status"}, Unique: false, Method: "BTREE"},
+					{Name: "uk_orders_cust_status", Columns: []string{"customer_id", "status"}, Unique: true},
+				},
+				ForeignKeys: []dto.DesignerForeignKey{
+					{Name: "fk_orders_cust", Columns: []string{"customer_id"}, RefTable: "customers", RefColumns: []string{"id"}, OnDelete: "RESTRICT", OnUpdate: "CASCADE"},
+				},
+				Checks: []dto.DesignerCheck{
+					{Name: "chk_orders_amount", Expression: "amount >= 0"},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("BuildPlan MySQL create: %v", err)
+		}
+		if !built.Plan.CanApply || built.Plan.PlanAtomicity != dto.AtomicitySingleStmt || len(built.Plan.Steps) != 1 {
+			t.Fatalf("unexpected MySQL create plan: canApply=%v atom=%s steps=%d reasons=%v",
+				built.Plan.CanApply, built.Plan.PlanAtomicity, len(built.Plan.Steps), built.Plan.UnsupportedReasons)
+		}
+		sql := built.Plan.Steps[0].SQL
+		for _, want := range []string{
+			"CREATE TABLE `app_db`.`orders`",
+			"`id` BIGINT NOT NULL AUTO_INCREMENT COMMENT 'PK'",
+			"`doubled` DECIMAL(12,2) GENERATED ALWAYS AS (amount * 2) STORED",
+			"PRIMARY KEY (`id`)",
+			"KEY `idx_orders_status` (`status`) USING BTREE",
+			"UNIQUE KEY `uk_orders_cust_status` (`customer_id`, `status`)",
+			"CONSTRAINT `fk_orders_cust` FOREIGN KEY (`customer_id`) REFERENCES `customers` (`id`) ON DELETE RESTRICT ON UPDATE CASCADE",
+			"CONSTRAINT `chk_orders_amount` CHECK (amount >= 0)",
+			"ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='Order header''s table'",
+		} {
+			if !strings.Contains(sql, want) {
+				t.Errorf("MySQL CREATE SQL missing %q:\n%s", want, sql)
+			}
+		}
+	})
+
+	t.Run("PostgreSQL_Transactional_CompositePK_Identity_Comments", func(t *testing.T) {
+		built, err := BuildPlan(PlanInput{
+			Dialect:  dto.EnginePostgres,
+			Database: "app_db",
+			Schema:   "sales",
+			Mode:     dto.TableDesignModeCreate,
+			Draft: dto.TableDesignSpec{
+				Table:   "order_items",
+				Comment: "Line items",
+				Columns: []dto.DesignerColumn{
+					{Name: "item_no", DataType: "INTEGER", Nullable: false, PrimaryKey: true, PrimaryKeyOrdinal: 2},
+					{Name: "order_id", DataType: "BIGINT", Nullable: false, PrimaryKey: true, PrimaryKeyOrdinal: 1},
+					{Name: "seq_id", DataType: "BIGINT", Nullable: false, IdentityKind: "always"},
+					{Name: "qty", DataType: "INTEGER", Nullable: false, DefaultExpr: strPtr("1"), Comment: "Quantity"},
+				},
+				Indexes: []dto.DesignerIndex{
+					{Name: "idx_items_qty", Columns: []string{"qty"}, Method: "btree", WhereClause: "qty > 0"},
+				},
+				ForeignKeys: []dto.DesignerForeignKey{
+					{Name: "fk_items_order", Columns: []string{"order_id"}, RefSchema: "sales", RefTable: "orders", RefColumns: []string{"id"}, OnDelete: "CASCADE"},
+				},
+				Checks: []dto.DesignerCheck{
+					{Name: "chk_qty", Expression: "qty > 0"},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("BuildPlan PG create: %v", err)
+		}
+		if !built.Plan.CanApply || built.Plan.PlanAtomicity != dto.AtomicityTransactional || len(built.Plan.Steps) != 4 {
+			t.Fatalf("unexpected PG create plan: canApply=%v atom=%s steps=%d", built.Plan.CanApply, built.Plan.PlanAtomicity, len(built.Plan.Steps))
+		}
+		if !strings.Contains(built.Plan.Steps[0].SQL, `PRIMARY KEY ("order_id", "item_no")`) {
+			t.Errorf("composite PK ordinal order wrong:\n%s", built.Plan.Steps[0].SQL)
+		}
+		if !strings.Contains(built.Plan.Steps[0].SQL, `"seq_id" BIGINT GENERATED ALWAYS AS IDENTITY NOT NULL`) {
+			t.Errorf("PG identity syntax wrong:\n%s", built.Plan.Steps[0].SQL)
+		}
+		if !strings.Contains(built.Plan.Steps[1].SQL, `CREATE INDEX "idx_items_qty" ON "sales"."order_items" USING btree ("qty") WHERE qty > 0`) {
+			t.Errorf("PG partial index syntax wrong:\n%s", built.Plan.Steps[1].SQL)
+		}
+		if !strings.Contains(built.Plan.Steps[2].SQL, `COMMENT ON TABLE "sales"."order_items" IS 'Line items'`) {
+			t.Errorf("PG table comment missing:\n%s", built.Plan.Steps[2].SQL)
+		}
+		if !strings.Contains(built.Plan.Steps[3].SQL, `COMMENT ON COLUMN "sales"."order_items"."qty" IS 'Quantity'`) {
+			t.Errorf("PG column comment missing:\n%s", built.Plan.Steps[3].SQL)
+		}
+	})
+
+	t.Run("SQLite_Transactional_AutoInc_Strict", func(t *testing.T) {
+		built, err := BuildPlan(PlanInput{
+			Dialect:  dto.EngineSQLite,
+			Database: "main",
+			Mode:     dto.TableDesignModeCreate,
+			Draft: dto.TableDesignSpec{
+				Table:  "tasks",
+				Strict: true,
+				Columns: []dto.DesignerColumn{
+					{Name: "id", DataType: "INTEGER", PrimaryKey: true, AutoIncrement: true},
+					{Name: "title", DataType: "TEXT", Nullable: false},
+					{Name: "done", DataType: "INTEGER", Nullable: false, DefaultExpr: strPtr("0")},
+				},
+				Indexes: []dto.DesignerIndex{
+					{Name: "idx_tasks_done", Columns: []string{"done"}},
+				},
+				Checks: []dto.DesignerCheck{
+					{Name: "chk_done", Expression: "done IN (0, 1)"},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("BuildPlan SQLite create: %v", err)
+		}
+		if !built.Plan.CanApply || built.Plan.PlanAtomicity != dto.AtomicityTransactional || len(built.Plan.Steps) != 2 {
+			t.Fatalf("unexpected SQLite create plan: %+v", built.Plan)
+		}
+		if !strings.Contains(built.Plan.Steps[0].SQL, `"id" INTEGER PRIMARY KEY AUTOINCREMENT`) || !strings.HasSuffix(built.Plan.Steps[0].SQL, ") STRICT") {
+			t.Errorf("unexpected SQLite CREATE TABLE:\n%s", built.Plan.Steps[0].SQL)
+		}
+	})
+
+	t.Run("Oracle_CreateWithIndexAndComments_NonAtomicWarning", func(t *testing.T) {
+		built, err := BuildPlan(PlanInput{
+			Dialect:  dto.EngineOracle,
+			Database: "FREEPDB1",
+			Schema:   "HESPER_OWNER",
+			Mode:     dto.TableDesignModeCreate,
+			Draft: dto.TableDesignSpec{
+				Table:   "DESIGN_TEST",
+				Comment: "Oracle table",
+				Columns: []dto.DesignerColumn{
+					{Name: "ID", DataType: "NUMBER(18)", PrimaryKey: true, IdentityKind: "by_default_on_null"},
+					{Name: "NAME", DataType: "VARCHAR2(100 CHAR)", Nullable: false, DefaultExpr: strPtr("'N/A'"), Comment: "Display name"},
+				},
+				Indexes: []dto.DesignerIndex{
+					{Name: "IDX_DESIGN_NAME", Columns: []string{"NAME"}},
+				},
+				ForeignKeys: []dto.DesignerForeignKey{
+					{Name: "FK_DESIGN_PARENT", Columns: []string{"ID"}, RefSchema: "HESPER_OWNER", RefTable: "PARENT_TBL", RefColumns: []string{"ID"}, OnDelete: "CASCADE"},
+				},
+				Checks: []dto.DesignerCheck{
+					{Name: "CHK_NAME_LEN", Expression: "LENGTH(NAME) > 0"},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("BuildPlan Oracle create: %v", err)
+		}
+		if !built.Plan.CanApply || built.Plan.PlanAtomicity != dto.AtomicityNonAtomic || len(built.Plan.Steps) != 4 {
+			t.Fatalf("unexpected Oracle create plan: canApply=%v atom=%s steps=%d reasons=%v",
+				built.Plan.CanApply, built.Plan.PlanAtomicity, len(built.Plan.Steps), built.Plan.UnsupportedReasons)
+		}
+		if !strings.Contains(built.Plan.Steps[0].SQL, `"NAME" VARCHAR2(100 CHAR) DEFAULT 'N/A' NOT NULL`) {
+			t.Errorf("Oracle DEFAULT must precede NOT NULL:\n%s", built.Plan.Steps[0].SQL)
+		}
+		if !strings.Contains(built.Plan.Steps[0].SQL, `GENERATED BY DEFAULT ON NULL AS IDENTITY`) {
+			t.Errorf("Oracle identity missing:\n%s", built.Plan.Steps[0].SQL)
+		}
+		if len(built.Plan.Warnings) == 0 {
+			t.Errorf("expected implicit-commit multi-step warning for Oracle")
+		}
+	})
+}
+
+func TestBuildPlan_ValidationAndUnsupportedGuards(t *testing.T) {
+	t.Run("RejectOracleFKOnUpdate", func(t *testing.T) {
+		built, err := BuildPlan(PlanInput{
+			Dialect: dto.EngineOracle,
+			Schema:  "HESPER_OWNER",
+			Mode:    dto.TableDesignModeCreate,
+			Draft: dto.TableDesignSpec{
+				Table: "T1",
+				Columns: []dto.DesignerColumn{
+					{Name: "ID", DataType: "NUMBER(10)", PrimaryKey: true},
+				},
+				ForeignKeys: []dto.DesignerForeignKey{
+					{Name: "FK_1", Columns: []string{"ID"}, RefTable: "P1", RefColumns: []string{"ID"}, OnUpdate: "CASCADE"},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if built.Plan.CanApply || len(built.Plan.UnsupportedReasons) == 0 {
+			t.Fatalf("expected Oracle ON UPDATE FK rejection, got canApply=%v reasons=%v", built.Plan.CanApply, built.Plan.UnsupportedReasons)
+		}
+	})
+
+	t.Run("RejectDuplicateColumnsAndEditingGeneratedColumn", func(t *testing.T) {
+		orig := &dto.TableDesignSpec{
+			Table:       "items",
+			Fingerprint: "fp-1",
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "INTEGER", PrimaryKey: true},
+				{Name: "price", DataType: "REAL"},
+				{Name: "total", DataType: "REAL", IsGenerated: true, GeneratedExpr: "price * 2", GeneratedStored: true},
+			},
+		}
+		built, err := BuildPlan(PlanInput{
+			Dialect:       dto.EngineSQLite,
+			Mode:          dto.TableDesignModeAlter,
+			OriginalTable: "items",
+			Original:      orig,
+			Draft: dto.TableDesignSpec{
+				Table: "items",
+				Columns: []dto.DesignerColumn{
+					{OriginalName: "id", Name: "id", DataType: "INTEGER", PrimaryKey: true},
+					{OriginalName: "price", Name: "price", DataType: "REAL"},
+					{OriginalName: "total", Name: "total", DataType: "REAL", IsGenerated: true, GeneratedExpr: "price * 3", GeneratedStored: true},
+					{Name: "PRICE", DataType: "REAL"}, // duplicate case-insensitive on SQLite
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if built.Plan.CanApply || len(built.Plan.UnsupportedReasons) < 2 {
+			t.Fatalf("expected duplicate col & generated col edit blockers, got: %+v", built.Plan.UnsupportedReasons)
+		}
+	})
+
+	t.Run("ReadOnlyPreviewStillBuildsSQLButDisablesApply", func(t *testing.T) {
+		built, err := BuildPlan(PlanInput{
+			Dialect:  dto.EnginePostgres,
+			Schema:   "public",
+			Mode:     dto.TableDesignModeCreate,
+			ReadOnly: true,
+			Draft: dto.TableDesignSpec{
+				Table:   "ro_preview",
+				Columns: []dto.DesignerColumn{{Name: "id", DataType: "INTEGER", PrimaryKey: true}},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if built.Plan.CanApply {
+			t.Fatalf("expected CanApply=false on ReadOnly")
+		}
+		if len(built.Plan.Steps) != 1 {
+			t.Fatalf("expected preview SQL step even on ReadOnly, got %d", len(built.Plan.Steps))
+		}
+	})
+
+	t.Run("SQLiteBlockRenameAndRebuildWithDependentViews", func(t *testing.T) {
+		orig := &dto.TableDesignSpec{
+			Table:       "items",
+			Fingerprint: "fp-views",
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "INTEGER", PrimaryKey: true},
+				{Name: "price", DataType: "TEXT", Nullable: true},
+			},
+			DependentViews: []dto.DesignerDependentView{
+				{Name: "v_items", Definition: `CREATE VIEW v_items AS SELECT id, price FROM items`},
+			},
+		}
+		built, err := BuildPlan(PlanInput{
+			Dialect:       dto.EngineSQLite,
+			Mode:          dto.TableDesignModeAlter,
+			OriginalTable: "items",
+			Original:      orig,
+			Draft: dto.TableDesignSpec{
+				Table: "items_v2", // simultaneous table rename + type change rebuild!
+				Columns: []dto.DesignerColumn{
+					{OriginalName: "id", Name: "id", DataType: "INTEGER", PrimaryKey: true},
+					{OriginalName: "price", Name: "price", DataType: "REAL", Nullable: false},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if built.Plan.CanApply || len(built.Plan.UnsupportedReasons) == 0 {
+			t.Fatalf("expected simultaneous SQLite rename+rebuild with dependent views to fail closed, got canApply=%v reasons=%v",
+				built.Plan.CanApply, built.Plan.UnsupportedReasons)
+		}
+	})
+}
+
+func TestBuildPlan_SQLiteNativeFastPathVsTwelveStepRebuild(t *testing.T) {
+	orig := &dto.TableDesignSpec{
+		Table:       "items",
+		Fingerprint: "fp-sqlite-1",
+		Columns: []dto.DesignerColumn{
+			{Name: "id", DataType: "INTEGER", PrimaryKey: true, AutoIncrement: true},
+			{Name: "name", DataType: "TEXT", Nullable: true},
+			{Name: "note", DataType: "TEXT", Nullable: true},
+			{Name: "calc", DataType: "INTEGER", IsGenerated: true, GeneratedExpr: "id * 10", GeneratedStored: true},
+		},
+		Indexes: []dto.DesignerIndex{
+			{Name: "idx_items_name", Columns: []string{"name"}},
+		},
+		Triggers: []dto.DesignerTrigger{
+			{Name: "trg_items_ins", Definition: `CREATE TRIGGER trg_items_ins AFTER INSERT ON items BEGIN SELECT 1; END`},
+		},
+		DependentViews: []dto.DesignerDependentView{
+			{
+				Name:       "v_items",
+				Definition: `CREATE VIEW v_items AS SELECT id, name FROM items`,
+				InsteadOfTriggers: []dto.DesignerTrigger{
+					{Name: "trg_v_items_ins", TargetView: "v_items", Definition: `CREATE TRIGGER trg_v_items_ins INSTEAD OF INSERT ON v_items BEGIN INSERT INTO items(name) VALUES (NEW.name); END`},
+					{Name: "trg_v_items_upd", TargetView: "v_items", Definition: `CREATE TRIGGER trg_v_items_upd INSTEAD OF UPDATE ON v_items BEGIN UPDATE items SET name = NEW.name WHERE id = OLD.id; END`},
+				},
+			},
+			{
+				Name:       "v_items_top",
+				Definition: `CREATE VIEW v_items_top AS SELECT id, name FROM v_items WHERE id > 0`,
+			},
+		},
+	}
+
+	t.Run("NativeFastPath_AddNullableColRenameColAddIndex", func(t *testing.T) {
+		draft := cloneTableDesignSpec(*orig)
+		draft.Columns[2].OriginalName = "note"
+		draft.Columns[2].Name = "remarks"
+		draft.Columns = append(draft.Columns, dto.DesignerColumn{
+			Name: "tag", DataType: "TEXT", Nullable: true, DefaultExpr: strPtr("'default'"),
+		})
+		draft.Indexes = append(draft.Indexes, dto.DesignerIndex{
+			Name: "idx_items_tag", Columns: []string{"tag"},
+		})
+
+		built, err := BuildPlan(PlanInput{
+			Dialect:       dto.EngineSQLite,
+			Database:      "main",
+			Mode:          dto.TableDesignModeAlter,
+			OriginalTable: "items",
+			Original:      orig,
+			Draft:         draft,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !built.Plan.CanApply || built.Plan.RequiresTableRebuild || built.SQLiteRebuild {
+			t.Fatalf("expected SQLite native fast path, got rebuild=%v canApply=%v reasons=%v",
+				built.Plan.RequiresTableRebuild, built.Plan.CanApply, built.Plan.UnsupportedReasons)
+		}
+		if built.Plan.PlanAtomicity != dto.AtomicityTransactional || len(built.Plan.Steps) != 3 {
+			t.Fatalf("expected 3 native steps, got %d: %+v", len(built.Plan.Steps), built.Plan.Steps)
+		}
+	})
+
+	t.Run("TwelveStepRebuild_PreservesDependentViewsAndInsteadOfTriggers", func(t *testing.T) {
+		draft := cloneTableDesignSpec(*orig)
+		draft.Columns[1].OriginalName = "name"
+		draft.Columns[1].Nullable = false // nullability change forces 12-step rebuild!
+		draft.Columns[2].OriginalName = "note"
+		draft.Columns[2].Name = "remarks" // column rename mapped in INSERT...SELECT!
+		draft.Checks = append(draft.Checks, dto.DesignerCheck{Name: "chk_name", Expression: "length(name) > 0"})
+
+		built, err := BuildPlan(PlanInput{
+			Dialect:       dto.EngineSQLite,
+			Database:      "main",
+			Mode:          dto.TableDesignModeAlter,
+			OriginalTable: "items",
+			Original:      orig,
+			Draft:         draft,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !built.Plan.CanApply || !built.Plan.RequiresTableRebuild || !built.SQLiteRebuild {
+			t.Fatalf("expected SQLite 12-step rebuild, got rebuild=%v canApply=%v reasons=%v",
+				built.Plan.RequiresTableRebuild, built.Plan.CanApply, built.Plan.UnsupportedReasons)
+		}
+		if !slices.Equal(built.Plan.AffectedViews, []string{"v_items", "v_items_top"}) {
+			t.Fatalf("unexpected AffectedViews: %v", built.Plan.AffectedViews)
+		}
+		for _, wantTrig := range []string{"trg_items_ins", "trg_v_items_ins", "trg_v_items_upd"} {
+			if !slices.Contains(built.Plan.AffectedTriggers, wantTrig) {
+				t.Errorf("AffectedTriggers missing %q: %v", wantTrig, built.Plan.AffectedTriggers)
+			}
+		}
+
+		// Verify strict topological order of SQLite rebuild steps:
+		// 0: DROP VIEW v_items_top (reverse order!)
+		// 1: DROP VIEW v_items
+		// 2: CREATE TABLE __hesper_rebuild_items
+		// 3: INSERT INTO __hesper_rebuild_items ("id", "name", "remarks") SELECT "id", "name", "note" FROM "main"."items" (skips generated col!)
+		// 4: DROP TABLE items
+		// 5: ALTER TABLE __hesper_rebuild_items RENAME TO items
+		// 6: CREATE INDEX idx_items_name
+		// 7: CREATE TRIGGER trg_items_ins
+		// 8: CREATE VIEW v_items
+		// 9: CREATE TRIGGER trg_v_items_ins
+		// 10: CREATE TRIGGER trg_v_items_upd
+		// 11: CREATE VIEW v_items_top
+		// 12: PRAGMA "main".foreign_key_check
+		if len(built.ExecSteps) != 13 {
+			t.Fatalf("expected 13 rebuild steps, got %d:\n%+v", len(built.ExecSteps), built.Plan.Steps)
+		}
+		if !strings.Contains(built.ExecSteps[0].SQL, `DROP VIEW IF EXISTS "main"."v_items_top"`) {
+			t.Errorf("step 0 should drop dependent leaf view first: %s", built.ExecSteps[0].SQL)
+		}
+		if !strings.Contains(built.ExecSteps[1].SQL, `DROP VIEW IF EXISTS "main"."v_items"`) {
+			t.Errorf("step 1 should drop base view second: %s", built.ExecSteps[1].SQL)
+		}
+		wantCopy := `INSERT INTO "main"."__hesper_rebuild_items" ("id", "name", "remarks") SELECT "id", "name", "note" FROM "main"."items"`
+		if built.ExecSteps[3].SQL != wantCopy {
+			t.Errorf("data copy SQL mismatch:\ngot:  %s\nwant: %s", built.ExecSteps[3].SQL, wantCopy)
+		}
+		if built.ExecSteps[8].SQL != orig.DependentViews[0].Definition {
+			t.Errorf("step 8 should restore v_items verbatim: %s", built.ExecSteps[8].SQL)
+		}
+		if built.ExecSteps[9].SQL != orig.DependentViews[0].InsteadOfTriggers[0].Definition ||
+			built.ExecSteps[10].SQL != orig.DependentViews[0].InsteadOfTriggers[1].Definition {
+			t.Errorf("steps 9/10 should restore INSTEAD OF triggers verbatim")
+		}
+		if built.ExecSteps[11].SQL != orig.DependentViews[1].Definition {
+			t.Errorf("step 11 should restore v_items_top verbatim: %s", built.ExecSteps[11].SQL)
+		}
+		if built.ExecSteps[12].Kind != StepKindSQLiteFKCheck {
+			t.Errorf("final step must be StepKindSQLiteFKCheck, got %s", built.ExecSteps[12].Kind)
+		}
+	})
+}
+
+func TestBuildPlan_MySQLMariaDBAndOracleAlter(t *testing.T) {
+	t.Run("MySQL_CombinedSingleStmt_And_MariaDB_DropConstraint", func(t *testing.T) {
+		orig := &dto.TableDesignSpec{
+			Table:       "users",
+			Engine:      "InnoDB",
+			Charset:     "utf8mb4",
+			Fingerprint: "fp-my",
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "BIGINT", PrimaryKey: true, AutoIncrement: true},
+				{Name: "age", DataType: "INT", Nullable: true},
+			},
+			Checks: []dto.DesignerCheck{
+				{Name: "chk_age", Expression: "age >= 0"},
+			},
+		}
+		draft := cloneTableDesignSpec(*orig)
+		draft.Columns[1].OriginalName = "age"
+		draft.Columns[1].Name = "years"
+		draft.Columns[1].Nullable = false
+		draft.Columns = append(draft.Columns, dto.DesignerColumn{Name: "bio", DataType: "VARCHAR(200)", Nullable: true})
+		draft.Checks = nil
+
+		myBuilt, err := BuildPlan(PlanInput{
+			Dialect: dto.EngineMySQL, Database: "app", Mode: dto.TableDesignModeAlter,
+			OriginalTable: "users", Original: orig, Draft: draft,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if myBuilt.Plan.PlanAtomicity != dto.AtomicitySingleStmt || len(myBuilt.Plan.Steps) != 1 {
+			t.Fatalf("expected MySQL single-stmt ALTER, got atom=%s steps=%d", myBuilt.Plan.PlanAtomicity, len(myBuilt.Plan.Steps))
+		}
+		if !strings.Contains(myBuilt.Plan.Steps[0].SQL, "DROP CHECK `chk_age`") {
+			t.Errorf("MySQL should use DROP CHECK:\n%s", myBuilt.Plan.Steps[0].SQL)
+		}
+
+		mariaBuilt, err := BuildPlan(PlanInput{
+			Dialect: dto.EngineMariaDB, Database: "app", Mode: dto.TableDesignModeAlter,
+			OriginalTable: "users", Original: orig, Draft: draft,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(mariaBuilt.Plan.Steps[0].SQL, "DROP CONSTRAINT `chk_age`") {
+			t.Errorf("MariaDB should use DROP CONSTRAINT:\n%s", mariaBuilt.Plan.Steps[0].SQL)
+		}
+
+		// Adding table rename makes MySQL multi-step AtomicityNonAtomic with honest warning.
+		draft.Table = "members"
+		multiBuilt, err := BuildPlan(PlanInput{
+			Dialect: dto.EngineMySQL, Database: "app", Mode: dto.TableDesignModeAlter,
+			OriginalTable: "users", Original: orig, Draft: draft,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if multiBuilt.Plan.PlanAtomicity != dto.AtomicityNonAtomic || len(multiBuilt.Plan.Steps) != 2 || len(multiBuilt.Plan.Warnings) == 0 {
+			t.Fatalf("expected MySQL multi-step NonAtomic + warning, got atom=%s steps=%d warnings=%v",
+				multiBuilt.Plan.PlanAtomicity, len(multiBuilt.Plan.Steps), multiBuilt.Plan.Warnings)
+		}
+	})
+
+	t.Run("Oracle_AlterOmitsRedundantNotNull_AvoidsORA01442", func(t *testing.T) {
+		orig := &dto.TableDesignSpec{
+			Table:       "EMP",
+			Schema:      "HESPER_OWNER",
+			Fingerprint: "fp-ora",
+			Columns: []dto.DesignerColumn{
+				{Name: "ID", DataType: "NUMBER(18)", Nullable: false, PrimaryKey: true},
+				{Name: "TITLE", DataType: "VARCHAR2(50 CHAR)", Nullable: false},
+			},
+		}
+		draft := cloneTableDesignSpec(*orig)
+		draft.Columns[1].OriginalName = "TITLE"
+		draft.Columns[1].DataType = "VARCHAR2(120 CHAR)" // still NOT NULL -> must NOT emit redundant NOT NULL!
+		draft.Columns[1].Comment = "Updated title"
+
+		built, err := BuildPlan(PlanInput{
+			Dialect: dto.EngineOracle, Schema: "HESPER_OWNER", Mode: dto.TableDesignModeAlter,
+			OriginalTable: "EMP", Original: orig, Draft: draft,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !built.Plan.CanApply || len(built.Plan.Steps) != 2 || built.Plan.PlanAtomicity != dto.AtomicityNonAtomic {
+			t.Fatalf("unexpected Oracle alter plan: %+v", built.Plan)
+		}
+		if strings.Contains(built.Plan.Steps[0].SQL, "NOT NULL") {
+			t.Errorf("Oracle MODIFY must omit redundant NOT NULL (prevents ORA-01442):\n%s", built.Plan.Steps[0].SQL)
+		}
+		if !strings.Contains(built.Plan.Steps[0].SQL, `MODIFY ("TITLE" VARCHAR2(120 CHAR))`) {
+			t.Errorf("unexpected Oracle MODIFY SQL:\n%s", built.Plan.Steps[0].SQL)
+		}
+	})
+}
+
+func TestBuildPlan_AuditRegressions_CheckParensIndexMethodsAndSQLiteExprIndex(t *testing.T) {
+	t.Run("QuoteAwareCheckParens_CompoundAndQuotedParen", func(t *testing.T) {
+		built, err := BuildPlan(PlanInput{
+			Dialect: dto.EnginePostgres,
+			Schema:  "public",
+			Mode:    dto.TableDesignModeCreate,
+			Draft: dto.TableDesignSpec{
+				Table: "checks_tbl",
+				Columns: []dto.DesignerColumn{
+					{Name: "a", DataType: "INTEGER", PrimaryKey: true},
+					{Name: "b", DataType: "INTEGER"},
+					{Name: "status", DataType: "TEXT"},
+				},
+				Checks: []dto.DesignerCheck{
+					{Name: "chk_compound", Expression: "(a > 0) AND (b > 0)"},
+					{Name: "chk_quote_paren", Expression: "(status <> ')')"},
+					{Name: "chk_nested", Expression: "((a > 0) AND (b > 0))"},
+				},
+			},
+		})
+		if err != nil || !built.Plan.CanApply {
+			t.Fatalf("expected valid check plan: err=%v reasons=%v", err, built.Plan.UnsupportedReasons)
+		}
+		sql := built.Plan.Steps[0].SQL
+		for _, want := range []string{
+			`CONSTRAINT "chk_compound" CHECK ((a > 0) AND (b > 0))`,
+			`CONSTRAINT "chk_quote_paren" CHECK (status <> ')')`,
+			`CONSTRAINT "chk_nested" CHECK ((a > 0) AND (b > 0))`,
+		} {
+			if !strings.Contains(sql, want) {
+				t.Errorf("CREATE TABLE CHECK SQL missing %q:\n%s", want, sql)
+			}
+		}
+
+		// Diffing "(a > 0) AND (b > 0)" against "((a > 0) AND (b > 0))" and "(status <> ')')" against "status <> ')'" must be a no-op!
+		orig := &dto.TableDesignSpec{
+			Table:       "checks_tbl",
+			Fingerprint: "fp-chk",
+			Columns: []dto.DesignerColumn{
+				{Name: "a", DataType: "INTEGER", PrimaryKey: true},
+				{Name: "b", DataType: "INTEGER"},
+				{Name: "status", DataType: "TEXT"},
+			},
+			Checks: []dto.DesignerCheck{
+				{OriginalName: "chk_compound", Name: "chk_compound", Expression: "((a > 0) AND (b > 0))"},
+				{OriginalName: "chk_quote_paren", Name: "chk_quote_paren", Expression: "(status <> ')')"},
+			},
+		}
+		draft := cloneTableDesignSpec(*orig)
+		draft.Checks[0].Expression = "(a > 0) AND (b > 0)"
+		draft.Checks[1].Expression = "status <> ')'"
+		alterBuilt, err := BuildPlan(PlanInput{
+			Dialect: dto.EnginePostgres, Schema: "public", Mode: dto.TableDesignModeAlter,
+			OriginalTable: "checks_tbl", Original: orig, Draft: draft,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(alterBuilt.Plan.Steps) != 0 {
+			t.Fatalf("equivalent CHECK expressions must produce 0 alter steps, got: %+v", alterBuilt.Plan.Steps)
+		}
+	})
+
+	t.Run("Oracle_BitmapAndNormalDefaultNormalization", func(t *testing.T) {
+		// Create with BITMAP succeeds and emits CREATE BITMAP INDEX.
+		built, err := BuildPlan(PlanInput{
+			Dialect: dto.EngineOracle, Schema: "HESPER_OWNER", Mode: dto.TableDesignModeCreate,
+			Draft: dto.TableDesignSpec{
+				Table:   "FACT_TBL",
+				Columns: []dto.DesignerColumn{{Name: "ID", DataType: "NUMBER(18)", PrimaryKey: true}, {Name: "FLAG", DataType: "VARCHAR2(8 CHAR)"}},
+				Indexes: []dto.DesignerIndex{{Name: "IDX_FACT_FLAG", Columns: []string{"FLAG"}, Method: "BITMAP"}},
+			},
+		})
+		if err != nil || !built.Plan.CanApply || len(built.Plan.Steps) != 2 {
+			t.Fatalf("Oracle BITMAP create failed: err=%v plan=%+v", err, built.Plan)
+		}
+		if !strings.Contains(built.Plan.Steps[1].SQL, `CREATE BITMAP INDEX "HESPER_OWNER"."IDX_FACT_FLAG"`) {
+			t.Errorf("expected CREATE BITMAP INDEX, got: %s", built.Plan.Steps[1].SQL)
+		}
+
+		// UNIQUE + BITMAP on Oracle must be rejected cleanly.
+		badBuilt, err := BuildPlan(PlanInput{
+			Dialect: dto.EngineOracle, Schema: "HESPER_OWNER", Mode: dto.TableDesignModeCreate,
+			Draft: dto.TableDesignSpec{
+				Table:   "FACT_TBL",
+				Columns: []dto.DesignerColumn{{Name: "ID", DataType: "NUMBER(18)", PrimaryKey: true}, {Name: "FLAG", DataType: "VARCHAR2(8 CHAR)"}},
+				Indexes: []dto.DesignerIndex{{Name: "IDX_BAD", Columns: []string{"FLAG"}, Unique: true, Method: "BITMAP"}},
+			},
+		})
+		if err != nil || badBuilt.Plan.CanApply || len(badBuilt.Plan.UnsupportedReasons) == 0 {
+			t.Fatalf("expected Oracle UNIQUE + BITMAP rejection, got plan=%+v err=%v", badBuilt.Plan, err)
+		}
+
+		// Diffing inspected Method="NORMAL" against draft Method="" must NOT trigger spurious DROP+CREATE!
+		orig := &dto.TableDesignSpec{
+			Table:       "FACT_TBL",
+			Schema:      "HESPER_OWNER",
+			Fingerprint: "fp-ora-idx",
+			Columns:     []dto.DesignerColumn{{Name: "ID", DataType: "NUMBER(18)", PrimaryKey: true}, {Name: "FLAG", DataType: "VARCHAR2(8 CHAR)"}},
+			Indexes:     []dto.DesignerIndex{{OriginalName: "IDX_FLAG", Name: "IDX_FLAG", Columns: []string{"FLAG"}, Method: "NORMAL"}},
+		}
+		draft := cloneTableDesignSpec(*orig)
+		draft.Indexes[0].Method = ""
+		noOpBuilt, err := BuildPlan(PlanInput{
+			Dialect: dto.EngineOracle, Schema: "HESPER_OWNER", Mode: dto.TableDesignModeAlter,
+			OriginalTable: "FACT_TBL", Original: orig, Draft: draft,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(noOpBuilt.Plan.Steps) != 0 {
+			t.Fatalf("Oracle NORMAL vs empty index method must be no-op, got: %+v", noOpBuilt.Plan.Steps)
+		}
+	})
+
+	t.Run("MySQL_FulltextPrefixAndBtreeDefaultNormalization", func(t *testing.T) {
+		// Create with FULLTEXT emits FULLTEXT KEY (never USING FULLTEXT!).
+		built, err := BuildPlan(PlanInput{
+			Dialect: dto.EngineMySQL, Database: "app", Mode: dto.TableDesignModeCreate,
+			Draft: dto.TableDesignSpec{
+				Table:   "articles",
+				Columns: []dto.DesignerColumn{{Name: "id", DataType: "BIGINT", PrimaryKey: true}, {Name: "body", DataType: "TEXT"}},
+				Indexes: []dto.DesignerIndex{{Name: "ft_body", Columns: []string{"body"}, Method: "FULLTEXT"}},
+			},
+		})
+		if err != nil || !built.Plan.CanApply {
+			t.Fatalf("MySQL FULLTEXT create failed: err=%v plan=%+v", err, built.Plan)
+		}
+		if !strings.Contains(built.Plan.Steps[0].SQL, "FULLTEXT KEY `ft_body` (`body`)") ||
+			strings.Contains(built.Plan.Steps[0].SQL, "USING FULLTEXT") {
+			t.Errorf("MySQL FULLTEXT create SQL wrong:\n%s", built.Plan.Steps[0].SQL)
+		}
+
+		// UNIQUE + FULLTEXT must be rejected cleanly.
+		badBuilt, err := BuildPlan(PlanInput{
+			Dialect: dto.EngineMySQL, Database: "app", Mode: dto.TableDesignModeCreate,
+			Draft: dto.TableDesignSpec{
+				Table:   "articles",
+				Columns: []dto.DesignerColumn{{Name: "id", DataType: "BIGINT", PrimaryKey: true}, {Name: "body", DataType: "TEXT"}},
+				Indexes: []dto.DesignerIndex{{Name: "ft_bad", Columns: []string{"body"}, Unique: true, Method: "FULLTEXT"}},
+			},
+		})
+		if err != nil || badBuilt.Plan.CanApply || len(badBuilt.Plan.UnsupportedReasons) == 0 {
+			t.Fatalf("expected MySQL UNIQUE + FULLTEXT rejection, got plan=%+v err=%v", badBuilt.Plan, err)
+		}
+
+		// Alter: add FULLTEXT emits ADD FULLTEXT INDEX; untouched BTREE vs "" emits no spurious DROP+CREATE!
+		orig := &dto.TableDesignSpec{
+			Table:       "articles",
+			Fingerprint: "fp-my-ft",
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "BIGINT", PrimaryKey: true},
+				{Name: "title", DataType: "VARCHAR(120)"},
+				{Name: "body", DataType: "TEXT"},
+			},
+			Indexes: []dto.DesignerIndex{
+				{OriginalName: "idx_title", Name: "idx_title", Columns: []string{"title"}, Method: "BTREE"},
+			},
+		}
+		draft := cloneTableDesignSpec(*orig)
+		draft.Indexes[0].Method = "" // default == BTREE -> no-op for idx_title!
+		draft.Indexes = append(draft.Indexes, dto.DesignerIndex{Name: "ft_body", Columns: []string{"body"}, Method: "FULLTEXT"})
+		alterBuilt, err := BuildPlan(PlanInput{
+			Dialect: dto.EngineMySQL, Database: "app", Mode: dto.TableDesignModeAlter,
+			OriginalTable: "articles", Original: orig, Draft: draft,
+		})
+		if err != nil || !alterBuilt.Plan.CanApply || len(alterBuilt.Plan.Steps) != 1 {
+			t.Fatalf("MySQL FULLTEXT alter failed: err=%v plan=%+v", err, alterBuilt.Plan)
+		}
+		alterSQL := alterBuilt.Plan.Steps[0].SQL
+		if strings.Contains(alterSQL, "DROP INDEX `idx_title`") {
+			t.Errorf("MySQL BTREE vs empty method triggered spurious DROP INDEX:\n%s", alterSQL)
+		}
+		if !strings.Contains(alterSQL, "ADD FULLTEXT INDEX `ft_body` (`body`)") || strings.Contains(alterSQL, "USING FULLTEXT") {
+			t.Errorf("MySQL ADD FULLTEXT INDEX SQL wrong:\n%s", alterSQL)
+		}
+	})
+
+	t.Run("SQLite_BlockRenameAndRebuildWithSurvivingExpressionIndex", func(t *testing.T) {
+		orig := &dto.TableDesignSpec{
+			Table:       "users",
+			Fingerprint: "fp-sq-expr",
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "INTEGER", PrimaryKey: true},
+				{Name: "email", DataType: "TEXT", Nullable: true},
+			},
+			Indexes: []dto.DesignerIndex{
+				{
+					OriginalName: "idx_users_lower_email",
+					Name:         "idx_users_lower_email",
+					IsExpression: true,
+					RawCreateSQL: `CREATE INDEX idx_users_lower_email ON users (lower(email));`,
+				},
+			},
+		}
+		draft := cloneTableDesignSpec(*orig)
+		draft.Table = "accounts"          // table rename!
+		draft.Columns[1].Nullable = false // forces rebuild!
+		built, err := BuildPlan(PlanInput{
+			Dialect: dto.EngineSQLite, Database: "main", Mode: dto.TableDesignModeAlter,
+			OriginalTable: "users", Original: orig, Draft: draft,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if built.Plan.CanApply || len(built.Plan.UnsupportedReasons) == 0 {
+			t.Fatalf("expected SQLite rename+rebuild with surviving expression index to be blocked, got plan=%+v", built.Plan)
+		}
+	})
+}

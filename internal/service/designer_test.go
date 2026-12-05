@@ -1,0 +1,436 @@
+package service_test
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"path/filepath"
+	"testing"
+	"time"
+
+	_ "modernc.org/sqlite"
+
+	"hesper/internal/binding"
+	"hesper/internal/driver"
+	"hesper/internal/driver/fake"
+	sqlitedrv "hesper/internal/driver/sqlite"
+	"hesper/internal/dto"
+	"hesper/internal/repository"
+	"hesper/internal/resultbuf"
+	"hesper/internal/secret"
+	"hesper/internal/service"
+	"hesper/internal/session"
+	"hesper/internal/tunnel"
+)
+
+type designerTestStack struct {
+	connSvc         *service.ConnectionService
+	designerSvc     *service.DesignerService
+	designerBinding *binding.DesignerBinding
+	sessMgr         *session.Manager
+	fakeOpener      *fake.Opener
+	tmpDir          string
+}
+
+func newDesignerTestStack(t *testing.T, fb fake.FaultBehavior) *designerTestStack {
+	t.Helper()
+	dir := t.TempDir()
+	localDB, err := repository.OpenLocalDB(filepath.Join(dir, "app.db"))
+	if err != nil {
+		t.Fatalf("open local app.db: %v", err)
+	}
+	t.Cleanup(func() { _ = localDB.Close() })
+
+	fakeOp := fake.NewOpener(fb)
+	reg := driver.NewRegistry()
+	reg.Register(fakeOp)
+	reg.Register(sqlitedrv.NewOpener())
+
+	resMgr := resultbuf.NewManager(resultbuf.Options{SpillDir: filepath.Join(dir, "spill")})
+	t.Cleanup(resMgr.CloseAll)
+
+	connSvc := service.NewConnectionService(localDB, secret.NewFileOnlyStore(dir), nil, resMgr)
+	sessMgr := session.NewManager(reg, connSvc.ResolveConfig)
+	tunnelMgr := tunnel.NewManager(localDB, sessMgr.MarkConnectionLost)
+	connSvc.SetSessionManager(sessMgr)
+	connSvc.SetTunnelManager(tunnelMgr)
+	t.Cleanup(func() {
+		sessMgr.CloseAll()
+		tunnelMgr.CloseAll()
+	})
+
+	designerSvc := service.NewDesignerService(sessMgr)
+	designerSvc.SetTargetSnapshotInspector(connSvc.InspectTargetSnapshot)
+	designerSvc.SetSSHSecretPreparer(connSvc.PrepareRuntimeSSHCredential)
+
+	return &designerTestStack{
+		connSvc:         connSvc,
+		designerSvc:     designerSvc,
+		designerBinding: binding.NewDesignerBinding(designerSvc),
+		sessMgr:         sessMgr,
+		fakeOpener:      fakeOp,
+		tmpDir:          dir,
+	}
+}
+
+func TestDesignerService_CreatePreviewOffline_NoSecretNoDial(t *testing.T) {
+	ctx := context.Background()
+	st := newDesignerTestStack(t, fake.FaultBehavior{
+		DetectedType: dto.EnginePostgres,
+	})
+
+	connDTO, err := st.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+		Name:   "offline-pg",
+		Driver: dto.EngineFake,
+		Params: dto.ConnectionParams{
+			Host:            "127.0.0.1",
+			Port:            5432,
+			Username:        "postgres",
+			DefaultDatabase: "appdb",
+		},
+		Password:       "secret-never-read",
+		UpdatePassword: true,
+	})
+	if err != nil {
+		t.Fatalf("SaveConnection: %v", err)
+	}
+
+	// Preview in create mode MUST NOT dial or open any physical connection!
+	plan, err := st.designerBinding.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+		ConnectionID: connDTO.ID,
+		Database:     "appdb",
+		Schema:       "public",
+		Mode:         dto.TableDesignModeCreate,
+		Draft: dto.TableDesignSpec{
+			Table: "offline_tbl",
+			Columns: []dto.DesignerColumn{
+				{Name: "id", DataType: "BIGINT", PrimaryKey: true},
+				{Name: "title", DataType: "TEXT", Nullable: false},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("PreviewTableDesign create offline: %v", err)
+	}
+	if !plan.CanApply || len(plan.Steps) != 1 {
+		t.Fatalf("expected valid 1-step preview plan: %+v", plan)
+	}
+	if st.fakeOpener.Opened.Load() != 0 {
+		t.Fatalf("create preview must NOT open any DB connection, opened=%d", st.fakeOpener.Opened.Load())
+	}
+}
+
+func TestDesignerService_SnapshotInvalidation_ReadOnly_ProdConfirm_SchemaChanged(t *testing.T) {
+	ctx := context.Background()
+	st := newDesignerTestStack(t, fake.FaultBehavior{})
+
+	dbA := filepath.Join(st.tmpDir, "a.db")
+	dbB := filepath.Join(st.tmpDir, "b.db")
+	for _, p := range []string{dbA, dbB} {
+		db, err := sql.Open("sqlite", p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)`); err != nil {
+			_ = db.Close()
+			t.Fatal(err)
+		}
+		_ = db.Close()
+	}
+
+	t.Run("ErrPlanInvalidated_WhenConnectionTargetEditedAfterPreview", func(t *testing.T) {
+		connDTO, err := st.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+			Name:   "sq-snap",
+			Driver: dto.EngineSQLite,
+			Params: dto.ConnectionParams{FilePath: dbA},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		plan, err := st.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+			ConnectionID: connDTO.ID,
+			Database:     "main",
+			Mode:         dto.TableDesignModeCreate,
+			Draft: dto.TableDesignSpec{
+				Table:   "created_in_a",
+				Columns: []dto.DesignerColumn{{Name: "id", DataType: "INTEGER", PrimaryKey: true}},
+			},
+		})
+		if err != nil || !plan.CanApply {
+			t.Fatalf("preview failed: plan=%+v err=%v", plan, err)
+		}
+
+		// User edits the connection profile from a.db -> b.db after preview!
+		if _, err := st.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+			ID:     connDTO.ID,
+			Name:   "sq-snap",
+			Driver: dto.EngineSQLite,
+			Params: dto.ConnectionParams{FilePath: dbB},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err = st.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+			ConnectionID:   connDTO.ID,
+			Database:       "main",
+			Mode:           dto.TableDesignModeCreate,
+			Draft:          dto.TableDesignSpec{Table: "created_in_a", Columns: []dto.DesignerColumn{{Name: "id", DataType: "INTEGER", PrimaryKey: true}}},
+			TargetSnapshot: plan.TargetSnapshot,
+		})
+		var ae *dto.AppError
+		if !errors.As(err, &ae) || ae.Code != dto.ErrPlanInvalidated {
+			t.Fatalf("expected ErrPlanInvalidated when target file edited after preview, got %v", err)
+		}
+	})
+
+	t.Run("ReadOnlyAllowsLoadAndPreviewButBlocksApply", func(t *testing.T) {
+		roConn, err := st.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+			Name:     "sq-ro",
+			Driver:   dto.EngineSQLite,
+			ReadOnly: true,
+			Params:   dto.ConnectionParams{FilePath: dbA},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		spec, err := st.designerBinding.LoadTableDesign(ctx, roConn.ID, "main", "", "notes")
+		if err != nil || !spec.ReadOnly || len(spec.Columns) != 2 {
+			t.Fatalf("LoadTableDesign on RO failed: spec=%+v err=%v", spec, err)
+		}
+
+		draft := *spec
+		draft.Columns = append(draft.Columns, dto.DesignerColumn{Name: "tag", DataType: "TEXT", Nullable: true})
+		plan, err := st.designerBinding.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+			ConnectionID:        roConn.ID,
+			Database:            "main",
+			Mode:                dto.TableDesignModeAlter,
+			OriginalTable:       "notes",
+			Draft:               draft,
+			OriginalFingerprint: spec.Fingerprint,
+		})
+		if err != nil || plan.CanApply || len(plan.Steps) == 0 {
+			t.Fatalf("RO preview should return SQL steps with CanApply=false: plan=%+v err=%v", plan, err)
+		}
+
+		_, err = st.designerBinding.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+			ConnectionID:        roConn.ID,
+			Database:            "main",
+			Mode:                dto.TableDesignModeAlter,
+			OriginalTable:       "notes",
+			Draft:               draft,
+			OriginalFingerprint: spec.Fingerprint,
+			TargetSnapshot:      plan.TargetSnapshot,
+		})
+		var ae *dto.AppError
+		if !errors.As(err, &ae) || ae.Code != dto.ErrReadOnlyDenied {
+			t.Fatalf("expected ErrReadOnlyDenied on RO apply, got %v", err)
+		}
+	})
+
+	t.Run("RedProductionEnforcesConfirmTextBeforeApply", func(t *testing.T) {
+		prodConn, err := st.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+			Name:     "prod-sqlite",
+			Driver:   dto.EngineSQLite,
+			EnvColor: "red",
+			Params:   dto.ConnectionParams{FilePath: dbA},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		draft := dto.TableDesignSpec{
+			Table:   "prod_ledger",
+			Columns: []dto.DesignerColumn{{Name: "id", DataType: "INTEGER", PrimaryKey: true}},
+		}
+		plan, err := st.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+			ConnectionID: prodConn.ID,
+			Database:     "main",
+			Mode:         dto.TableDesignModeCreate,
+			Draft:        draft,
+		})
+		if err != nil || !plan.CanApply || plan.ConfirmTarget != "prod_ledger" {
+			t.Fatalf("unexpected prod preview: plan=%+v err=%v", plan, err)
+		}
+
+		// Wrong confirm text must fail closed!
+		_, err = st.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+			ConnectionID:   prodConn.ID,
+			Database:       "main",
+			Mode:           dto.TableDesignModeCreate,
+			Draft:          draft,
+			TargetSnapshot: plan.TargetSnapshot,
+			ConfirmText:    "wrong",
+		})
+		var ae *dto.AppError
+		if !errors.As(err, &ae) || ae.Code != dto.ErrInvalidArgument {
+			t.Fatalf("expected ErrInvalidArgument for wrong prod ConfirmText, got %v", err)
+		}
+
+		// Exact confirm text succeeds!
+		rep, err := st.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+			ConnectionID:   prodConn.ID,
+			Database:       "main",
+			Mode:           dto.TableDesignModeCreate,
+			Draft:          draft,
+			TargetSnapshot: plan.TargetSnapshot,
+			ConfirmText:    plan.ConfirmTarget,
+		})
+		if err != nil || rep.OverallStatus != "succeeded" {
+			t.Fatalf("expected prod create to succeed with exact ConfirmText: rep=%+v err=%v", rep, err)
+		}
+	})
+
+	t.Run("ErrSchemaChanged_WhenConcurrentDDLRunsBetweenPreviewAndApply", func(t *testing.T) {
+		rwConn, err := st.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+			Name:   "sq-drift",
+			Driver: dto.EngineSQLite,
+			Params: dto.ConnectionParams{FilePath: dbA},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		spec, err := st.designerSvc.LoadTableDesign(ctx, rwConn.ID, "main", "", "notes")
+		if err != nil {
+			t.Fatal(err)
+		}
+		draft := *spec
+		draft.Columns = append(draft.Columns, dto.DesignerColumn{Name: "from_designer", DataType: "TEXT", Nullable: true})
+
+		plan, err := st.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+			ConnectionID:        rwConn.ID,
+			Database:            "main",
+			Mode:                dto.TableDesignModeAlter,
+			OriginalTable:       "notes",
+			Draft:               draft,
+			OriginalFingerprint: spec.Fingerprint,
+		})
+		if err != nil || !plan.CanApply {
+			t.Fatalf("preview alter failed: plan=%+v err=%v", plan, err)
+		}
+
+		// Simulate concurrent external DDL modifying the table before Apply!
+		extDB, err := sql.Open("sqlite", dbA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := extDB.Exec(`ALTER TABLE notes ADD COLUMN external_col INTEGER`); err != nil {
+			_ = extDB.Close()
+			t.Fatal(err)
+		}
+		_ = extDB.Close()
+
+		_, err = st.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+			ConnectionID:        rwConn.ID,
+			Database:            "main",
+			Mode:                dto.TableDesignModeAlter,
+			OriginalTable:       "notes",
+			Draft:               draft,
+			OriginalFingerprint: plan.OriginalFingerprint,
+			TargetSnapshot:      plan.TargetSnapshot,
+		})
+		var ae *dto.AppError
+		if !errors.As(err, &ae) || ae.Code != dto.ErrSchemaChanged {
+			t.Fatalf("expected ErrSchemaChanged after concurrent DDL, got %v", err)
+		}
+	})
+
+	t.Run("FaultInjection_DropAfterPartialResponseViaFakeDriver", func(t *testing.T) {
+		fakeSt := newDesignerTestStack(t, fake.FaultBehavior{
+			DetectedType:             dto.EngineMySQL,
+			DropAfterPartialResponse: true,
+			DropAtStep:               1,
+		})
+		fc, err := fakeSt.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+			Name:   "fake-drop",
+			Driver: dto.EngineFake,
+			Params: dto.ConnectionParams{Host: "127.0.0.1", Port: 3306, DefaultDatabase: "app"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		draft := dto.TableDesignSpec{
+			Table:   "t_drop",
+			Columns: []dto.DesignerColumn{{Name: "id", DataType: "BIGINT", PrimaryKey: true}},
+		}
+		plan, err := fakeSt.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+			ConnectionID: fc.ID,
+			Database:     "app",
+			Mode:         dto.TableDesignModeCreate,
+			Draft:        draft,
+		})
+		if err != nil || !plan.CanApply {
+			t.Fatalf("fake preview failed: plan=%+v err=%v", plan, err)
+		}
+		rep, err := fakeSt.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+			ConnectionID:   fc.ID,
+			Database:       "app",
+			Mode:           dto.TableDesignModeCreate,
+			Draft:          draft,
+			TargetSnapshot: plan.TargetSnapshot,
+		})
+		if err != nil {
+			t.Fatalf("ApplyTableDesign should return outcome_unknown report, got err=%v", err)
+		}
+		if rep.OverallStatus != "outcome_unknown" || !rep.RequireInspectDDL || rep.UnknownCount != 1 {
+			t.Fatalf("expected outcome_unknown report on DropAfterPartialResponse: %+v", rep)
+		}
+	})
+
+	t.Run("ConcurrentApplySameScopeReturnsConcurrencyConflict", func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		fakeSt := newDesignerTestStack(t, fake.FaultBehavior{
+			DetectedType: dto.EngineMySQL,
+			OnExecStart: func(_ int, _ driver.BoundStatement) {
+				close(started)
+				<-release
+			},
+		})
+		fc, err := fakeSt.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
+			Name:   "fake-busy",
+			Driver: dto.EngineFake,
+			Params: dto.ConnectionParams{Host: "127.0.0.1", Port: 3306, DefaultDatabase: "app"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		draft := dto.TableDesignSpec{
+			Table:   "t_busy",
+			Columns: []dto.DesignerColumn{{Name: "id", DataType: "BIGINT", PrimaryKey: true}},
+		}
+		plan, err := fakeSt.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+			ConnectionID: fc.ID, Database: "app", Mode: dto.TableDesignModeCreate, Draft: draft,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := dto.ApplyTableDesignRequest{
+			ConnectionID: fc.ID, Database: "app", Mode: dto.TableDesignModeCreate,
+			Draft: draft, TargetSnapshot: plan.TargetSnapshot,
+		}
+		done1 := make(chan error, 1)
+		go func() {
+			_, e := fakeSt.designerSvc.ApplyTableDesign(ctx, req)
+			done1 <- e
+		}()
+
+		select {
+		case <-started:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for first ApplyTableDesign to enter execution")
+		}
+
+		_, err2 := fakeSt.designerSvc.ApplyTableDesign(ctx, req)
+		close(release)
+		if err1 := <-done1; err1 != nil {
+			t.Fatalf("first ApplyTableDesign failed: %v", err1)
+		}
+		var ae *dto.AppError
+		if !errors.As(err2, &ae) || ae.Code != dto.ErrConcurrencyConflict {
+			t.Fatalf("expected ErrConcurrencyConflict for overlapping ApplyTableDesign, got %v", err2)
+		}
+	})
+}

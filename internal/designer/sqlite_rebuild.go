@@ -1,0 +1,557 @@
+package designer
+
+import (
+	"fmt"
+	"strings"
+
+	"hesper/internal/dto"
+)
+
+func isSQLiteAutoIndex(idx dto.DesignerIndex) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(idx.Name)), "sqlite_autoindex_") &&
+		strings.TrimSpace(idx.RawCreateSQL) == ""
+}
+
+// buildSQLiteCreateTableSQL constructs a complete SQLite CREATE TABLE statement for tableName
+// using draft's columns, primary key (inline for single INTEGER PRIMARY KEY [AUTOINCREMENT]),
+// foreign keys, CHECK constraints, and WITHOUT ROWID / STRICT options.
+func buildSQLiteCreateTableSQL(tableName string, draft dto.TableDesignSpec) string {
+	pkCols := orderedPKColumns(draft.Columns)
+	inlinePKCol := ""
+	if len(pkCols) == 1 && !draft.WithoutRowID {
+		for _, c := range draft.Columns {
+			if identEqual(dto.EngineSQLite, c.Name, pkCols[0]) && strings.EqualFold(strings.TrimSpace(c.DataType), "INTEGER") {
+				inlinePKCol = c.Name
+				break
+			}
+		}
+	}
+
+	var defs []string
+	for _, col := range draft.Columns {
+		var sb strings.Builder
+		sb.WriteString("  ")
+		sb.WriteString(quoteIdent(dto.EngineSQLite, col.Name))
+		sb.WriteString(" ")
+		sb.WriteString(col.DataType)
+
+		if col.IsGenerated {
+			sb.WriteString(" GENERATED ALWAYS AS (")
+			sb.WriteString(col.GeneratedExpr)
+			sb.WriteString(") ")
+			if col.GeneratedStored {
+				sb.WriteString("STORED")
+			} else {
+				sb.WriteString("VIRTUAL")
+			}
+		} else {
+			if inlinePKCol != "" && identEqual(dto.EngineSQLite, col.Name, inlinePKCol) {
+				sb.WriteString(" PRIMARY KEY")
+				if col.AutoIncrement {
+					sb.WriteString(" AUTOINCREMENT")
+				}
+			}
+			if !col.Nullable || (col.PrimaryKey && inlinePKCol == "") {
+				sb.WriteString(" NOT NULL")
+			}
+			if def, ok := hasDefaultExpr(col); ok {
+				sb.WriteString(" DEFAULT ")
+				sb.WriteString(def)
+			}
+			if col.Collation != "" {
+				sb.WriteString(" COLLATE ")
+				sb.WriteString(col.Collation)
+			}
+		}
+		defs = append(defs, sb.String())
+	}
+
+	if len(pkCols) > 0 && inlinePKCol == "" {
+		defs = append(defs, fmt.Sprintf("  PRIMARY KEY (%s)", joinQuotedCols(dto.EngineSQLite, pkCols)))
+	}
+	for _, idx := range draft.Indexes {
+		if !idx.IsPrimary && isSQLiteAutoIndex(idx) && len(idx.Columns) > 0 {
+			defs = append(defs, fmt.Sprintf("  UNIQUE (%s)", joinQuotedCols(dto.EngineSQLite, idx.Columns)))
+		}
+	}
+	for _, fk := range draft.ForeignKeys {
+		defs = append(defs, "  "+buildForeignKeyClause(dto.EngineSQLite, "", fk))
+	}
+	for _, chk := range draft.Checks {
+		defs = append(defs, "  "+buildCheckClause(dto.EngineSQLite, chk))
+	}
+
+	var tableOpts []string
+	if draft.WithoutRowID {
+		tableOpts = append(tableOpts, "WITHOUT ROWID")
+	}
+	if draft.Strict {
+		tableOpts = append(tableOpts, "STRICT")
+	}
+	optSuffix := ""
+	if len(tableOpts) > 0 {
+		optSuffix = " " + strings.Join(tableOpts, ", ")
+	}
+
+	return fmt.Sprintf("CREATE TABLE \"main\".%s (\n%s\n)%s", quoteIdent(dto.EngineSQLite, tableName), strings.Join(defs, ",\n"), optSuffix)
+}
+
+// planSQLiteAlterTable decides between SQLite's native fast path (ALTER TABLE ADD COLUMN /
+// RENAME COLUMN / RENAME TABLE / CREATE|DROP INDEX inside BEGIN IMMEDIATE) and the full
+// SQLite 12-step safe table rebuild preserving data, standalone indexes, table triggers,
+// dependent views (in topological order), and all INSTEAD OF triggers on those views.
+func planSQLiteAlterTable(
+	origTable string,
+	orig *dto.TableDesignSpec,
+	draft dto.TableDesignSpec,
+	matches []columnMatch,
+	renameMap map[string]string,
+	built *BuiltPlan,
+) {
+	if orig.Comment != draft.Comment || sqliteColumnCommentChanged(matches) {
+		built.Plan.Warnings = append(built.Plan.Warnings, "SQLite 不支持表注释或列注释，已忽略注释变更")
+	}
+
+	pkChanged, _, _ := primaryKeyChanged(dto.EngineSQLite, orig, draft, renameMap)
+	fDiff := diffForeignKeys(dto.EngineSQLite, orig.ForeignKeys, draft.ForeignKeys, renameMap)
+	cDiff := diffChecks(dto.EngineSQLite, orig.Checks, draft.Checks)
+	iDiff := diffIndexes(dto.EngineSQLite, orig.Indexes, draft.Indexes, renameMap)
+	droppedCols := droppedOriginalColumns(orig, matches)
+
+	needsRebuild := sqliteNeedsTableRebuild(orig, draft, matches, pkChanged, fDiff, cDiff, iDiff, droppedCols)
+
+	if !needsRebuild {
+		planSQLiteNativeFastPath(origTable, orig, draft, matches, iDiff, built)
+		return
+	}
+
+	planSQLiteTwelveStepRebuild(origTable, orig, draft, matches, built)
+}
+
+func sqliteColumnCommentChanged(matches []columnMatch) bool {
+	for _, cm := range matches {
+		oldC := ""
+		if cm.orig != nil {
+			oldC = cm.orig.Comment
+		}
+		if strings.TrimSpace(oldC) != strings.TrimSpace(cm.draft.Comment) {
+			return true
+		}
+	}
+	return false
+}
+
+func sqliteNeedsTableRebuild(
+	orig *dto.TableDesignSpec,
+	draft dto.TableDesignSpec,
+	matches []columnMatch,
+	pkChanged bool,
+	fDiff fkDiff,
+	cDiff checkDiff,
+	iDiff indexDiff,
+	droppedCols []dto.DesignerColumn,
+) bool {
+	if orig.WithoutRowID != draft.WithoutRowID || orig.Strict != draft.Strict {
+		return true
+	}
+	if pkChanged || len(fDiff.drop) > 0 || len(fDiff.add) > 0 || len(cDiff.drop) > 0 || len(cDiff.add) > 0 {
+		return true
+	}
+	for _, idx := range iDiff.drop {
+		if isSQLiteAutoIndex(idx) {
+			return true
+		}
+	}
+	for _, idx := range iDiff.create {
+		if isSQLiteAutoIndex(idx) {
+			return true
+		}
+	}
+	if len(droppedCols) > 0 {
+		return true
+	}
+
+	// Check column reordering and column attribute mutations.
+	lastOrigIdx := -1
+	seenNewCol := false
+	for _, cm := range matches {
+		if cm.orig == nil {
+			seenNewCol = true
+			if !sqliteColumnAllowedInNativeAdd(cm.draft) {
+				return true
+			}
+			continue
+		}
+		// Inserting a new column before an existing column requires rebuild to preserve order.
+		if seenNewCol {
+			return true
+		}
+		if cm.origIdx < lastOrigIdx {
+			return true
+		}
+		lastOrigIdx = cm.origIdx
+
+		o := *cm.orig
+		d := cm.draft
+		if !strings.EqualFold(strings.TrimSpace(o.DataType), strings.TrimSpace(d.DataType)) ||
+			o.Nullable != d.Nullable ||
+			!defaultExprEqual(o.DefaultExpr, d.DefaultExpr) ||
+			o.AutoIncrement != d.AutoIncrement ||
+			!strings.EqualFold(o.Collation, d.Collation) {
+			return true
+		}
+	}
+	return false
+}
+
+// sqliteColumnAllowedInNativeAdd checks SQLite's strict ALTER TABLE ADD COLUMN restrictions:
+// no PRIMARY KEY, no AUTOINCREMENT, no generated column, must be nullable or have a constant
+// non-expression default (no CURRENT_TIME / CURRENT_DATE / CURRENT_TIMESTAMP / parenthesized expr).
+func sqliteColumnAllowedInNativeAdd(col dto.DesignerColumn) bool {
+	if col.PrimaryKey || col.AutoIncrement || col.IsGenerated {
+		return false
+	}
+	def, hasDef := hasDefaultExpr(col)
+	if !col.Nullable && !hasDef {
+		return false
+	}
+	if hasDef {
+		upper := strings.ToUpper(strings.TrimSpace(def))
+		if upper == "CURRENT_TIME" || upper == "CURRENT_DATE" || upper == "CURRENT_TIMESTAMP" || strings.HasPrefix(upper, "(") {
+			return false
+		}
+	}
+	return true
+}
+
+func planSQLiteNativeFastPath(
+	origTable string,
+	orig *dto.TableDesignSpec,
+	draft dto.TableDesignSpec,
+	matches []columnMatch,
+	iDiff indexDiff,
+	built *BuiltPlan,
+) {
+	curTable := origTable
+	addStep := func(title, sql string) {
+		built.ExecSteps = append(built.ExecSteps, PlannedStep{
+			Preview: dto.MigrationStepPreview{Title: title, SQL: sql},
+			Kind:    StepKindSQL,
+			SQL:     sql,
+			Targets: []string{curTable},
+		})
+	}
+
+	// 1. Drop removed/modified standalone indexes before renames.
+	for _, idx := range iDiff.drop {
+		addStep(fmt.Sprintf("删除索引 %s", idx.Name), fmt.Sprintf(`DROP INDEX "main".%s`, quoteIdent(dto.EngineSQLite, idx.Name)))
+	}
+
+	// 2. Rename table if changed.
+	if !identEqual(dto.EngineSQLite, origTable, draft.Table) {
+		addStep(
+			fmt.Sprintf("重命名表 %s -> %s", origTable, draft.Table),
+			fmt.Sprintf(`ALTER TABLE "main".%s RENAME TO %s`, quoteIdent(dto.EngineSQLite, origTable), quoteIdent(dto.EngineSQLite, draft.Table)),
+		)
+		curTable = draft.Table
+	}
+
+	// 3. Rename renamed columns.
+	for _, cm := range matches {
+		if cm.orig != nil && !identEqual(dto.EngineSQLite, cm.orig.Name, cm.draft.Name) {
+			addStep(
+				fmt.Sprintf("重命名列 %s -> %s", cm.orig.Name, cm.draft.Name),
+				fmt.Sprintf(`ALTER TABLE "main".%s RENAME COLUMN %s TO %s`, quoteIdent(dto.EngineSQLite, curTable), quoteIdent(dto.EngineSQLite, cm.orig.Name), quoteIdent(dto.EngineSQLite, cm.draft.Name)),
+			)
+		}
+	}
+
+	// 4. Add simple appended columns.
+	for _, cm := range matches {
+		if cm.orig != nil {
+			continue
+		}
+		d := cm.draft
+		var sb strings.Builder
+		sb.WriteString(`ALTER TABLE "main".`)
+		sb.WriteString(quoteIdent(dto.EngineSQLite, curTable))
+		sb.WriteString(" ADD COLUMN ")
+		sb.WriteString(quoteIdent(dto.EngineSQLite, d.Name))
+		sb.WriteString(" ")
+		sb.WriteString(d.DataType)
+		if !d.Nullable {
+			sb.WriteString(" NOT NULL")
+		}
+		if def, ok := hasDefaultExpr(d); ok {
+			sb.WriteString(" DEFAULT ")
+			sb.WriteString(def)
+		}
+		if d.Collation != "" {
+			sb.WriteString(" COLLATE ")
+			sb.WriteString(d.Collation)
+		}
+		addStep(fmt.Sprintf("新增列 %s", d.Name), sb.String())
+	}
+
+	// 5. Create new/modified standalone indexes.
+	for _, idx := range iDiff.create {
+		addStep(fmt.Sprintf("创建索引 %s", idx.Name), buildCreateIndexSQL(dto.EngineSQLite, "", "", curTable, idx))
+	}
+
+	built.Plan.RequiresTableRebuild = false
+	built.SQLiteRebuild = false
+	built.Plan.PlanAtomicity = dto.AtomicityTransactional
+}
+
+func planSQLiteTwelveStepRebuild(
+	origTable string,
+	orig *dto.TableDesignSpec,
+	draft dto.TableDesignSpec,
+	matches []columnMatch,
+	built *BuiltPlan,
+) {
+	newTable := draft.Table
+	tableRenamed := !identEqual(dto.EngineSQLite, origTable, newTable)
+
+	// Populate AffectedViews and AffectedTriggers so the UI clearly lists every dependent view
+	// and EVERY INSTEAD OF / table trigger participating in the rebuild.
+	affectedViews := make([]string, 0, len(orig.DependentViews))
+	affectedTriggers := make([]string, 0, len(orig.Triggers))
+	seenTrig := make(map[string]bool)
+	for _, trg := range orig.Triggers {
+		if trg.Name != "" && !seenTrig[strings.ToLower(trg.Name)] {
+			seenTrig[strings.ToLower(trg.Name)] = true
+			affectedTriggers = append(affectedTriggers, trg.Name)
+		}
+	}
+	for _, v := range orig.DependentViews {
+		affectedViews = append(affectedViews, v.Name)
+		for _, trg := range v.InsteadOfTriggers {
+			if trg.Name != "" && !seenTrig[strings.ToLower(trg.Name)] {
+				seenTrig[strings.ToLower(trg.Name)] = true
+				affectedTriggers = append(affectedTriggers, trg.Name)
+			}
+		}
+	}
+	built.Plan.AffectedViews = affectedViews
+	built.Plan.AffectedTriggers = affectedTriggers
+	built.Plan.RequiresTableRebuild = true
+	built.SQLiteRebuild = true
+	built.Plan.PlanAtomicity = dto.AtomicityTransactional
+
+	// Safety guard: verbatim dependent views, table triggers, and surviving expression indexes
+	// reference origTable by name. Block simultaneous table rename + rebuild cleanly when any exist,
+	// advising the user to rename the table as a standalone native step first.
+	hasSurvivingExprIndex := false
+	for _, idx := range draft.Indexes {
+		if !idx.IsPrimary && idx.IsExpression {
+			hasSurvivingExprIndex = true
+			break
+		}
+	}
+	if tableRenamed && (len(orig.DependentViews) > 0 || len(orig.Triggers) > 0 || hasSurvivingExprIndex) {
+		built.Plan.UnsupportedReasons = append(
+			built.Plan.UnsupportedReasons,
+			fmt.Sprintf("当前 SQLite 表 %s 存在关联触发器、依赖视图或表达式索引，不支持在重建表结构的同时重命名表；请先单独重命名表，再执行表结构修改", origTable),
+		)
+		return
+	}
+
+	// Verify verbatim definitions exist for all dependent views and triggers before building steps.
+	for _, v := range orig.DependentViews {
+		if strings.TrimSpace(v.Definition) == "" {
+			built.Plan.UnsupportedReasons = append(built.Plan.UnsupportedReasons, fmt.Sprintf("缺少依赖视图 %s 的原始 CREATE VIEW 定义，无法安全重建", v.Name))
+			return
+		}
+		for _, trg := range v.InsteadOfTriggers {
+			if strings.TrimSpace(trg.Definition) == "" {
+				built.Plan.UnsupportedReasons = append(built.Plan.UnsupportedReasons, fmt.Sprintf("缺少视图 %s 上 INSTEAD OF 触发器 %s 的原始定义，无法安全重建", v.Name, trg.Name))
+				return
+			}
+		}
+	}
+	for _, trg := range orig.Triggers {
+		if strings.TrimSpace(trg.Definition) == "" {
+			built.Plan.UnsupportedReasons = append(built.Plan.UnsupportedReasons, fmt.Sprintf("缺少表触发器 %s 的原始定义，无法安全重建", trg.Name))
+			return
+		}
+	}
+
+	// Warn if columns are renamed or dropped while dependent views or triggers exist.
+	hasColRenameOrDrop := len(droppedOriginalColumns(orig, matches)) > 0
+	for _, cm := range matches {
+		if cm.orig != nil && !identEqual(dto.EngineSQLite, cm.orig.Name, cm.draft.Name) {
+			hasColRenameOrDrop = true
+			break
+		}
+	}
+	if hasColRenameOrDrop && (len(orig.DependentViews) > 0 || len(orig.Triggers) > 0) {
+		built.Plan.Warnings = append(built.Plan.Warnings, "检测到重命名或删除列操作；重建后将按原定义恢复依赖视图与触发器，请确认其中未引用已变更的旧列名")
+	}
+
+	// Warn if a newly added NOT NULL column has no default (fails & rolls back atomically if table has rows).
+	for _, cm := range matches {
+		if cm.orig == nil && !cm.draft.IsGenerated && !cm.draft.Nullable {
+			if _, ok := hasDefaultExpr(cm.draft); !ok {
+				built.Plan.Warnings = append(built.Plan.Warnings, fmt.Sprintf("新增的非空列 %s 未设置默认值；若原表已有数据，数据迁移步骤将失败并自动回滚整个事务", cm.draft.Name))
+			}
+		}
+	}
+
+	built.Plan.Warnings = append(
+		built.Plan.Warnings,
+		"本次修改需执行 SQLite 安全重建表流程 (12 步标准重建)：事务外临时关闭外键检查并在结束后恢复原值，事务内完成删视图、建临时表、迁移数据、替换原表、重建索引/触发器/视图与 INSTEAD OF 触发器，并在 COMMIT 前执行 PRAGMA foreign_key_check 校验外键完整性",
+	)
+
+	tmpTable := chooseDeterministicTempTableName(origTable, newTable, orig, draft)
+
+	addStep := func(title, sql string, notes ...string) {
+		built.ExecSteps = append(built.ExecSteps, PlannedStep{
+			Preview: dto.MigrationStepPreview{
+				Title: title,
+				SQL:   sql,
+				Notes: notes,
+			},
+			Kind:    StepKindSQL,
+			SQL:     sql,
+			Targets: []string{newTable},
+		})
+	}
+
+	// Step A: Drop dependent views in REVERSE dependency order (dropping a view also drops its INSTEAD OF triggers).
+	for i := len(orig.DependentViews) - 1; i >= 0; i-- {
+		v := orig.DependentViews[i]
+		var notes []string
+		if len(v.InsteadOfTriggers) > 0 {
+			trigNames := make([]string, len(v.InsteadOfTriggers))
+			for j, t := range v.InsteadOfTriggers {
+				trigNames[j] = t.Name
+			}
+			notes = append(notes, fmt.Sprintf("随视图暂删的 INSTEAD OF 触发器将在后续步骤原样重建: %s", strings.Join(trigNames, ", ")))
+		}
+		addStep(
+			fmt.Sprintf("暂删依赖视图 %s", v.Name),
+			fmt.Sprintf(`DROP VIEW IF EXISTS "main".%s`, quoteIdent(dto.EngineSQLite, v.Name)),
+			notes...,
+		)
+	}
+
+	// Step B: Create temporary table with the exact target schema (columns, PK, FKs, CHECKs, options).
+	addStep(
+		fmt.Sprintf("创建临时重建表 %s", tmpTable),
+		buildSQLiteCreateTableSQL(tmpTable, draft),
+	)
+
+	// Step C: Copy surviving non-generated columns, mapping renamed columns via OriginalName.
+	var dstCols, srcCols []string
+	for _, cm := range matches {
+		if cm.orig == nil || cm.draft.IsGenerated {
+			continue
+		}
+		dstCols = append(dstCols, quoteIdent(dto.EngineSQLite, cm.draft.Name))
+		srcCols = append(srcCols, quoteIdent(dto.EngineSQLite, cm.orig.Name))
+	}
+	if len(dstCols) > 0 {
+		copySQL := fmt.Sprintf(
+			`INSERT INTO "main".%s (%s) SELECT %s FROM "main".%s`,
+			quoteIdent(dto.EngineSQLite, tmpTable),
+			strings.Join(dstCols, ", "),
+			strings.Join(srcCols, ", "),
+			quoteIdent(dto.EngineSQLite, origTable),
+		)
+		addStep(fmt.Sprintf("迁移原表数据 (%d 列)", len(dstCols)), copySQL)
+	} else {
+		built.Plan.Warnings = append(built.Plan.Warnings, "新表未保留任何可迁移的原表非生成列，原表行数据不会被复制")
+	}
+
+	// Step D: Drop original table (also removes its standalone indexes and table triggers).
+	addStep(
+		fmt.Sprintf("删除原表 %s", origTable),
+		fmt.Sprintf(`DROP TABLE "main".%s`, quoteIdent(dto.EngineSQLite, origTable)),
+	)
+
+	// Step E: Rename temporary table to final target table name.
+	addStep(
+		fmt.Sprintf("重命名临时表为 %s", newTable),
+		fmt.Sprintf(`ALTER TABLE "main".%s RENAME TO %s`, quoteIdent(dto.EngineSQLite, tmpTable), quoteIdent(dto.EngineSQLite, newTable)),
+	)
+
+	// Step F: Recreate all non-primary standalone indexes (autoindex UNIQUE constraints are inline in CREATE TABLE).
+	for _, idx := range draft.Indexes {
+		if idx.IsPrimary || isSQLiteAutoIndex(idx) {
+			continue
+		}
+		addStep(
+			fmt.Sprintf("重建索引 %s", idx.Name),
+			buildCreateIndexSQL(dto.EngineSQLite, "", "", newTable, idx),
+		)
+	}
+
+	// Step G: Recreate table triggers verbatim.
+	for _, trg := range orig.Triggers {
+		addStep(
+			fmt.Sprintf("重建表触发器 %s", trg.Name),
+			strings.TrimSpace(trg.Definition),
+		)
+	}
+
+	// Step H: Recreate ALL dependent views in topological creation order AND EVERY INSTEAD OF trigger attached to them!
+	for _, v := range orig.DependentViews {
+		addStep(
+			fmt.Sprintf("重建依赖视图 %s", v.Name),
+			strings.TrimSpace(v.Definition),
+		)
+		for _, trg := range v.InsteadOfTriggers {
+			addStep(
+				fmt.Sprintf("重建视图 INSTEAD OF 触发器 %s (视图 %s)", trg.Name, v.Name),
+				strings.TrimSpace(trg.Definition),
+			)
+		}
+	}
+
+	// Step I: Run PRAGMA foreign_key_check before COMMIT; any returned violation row fails & rolls back entire tx.
+	built.ExecSteps = append(built.ExecSteps, PlannedStep{
+		Preview: dto.MigrationStepPreview{
+			Title: fmt.Sprintf("校验外键完整性 (%s)", newTable),
+			SQL:   `PRAGMA "main".foreign_key_check`,
+			Notes: []string{"提交前校验全库外键完整性，若发现任何违例行立即回滚整个事务并保持原表与视图完整不变"},
+		},
+		Kind:       StepKindSQLiteFKCheck,
+		SQL:        `PRAGMA "main".foreign_key_check`,
+		Targets:    []string{newTable},
+		CheckTable: newTable,
+	})
+}
+
+func chooseDeterministicTempTableName(origTable, newTable string, orig *dto.TableDesignSpec, draft dto.TableDesignSpec) string {
+	used := map[string]bool{
+		strings.ToLower(origTable): true,
+		strings.ToLower(newTable):  true,
+	}
+	for _, v := range orig.DependentViews {
+		used[strings.ToLower(v.Name)] = true
+		for _, t := range v.InsteadOfTriggers {
+			used[strings.ToLower(t.Name)] = true
+		}
+	}
+	for _, t := range orig.Triggers {
+		used[strings.ToLower(t.Name)] = true
+	}
+	for _, idx := range orig.Indexes {
+		used[strings.ToLower(idx.Name)] = true
+	}
+	for _, idx := range draft.Indexes {
+		used[strings.ToLower(idx.Name)] = true
+	}
+
+	base := "__hesper_rebuild_" + origTable
+	if !used[strings.ToLower(base)] {
+		return base
+	}
+	for n := 1; ; n++ {
+		cand := fmt.Sprintf("%s_%d", base, n)
+		if !used[strings.ToLower(cand)] {
+			return cand
+		}
+	}
+}
