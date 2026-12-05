@@ -3306,4 +3306,180 @@ describe('Phase 4 Transparent Table Designer UI (Gate 4)', () => {
     expect(wrapper2.find('[data-testid="designer-plan-modal"]').exists()).toBe(false)
     expect(uiStore.designerModal).toBeNull()
   })
+
+  it('replaces native datalist with theme-matched ComboInput across FK parent tables, column types, and MySQL options without dismissing on mouse move', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const wsStore = useWorkspaceStore()
+
+    const conn = makeConn({
+      id: 'mysql-combo',
+      name: 'local-maria',
+      driver: EngineType.EngineMariaDB,
+      envColor: 'blue',
+      readOnly: false,
+    })
+    connStore.connections = [conn]
+    connStore.activeMap['mysql-combo'] = makeConnectResult({
+      connectionId: 'mysql-combo',
+      detectedType: EngineType.EngineMariaDB,
+      currentDb: 'guchat',
+      capabilities: {
+        ...makeConnectResult().capabilities,
+        hasDatabases: true,
+        hasSchemas: false,
+        supportsSequences: false,
+      },
+    })
+
+    schemaStore.objectsMap[schemaStore.objKey('mysql-combo', 'guchat', '')] = {
+      tables: [
+        { database: 'guchat', name: 'conversations', engine: 'InnoDB', estimatedRows: 10 },
+        { database: 'guchat', name: 'users', engine: 'InnoDB', estimatedRows: 20 },
+        { database: 'guchat', name: 'messages', engine: 'InnoDB', estimatedRows: 50 },
+      ],
+      views: [],
+      sequences: [],
+      loaded: true,
+      loading: false,
+    }
+
+    vi.spyOn(api, 'loadTableDesign').mockResolvedValue(
+      makeAlterSpec({
+        dialect: EngineType.EngineMariaDB,
+        database: 'guchat',
+        schema: '',
+        table: 'conversations',
+        engine: 'InnoDB',
+        charset: 'utf8mb4',
+        collation: 'utf8mb4_unicode_ci',
+      }),
+    )
+
+    const tab = await wsStore.openTableDesigner('mysql-combo', 'guchat', '', 'conversations')
+    const wrapper = mount(TableDesignerView, {
+      props: { tab: tab!, active: true },
+      attachTo: document.body,
+      global: { stubs: { teleport: true } },
+    })
+    await flushPromises()
+
+    // Zero native <datalist> elements in columns tab
+    expect(wrapper.findAll('datalist')).toHaveLength(0)
+
+    // 1. Column data type ComboInput opens full preset list on focus, filters on typing, and selects via keyboard
+    const colTypeInput = wrapper.find('[data-testid="designer-col-type-0"]')
+    await colTypeInput.trigger('focus')
+    await nextTick()
+    expect(wrapper.find('[data-testid="combo-input-menu"]').exists()).toBe(true)
+    const initialPresetCount = wrapper.findAll('[data-testid="combo-input-option"]').length
+    expect(initialPresetCount).toBeGreaterThan(5)
+
+    await colTypeInput.setValue('var')
+    await nextTick()
+    const filteredTypes = wrapper.findAll('[data-testid="combo-input-option"]').map((o) => o.text())
+    expect(filteredTypes).toEqual(['VARCHAR(255)', 'VARCHAR(64)'])
+
+    await colTypeInput.trigger('keydown', { key: 'ArrowDown' })
+    await colTypeInput.trigger('keydown', { key: 'Enter' })
+    await nextTick()
+    expect((colTypeInput.element as HTMLInputElement).value).toBe('VARCHAR(64)')
+    expect(wrapper.find('[data-testid="combo-input-menu"]').exists()).toBe(false)
+
+    // 2. Foreign Keys parent table ComboInput: mouse hover/move over menu keeps it open; mousedown+click selects cleanly
+    await wrapper.find('[data-testid="designer-tab-foreign_keys"]').trigger('click')
+    await nextTick()
+    expect(wrapper.findAll('datalist')).toHaveLength(0)
+
+    await wrapper.find('[data-testid="designer-add-fk-btn"]').trigger('click')
+    await nextTick()
+    const refTableInput = wrapper.find('[data-testid="designer-fk-ref-table-0"]')
+    await refTableInput.trigger('focus')
+    await nextTick()
+
+    const fkMenu = wrapper.find('[data-testid="combo-input-menu"]')
+    expect(fkMenu.exists()).toBe(true)
+    const fkOptions = wrapper.findAll('[data-testid="combo-input-option"]')
+    expect(fkOptions.map((o) => o.text())).toEqual(['conversations', 'users', 'messages'])
+
+    // Moving mouse across menu/options (and mousedown on menu container scrollbar) MUST NOT close the dropdown,
+    // and releasing scrollbar refocus MUST preserve active option & scroll position without jumping back to index 0
+    await fkMenu.trigger('mousemove')
+    await fkOptions[2].trigger('mouseenter')
+    await nextTick()
+    const scrollIntoViewSpy = vi.spyOn(fkOptions[0].element as HTMLElement, 'scrollIntoView')
+    await fkMenu.trigger('mousedown')
+    await refTableInput.trigger('blur')
+    await nextTick()
+    expect(wrapper.find('[data-testid="combo-input-menu"]').exists()).toBe(true)
+    window.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }))
+    await nextTick()
+    expect(wrapper.find('[data-testid="combo-input-menu"]').exists()).toBe(true)
+    expect(refTableInput.attributes('aria-activedescendant')).toBe(fkOptions[2].attributes('id'))
+    expect(scrollIntoViewSpy).not.toHaveBeenCalled()
+    scrollIntoViewSpy.mockRestore()
+
+    // Window blur MUST dismiss the menu even while interactingWithMenu is active (scrollbar hold + Alt-Tab)
+    await fkMenu.trigger('mousedown')
+    window.dispatchEvent(new Event('blur'))
+    await nextTick()
+    expect(wrapper.find('[data-testid="combo-input-menu"]').exists()).toBe(false)
+
+    // Reopen and verify clicking option selects 'users' and closes dropdown
+    await refTableInput.trigger('focus')
+    await nextTick()
+    const fkOptions2 = wrapper.findAll('[data-testid="combo-input-option"]')
+    await fkOptions2[1].trigger('mousedown')
+    await fkOptions2[1].trigger('click')
+    await nextTick()
+    expect((refTableInput.element as HTMLInputElement).value).toBe('users')
+    expect(wrapper.find('[data-testid="combo-input-menu"]').exists()).toBe(false)
+
+    // IME composition Enter (isComposing=true or keyCode=229) MUST NOT select a preset
+    await refTableInput.setValue('u')
+    await nextTick()
+    expect(wrapper.find('[data-testid="combo-input-menu"]').exists()).toBe(true)
+    refTableInput.element.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true, cancelable: true }))
+    await nextTick()
+    expect((refTableInput.element as HTMLInputElement).value).toBe('u')
+    expect(wrapper.find('[data-testid="combo-input-menu"]').exists()).toBe(true)
+    const ime229Ev = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+    Object.defineProperty(ime229Ev, 'keyCode', { value: 229 })
+    refTableInput.element.dispatchEvent(ime229Ev)
+    await nextTick()
+    expect((refTableInput.element as HTMLInputElement).value).toBe('u')
+    expect(wrapper.find('[data-testid="combo-input-menu"]').exists()).toBe(true)
+
+    // Escape closes open ComboInput dropdown cleanly without leaking to outer window keydown listeners
+    const observedKeys: string[] = []
+    const keySpy = (ev: KeyboardEvent) => {
+      observedKeys.push(ev.key)
+    }
+    window.addEventListener('keydown', keySpy)
+    // Verify an unhandled bubbling key reaches window first (wrapper is attached to document.body)
+    refTableInput.element.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', bubbles: true, cancelable: true }))
+    expect(observedKeys).toContain('a')
+    refTableInput.element.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    await nextTick()
+    expect(wrapper.find('[data-testid="combo-input-menu"]').exists()).toBe(false)
+    expect(observedKeys).not.toContain('Escape')
+    window.removeEventListener('keydown', keySpy)
+
+    // 3. MySQL Options tab: zero <datalist>, engine/charset/collation ComboInputs work cleanly
+    await wrapper.find('[data-testid="designer-tab-options"]').trigger('click')
+    await nextTick()
+    expect(wrapper.findAll('datalist')).toHaveLength(0)
+
+    const engineInput = wrapper.find('[data-testid="designer-opt-engine"]')
+    await engineInput.trigger('focus')
+    await nextTick()
+    const engineOptions = wrapper.findAll('[data-testid="combo-input-option"]')
+    expect(engineOptions.map((o) => o.text())).toContain('Aria')
+    await engineOptions.find((o) => o.text() === 'Aria')!.trigger('mousedown')
+    await engineOptions.find((o) => o.text() === 'Aria')!.trigger('click')
+    await nextTick()
+    expect((engineInput.element as HTMLInputElement).value).toBe('Aria')
+
+    wrapper.unmount()
+  })
 })
