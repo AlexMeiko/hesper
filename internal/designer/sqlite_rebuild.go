@@ -154,7 +154,8 @@ func planSQLiteAlterTable(
 
 	colIDMap := buildColumnIdentityMap(dto.EngineSQLite, orig, matches)
 	pkChanged, _, _ := primaryKeyChanged(dto.EngineSQLite, orig, draft, renameMap, colIDMap)
-	fDiff := diffForeignKeys(dto.EngineSQLite, orig.ForeignKeys, draft.ForeignKeys, renameMap, colIDMap)
+	selfCtx := fkSelfRefContext{schema: "", origTable: origTable, draftTable: draft.Table}
+	fDiff := diffForeignKeys(dto.EngineSQLite, orig.ForeignKeys, draft.ForeignKeys, renameMap, colIDMap, selfCtx)
 	cDiff := diffChecks(dto.EngineSQLite, orig.Checks, draft.Checks)
 	iDiff := diffIndexes(dto.EngineSQLite, orig.Indexes, draft.Indexes, renameMap, colIDMap)
 	droppedCols := droppedOriginalColumns(orig, matches)
@@ -534,11 +535,58 @@ func planSQLiteTwelveStepRebuild(
 		}
 	}
 
+	// Check dependent views with INSTEAD OF triggers against column identity replacements
+	// (e.g. dropping `note` and renaming `spare` -> `note`): a view selecting `note` or `SELECT *`
+	// would keep the same column name after rebuild while silently rebinding its INSTEAD OF trigger
+	// onto a different underlying source column!
+	replacedColKeys := make(map[string]string)
+	for origIdx, oc := range orig.Columns {
+		okKey := asciiFoldSQLite(oc.Name)
+		if draftCM, existsInDraft := draftMatchByKey[okKey]; existsInDraft && draftCM.origIdx != origIdx {
+			replacedColKeys[okKey] = oc.Name
+		}
+	}
+	if len(replacedColKeys) > 0 {
+		for _, v := range orig.DependentViews {
+			if len(v.InsteadOfTriggers) == 0 {
+				continue
+			}
+			conflictCol, blocked := sqliteSQLReferencesReplacedColOrStar(v.Definition, replacedColKeys, true)
+			if !blocked {
+				for _, trg := range v.InsteadOfTriggers {
+					if c, hit := sqliteSQLReferencesReplacedColOrStar(trg.Definition, replacedColKeys, false); hit {
+						conflictCol = c
+						blocked = true
+						break
+					}
+				}
+			}
+			if blocked {
+				reason := fmt.Sprintf("基表列被删除并由其他列顶替同名，依赖视图 %s (含 INSTEAD OF 触发器) 使用了 SELECT * 或引用了被替换列，重建将导致触发器静默绑定到新源列；请先调整视图或分步修改", v.Name)
+				if conflictCol != "" && conflictCol != "*" {
+					reason = fmt.Sprintf("基表列 %s 被删除并由其他列顶替同名，依赖视图 %s (含 INSTEAD OF 触发器) 引用了该列，重建将导致视图与触发器静默绑定到新源列；请先调整视图或分步修改", conflictCol, v.Name)
+				}
+				built.Plan.UnsupportedReasons = append(built.Plan.UnsupportedReasons, reason)
+				return
+			}
+		}
+	}
+
 	// Precompute standalone index recreation SQL BEFORE emitting steps so any index whose
 	// RawCreateSQL carries extra semantics (COLLATE/DESC/WHERE) is rewritten cleanly across
-	// table/column renames, or fails closed cleanly if safe rewriting is not possible
-	// (including partial index WHERE predicates referencing dropped or renamed columns).
+	// table/column renames, expression indexes are validated against column identity mutations,
+	// and unrewritable/mutated indexes fail closed cleanly.
 	colIDMap := buildColumnIdentityMap(dto.EngineSQLite, orig, matches)
+	mutatedColKeys := make(map[string]bool, len(droppedColKeys)+len(renamedColMap)+len(replacedColKeys))
+	for k := range droppedColKeys {
+		mutatedColKeys[k] = true
+	}
+	for k := range renamedColMap {
+		mutatedColKeys[k] = true
+	}
+	for k := range replacedColKeys {
+		mutatedColKeys[k] = true
+	}
 	origStandaloneByKey := make(map[string]dto.DesignerIndex)
 	for _, oi := range orig.Indexes {
 		if !oi.IsPrimary && !isSQLiteAutoIndex(oi) {
@@ -554,32 +602,61 @@ func planSQLiteTwelveStepRebuild(
 		if idx.IsPrimary || isSQLiteAutoIndex(idx) {
 			continue
 		}
-		createIdxSQL := buildCreateIndexSQL(dto.EngineSQLite, "", "", newTable, idx)
-		if !idx.IsExpression {
-			origKey := identKey(dto.EngineSQLite, idx.OriginalName)
-			if origKey == "" {
-				origKey = identKey(dto.EngineSQLite, idx.Name)
+		if idx.IsExpression {
+			rawSQL := strings.TrimSpace(idx.RawCreateSQL)
+			if rawSQL == "" {
+				origKey := identKey(dto.EngineSQLite, idx.OriginalName)
+				if origKey == "" {
+					origKey = identKey(dto.EngineSQLite, idx.Name)
+				}
+				if oi, ok := origStandaloneByKey[origKey]; ok {
+					rawSQL = strings.TrimSpace(oi.RawCreateSQL)
+				}
 			}
-			if oi, ok := origStandaloneByKey[origKey]; ok && strings.TrimSpace(oi.RawCreateSQL) != "" {
-				sameBase := identEqual(dto.EngineSQLite, oi.Name, idx.Name) &&
-					oi.Unique == idx.Unique &&
-					normalizeIndexMethod(dto.EngineSQLite, oi.Method) == normalizeIndexMethod(dto.EngineSQLite, idx.Method) &&
-					strings.TrimSpace(oi.WhereClause) == strings.TrimSpace(idx.WhereClause) &&
-					columnIdentitiesEqual(dto.EngineSQLite, colIDMap, oi.Columns, idx.Columns, renameMap)
-				if sameBase {
-					if !tableRenamed && len(renamedColMap) == 0 && len(droppedColKeys) == 0 {
-						createIdxSQL = strings.TrimRight(strings.TrimSpace(oi.RawCreateSQL), ";")
-					} else {
-						rewritten, rwOK := rewriteSQLiteIndexDDL(oi.RawCreateSQL, origTable, newTable, tableRenamed, renamedColMap, droppedColKeys)
-						if !rwOK {
-							built.Plan.UnsupportedReasons = append(
-								built.Plan.UnsupportedReasons,
-								fmt.Sprintf("重建表并修改/删除/重命名列时无法安全重写索引 %s 的原始定义以保留排序规则、排序方向或 WHERE 过滤条件，请先调整该索引后再操作", oi.Name),
-							)
-							return
-						}
-						createIdxSQL = rewritten
+			if rawSQL == "" {
+				built.Plan.UnsupportedReasons = append(
+					built.Plan.UnsupportedReasons,
+					fmt.Sprintf("缺少表达式索引 %s 的原始定义，无法验证列绑定安全性，已阻止重建", idx.Name),
+				)
+				return
+			}
+			if !validateSQLiteExpressionIndexDDL(rawSQL, origTable, mutatedColKeys) {
+				built.Plan.UnsupportedReasons = append(
+					built.Plan.UnsupportedReasons,
+					fmt.Sprintf("表达式索引 %s 的表达式或 WHERE 条件引用了已删除、重命名或被替换的列 (或无法安全解析)，已阻止重建；请先删除或更新该索引", idx.Name),
+				)
+				return
+			}
+			plannedIndexes = append(plannedIndexes, plannedSQLiteIndex{
+				name: idx.Name,
+				sql:  strings.TrimRight(rawSQL, ";"),
+			})
+			continue
+		}
+		createIdxSQL := buildCreateIndexSQL(dto.EngineSQLite, "", "", newTable, idx)
+		origKey := identKey(dto.EngineSQLite, idx.OriginalName)
+		if origKey == "" {
+			origKey = identKey(dto.EngineSQLite, idx.Name)
+		}
+		if oi, ok := origStandaloneByKey[origKey]; ok && strings.TrimSpace(oi.RawCreateSQL) != "" {
+			sameBase := identEqual(dto.EngineSQLite, oi.Name, idx.Name) &&
+				oi.Unique == idx.Unique &&
+				normalizeIndexMethod(dto.EngineSQLite, oi.Method) == normalizeIndexMethod(dto.EngineSQLite, idx.Method) &&
+				strings.TrimSpace(oi.WhereClause) == strings.TrimSpace(idx.WhereClause) &&
+				columnIdentitiesEqual(dto.EngineSQLite, colIDMap, oi.Columns, idx.Columns, renameMap)
+			if sameBase {
+				if !tableRenamed && len(renamedColMap) == 0 && len(droppedColKeys) == 0 {
+					createIdxSQL = strings.TrimRight(strings.TrimSpace(oi.RawCreateSQL), ";")
+				} else {
+					rewritten, rwOK := rewriteSQLiteIndexDDL(oi.RawCreateSQL, origTable, newTable, tableRenamed, renamedColMap, droppedColKeys)
+					if !rwOK {
+						built.Plan.UnsupportedReasons = append(
+							built.Plan.UnsupportedReasons,
+							fmt.Sprintf("重建表并修改/删除/重命名列时无法安全重写索引 %s 的原始定义以保留排序规则、排序方向或 WHERE 过滤条件，请先调整该索引后再操作", oi.Name),
+						)
+						return
 					}
+					createIdxSQL = rewritten
 				}
 			}
 		}
@@ -1227,4 +1304,143 @@ func parseSQLiteTriggerHeader(def string) (event string, updateOfCols []string, 
 		return "", nil, false
 	}
 	return event, updateOfCols, true
+}
+
+// sqliteSQLReferencesReplacedColOrStar checks whether a SQLite view or trigger definition
+// references any column in replacedColKeys (or contains SELECT * when checkStar is true).
+// Returns ("", true) if the SQL cannot be tokenized safely (fail closed).
+func sqliteSQLReferencesReplacedColOrStar(sqlDef string, replacedColKeys map[string]string, checkStar bool) (string, bool) {
+	toks, ok := tokenizeSQLiteSQL(sqlDef)
+	if !ok {
+		return "", true
+	}
+	for i, tok := range toks {
+		if checkStar && tok.kind == sqTokSymbol && tok.raw == "*" {
+			// Distinguish SELECT * / tbl.* from multiplication exprs conservatively (in SQLite view definitions,
+			// any '*' is treated safely as potential wildcard unless clearly preceded by number/closing paren?
+			// Actually fail-closed on '*' right after SELECT, DISTINCT, ALL, ',', or '.'!)
+			if i > 0 {
+				prev := toks[i-1]
+				if (prev.kind == sqTokSymbol && (prev.raw == "," || prev.raw == ".")) ||
+					isSQLiteKeyword(prev, "SELECT") || isSQLiteKeyword(prev, "DISTINCT") || isSQLiteKeyword(prev, "ALL") {
+					return "*", true
+				}
+			}
+		}
+		if !isSQLiteIdentTok(tok) {
+			continue
+		}
+		// Skip function calls like lower(...)
+		if i+1 < len(toks) && toks[i+1].kind == sqTokSymbol && toks[i+1].raw == "(" {
+			continue
+		}
+		// Skip COLLATE <collation_name>
+		if i > 0 && isSQLiteKeyword(toks[i-1], "COLLATE") {
+			continue
+		}
+		if origName, hit := replacedColKeys[asciiFoldSQLite(tok.val)]; hit {
+			return origName, true
+		}
+	}
+	return "", false
+}
+
+// validateSQLiteExpressionIndexDDL validates that a SQLite expression index RawCreateSQL matches
+// origTable and that neither its indexed expressions nor its WHERE predicate reference any column
+// in mutatedColKeys (dropped, renamed, or replaced original columns).
+func validateSQLiteExpressionIndexDDL(rawSQL, origTable string, mutatedColKeys map[string]bool) bool {
+	trimmed := strings.TrimRight(strings.TrimSpace(rawSQL), ";")
+	toks, ok := tokenizeSQLiteSQL(trimmed)
+	if !ok || len(toks) < 6 {
+		return false
+	}
+	i := 0
+	if !isSQLiteKeyword(toks[i], "CREATE") {
+		return false
+	}
+	i++
+	if i < len(toks) && isSQLiteKeyword(toks[i], "UNIQUE") {
+		i++
+	}
+	if i >= len(toks) || !isSQLiteKeyword(toks[i], "INDEX") {
+		return false
+	}
+	i++
+	if i+2 < len(toks) && isSQLiteKeyword(toks[i], "IF") && isSQLiteKeyword(toks[i+1], "NOT") && isSQLiteKeyword(toks[i+2], "EXISTS") {
+		i += 3
+	}
+	if i >= len(toks) || !isSQLiteNameTok(toks[i]) {
+		return false
+	}
+	i++
+	if i+1 < len(toks) && toks[i].kind == sqTokSymbol && toks[i].raw == "." {
+		i++
+		if i >= len(toks) || !isSQLiteNameTok(toks[i]) {
+			return false
+		}
+		i++
+	}
+	if i >= len(toks) || !isSQLiteKeyword(toks[i], "ON") {
+		return false
+	}
+	i++
+	if i+1 >= len(toks) || !isSQLiteNameTok(toks[i]) {
+		return false
+	}
+	if !sqliteIdentEqualASCII(toks[i].val, origTable) {
+		return false
+	}
+	if toks[i+1].kind != sqTokSymbol || toks[i+1].raw != "(" {
+		return false
+	}
+	openParen := i + 1
+	closeParen := -1
+	depth := 0
+	for k := openParen; k < len(toks); k++ {
+		if toks[k].kind == sqTokSymbol && toks[k].raw == "(" {
+			depth++
+		} else if toks[k].kind == sqTokSymbol && toks[k].raw == ")" {
+			depth--
+			if depth == 0 {
+				closeParen = k
+				break
+			}
+		}
+	}
+	if closeParen <= openParen+1 {
+		return false
+	}
+	afterCols := toks[closeParen+1:]
+	if len(afterCols) > 0 && !isSQLiteKeyword(afterCols[0], "WHERE") {
+		return false
+	}
+	if len(mutatedColKeys) == 0 {
+		return true
+	}
+	checkSlice := func(slice []sqliteToken) bool {
+		for k, tok := range slice {
+			if !isSQLiteIdentTok(tok) {
+				continue
+			}
+			// Skip function names like lower(...)
+			if k+1 < len(slice) && slice[k+1].kind == sqTokSymbol && slice[k+1].raw == "(" {
+				continue
+			}
+			// Skip COLLATE <collation_name>
+			if k > 0 && isSQLiteKeyword(slice[k-1], "COLLATE") {
+				continue
+			}
+			if mutatedColKeys[asciiFoldSQLite(tok.val)] {
+				return false
+			}
+		}
+		return true
+	}
+	if !checkSlice(toks[openParen+1 : closeParen]) {
+		return false
+	}
+	if len(afterCols) > 1 && !checkSlice(afterCols[1:]) {
+		return false
+	}
+	return true
 }

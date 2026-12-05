@@ -1008,4 +1008,73 @@ func TestMigrationExecutor_SafetyGatesAndOracleRouting(t *testing.T) {
 			t.Fatalf("expected SaveWarning to report sqlite_sequence restore failure, got %q", repWrite.SaveWarning)
 		}
 	})
+
+	t.Run("SQLitePreStepViewColumnReadFailureWithFailedRollback_ReportsFailedAndClosesDirtyConn", func(t *testing.T) {
+		orig := &dto.TableDesignSpec{
+			Table:       "items",
+			Fingerprint: "fp-pre-view",
+			Columns: []dto.DesignerColumn{
+				{OriginalName: "id", Name: "id", DataType: "INTEGER", PrimaryKey: true},
+				{OriginalName: "note", Name: "note", DataType: "TEXT", Nullable: true},
+			},
+			DependentViews: []dto.DesignerDependentView{
+				{
+					Name:       "v_items",
+					Definition: "CREATE VIEW v_items AS SELECT id, note FROM items",
+					InsteadOfTriggers: []dto.DesignerTrigger{
+						{
+							Name:       "trg_v_upd",
+							Definition: "CREATE TRIGGER trg_v_upd INSTEAD OF UPDATE OF note ON v_items BEGIN UPDATE items SET note = NEW.note WHERE id = OLD.id; END",
+						},
+					},
+				},
+			},
+		}
+		draft := cloneTableDesignSpec(*orig)
+		draft.Columns[1].Nullable = false
+		built, err := BuildPlan(PlanInput{
+			Dialect: dto.EngineSQLite, Database: "main", Mode: dto.TableDesignModeAlter,
+			OriginalTable: "items", Original: orig, Draft: draft,
+		})
+		if err != nil || !built.SQLiteRebuild {
+			t.Fatalf("expected SQLite rebuild plan: err=%v built=%+v", err, built)
+		}
+
+		conn := &mockDesignerConn{
+			dialect: dto.EngineSQLite,
+			queryHook: func(sql string) ([][]dto.CellValue, error) {
+				if sql == "PRAGMA foreign_keys" {
+					return [][]dto.CellValue{{{Text: "1"}}}, nil
+				}
+				if strings.Contains(sql, "table_info") {
+					return nil, errors.New("pre-step table_info read failed")
+				}
+				return nil, nil
+			},
+			execHook: func(_ int, sql string) (driver.ExecFact, bool, bool, error) {
+				if sql == "ROLLBACK" {
+					return driver.ExecFact{}, true, false, errors.New("rollback cleanup failed")
+				}
+				return driver.ExecFact{}, true, true, nil
+			},
+		}
+		rep, err := exec.ExecuteBuiltPlan(ctx, conn, built)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.OverallStatus != "failed" || rep.RequireInspectDDL || rep.UnknownCount != 0 || rep.FailedCount != 0 {
+			t.Fatalf("pre-step view column capture failure (even with failed ROLLBACK) must stay failed with RequireInspectDDL=false: %+v", rep)
+		}
+		for i, sr := range rep.StepResults {
+			if sr.Outcome != dto.StepNotRun {
+				t.Errorf("undispatched step %d must be StepNotRun, got %s", i, sr.Outcome)
+			}
+		}
+		if !conn.closed {
+			t.Fatalf("dirty connection must be closed when pre-step ROLLBACK fails")
+		}
+		if !strings.Contains(rep.SaveWarning, "回滚清理失败") || !strings.Contains(rep.SaveWarning, "rollback cleanup failed") {
+			t.Fatalf("expected SaveWarning to record rollback cleanup failure, got %q", rep.SaveWarning)
+		}
+	})
 }

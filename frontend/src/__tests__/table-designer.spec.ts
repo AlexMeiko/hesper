@@ -2783,4 +2783,175 @@ describe('Phase 4 Transparent Table Designer UI (Gate 4)', () => {
     expect(connStore.isPendingTeardown('pg-r4-guard')).toBe(false)
     expect((cpModal.find('[data-testid="change-plan-submit-btn"]').element as HTMLButtonElement).disabled).toBe(false)
   })
+
+  it('updates reused BrowseTab objectKind on explicit table open, warns on Explorer delete with unresolved designer unknown outcome (solo & merged with grid), and blocks opening new tabs during pendingTeardown', async () => {
+    const connStore = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const wsStore = useWorkspaceStore()
+    const uiStore = useUiStore()
+    const gridEdit = useGridEditStore()
+
+    const conn = makeConn({ id: 'pg-r5', name: 'r5-pg', driver: EngineType.EnginePostgres, envColor: 'green' })
+    const activeRes = makeConnectResult({
+      connectionId: 'pg-r5',
+      detectedType: EngineType.EnginePostgres,
+      currentDb: 'app_db',
+      currentSchema: 'public',
+    })
+    connStore.connections = [conn]
+    connStore.activeMap['pg-r5'] = activeRes
+    schemaStore.databasesMap['pg-r5'] = [{ name: 'app_db', isSystem: false }]
+    schemaStore.schemasMap[schemaStore.dbKey('pg-r5', 'app_db')] = ['public']
+    schemaStore.objectsMap[schemaStore.objKey('pg-r5', 'app_db', 'public')] = {
+      tables: [{ database: 'app_db', schema: 'public', name: 'shared_obj', estimatedRows: 1 }],
+      views: [],
+      sequences: [],
+      loaded: true,
+      loading: false,
+    }
+    vi.spyOn(api, 'listSchemaInfos').mockResolvedValue(makeSchemaInfos(['public']))
+    vi.spyOn(api, 'listTables').mockResolvedValue([
+      { database: 'app_db', schema: 'public', name: 'shared_obj', estimatedRows: 1 },
+    ])
+    vi.spyOn(api, 'listViews').mockResolvedValue([])
+    vi.spyOn(api, 'listSequences').mockResolvedValue([])
+    vi.spyOn(api, 'browseTable').mockResolvedValue({
+      columns: [{ name: 'id', databaseType: 'bigint', kind: ValueKind.KindBigInt, nullable: false, isPrimaryKey: true }],
+      rows: [],
+      page: 1,
+      pageSize: 50,
+      hasMore: false,
+      totalKnown: true,
+      totalRows: 0,
+      durationMs: 2,
+      executedSql: 'SELECT * FROM "public"."shared_obj"',
+      stableOrderUsed: true,
+      orderColumns: ['id'],
+      editability: {
+        canWrite: true,
+        rowIdentity: RowIdentityKind.RowIdentityPrimaryKey,
+        keyColumns: ['id'],
+        batchTransactional: true,
+      },
+    })
+    vi.spyOn(api, 'getTableDetail').mockResolvedValue({
+      database: 'app_db',
+      schema: 'public',
+      name: 'shared_obj',
+      columns: [
+        {
+          name: 'id',
+          dataType: 'bigint',
+          columnType: 'bigint',
+          nullable: false,
+          hasDefault: false,
+          isPrimaryKey: true,
+          autoIncrement: false,
+          insertable: true,
+          updatable: true,
+          ordinalPos: 1,
+        },
+      ],
+      indexes: [],
+      editability: {
+        canWrite: true,
+        rowIdentity: RowIdentityKind.RowIdentityPrimaryKey,
+        keyColumns: ['id'],
+        batchTransactional: true,
+      },
+    })
+
+    // 1. Open as view -> hides 设计表; omitted objectKind preserves view; explicit 'table' updates objectKind -> shows 设计表!
+    const viewTab = await wsStore.openTableBrowse('pg-r5', 'app_db', 'public', 'shared_obj', 'view')
+    expect(viewTab?.objectKind).toBe('view')
+    const browseWrapper = mount(TableBrowseView, { props: { tab: viewTab!, active: true } })
+    await flushPromises()
+    expect(browseWrapper.find('[data-testid="browse-design-table-btn"]').exists()).toBe(false)
+
+    // Reusing without explicit objectKind preserves 'view'
+    await wsStore.openTableBrowse('pg-r5', 'app_db', 'public', 'shared_obj')
+    await nextTick()
+    expect(viewTab?.objectKind).toBe('view')
+    expect(browseWrapper.find('[data-testid="browse-design-table-btn"]').exists()).toBe(false)
+
+    // Double-clicking catalog table node in ExplorerSidebar explicitly passes 'table' -> updates reused tab & shows 设计表!
+    const expWrapper = mount(ExplorerSidebar)
+    await flushPromises()
+    if (!expWrapper.find('[title*="shared_obj - 双击实时浏览表数据"]').exists()) {
+      await expWrapper.find('[data-testid="explorer-conn-chevron"]').trigger('click')
+      await flushPromises()
+    }
+    if (!expWrapper.find('[title*="shared_obj - 双击实时浏览表数据"]').exists()) {
+      await expWrapper.find('[data-testid="explorer-db-chevron"]').trigger('click')
+      await flushPromises()
+    }
+    await expWrapper.find('[title*="shared_obj - 双击实时浏览表数据"]').trigger('dblclick')
+    await flushPromises()
+    expect(viewTab?.objectKind).toBe('table')
+    expect(browseWrapper.find('[data-testid="browse-design-table-btn"]').exists()).toBe(true)
+
+    // 2. Blocks opening ANY new tab while connection is pendingTeardown (0 tabs mutated!)
+    let resolveTd!: (v: boolean) => void
+    const pTd = connStore.disconnect('pg-r5', {
+      beforeClose: () => new Promise<boolean>((r) => (resolveTd = r)),
+    })
+    await nextTick()
+    expect(connStore.isPendingTeardown('pg-r5')).toBe(true)
+    const tabCountBefore = wsStore.tabs.length
+
+    expect(await wsStore.openTableBrowse('pg-r5', 'app_db', 'public', 'another_tbl', 'table')).toBeNull()
+    expect(await wsStore.openTableDesigner('pg-r5', 'app_db', 'public', '')).toBeNull()
+    expect(await wsStore.openQueryTab('pg-r5', 'app_db', 'public')).toBeNull()
+    expect(await wsStore.openDatabaseOverview('pg-r5', 'app_db', 'public')).toBeNull()
+    expect(await wsStore.openSchemaQuery('pg-r5', 'app_db', 'public')).toBeNull()
+    expect(await wsStore.openDatabaseQuery('pg-r5', 'app_db')).toBeNull()
+    expect(wsStore.tabs).toHaveLength(tabCountBefore)
+
+    // Veto teardown -> opening tabs works again
+    resolveTd(false)
+    expect(await pTd).toBe(false)
+    expect(connStore.isPendingTeardown('pg-r5')).toBe(false)
+    const designerTab = await wsStore.openTableDesigner('pg-r5', 'app_db', 'public', '')
+    expect(designerTab).not.toBeNull()
+
+    // 3. ExplorerSidebar delete confirm dialog warns for unresolved designer unknown outcome (solo & merged with grid unknown)
+    wsStore.setDesignerTabState(designerTab!.id, { hasUnknownOutcome: true })
+    delete connStore.activeMap['pg-r5']
+    await nextTick()
+
+    const confirmSpy = vi.spyOn(uiStore, 'requestConfirm').mockResolvedValue(false)
+    // Solo unresolved designer tab
+    await expWrapper.find('[title="删除连接"]').trigger('click')
+    await flushPromises()
+    expect(confirmSpy).toHaveBeenCalledTimes(1)
+    const soloOpts = confirmSpy.mock.calls[0][0]
+    expect(soloOpts.title).toContain('表设计')
+    expect(soloOpts.message).toContain('表设计器迁移报告')
+    expect(soloOpts.message).toContain('同端点核实恢复入口')
+
+    // Combined grid commit-unknown + unresolved designer tab
+    gridEdit.setCommitUnknown(viewTab!.id, {
+      error: { code: ErrorCode.ErrCommitOutcomeUnknown, message: 'EOF', retrySafe: false },
+      planId: 'p-unk',
+      connEpoch: 0,
+      connectionId: 'pg-r5',
+      connectionName: 'r5-pg',
+      targetSummary: 'r5-pg · app_db · public · shared_obj',
+      database: 'app_db',
+      schema: 'public',
+      table: 'shared_obj',
+      deleteCount: 0,
+      updateCount: 1,
+      insertCount: 0,
+      stepsPreview: ['UPDATE shared_obj SET id = 2'],
+      refreshedOnSameTarget: false,
+    })
+    await expWrapper.find('[title="删除连接"]').trigger('click')
+    await flushPromises()
+    expect(confirmSpy).toHaveBeenCalledTimes(2)
+    const mergedOpts = confirmSpy.mock.calls[1][0]
+    expect(mergedOpts.message).toContain('核对摘要')
+    expect(mergedOpts.message).toContain('表设计器迁移报告')
+    expect(mergedOpts.message).toContain('同端点核实恢复入口')
+  })
 })

@@ -296,6 +296,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     })
   }
 
+  function hasUnresolvedDesignerTabs(connectionId?: string): boolean {
+    return tabs.value.some((t) => {
+      if (t.kind !== 'designer') return false
+      if (connectionId && t.connectionId !== connectionId) return false
+      return Boolean(t.hasUnknownOutcome)
+    })
+  }
+
   function hasBrowseDraftsForConnection(connectionId: string): boolean {
     const gridEdit = useGridEditStore()
     return tabs.value.some((t) => {
@@ -430,10 +438,15 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     database: string,
     schema: string,
     table: string,
-    objectKind: 'table' | 'view' | 'mview' = 'table',
-  ) {
+    objectKind?: 'table' | 'view' | 'mview',
+  ): Promise<BrowseTab> {
     const settings = useSettingsStore()
     const connStore = useConnectionsStore()
+    if (connStore.isPendingTeardown(connectionId)) {
+      // Early-exit without mutating tabs when connection teardown is in progress;
+      // keep Promise<BrowseTab> return type for existing callers/tests.
+      return null as unknown as BrowseTab
+    }
     const existing = tabs.value.find(
       (t): t is BrowseTab =>
         t.kind === 'browse' &&
@@ -443,8 +456,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         t.table === table,
     )
     if (existing) {
-      if (objectKind !== 'table' || !existing.objectKind) {
+      if (objectKind !== undefined) {
         existing.objectKind = objectKind
+      } else if (!existing.objectKind) {
+        existing.objectKind = 'table'
       }
       setActiveTab(existing.id)
       const gridEdit = useGridEditStore()
@@ -462,7 +477,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       database,
       schema,
       table,
-      objectKind,
+      objectKind: objectKind ?? 'table',
       page: 1,
       pageSize: settings.defaultPageSize,
       sortColumn: '',
@@ -903,6 +918,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   ): Promise<QueryTab | null> {
     const connStore = useConnectionsStore()
     const schemaStore = useSchemaStore()
+    if (connStore.isPendingTeardown(connectionId)) {
+      return null
+    }
 
     let active = connStore.getActive(connectionId)
     if (!active) {
@@ -2304,6 +2322,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   ): Promise<OverviewTab | null> {
     const connStore = useConnectionsStore()
     const schemaStore = useSchemaStore()
+    if (connStore.isPendingTeardown(connectionId)) {
+      return null
+    }
     const openToken = ++overviewOpenSeq
     const isLatestSelection = () => overviewOpenSeq === openToken
 
@@ -2402,7 +2423,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       return existing
     }
 
-    if (!isLatestSelection()) {
+    if (!isLatestSelection() || connStore.isPendingTeardown(connectionId)) {
       return null
     }
 
@@ -2767,6 +2788,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const connStore = useConnectionsStore()
     const schemaStore = useSchemaStore()
     const uiStore = useUiStore()
+    if (connStore.isPendingTeardown(connectionId)) {
+      return null
+    }
     let active = connStore.getActive(connectionId)
     if (!active) {
       const connected = await connStore.connect(connectionId)
@@ -2835,6 +2859,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       return existing
     }
 
+    if (connStore.isPendingTeardown(connectionId)) {
+      return null
+    }
     const tab: DesignerTab = reactive({
       id: makeId('designer'),
       kind: 'designer',
@@ -2963,6 +2990,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const tab = findOverviewTab(tabId)
     if (!tab) return null
     const connStore = useConnectionsStore()
+    if (connStore.isPendingTeardown(tab.connectionId)) return null
     let active = connStore.getActive(tab.connectionId)
     if (!active) {
       const connected = await connStore.connect(tab.connectionId)
@@ -3020,6 +3048,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   ): Promise<QueryTab | null> {
     const connStore = useConnectionsStore()
     const schemaStore = useSchemaStore()
+    if (connStore.isPendingTeardown(connectionId)) return null
     let active = connStore.getActive(connectionId)
     if (!active) {
       const connected = await connStore.connect(connectionId)
@@ -3061,6 +3090,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   async function openDatabaseQuery(connectionId: string, database: string): Promise<QueryTab | null> {
     const connStore = useConnectionsStore()
     const schemaStore = useSchemaStore()
+    if (connStore.isPendingTeardown(connectionId)) return null
     let active = connStore.getActive(connectionId)
     if (!active) {
       const connected = await connStore.connect(connectionId)
@@ -3142,6 +3172,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     isDesignerTabDirty,
     hasSubmittingTabs,
     hasCommitUnknownTabs,
+    hasUnresolvedDesignerTabs,
     hasBrowseDraftsForConnection,
     isBrowseTabStale,
     hasDirtyOrRunningTabs,

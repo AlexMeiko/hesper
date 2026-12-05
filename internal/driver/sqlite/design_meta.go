@@ -1055,76 +1055,116 @@ func isSQLiteTableConstraint(elem []sqliteToken) bool {
 }
 
 func parseSQLiteTableConstraintElement(ddl string, elem []sqliteToken, out *parsedSQLiteTableDDL, lastFKIdx *int) {
-	idx := 0
-	constraintName := ""
-	if elem[0].isKeyword("CONSTRAINT") && len(elem) >= 3 && elem[1].isIdent() {
-		constraintName = elem[1].text
-		idx = 2
-	}
-	if idx >= len(elem) {
-		return
-	}
-	switch {
-	case elem[idx].isKeyword("CHECK"):
-		if idx+1 < len(elem) && elem[idx+1].kind == sTokLParen {
-			closeIdx := findMatchingRParen(elem, idx+1)
-			if closeIdx > idx+1 {
-				expr := strings.TrimSpace(ddl[elem[idx+1].end:elem[closeIdx].start])
-				if expr != "" {
-					out.checks = append(out.checks, parsedSQLiteCheck{
-						name:       constraintName,
-						expression: expr,
-					})
+	for pos := 0; pos < len(elem); {
+		idx := pos
+		constraintName := ""
+		if elem[idx].isKeyword("CONSTRAINT") && idx+2 < len(elem) && elem[idx+1].isIdent() {
+			constraintName = elem[idx+1].text
+			idx += 2
+		}
+		if idx >= len(elem) {
+			return
+		}
+		switch {
+		case elem[idx].isKeyword("CHECK"):
+			if idx+1 < len(elem) && elem[idx+1].kind == sTokLParen {
+				closeIdx := findMatchingRParen(elem, idx+1)
+				if closeIdx > idx+1 {
+					expr := strings.TrimSpace(ddl[elem[idx+1].end:elem[closeIdx].start])
+					if expr != "" {
+						out.checks = append(out.checks, parsedSQLiteCheck{
+							name:       constraintName,
+							expression: expr,
+						})
+					}
+					pos = closeIdx + 1
+					continue
 				}
 			}
-		}
-	case elem[idx].isKeyword("PRIMARY"):
-		// PRIMARY KEY (col1 [ASC|DESC], col2 [ASC|DESC], ...)
-		j := idx + 1
-		if j < len(elem) && elem[j].isKeyword("KEY") {
-			j++
-		}
-		if j < len(elem) && elem[j].kind == sTokLParen {
+			pos = idx + 1
+		case elem[idx].isKeyword("PRIMARY"):
+			// PRIMARY KEY (col1 [ASC|DESC], col2 [ASC|DESC], ...) [ON CONFLICT ...]
+			j := idx + 1
+			if j < len(elem) && elem[j].isKeyword("KEY") {
+				j++
+			}
+			if j < len(elem) && elem[j].kind == sTokLParen {
+				colClose := findMatchingRParen(elem, j)
+				if colClose > j {
+					parseSQLitePKColumns(elem[j+1:colClose], out)
+					pos = skipSQLiteOnConflict(elem, colClose+1)
+					continue
+				}
+			}
+			pos = idx + 1
+		case elem[idx].isKeyword("UNIQUE"):
+			// UNIQUE (col1, col2, ...) [ON CONFLICT ...]
+			j := idx + 1
+			if j < len(elem) && elem[j].kind == sTokLParen {
+				colClose := findMatchingRParen(elem, j)
+				if colClose > j {
+					pos = skipSQLiteOnConflict(elem, colClose+1)
+					continue
+				}
+			}
+			pos = idx + 1
+		case elem[idx].isKeyword("FOREIGN"):
+			// FOREIGN KEY (col1, col2) REFERENCES ref_table [(ref_cols)] ... [NOT] DEFERRABLE [INITIALLY ...]
+			j := idx + 1
+			if j < len(elem) && elem[j].isKeyword("KEY") {
+				j++
+			}
+			if j >= len(elem) || elem[j].kind != sTokLParen {
+				pos = idx + 1
+				continue
+			}
 			colClose := findMatchingRParen(elem, j)
-			if colClose > j {
-				parseSQLitePKColumns(elem[j+1:colClose], out)
+			if colClose < 0 {
+				return
 			}
-		}
-	case elem[idx].isKeyword("FOREIGN"):
-		// FOREIGN KEY (col1, col2) REFERENCES ref_table [(ref_cols)] ... [NOT] DEFERRABLE [INITIALLY ...]
-		j := idx + 1
-		if j < len(elem) && elem[j].isKeyword("KEY") {
-			j++
-		}
-		if j >= len(elem) || elem[j].kind != sTokLParen {
-			return
-		}
-		colClose := findMatchingRParen(elem, j)
-		if colClose < 0 {
-			return
-		}
-		var cols []string
-		for k := j + 1; k < colClose; k++ {
-			if elem[k].isIdent() {
-				cols = append(cols, elem[k].text)
+			var cols []string
+			for k := j + 1; k < colClose; k++ {
+				if elem[k].isIdent() {
+					cols = append(cols, elem[k].text)
+				}
 			}
-		}
-		j = colClose + 1
-		if j+1 < len(elem) && elem[j].isKeyword("REFERENCES") && elem[j+1].isIdent() {
-			refTable := elem[j+1].text
-			refCols, onUpdate, onDelete, defClause, _ := parseSQLiteFKTail(elem[j+2:], false)
-			out.fkMetas = append(out.fkMetas, parsedSQLiteFKMeta{
-				name:       constraintName,
-				cols:       cols,
-				refTable:   refTable,
-				refCols:    refCols,
-				onUpdate:   onUpdate,
-				onDelete:   onDelete,
-				deferrable: defClause,
-			})
-			*lastFKIdx = len(out.fkMetas) - 1
+			j = colClose + 1
+			if j+1 < len(elem) && elem[j].isKeyword("REFERENCES") && elem[j+1].isIdent() {
+				refTable := elem[j+1].text
+				refCols, onUpdate, onDelete, defClause, consumed := parseSQLiteFKTail(elem[j+2:], false)
+				out.fkMetas = append(out.fkMetas, parsedSQLiteFKMeta{
+					name:       constraintName,
+					cols:       cols,
+					refTable:   refTable,
+					refCols:    refCols,
+					onUpdate:   onUpdate,
+					onDelete:   onDelete,
+					deferrable: defClause,
+				})
+				*lastFKIdx = len(out.fkMetas) - 1
+				pos = j + 2 + consumed
+				continue
+			}
+			pos = colClose + 1
+		case *lastFKIdx >= 0 && ((elem[idx].isKeyword("NOT") && idx+1 < len(elem) && elem[idx+1].isKeyword("DEFERRABLE")) || elem[idx].isKeyword("DEFERRABLE")):
+			defClause, advance := parseSQLiteDeferrableAt(elem, idx)
+			if defClause != "" {
+				out.fkMetas[*lastFKIdx].deferrable = defClause
+				pos = idx + advance
+				continue
+			}
+			pos = idx + 1
+		default:
+			pos = idx + 1
 		}
 	}
+}
+
+func skipSQLiteOnConflict(elem []sqliteToken, pos int) int {
+	if pos+2 < len(elem) && elem[pos].isKeyword("ON") && elem[pos+1].isKeyword("CONFLICT") {
+		return pos + 3
+	}
+	return pos
 }
 
 func parseSQLitePKColumns(inner []sqliteToken, out *parsedSQLiteTableDDL) {
@@ -1268,11 +1308,15 @@ func parseSQLiteFKTail(tail []sqliteToken, stopAtColConstraint bool) (refCols []
 			i = next
 			continue
 		}
-		if stopAtColConstraint && (tk.isKeyword("CONSTRAINT") || tk.isKeyword("PRIMARY") ||
-			tk.isKeyword("UNIQUE") || tk.isKeyword("CHECK") || tk.isKeyword("DEFAULT") ||
-			tk.isKeyword("COLLATE") || tk.isKeyword("REFERENCES") || tk.isKeyword("GENERATED") ||
-			tk.isKeyword("AS") || tk.isKeyword("NULL") ||
-			(tk.isKeyword("NOT") && i+1 < len(tail) && tail[i+1].isKeyword("NULL"))) {
+		// Always stop at the start of another top-level table/column constraint (SQLite allows
+		// consecutive table-level constraints without separating commas).
+		if tk.isKeyword("CONSTRAINT") || tk.isKeyword("PRIMARY") ||
+			tk.isKeyword("UNIQUE") || tk.isKeyword("CHECK") || tk.isKeyword("FOREIGN") {
+			break
+		}
+		if stopAtColConstraint && (tk.isKeyword("DEFAULT") || tk.isKeyword("COLLATE") ||
+			tk.isKeyword("REFERENCES") || tk.isKeyword("GENERATED") || tk.isKeyword("AS") ||
+			tk.isKeyword("NULL") || (tk.isKeyword("NOT") && i+1 < len(tail) && tail[i+1].isKeyword("NULL"))) {
 			break
 		}
 		i++

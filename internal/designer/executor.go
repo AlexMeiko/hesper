@@ -749,14 +749,15 @@ func appendReportSaveWarning(report *dto.MigrationReport, msg string) {
 func finalizeSQLitePreStepMetaFailure(conn driver.Conn, report *dto.MigrationReport, label string, metaErr, rbErr error) {
 	markAllNotRun(report)
 	_, rawMsg := formatStepError(conn, metaErr, rbErr)
+	report.OverallStatus = "failed"
+	report.RequireInspectDDL = false
 	if rbErr != nil {
+		// No migration DDL was dispatched before this metadata read failed, so schema is guaranteed
+		// unchanged; discard the dirty physical connection and record rollback cleanup failure in SaveWarning.
 		_ = conn.Close()
-		report.RequireInspectDDL = true
-		report.OverallStatus = "outcome_unknown"
-		appendReportSaveWarning(report, fmt.Sprintf("%s失败且回滚清理未确认，未调度任何 DDL 步骤 (%s)", label, rawMsg))
+		appendReportSaveWarning(report, fmt.Sprintf("%s失败，未发送任何 DDL 步骤；回滚清理失败，已主动关闭连接 (%s)", label, rawMsg))
 		return
 	}
-	report.OverallStatus = "failed"
 	appendReportSaveWarning(report, fmt.Sprintf("%s失败，已确认回滚事务且未调度任何 DDL 步骤 (%s)", label, rawMsg))
 }
 

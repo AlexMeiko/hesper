@@ -1817,6 +1817,241 @@ func TestBuildPlan_AuditRegressions_CheckParensIndexMethodsAndSQLiteExprIndex(t 
 			t.Fatalf("partial index WHERE referencing dropped & replaced column `active` must block: err=%v plan=%+v", err, b.Plan)
 		}
 	})
+
+	t.Run("Round5_PGValidatedSelfRefFK_AlterIndexBeforeFK_SelfRefIdentity_NamespaceCollisions_And_SQLiteExprIndex", func(t *testing.T) {
+		// 1. PG CREATE TABLE defers VALIDATED (Modifier=="") self-ref FK targeting non-PK UNIQUE-indexed col
+		//    until AFTER CREATE UNIQUE INDEX, without injecting NOT VALID!
+		bPGVal, err := BuildPlan(PlanInput{
+			Dialect: dto.EnginePostgres, Schema: "public", Mode: dto.TableDesignModeCreate,
+			Draft: dto.TableDesignSpec{
+				Table: "nodes",
+				Columns: []dto.DesignerColumn{
+					{Name: "id", DataType: "bigint", PrimaryKey: true},
+					{Name: "code", DataType: "text", Nullable: false},
+					{Name: "parent_code", DataType: "text", Nullable: true},
+				},
+				Indexes: []dto.DesignerIndex{
+					{Name: "uq_nodes_code", Unique: true, Columns: []string{"code"}},
+				},
+				ForeignKeys: []dto.DesignerForeignKey{
+					{
+						Name:       "fk_nodes_parent",
+						Columns:    []string{"parent_code"},
+						RefTable:   "nodes",
+						RefColumns: []string{"code"},
+					},
+				},
+			},
+		})
+		if err != nil || !bPGVal.Plan.CanApply || len(bPGVal.Plan.Steps) != 3 {
+			t.Fatalf("PG CREATE validated self-ref FK expected 3 steps: err=%v plan=%+v", err, bPGVal.Plan)
+		}
+		if !strings.Contains(bPGVal.Plan.Steps[1].SQL, `CREATE UNIQUE INDEX "uq_nodes_code"`) {
+			t.Errorf("step 1 must create UNIQUE index before self-ref FK: %s", bPGVal.Plan.Steps[1].SQL)
+		}
+		wantValFK := `ALTER TABLE "public"."nodes" ADD CONSTRAINT "fk_nodes_parent" FOREIGN KEY ("parent_code") REFERENCES "public"."nodes" ("code")`
+		if bPGVal.Plan.Steps[2].SQL != wantValFK || strings.Contains(bPGVal.Plan.Steps[2].SQL, "NOT VALID") {
+			t.Errorf("step 2 must add validated self-ref FK without NOT VALID:\ngot:  %s\nwant: %s", bPGVal.Plan.Steps[2].SQL, wantValFK)
+		}
+
+		// 2. PG ALTER TABLE creates new indexes (iDiff.create) BEFORE adding new FKs (fDiff.add)!
+		pgAltOrig := &dto.TableDesignSpec{
+			Table:       "nodes",
+			Schema:      "public",
+			Fingerprint: "fp-pg-alt-idx-fk",
+			Columns: []dto.DesignerColumn{
+				{OriginalName: "id", Name: "id", DataType: "bigint", PrimaryKey: true},
+				{OriginalName: "code", Name: "code", DataType: "text"},
+				{OriginalName: "parent_code", Name: "parent_code", DataType: "text", Nullable: true},
+			},
+		}
+		pgAltDraft := cloneTableDesignSpec(*pgAltOrig)
+		pgAltDraft.Indexes = append(pgAltDraft.Indexes, dto.DesignerIndex{Name: "uq_nodes_code", Unique: true, Columns: []string{"code"}})
+		pgAltDraft.ForeignKeys = append(pgAltDraft.ForeignKeys, dto.DesignerForeignKey{
+			Name: "fk_nodes_parent", Columns: []string{"parent_code"}, RefTable: "nodes", RefColumns: []string{"code"},
+		})
+		bPGAlt, err := BuildPlan(PlanInput{
+			Dialect: dto.EnginePostgres, Schema: "public", Mode: dto.TableDesignModeAlter,
+			OriginalTable: "nodes", Original: pgAltOrig, Draft: pgAltDraft,
+		})
+		if err != nil || !bPGAlt.Plan.CanApply || len(bPGAlt.Plan.Steps) != 2 {
+			t.Fatalf("PG ALTER adding unique index + FK expected 2 steps: err=%v plan=%+v", err, bPGAlt.Plan)
+		}
+		if !strings.Contains(bPGAlt.Plan.Steps[0].SQL, `CREATE UNIQUE INDEX "uq_nodes_code"`) ||
+			!strings.Contains(bPGAlt.Plan.Steps[1].SQL, `ADD CONSTRAINT "fk_nodes_parent"`) {
+			t.Errorf("PG ALTER must create index before adding FK:\n0: %s\n1: %s", bPGAlt.Plan.Steps[0].SQL, bPGAlt.Plan.Steps[1].SQL)
+		}
+
+		// 3. Self-referencing FK target column replacement (`id` dropped + `spare` renamed to `id` as new PK):
+		//    must DROP FK before DROP PK, then ADD PK before ADD FK!
+		selfOrig := &dto.TableDesignSpec{
+			Table:       "tree",
+			Schema:      "public",
+			Fingerprint: "fp-self-pk",
+			Columns: []dto.DesignerColumn{
+				{OriginalName: "id", Name: "id", DataType: "bigint", PrimaryKey: true},
+				{OriginalName: "parent_id", Name: "parent_id", DataType: "bigint", Nullable: true},
+				{OriginalName: "spare", Name: "spare", DataType: "bigint", Nullable: false},
+			},
+			Indexes: []dto.DesignerIndex{
+				{OriginalName: "tree_pkey", Name: "tree_pkey", IsPrimary: true, Unique: true, Columns: []string{"id"}},
+			},
+			ForeignKeys: []dto.DesignerForeignKey{
+				{OriginalName: "fk_tree_parent", Name: "fk_tree_parent", Columns: []string{"parent_id"}, RefTable: "tree", RefColumns: []string{"id"}},
+			},
+		}
+		selfDraft := cloneTableDesignSpec(*selfOrig)
+		selfDraft.Columns = []dto.DesignerColumn{
+			selfOrig.Columns[1],
+			{OriginalName: "spare", Name: "id", DataType: "bigint", PrimaryKey: true, Nullable: false},
+		}
+		bSelf, err := BuildPlan(PlanInput{
+			Dialect: dto.EnginePostgres, Schema: "public", Mode: dto.TableDesignModeAlter,
+			OriginalTable: "tree", Original: selfOrig, Draft: selfDraft,
+		})
+		if err != nil || !bSelf.Plan.CanApply {
+			t.Fatalf("self-ref FK target col replacement failed: err=%v plan=%+v", err, bSelf.Plan)
+		}
+		dropFKIdx, dropPKIdx, addPKIdx, addFKIdx := -1, -1, -1, -1
+		for i, st := range bSelf.Plan.Steps {
+			switch {
+			case strings.Contains(st.SQL, `DROP CONSTRAINT "fk_tree_parent"`):
+				dropFKIdx = i
+			case strings.Contains(st.SQL, `DROP CONSTRAINT "tree_pkey"`):
+				dropPKIdx = i
+			case strings.Contains(st.SQL, `ADD PRIMARY KEY ("id")`):
+				addPKIdx = i
+			case strings.Contains(st.SQL, `ADD CONSTRAINT "fk_tree_parent"`):
+				addFKIdx = i
+			}
+		}
+		if dropFKIdx < 0 || dropPKIdx < 0 || addPKIdx < 0 || addFKIdx < 0 ||
+			!(dropFKIdx < dropPKIdx && dropPKIdx < addPKIdx && addPKIdx < addFKIdx) {
+			t.Fatalf("expected DROP FK < DROP PK < ADD PK < ADD FK, got indices (%d,%d,%d,%d) in:\n%s",
+				dropFKIdx, dropPKIdx, addPKIdx, addFKIdx, joinStepSQL(bSelf.Plan.Steps))
+		}
+
+		// 4a. PG UNIQUE constraint rename collides with surviving standalone index (`idx_plain`) -> BLOCK!
+		//     PG FK constraint rename to standalone index name (`idx_plain`) -> ALLOWED (pg_constraint != pg_class)!
+		pgNSOrig := &dto.TableDesignSpec{
+			Table:       "orders",
+			Schema:      "public",
+			Fingerprint: "fp-pg-ns",
+			Columns: []dto.DesignerColumn{
+				{OriginalName: "id", Name: "id", DataType: "bigint", PrimaryKey: true},
+				{OriginalName: "code", Name: "code", DataType: "text"},
+				{OriginalName: "pid", Name: "pid", DataType: "bigint", Nullable: true},
+			},
+			Indexes: []dto.DesignerIndex{
+				{OriginalName: "uq_code", Name: "uq_code", Unique: true, Columns: []string{"code"}, ConstraintName: "uq_code"},
+				{OriginalName: "idx_plain", Name: "idx_plain", Unique: false, Columns: []string{"pid"}},
+			},
+			ForeignKeys: []dto.DesignerForeignKey{
+				{OriginalName: "fk_pid", Name: "fk_pid", Columns: []string{"pid"}, RefTable: "parents", RefColumns: []string{"id"}},
+			},
+		}
+		pgUniqCollideIdx := cloneTableDesignSpec(*pgNSOrig)
+		pgUniqCollideIdx.Indexes[0].Name = "idx_plain"
+		if b, err := BuildPlan(PlanInput{
+			Dialect: dto.EnginePostgres, Schema: "public", Mode: dto.TableDesignModeAlter,
+			OriginalTable: "orders", Original: pgNSOrig, Draft: pgUniqCollideIdx,
+		}); err != nil || b.Plan.CanApply || len(b.Plan.UnsupportedReasons) == 0 {
+			t.Fatalf("PG UNIQUE constraint rename colliding with standalone index idx_plain must block: err=%v plan=%+v", err, b.Plan)
+		}
+		pgFKToIdxName := cloneTableDesignSpec(*pgNSOrig)
+		pgFKToIdxName.ForeignKeys[0].Name = "idx_plain"
+		if b, err := BuildPlan(PlanInput{
+			Dialect: dto.EnginePostgres, Schema: "public", Mode: dto.TableDesignModeAlter,
+			OriginalTable: "orders", Original: pgNSOrig, Draft: pgFKToIdxName,
+		}); err != nil || !b.Plan.CanApply || len(b.Plan.Steps) != 1 ||
+			b.Plan.Steps[0].SQL != `ALTER TABLE "public"."orders" RENAME CONSTRAINT "fk_pid" TO "idx_plain"` {
+			t.Fatalf("PG FK rename must NOT be falsely blocked by standalone index name idx_plain: err=%v plan=%+v", err, b.Plan)
+		}
+
+		// 4b. Oracle reserves PK & Unique ConstraintName on FK rename without misrouting Oracle unique indexes to PG block!
+		oraNSOrig := &dto.TableDesignSpec{
+			Table:       "ORDERS",
+			Schema:      "APP",
+			Fingerprint: "fp-ora-ns",
+			Columns: []dto.DesignerColumn{
+				{OriginalName: "ID", Name: "ID", DataType: "NUMBER(10)", PrimaryKey: true},
+				{OriginalName: "CODE", Name: "CODE", DataType: "VARCHAR2(32)"},
+				{OriginalName: "PID", Name: "PID", DataType: "NUMBER(10)", Nullable: true},
+			},
+			Indexes: []dto.DesignerIndex{
+				{OriginalName: "IDX_PK_ORDERS", Name: "IDX_PK_ORDERS", IsPrimary: true, Unique: true, Columns: []string{"ID"}, ConstraintName: "PK_ORDERS"},
+				{OriginalName: "IDX_UQ_CODE", Name: "IDX_UQ_CODE", Unique: true, Columns: []string{"CODE"}, ConstraintName: "UQ_ORDERS_CODE"},
+			},
+			ForeignKeys: []dto.DesignerForeignKey{
+				{OriginalName: "FK_PID", Name: "FK_PID", Columns: []string{"PID"}, RefTable: "PARENTS", RefColumns: []string{"ID"}},
+			},
+		}
+		// Colliding with Oracle PK ConstraintName ("PK_ORDERS") -> BLOCK!
+		oraColPK := cloneTableDesignSpec(*oraNSOrig)
+		oraColPK.ForeignKeys[0].Name = "PK_ORDERS"
+		if b, err := BuildPlan(PlanInput{
+			Dialect: dto.EngineOracle, Schema: "APP", Mode: dto.TableDesignModeAlter,
+			OriginalTable: "ORDERS", Original: oraNSOrig, Draft: oraColPK,
+		}); err != nil || b.Plan.CanApply || len(b.Plan.UnsupportedReasons) == 0 {
+			t.Fatalf("Oracle FK rename colliding with PK ConstraintName must block: err=%v plan=%+v", err, b.Plan)
+		}
+		// Colliding with Oracle Unique ConstraintName ("UQ_ORDERS_CODE") -> BLOCK!
+		oraColUQ := cloneTableDesignSpec(*oraNSOrig)
+		oraColUQ.ForeignKeys[0].Name = "UQ_ORDERS_CODE"
+		if b, err := BuildPlan(PlanInput{
+			Dialect: dto.EngineOracle, Schema: "APP", Mode: dto.TableDesignModeAlter,
+			OriginalTable: "ORDERS", Original: oraNSOrig, Draft: oraColUQ,
+		}); err != nil || b.Plan.CanApply || len(b.Plan.UnsupportedReasons) == 0 {
+			t.Fatalf("Oracle FK rename colliding with Unique ConstraintName must block: err=%v plan=%+v", err, b.Plan)
+		}
+		// Non-colliding Oracle edit (modifying unique index columns) must NOT enter PG's unique constraint block!
+		oraModIdx := cloneTableDesignSpec(*oraNSOrig)
+		oraModIdx.Indexes[1].Columns = []string{"CODE", "PID"}
+		if b, err := BuildPlan(PlanInput{
+			Dialect: dto.EngineOracle, Schema: "APP", Mode: dto.TableDesignModeAlter,
+			OriginalTable: "ORDERS", Original: oraNSOrig, Draft: oraModIdx,
+		}); err != nil || !b.Plan.CanApply {
+			t.Fatalf("Oracle unique index with ConstraintName must NOT be blocked by PG-only unique constraint guard: err=%v plan=%+v", err, b.Plan)
+		}
+
+		// 5. SQLite expression index validation: blocks when expression or WHERE references mutated col, allows unrelated!
+		exprOrig := &dto.TableDesignSpec{
+			Table:       "items",
+			Fingerprint: "fp-expr",
+			Columns: []dto.DesignerColumn{
+				{OriginalName: "id", Name: "id", DataType: "INTEGER", PrimaryKey: true},
+				{OriginalName: "name", Name: "name", DataType: "TEXT", Nullable: true},
+				{OriginalName: "other", Name: "other", DataType: "TEXT", Nullable: true},
+			},
+			Indexes: []dto.DesignerIndex{
+				{
+					OriginalName: "idx_lower_name",
+					Name:         "idx_lower_name",
+					IsExpression: true,
+					RawCreateSQL: `CREATE INDEX idx_lower_name ON items (lower(name))`,
+				},
+			},
+		}
+		// Renaming `name` -> `title` breaks `lower(name)` -> MUST BLOCK!
+		exprBadDraft := cloneTableDesignSpec(*exprOrig)
+		exprBadDraft.Columns[1].Name = "title"
+		exprBadDraft.Columns[1].Nullable = false
+		if b, err := BuildPlan(PlanInput{
+			Dialect: dto.EngineSQLite, Database: "main", Mode: dto.TableDesignModeAlter,
+			OriginalTable: "items", Original: exprOrig, Draft: exprBadDraft,
+		}); err != nil || b.Plan.CanApply || len(b.Plan.UnsupportedReasons) == 0 {
+			t.Fatalf("expression index referencing renamed column `name` must block rebuild: err=%v plan=%+v", err, b.Plan)
+		}
+		// Dropping unrelated `other` leaves `lower(name)` intact -> MUST ALLOW!
+		exprSafeDraft := cloneTableDesignSpec(*exprOrig)
+		exprSafeDraft.Columns = exprSafeDraft.Columns[:2]
+		if b, err := BuildPlan(PlanInput{
+			Dialect: dto.EngineSQLite, Database: "main", Mode: dto.TableDesignModeAlter,
+			OriginalTable: "items", Original: exprOrig, Draft: exprSafeDraft,
+		}); err != nil || !b.Plan.CanApply || !b.SQLiteRebuild {
+			t.Fatalf("expression index unaffected by dropping unrelated column `other` must allow rebuild: err=%v plan=%+v", err, b.Plan)
+		}
+	})
 }
 
 func joinStepSQL(steps []dto.MigrationStepPreview) string {

@@ -1129,6 +1129,10 @@ func TestRealDBDesigner_SQLiteRound4Regressions(t *testing.T) {
 	if _, err := rawDB.Exec(`UPDATE v_upd_mixed SET note = 'updated' WHERE id = 1`); err != nil {
 		t.Fatalf("v_upd_mixed INSTEAD OF UPDATE broke after rebuild: %v", err)
 	}
+	var updatedNote string
+	if err := rawDB.QueryRow(`SELECT note FROM t_r4 WHERE id = 1`).Scan(&updatedNote); err != nil || updatedNote != "updated" {
+		t.Fatalf("expected base table t_r4.note updated via v_upd_mixed trigger from 'hello' to 'updated', got %q err=%v", updatedNote, err)
+	}
 
 	// 2. Adding column `archived` to `t_star` newly binds `trg_star_arch` (UPDATE OF archived on SELECT * view v_star) ->
 	//    MUST fail at trigger check step and atomically roll back the entire rebuild!
@@ -1194,6 +1198,78 @@ func TestRealDBDesigner_SQLiteRound4Regressions(t *testing.T) {
 	})
 	if err != nil || partPlan.CanApply || len(partPlan.UnsupportedReasons) == 0 {
 		t.Fatalf("dropping active and renaming status->active must block partial index WHERE active = 1: plan=%+v err=%v", partPlan, err)
+	}
+
+	// 4. Column identity replacement on base table with dependent INSTEAD OF trigger view:
+	//    dropping `note` and renaming `spare` -> `note` MUST block rebuild so `v_rep` & trigger cannot silently rebind!
+	if _, err := rawDB.Exec(`
+		CREATE TABLE t_rep (id INTEGER PRIMARY KEY, note TEXT, spare TEXT);
+		INSERT INTO t_rep (id, note, spare) VALUES (1, 'orig_note', 'spare_val');
+		CREATE VIEW v_rep AS SELECT id, note FROM t_rep;
+		CREATE TRIGGER trg_v_rep_upd INSTEAD OF UPDATE OF note ON v_rep BEGIN
+			UPDATE t_rep SET note = NEW.note WHERE id = OLD.id;
+		END;
+
+		CREATE TABLE t_expr (id INTEGER PRIMARY KEY, name TEXT, other TEXT);
+		INSERT INTO t_expr (id, name, other) VALUES (1, 'Alpha', 'keep');
+		CREATE INDEX idx_t_expr_lo ON t_expr (lower(name));
+	`); err != nil {
+		t.Fatalf("seed R5 SQLite tables: %v", err)
+	}
+	repSpec, err := st.designerSvc.LoadTableDesign(ctx, connDTO.ID, "main", "", "t_rep")
+	if err != nil {
+		t.Fatalf("LoadTableDesign(t_rep): %v", err)
+	}
+	repDraft := *repSpec
+	repDraft.Columns = []dto.DesignerColumn{
+		repSpec.Columns[0],
+		{OriginalName: "spare", Name: "note", DataType: "TEXT", Nullable: true},
+	}
+	repPlan, err := st.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+		ConnectionID: connDTO.ID, Database: "main", Mode: dto.TableDesignModeAlter,
+		OriginalTable: "t_rep", Draft: repDraft, OriginalFingerprint: repSpec.Fingerprint,
+	})
+	if err != nil || repPlan.CanApply || len(repPlan.UnsupportedReasons) == 0 {
+		t.Fatalf("dropping note and renaming spare->note must block rebuild with INSTEAD OF view v_rep: plan=%+v err=%v", repPlan, err)
+	}
+
+	// 5. Expression index on live SQLite: blocks when referenced column `name` is renamed/dropped,
+	//    allows rebuild when unrelated column `other` is dropped!
+	exprSpec, err := st.designerSvc.LoadTableDesign(ctx, connDTO.ID, "main", "", "t_expr")
+	if err != nil {
+		t.Fatalf("LoadTableDesign(t_expr): %v", err)
+	}
+	exprBad := *exprSpec
+	exprBad.Columns = append([]dto.DesignerColumn(nil), exprSpec.Columns...)
+	exprBad.Columns[1].Name = "title"
+	exprBad.Columns[1].Nullable = false
+	exprBadPlan, err := st.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+		ConnectionID: connDTO.ID, Database: "main", Mode: dto.TableDesignModeAlter,
+		OriginalTable: "t_expr", Draft: exprBad, OriginalFingerprint: exprSpec.Fingerprint,
+	})
+	if err != nil || exprBadPlan.CanApply || len(exprBadPlan.UnsupportedReasons) == 0 {
+		t.Fatalf("renaming expression-indexed column `name` must block SQLite rebuild: plan=%+v err=%v", exprBadPlan, err)
+	}
+	exprSafe := *exprSpec
+	exprSafe.Columns = append([]dto.DesignerColumn(nil), exprSpec.Columns[:2]...) // drop unrelated `other`!
+	exprSafePlan, err := st.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+		ConnectionID: connDTO.ID, Database: "main", Mode: dto.TableDesignModeAlter,
+		OriginalTable: "t_expr", Draft: exprSafe, OriginalFingerprint: exprSpec.Fingerprint,
+	})
+	if err != nil || !exprSafePlan.CanApply || !exprSafePlan.RequiresTableRebuild {
+		t.Fatalf("dropping unrelated column `other` with surviving expression index must succeed: plan=%+v err=%v", exprSafePlan, err)
+	}
+	exprSafeRep, err := st.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+		ConnectionID: connDTO.ID, Database: "main", Mode: dto.TableDesignModeAlter,
+		OriginalTable: "t_expr", Draft: exprSafe,
+		OriginalFingerprint: exprSafePlan.OriginalFingerprint, TargetSnapshot: exprSafePlan.TargetSnapshot,
+	})
+	if err != nil || exprSafeRep.OverallStatus != "succeeded" {
+		t.Fatalf("rebuilding t_expr dropping unrelated column failed: rep=%+v err=%v", exprSafeRep, err)
+	}
+	var exprSQL string
+	if err := rawDB.QueryRow(`SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_t_expr_lo'`).Scan(&exprSQL); err != nil || !strings.Contains(strings.ToLower(exprSQL), "lower(name)") {
+		t.Fatalf("expected expression index idx_t_expr_lo intact after safe rebuild, got %q err=%v", exprSQL, err)
 	}
 }
 

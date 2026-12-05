@@ -358,6 +358,7 @@ func (c *Conn) inspectTableDesignWith(ctx context.Context, q sqlQuerier, owner, 
 	}
 
 	// 4. All valid indexes (including PK/UNIQUE backing indexes and standalone/function-based indexes).
+	constraintNameByIndex := mapOracleIndexConstraintNames(owner, cons)
 	allIndexes, err := loadOracleDesignIndexes(ctx, q, owner, table)
 	if err != nil {
 		return nil, err
@@ -380,15 +381,21 @@ func (c *Conn) inspectTableDesignWith(ctx context.Context, q sqlQuerier, owner, 
 				rawCreateSQL = sqlStr
 			}
 		}
+		idxOwner := idx.Owner
+		if idxOwner == "" {
+			idxOwner = owner
+		}
+		conName := constraintNameByIndex[oracleIdxOwnerName{owner: idxOwner, name: idx.Name}]
 		spec.Indexes = append(spec.Indexes, dto.DesignerIndex{
-			OriginalName: idx.Name,
-			Name:         idx.Name,
-			Unique:       idx.Uniqueness == "UNIQUE",
-			Method:       idx.IndexType,
-			Columns:      idxCols,
-			IsPrimary:    isPrimary,
-			IsExpression: isExpr,
-			RawCreateSQL: rawCreateSQL,
+			OriginalName:   idx.Name,
+			Name:           idx.Name,
+			Unique:         idx.Uniqueness == "UNIQUE",
+			Method:         idx.IndexType,
+			Columns:        idxCols,
+			ConstraintName: conName,
+			IsPrimary:      isPrimary,
+			IsExpression:   isExpr,
+			RawCreateSQL:   rawCreateSQL,
 		})
 	}
 	sort.Slice(spec.Indexes, func(i, j int) bool {
@@ -416,6 +423,35 @@ func (c *Conn) inspectTableDesignWith(ctx context.Context, q sqlQuerier, owner, 
 	spec.Fingerprint = computeOracleDesignFingerprint(spec, objIDVal, dataObjIDVal)
 
 	return spec, nil
+}
+
+type oracleIdxOwnerName struct {
+	owner string
+	name  string
+}
+
+// mapOracleIndexConstraintNames maps each Oracle PK ('P') or UNIQUE ('U') backing index
+// (index_owner, index_name) to its owning ALL_CONSTRAINTS.CONSTRAINT_NAME so planner constraint
+// rename validation reserves PK/UNIQUE constraint names even when index_name != constraint_name.
+// Primary key constraints ('P') take precedence over UNIQUE ('U') if sharing an index.
+func mapOracleIndexConstraintNames(tableOwner string, cons []oracleExportConstraint) map[oracleIdxOwnerName]string {
+	out := make(map[oracleIdxOwnerName]string)
+	for _, passType := range []string{"P", "U"} {
+		for _, con := range cons {
+			if con.Type != passType || con.Name == "" || con.IndexName == "" {
+				continue
+			}
+			idxOwner := con.IndexOwner
+			if idxOwner == "" {
+				idxOwner = tableOwner
+			}
+			key := oracleIdxOwnerName{owner: idxOwner, name: con.IndexName}
+			if _, exists := out[key]; !exists {
+				out[key] = con.Name
+			}
+		}
+	}
+	return out
 }
 
 func loadOracleDesignIndexes(ctx context.Context, q sqlQuerier, owner, table string) ([]oracleExportIndex, error) {

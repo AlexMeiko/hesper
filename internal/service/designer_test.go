@@ -943,29 +943,34 @@ func TestDesignerService_SnapshotInvalidation_ReadOnly_ProdConfirm_SchemaChanged
 			t.Fatalf("original table orders must remain locked on ErrNotFound after rename outcome_unknown; got %v", errOrigStillLocked)
 		}
 
-		// 4. Linked rename reconciliation: when LoadTableDesign(newTable) SUCCEEDS confirming the rename
-		//    took effect, it also clears the linked source table lock (only when source gen is unchanged)!
+		// 4. Linked rename reconciliation:
+		//    4a. Unrelated concurrent CREATE TABLE orders_v3 while `orders` STILL EXISTS must NOT unlock `orders`!
+		//    4b. Different TableIdentity (RelationOID mismatch) even if `orders` is gone must NOT unlock `orders`!
+		//    4c. Matching TableIdentity + same-conn probe confirming `orders` is ErrNotFound DOES unlock `orders`!
+		origIdent := &dto.TableIdentity{DatabaseOID: 10, SchemaOID: 20, RelationOID: 1001}
 		alterSt.fakeOpener.SetBehavior(fake.FaultBehavior{
 			DetectedType:             dto.EngineMySQL,
 			DropAfterPartialResponse: true,
 			DropAtStep:               1,
 			DesignSpecs: map[string]*dto.TableDesignSpec{
 				"orders": {
-					Table:       "orders",
-					Fingerprint: "fp-ord-3",
+					Table:         "orders",
+					Fingerprint:   "fp-ord-3",
+					TableIdentity: origIdent,
 					Columns: []dto.DesignerColumn{
 						{OriginalName: "id", Name: "id", DataType: "BIGINT", PrimaryKey: true},
 					},
 				},
 			},
 		})
-		// First clear prior `orders` lock via live inspect so we start a clean linked rename test.
+		// Clear prior `orders` lock via live inspect so we start a clean linked rename test.
 		if _, err := alterSt.designerSvc.LoadTableDesign(ctx, mc.ID, "app", "", "orders"); err != nil {
 			t.Fatal(err)
 		}
 		renameDraft3 := dto.TableDesignSpec{
-			Table:   "orders_v3",
-			Columns: []dto.DesignerColumn{{OriginalName: "id", Name: "id", DataType: "BIGINT", PrimaryKey: true}},
+			Table:         "orders_v3",
+			TableIdentity: origIdent,
+			Columns:       []dto.DesignerColumn{{OriginalName: "id", Name: "id", DataType: "BIGINT", PrimaryKey: true}},
 		}
 		planRen3, err := alterSt.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
 			ConnectionID: mc.ID, Database: "app", Mode: dto.TableDesignModeAlter,
@@ -982,21 +987,29 @@ func TestDesignerService_SnapshotInvalidation_ReadOnly_ProdConfirm_SchemaChanged
 		if err != nil || repRen3.OverallStatus != "outcome_unknown" {
 			t.Fatalf("expected rename3 outcome_unknown: rep=%+v err=%v", repRen3, err)
 		}
-		// Live LoadTableDesign("orders_v3") SUCCEEDS -> releases BOTH orders_v3 AND linked source `orders`!
+
+		// 4a. Unrelated concurrent session created `orders_v3` while `orders` STILL EXISTS ->
+		//     LoadTableDesign("orders_v3") succeeds, clearing `orders_v3`, while `orders` MUST STAY LOCKED!
 		alterSt.fakeOpener.SetBehavior(fake.FaultBehavior{
 			DetectedType: dto.EngineMySQL,
 			DesignSpecs: map[string]*dto.TableDesignSpec{
+				"orders": {
+					Table:         "orders",
+					Fingerprint:   "fp-ord-3",
+					TableIdentity: origIdent,
+					Columns:       []dto.DesignerColumn{{OriginalName: "id", Name: "id", DataType: "BIGINT", PrimaryKey: true}},
+				},
 				"orders_v3": {
-					Table:       "orders_v3",
-					Fingerprint: "fp-ord-v3",
-					Columns:     []dto.DesignerColumn{{OriginalName: "id", Name: "id", DataType: "BIGINT", PrimaryKey: true}},
+					Table:         "orders_v3",
+					Fingerprint:   "fp-ord-v3-unrelated",
+					TableIdentity: origIdent,
+					Columns:       []dto.DesignerColumn{{OriginalName: "id", Name: "id", DataType: "BIGINT", PrimaryKey: true}},
 				},
 			},
 		})
 		if _, err := alterSt.designerSvc.LoadTableDesign(ctx, mc.ID, "app", "", "orders_v3"); err != nil {
 			t.Fatalf("LoadTableDesign(orders_v3) failed: %v", err)
 		}
-		// Re-creating a fresh table named `orders` now succeeds because linked source lock was released!
 		planRecreateOrig, err := alterSt.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
 			ConnectionID: mc.ID, Database: "app", Mode: dto.TableDesignModeCreate,
 			Draft: dto.TableDesignSpec{Table: "orders", Columns: []dto.DesignerColumn{{Name: "id", DataType: "BIGINT", PrimaryKey: true}}},
@@ -1004,13 +1017,133 @@ func TestDesignerService_SnapshotInvalidation_ReadOnly_ProdConfirm_SchemaChanged
 		if err != nil || !planRecreateOrig.CanApply {
 			t.Fatalf("recreate orders preview failed: %+v err=%v", planRecreateOrig, err)
 		}
+		_, errStillBlockedBecauseOrigExists := alterSt.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+			ConnectionID: mc.ID, Database: "app", Mode: dto.TableDesignModeCreate,
+			Draft:          dto.TableDesignSpec{Table: "orders", Columns: []dto.DesignerColumn{{Name: "id", DataType: "BIGINT", PrimaryKey: true}}},
+			TargetSnapshot: planRecreateOrig.TargetSnapshot,
+		})
+		if !errors.As(errStillBlockedBecauseOrigExists, &ae) || ae.Code != dto.ErrCommitOutcomeUnknown {
+			t.Fatalf("LoadTableDesign(orders_v3) must NOT unlock `orders` when `orders` still exists; got %v", errStillBlockedBecauseOrigExists)
+		}
+
+		// 4b. Re-lock rename (`orders` -> `orders_v4`) and return mismatched TableIdentity (RelationOID 9999 != 1001)
+		//     even when `orders` is ErrNotFound -> `orders` MUST STAY LOCKED!
+		if _, err := alterSt.designerSvc.LoadTableDesign(ctx, mc.ID, "app", "", "orders"); err != nil {
+			t.Fatal(err)
+		}
+		alterSt.fakeOpener.SetBehavior(fake.FaultBehavior{
+			DetectedType:             dto.EngineMySQL,
+			DropAfterPartialResponse: true,
+			DropAtStep:               1,
+			DesignSpecs: map[string]*dto.TableDesignSpec{
+				"orders": {
+					Table: "orders", Fingerprint: "fp-ord-4", TableIdentity: origIdent,
+					Columns: []dto.DesignerColumn{{OriginalName: "id", Name: "id", DataType: "BIGINT", PrimaryKey: true}},
+				},
+			},
+		})
+		renameDraft4 := dto.TableDesignSpec{
+			Table: "orders_v4", TableIdentity: origIdent,
+			Columns: []dto.DesignerColumn{{OriginalName: "id", Name: "id", DataType: "BIGINT", PrimaryKey: true}},
+		}
+		planRen4, err := alterSt.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+			ConnectionID: mc.ID, Database: "app", Mode: dto.TableDesignModeAlter,
+			OriginalTable: "orders", Draft: renameDraft4, OriginalFingerprint: "fp-ord-4",
+		})
+		if err != nil || !planRen4.CanApply {
+			t.Fatal(err)
+		}
+		if rep4, err := alterSt.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+			ConnectionID: mc.ID, Database: "app", Mode: dto.TableDesignModeAlter,
+			OriginalTable: "orders", Draft: renameDraft4,
+			OriginalFingerprint: "fp-ord-4", TargetSnapshot: planRen4.TargetSnapshot,
+		}); err != nil || rep4.OverallStatus != "outcome_unknown" {
+			t.Fatalf("expected rename4 outcome_unknown: rep=%+v err=%v", rep4, err)
+		}
+		alterSt.fakeOpener.SetBehavior(fake.FaultBehavior{
+			DetectedType: dto.EngineMySQL,
+			DesignSpecs: map[string]*dto.TableDesignSpec{
+				"orders_v4": {
+					Table: "orders_v4", Fingerprint: "fp-ord-v4",
+					TableIdentity: &dto.TableIdentity{DatabaseOID: 10, SchemaOID: 20, RelationOID: 9999}, // mismatch!
+					Columns:       []dto.DesignerColumn{{OriginalName: "id", Name: "id", DataType: "BIGINT", PrimaryKey: true}},
+				},
+			},
+		})
+		if _, err := alterSt.designerSvc.LoadTableDesign(ctx, mc.ID, "app", "", "orders_v4"); err != nil {
+			t.Fatal(err)
+		}
+		_, errOIDMismatch := alterSt.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+			ConnectionID: mc.ID, Database: "app", Mode: dto.TableDesignModeCreate,
+			Draft:          dto.TableDesignSpec{Table: "orders", Columns: []dto.DesignerColumn{{Name: "id", DataType: "BIGINT", PrimaryKey: true}}},
+			TargetSnapshot: planRecreateOrig.TargetSnapshot,
+		})
+		if !errors.As(errOIDMismatch, &ae) || ae.Code != dto.ErrCommitOutcomeUnknown {
+			t.Fatalf("TableIdentity mismatch on orders_v4 must NOT unlock `orders`; got %v", errOIDMismatch)
+		}
+
+		// 4c. Matching TableIdentity + same-connection probe confirming `orders` is ErrNotFound DOES unlock `orders`!
+		alterSt.fakeOpener.SetBehavior(fake.FaultBehavior{
+			DetectedType: dto.EngineMySQL,
+			DesignSpecs: map[string]*dto.TableDesignSpec{
+				"orders": {
+					Table: "orders", Fingerprint: "fp-ord-5", TableIdentity: origIdent,
+					Columns: []dto.DesignerColumn{{OriginalName: "id", Name: "id", DataType: "BIGINT", PrimaryKey: true}},
+				},
+			},
+		})
+		if _, err := alterSt.designerSvc.LoadTableDesign(ctx, mc.ID, "app", "", "orders"); err != nil {
+			t.Fatal(err)
+		}
+		alterSt.fakeOpener.SetBehavior(fake.FaultBehavior{
+			DetectedType:             dto.EngineMySQL,
+			DropAfterPartialResponse: true,
+			DropAtStep:               1,
+			DesignSpecs: map[string]*dto.TableDesignSpec{
+				"orders": {
+					Table: "orders", Fingerprint: "fp-ord-5", TableIdentity: origIdent,
+					Columns: []dto.DesignerColumn{{OriginalName: "id", Name: "id", DataType: "BIGINT", PrimaryKey: true}},
+				},
+			},
+		})
+		renameDraft5 := dto.TableDesignSpec{
+			Table: "orders_v5", TableIdentity: origIdent,
+			Columns: []dto.DesignerColumn{{OriginalName: "id", Name: "id", DataType: "BIGINT", PrimaryKey: true}},
+		}
+		planRen5, err := alterSt.designerSvc.PreviewTableDesign(ctx, dto.TableDesignPlanRequest{
+			ConnectionID: mc.ID, Database: "app", Mode: dto.TableDesignModeAlter,
+			OriginalTable: "orders", Draft: renameDraft5, OriginalFingerprint: "fp-ord-5",
+		})
+		if err != nil || !planRen5.CanApply {
+			t.Fatal(err)
+		}
+		if rep5, err := alterSt.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
+			ConnectionID: mc.ID, Database: "app", Mode: dto.TableDesignModeAlter,
+			OriginalTable: "orders", Draft: renameDraft5,
+			OriginalFingerprint: "fp-ord-5", TargetSnapshot: planRen5.TargetSnapshot,
+		}); err != nil || rep5.OverallStatus != "outcome_unknown" {
+			t.Fatalf("expected rename5 outcome_unknown: rep=%+v err=%v", rep5, err)
+		}
+		// Only `orders_v5` exists (same TableIdentity) -> same-conn probe for `orders` returns ErrNotFound!
+		alterSt.fakeOpener.SetBehavior(fake.FaultBehavior{
+			DetectedType: dto.EngineMySQL,
+			DesignSpecs: map[string]*dto.TableDesignSpec{
+				"orders_v5": {
+					Table: "orders_v5", Fingerprint: "fp-ord-v5", TableIdentity: origIdent,
+					Columns: []dto.DesignerColumn{{OriginalName: "id", Name: "id", DataType: "BIGINT", PrimaryKey: true}},
+				},
+			},
+		})
+		if _, err := alterSt.designerSvc.LoadTableDesign(ctx, mc.ID, "app", "", "orders_v5"); err != nil {
+			t.Fatalf("LoadTableDesign(orders_v5) failed: %v", err)
+		}
 		alterSt.fakeOpener.SetBehavior(fake.FaultBehavior{DetectedType: dto.EngineMySQL})
 		if repRec, errRec := alterSt.designerSvc.ApplyTableDesign(ctx, dto.ApplyTableDesignRequest{
 			ConnectionID: mc.ID, Database: "app", Mode: dto.TableDesignModeCreate,
 			Draft:          dto.TableDesignSpec{Table: "orders", Columns: []dto.DesignerColumn{{Name: "id", DataType: "BIGINT", PrimaryKey: true}}},
 			TargetSnapshot: planRecreateOrig.TargetSnapshot,
 		}); errRec != nil || repRec.OverallStatus != "succeeded" {
-			t.Fatalf("expected linked source table `orders` lock released after LoadTableDesign(orders_v3) succeeded: rep=%+v err=%v", repRec, errRec)
+			t.Fatalf("expected linked source table `orders` lock released after verified rename to orders_v5: rep=%+v err=%v", repRec, errRec)
 		}
 	})
 
@@ -1025,7 +1158,12 @@ func TestDesignerService_SnapshotInvalidation_ReadOnly_ProdConfirm_SchemaChanged
 			DetectedType: dto.EngineSQLite,
 		})
 		rawPathA := filepath.Join(sharedSt.tmpDir, "shared.db")
-		rawPathB := filepath.Join(sharedSt.tmpDir, ".", "shared.db")
+		// Build a literal uncleaned "." segment without filepath.Join collapsing it, and assert distinct strings!
+		sep := string(filepath.Separator)
+		rawPathB := sharedSt.tmpDir + sep + "." + sep + "shared.db"
+		if rawPathA == rawPathB {
+			t.Fatalf("expected rawPathA != rawPathB to exercise path normalization, both=%q", rawPathA)
+		}
 
 		connA, err := sharedSt.connSvc.SaveConnection(ctx, dto.SaveConnectionRequest{
 			Name:   "sq-profile-a",

@@ -14,10 +14,12 @@ import (
 )
 
 type unknownOutcomeEntry struct {
-	gen                uint64
-	allowNotFoundClear bool
-	linkedSourceKey    string // non-empty on ALTER rename destination: points to original table's key
-	linkedSourceGen    uint64 // original table's gen recorded at the same rename outcome_unknown
+	gen                  uint64
+	allowNotFoundClear   bool
+	linkedSourceKey      string             // non-empty on ALTER rename destination: points to original table's key
+	linkedSourceTable    string             // original table name to verify as ErrNotFound on same connection
+	linkedSourceGen      uint64             // original table's gen recorded at the same rename outcome_unknown
+	linkedSourceIdentity *dto.TableIdentity // optional pre-rename physical object identity (PG OID / Oracle ObjectID)
 }
 
 // DesignerService orchestrates Table Designer inspection, single-source SQL migration planning,
@@ -95,6 +97,17 @@ func normalizeSQLitePhysicalPath(engine dto.EngineType, rawPath string) (string,
 	cleaned := filepath.Clean(trimmed)
 	if abs, err := filepath.Abs(cleaned); err == nil {
 		cleaned = abs
+	}
+	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
+		cleaned = filepath.Clean(resolved)
+	} else {
+		// When the SQLite file itself does not exist yet (e.g. symlinked parent dir),
+		// resolve symlinks on the parent directory and re-join the base filename.
+		dir := filepath.Dir(cleaned)
+		base := filepath.Base(cleaned)
+		if resolvedDir, dirErr := filepath.EvalSymlinks(dir); dirErr == nil {
+			cleaned = filepath.Join(resolvedDir, base)
+		}
 	}
 	return cleaned, true
 }
@@ -177,9 +190,25 @@ func designerTargetKey(id designerTargetIdentity, table string) string {
 }
 
 type unknownTargetSpec struct {
-	table              string
-	allowNotFoundClear bool
-	linkedSourceTable  string // non-empty on ALTER rename destination: links back to origTable recorded in the same event
+	table                string
+	allowNotFoundClear   bool
+	linkedSourceTable    string             // non-empty on ALTER rename destination: links back to origTable recorded in the same event
+	linkedSourceIdentity *dto.TableIdentity // optional pre-rename physical TableIdentity
+}
+
+func cloneTableIdentity(id *dto.TableIdentity) *dto.TableIdentity {
+	if id == nil {
+		return nil
+	}
+	cp := *id
+	return &cp
+}
+
+func tableIdentityEqual(a, b *dto.TableIdentity) bool {
+	if a == nil || b == nil {
+		return true
+	}
+	return a.DatabaseOID == b.DatabaseOID && a.SchemaOID == b.SchemaOID && a.RelationOID == b.RelationOID
 }
 
 func (s *DesignerService) markOutcomeUnknown(id designerTargetIdentity, targets ...unknownTargetSpec) {
@@ -200,7 +229,9 @@ func (s *DesignerService) markOutcomeUnknown(id designerTargetIdentity, targets 
 		}
 		if strings.TrimSpace(t.linkedSourceTable) != "" {
 			entry.linkedSourceKey = designerTargetKey(id, t.linkedSourceTable)
+			entry.linkedSourceTable = t.linkedSourceTable
 			entry.linkedSourceGen = gen
+			entry.linkedSourceIdentity = cloneTableIdentity(t.linkedSourceIdentity)
 		}
 		s.unresolvedUnknown[designerTargetKey(id, t.table)] = entry
 	}
@@ -220,16 +251,18 @@ func (s *DesignerService) hasOutcomeUnknown(id designerTargetIdentity, tables ..
 	return "", false
 }
 
-func (s *DesignerService) captureOutcomeUnknownGen(id designerTargetIdentity, table string) uint64 {
+func (s *DesignerService) captureOutcomeUnknownEntry(id designerTargetIdentity, table string) unknownOutcomeEntry {
 	if strings.TrimSpace(table) == "" {
-		return 0
+		return unknownOutcomeEntry{}
 	}
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
-	return s.unresolvedUnknown[designerTargetKey(id, table)].gen
+	entry := s.unresolvedUnknown[designerTargetKey(id, table)]
+	entry.linkedSourceIdentity = cloneTableIdentity(entry.linkedSourceIdentity)
+	return entry
 }
 
-func (s *DesignerService) clearOutcomeUnknownIfGen(id designerTargetIdentity, table string, expectedGen uint64, fromNotFound bool) {
+func (s *DesignerService) clearOutcomeUnknownIfGen(id designerTargetIdentity, table string, expectedGen uint64, fromNotFound bool, linkedSourceConfirmed bool) {
 	if strings.TrimSpace(table) == "" || expectedGen == 0 {
 		return
 	}
@@ -238,10 +271,10 @@ func (s *DesignerService) clearOutcomeUnknownIfGen(id designerTargetIdentity, ta
 	if cur, ok := s.unresolvedUnknown[key]; ok && cur.gen == expectedGen {
 		if !fromNotFound || cur.allowNotFoundClear {
 			delete(s.unresolvedUnknown, key)
-			// When live LoadTableDesign(newTable) SUCCEEDS confirming an ALTER rename took effect,
-			// also release the linked original source table lock ONLY if its generation still matches
-			// the exact rename event (never clearing a newer lock recorded on the original name!).
-			if !fromNotFound && cur.linkedSourceKey != "" && cur.linkedSourceGen > 0 {
+			// Release the linked original source table lock ONLY when live LoadTableDesign(newTable)
+			// SUCCEEDED, verified on the same connection that origTable is ErrNotFound (and physical
+			// TableIdentity matched when available), AND origTable's gen still matches the exact rename event.
+			if !fromNotFound && linkedSourceConfirmed && cur.linkedSourceKey != "" && cur.linkedSourceGen > 0 {
 				if srcCur, srcOK := s.unresolvedUnknown[cur.linkedSourceKey]; srcOK && srcCur.gen == cur.linkedSourceGen {
 					delete(s.unresolvedUnknown, cur.linkedSourceKey)
 				}
@@ -320,11 +353,12 @@ func (s *DesignerService) loadTableDesignInternal(
 		s.prepareSSHSecret(ctx, connID, carrier)
 	}
 
-	// Capture the target's unknown-outcome generation BEFORE live inspection so a stale
+	// Capture the target's unknown-outcome entry BEFORE live inspection so a stale
 	// concurrent LoadTableDesign cannot clear a newer outcome_unknown lock recorded while in flight.
-	capturedUnknownGen := s.captureOutcomeUnknownGen(targetID, table)
+	capturedUnknown := s.captureOutcomeUnknownEntry(targetID, table)
 
 	var spec *dto.TableDesignSpec
+	linkedSourceConfirmed := false
 	err := s.sessMgr.WithMetaConn(ctx, connID, effectiveDB, func(conn driver.Conn) error {
 		insp, ok := conn.(driver.TableDesignInspector)
 		if !ok {
@@ -347,6 +381,21 @@ func (s *DesignerService) loadTableDesignInternal(
 		if isConnReadOnly {
 			loaded.ReadOnly = true
 		}
+		// When reconciling an ALTER rename destination that exists live, verify on the SAME connection
+		// that the linked source table is now definitively ErrNotFound AND (when available on both sides)
+		// physical TableIdentity matches before allowing the linked source lock to be released!
+		if capturedUnknown.gen > 0 && capturedUnknown.linkedSourceTable != "" {
+			if tableIdentityEqual(capturedUnknown.linkedSourceIdentity, loaded.TableIdentity) {
+				srcLoaded, srcErr := insp.InspectTableDesign(ctx, effectiveDB, effectiveSchema, capturedUnknown.linkedSourceTable)
+				if srcErr != nil {
+					if asAppError(srcErr, dto.ErrInternal, "").Code == dto.ErrNotFound {
+						linkedSourceConfirmed = true
+					}
+				} else if srcLoaded == nil {
+					linkedSourceConfirmed = true
+				}
+			}
+		}
 		spec = loaded
 		return nil
 	})
@@ -355,14 +404,14 @@ func (s *DesignerService) loadTableDesignInternal(
 		if appErr.Code == dto.ErrNotFound {
 			// Clear on ErrNotFound ONLY when the target was locked for a CREATE or ALTER rename destination
 			// (preventing invisible/missing table lookups from erroneously unlocking in-place ALTERs).
-			s.clearOutcomeUnknownIfGen(targetID, table, capturedUnknownGen, true)
+			s.clearOutcomeUnknownIfGen(targetID, table, capturedUnknown.gen, true, false)
 		}
 		attachSaveOutcomeToError(appErr, carrier)
 		return nil, appErr
 	}
 	// Live catalog inspection succeeded: clear the unresolved outcome_unknown lock only if its generation
-	// did not advance while this inspection was running.
-	s.clearOutcomeUnknownIfGen(targetID, table, capturedUnknownGen, false)
+	// did not advance while this inspection was running (and release linked rename source only if confirmed gone).
+	s.clearOutcomeUnknownIfGen(targetID, table, capturedUnknown.gen, false, linkedSourceConfirmed)
 	return spec, nil
 }
 
@@ -747,9 +796,10 @@ func (s *DesignerService) applyTableDesignInternal(
 			})
 			if isRename {
 				targets = append(targets, unknownTargetSpec{
-					table:              newTbl,
-					allowNotFoundClear: true,
-					linkedSourceTable:  origTbl,
+					table:                newTbl,
+					allowNotFoundClear:   true,
+					linkedSourceTable:    origTbl,
+					linkedSourceIdentity: req.Draft.TableIdentity,
 				})
 			}
 		}

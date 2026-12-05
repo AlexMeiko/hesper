@@ -612,13 +612,77 @@ func TestSQLiteInspectTableDesign_Round3TablePKDescAutoIncDiffRefColsAndTrailing
 		t.Fatalf("expected cross-column DEFERRABLE INITIALLY DEFERRED bound to pid FK, got %+v", specCross.ForeignKeys)
 	}
 
-	// Also verify table-level FOREIGN KEY followed by a column-level DEFERRABLE binds to the table-level FK.
-	parsedTblFK := parseSQLiteCreateTableDDL(`CREATE TABLE t_tbl_fk_cross (
+	// 5. Valid table-level FOREIGN KEY ... DEFERRABLE INITIALLY DEFERRED on live SQLite 3.54.1.
+	if _, err := c.Exec(ctx, driver.BoundStatement{SQL: `CREATE TABLE t_tbl_fk_defer (
+		id INTEGER PRIMARY KEY,
 		p1 INTEGER,
-		FOREIGN KEY (p1) REFERENCES parents2(id),
-		marker INTEGER DEFERRABLE INITIALLY DEFERRED
-	)`)
-	if len(parsedTblFK.fkMetas) != 1 || parsedTblFK.fkMetas[0].deferrable != "DEFERRABLE INITIALLY DEFERRED" {
-		t.Fatalf("expected DEFERRABLE after table-level FK to bind to table-level FK, got %+v", parsedTblFK.fkMetas)
+		CONSTRAINT fk_tbl_p1 FOREIGN KEY (p1) REFERENCES parents2(id) DEFERRABLE INITIALLY DEFERRED
+	)`}); err != nil {
+		t.Fatalf("create t_tbl_fk_defer failed: %v", err)
+	}
+	specTblFK, err := c.InspectTableDesign(ctx, "main", "", "t_tbl_fk_defer")
+	if err != nil {
+		t.Fatalf("InspectTableDesign(t_tbl_fk_defer) failed: %v", err)
+	}
+	if len(specTblFK.ForeignKeys) != 1 || specTblFK.ForeignKeys[0].Name != "fk_tbl_p1" ||
+		specTblFK.ForeignKeys[0].Deferrable != "DEFERRABLE INITIALLY DEFERRED" {
+		t.Fatalf("expected table-level FK fk_tbl_p1 with DEFERRABLE INITIALLY DEFERRED, got %+v", specTblFK.ForeignKeys)
+	}
+
+	// 6. Comma-less consecutive table-level constraints (valid SQLite DDL):
+	//    DEFERRABLE on the second FK MUST NOT bleed into the first FK!
+	if _, err := c.Exec(ctx, driver.BoundStatement{SQL: `CREATE TABLE t_commaless_fks (
+		id INTEGER PRIMARY KEY,
+		a INTEGER,
+		b INTEGER,
+		CONSTRAINT fk_cl_a FOREIGN KEY (a) REFERENCES parents2(id)
+		CHECK (a >= 0)
+		CONSTRAINT fk_cl_b FOREIGN KEY (b) REFERENCES parents2(id) DEFERRABLE INITIALLY DEFERRED
+	)`}); err != nil {
+		t.Fatalf("create t_commaless_fks failed: %v", err)
+	}
+	specCL, err := c.InspectTableDesign(ctx, "main", "", "t_commaless_fks")
+	if err != nil {
+		t.Fatalf("InspectTableDesign(t_commaless_fks) failed: %v", err)
+	}
+	if len(specCL.Checks) != 1 || specCL.Checks[0].Expression != "a >= 0" {
+		t.Fatalf("expected comma-less CHECK (a >= 0) preserved, got %+v", specCL.Checks)
+	}
+	if len(specCL.ForeignKeys) != 2 {
+		t.Fatalf("expected 2 comma-less FKs, got %+v", specCL.ForeignKeys)
+	}
+	clByName := make(map[string]dto.DesignerForeignKey, 2)
+	for _, fk := range specCL.ForeignKeys {
+		clByName[fk.Name] = fk
+	}
+	if clByName["fk_cl_a"].Deferrable != "" {
+		t.Fatalf("expected fk_cl_a Deferrable empty (must not absorb fk_cl_b's DEFERRABLE), got %+v", clByName["fk_cl_a"])
+	}
+	if clByName["fk_cl_b"].Deferrable != "DEFERRABLE INITIALLY DEFERRED" {
+		t.Fatalf("expected fk_cl_b Deferrable='DEFERRABLE INITIALLY DEFERRED', got %+v", clByName["fk_cl_b"])
+	}
+
+	// Also verify unnamed comma-less consecutive FOREIGN KEY clauses on live SQLite.
+	if _, err := c.Exec(ctx, driver.BoundStatement{SQL: `CREATE TABLE t_commaless_unnamed_fks (
+		id INTEGER PRIMARY KEY,
+		a INTEGER,
+		b INTEGER,
+		FOREIGN KEY (a) REFERENCES parents2(id)
+		FOREIGN KEY (b) REFERENCES parents2(id) DEFERRABLE INITIALLY DEFERRED
+	)`}); err != nil {
+		t.Fatalf("create t_commaless_unnamed_fks failed: %v", err)
+	}
+	specCLU, err := c.InspectTableDesign(ctx, "main", "", "t_commaless_unnamed_fks")
+	if err != nil {
+		t.Fatalf("InspectTableDesign(t_commaless_unnamed_fks) failed: %v", err)
+	}
+	cluByCol := make(map[string]dto.DesignerForeignKey, 2)
+	for _, fk := range specCLU.ForeignKeys {
+		if len(fk.Columns) == 1 {
+			cluByCol[fk.Columns[0]] = fk
+		}
+	}
+	if cluByCol["a"].Deferrable != "" || cluByCol["b"].Deferrable != "DEFERRABLE INITIALLY DEFERRED" {
+		t.Fatalf("expected unnamed comma-less FKs a='' b='DEFERRABLE INITIALLY DEFERRED', got a=%+v b=%+v", cluByCol["a"], cluByCol["b"])
 	}
 }

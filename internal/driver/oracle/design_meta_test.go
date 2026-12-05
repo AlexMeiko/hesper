@@ -348,6 +348,31 @@ func TestFormatOracleDependentViewTextAndUnavailableMarker(t *testing.T) {
 	}
 }
 
+func TestMapOracleIndexConstraintNames(t *testing.T) {
+	cons := []oracleExportConstraint{
+		// UNIQUE listed before PK on same shared index -> PK must still win.
+		{Name: "UQ_SHARED", Type: "U", IndexOwner: "APP", IndexName: "IDX_PK_ITEMS"},
+		{Name: "PK_ITEMS", Type: "P", IndexOwner: "APP", IndexName: "IDX_PK_ITEMS"},
+		{Name: "UQ_ITEMS_CODE", Type: "U", IndexOwner: "", IndexName: "IDX_ITEMS_CODE"},
+		// FK / CHECK constraints must be ignored.
+		{Name: "FK_ITEMS_PARENT", Type: "R", IndexOwner: "APP", IndexName: "IDX_FK_IGNORED"},
+		{Name: "CHK_ITEMS_POS", Type: "C"},
+	}
+	got := mapOracleIndexConstraintNames("APP", cons)
+	if got[oracleIdxOwnerName{owner: "APP", name: "IDX_PK_ITEMS"}] != "PK_ITEMS" {
+		t.Fatalf("expected IDX_PK_ITEMS -> PK_ITEMS, got %+v", got)
+	}
+	if got[oracleIdxOwnerName{owner: "APP", name: "IDX_ITEMS_CODE"}] != "UQ_ITEMS_CODE" {
+		t.Fatalf("expected IDX_ITEMS_CODE -> UQ_ITEMS_CODE, got %+v", got)
+	}
+	if _, exists := got[oracleIdxOwnerName{owner: "APP", name: "IDX_FK_IGNORED"}]; exists {
+		t.Fatalf("expected FK constraint not mapped into index constraint map, got %+v", got)
+	}
+	if _, exists := got[oracleIdxOwnerName{owner: "APP", name: "IDX_STANDALONE"}]; exists {
+		t.Fatalf("expected standalone index absent from map")
+	}
+}
+
 // --- Minimal scripted database/sql driver for ExecOracleDesignerDDL wire-tracking tests ---
 
 const designerDDLTestDriverName = "hesper_oracle_designer_ddl_test"
