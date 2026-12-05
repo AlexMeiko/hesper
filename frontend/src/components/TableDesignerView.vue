@@ -758,36 +758,6 @@ const showPendingBar = computed(
 
 const draftTableDisplay = computed(() => draft.value.table.trim() || t('tools.designer.untitledTable'))
 
-const alterChangedSectionLabels = computed<string[]>(() => {
-  const orig = originalSpec.value
-  if (!orig) return []
-  const labels: string[] = []
-  if (JSON.stringify(draft.value.columns ?? []) !== JSON.stringify(orig.columns ?? [])) {
-    labels.push(t('tools.designer.tabColumns'))
-  }
-  if (JSON.stringify(draft.value.indexes ?? []) !== JSON.stringify(orig.indexes ?? [])) {
-    labels.push(t('tools.designer.tabIndexes'))
-  }
-  if (JSON.stringify(draft.value.foreignKeys ?? []) !== JSON.stringify(orig.foreignKeys ?? [])) {
-    labels.push(t('tools.designer.tabForeignKeys'))
-  }
-  if (JSON.stringify(draft.value.checks ?? []) !== JSON.stringify(orig.checks ?? [])) {
-    labels.push(t('tools.designer.tabChecks'))
-  }
-  if (
-    draft.value.table !== orig.table ||
-    (draft.value.engine ?? '') !== (orig.engine ?? '') ||
-    (draft.value.charset ?? '') !== (orig.charset ?? '') ||
-    (draft.value.collation ?? '') !== (orig.collation ?? '') ||
-    (draft.value.comment ?? '') !== (orig.comment ?? '') ||
-    Boolean(draft.value.withoutRowId) !== Boolean(orig.withoutRowId) ||
-    Boolean(draft.value.strict) !== Boolean(orig.strict)
-  ) {
-    labels.push(t('tools.designer.tabOptions'))
-  }
-  return labels
-})
-
 const modalTargetPath = computed(() => {
   const parts: string[] = []
   if (conn.value?.name) parts.push(conn.value.name)
@@ -3088,12 +3058,8 @@ onBeforeUnmount(() => {
         <span data-testid="designer-draft-summary" class="font-semibold text-warning">
           {{
             tab.mode === 'create'
-              ? t('tools.designer.pendingCreateSummary', { table: draftTableDisplay, count: columns.length })
-              : alterChangedSectionLabels.length > 0
-                ? t('tools.designer.pendingAlterSummaryWithSections', {
-                    sections: alterChangedSectionLabels.join(' · '),
-                  })
-                : t('tools.designer.pendingAlterSummary')
+              ? t('tools.designer.pendingCreateSummary', { table: draftTableDisplay })
+              : t('tools.designer.pendingAlterSummary')
           }}
         </span>
         <span class="text-ink-muted">{{ t('tools.designer.draftLocalHint') }}</span>
