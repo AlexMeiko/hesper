@@ -1003,4 +1003,38 @@ func TestReadViewBodyCharsetsAndLongFallback(t *testing.T) {
 			t.Fatalf("unexpected error message: %+v", ae)
 		}
 	})
+
+	t.Run("compileRestrictedSelect accepts views/matviews (IsView=true) and rejects unsupported non-table objects", func(t *testing.T) {
+		ast, err := sqlsplit.ParseOracleRestrictedSelect(`SELECT "ID" FROM "JHEMR"."VIEW_YSTXL_ILLNESS"`)
+		if err != nil {
+			t.Fatalf("parse failed: %v", err)
+		}
+		viewMeta := &oracleTableMeta{
+			Owner:        "JHEMR",
+			Name:         "VIEW_YSTXL_ILLNESS",
+			IsView:       true,
+			ColumnByName: map[string]int{"ID": 0},
+			Columns: []oracleColumnSpec{
+				{
+					Detail:         dto.ColumnDetail{Name: "ID", ColumnType: "NUMBER(10)", Nullable: false},
+					BaseType:       "NUMBER",
+					ValueKind:      dto.KindInt,
+					Supported:      true,
+					Sortable:       true,
+					ProjectionKind: projDirect,
+				},
+			},
+		}
+		if _, err := compileRestrictedSelect(ast, viewMeta); err != nil {
+			t.Fatalf("compileRestrictedSelect should accept IsView=true, got: %v", err)
+		}
+		synMeta := &oracleTableMeta{
+			Owner:        "JHEMR",
+			Name:         "VIEW_YSTXL_ILLNESS",
+			ColumnByName: viewMeta.ColumnByName,
+			Columns:      viewMeta.Columns,
+		}
+		_, err = compileRestrictedSelect(ast, synMeta)
+		requireCode(t, err, dto.ErrUnsupported)
+	})
 }

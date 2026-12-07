@@ -1260,8 +1260,8 @@ func (sc *oracleSelectCompiler) resolveRelation(ref sqlsplit.OracleTableRef) (*o
 		owner = sc.defaultOwner
 	}
 	meta, ok := sc.tableMetas[oracleTableKey{Owner: owner, Name: ref.Table.Name}]
-	if !ok || meta == nil || !meta.IsOrdinaryTable {
-		return nil, dto.NewAppError(dto.ErrUnsupported, "目标对象不是可查询的本地普通表", "")
+	if !ok || meta == nil || (!meta.IsOrdinaryTable && !meta.IsView) {
+		return nil, dto.NewAppError(dto.ErrUnsupported, "目标对象不是可查询的本地普通表、视图或物化视图", "")
 	}
 	qOwner, err := quoteOracleIdent(meta.Owner)
 	if err != nil {
