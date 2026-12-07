@@ -305,6 +305,7 @@ async function reloadStaleTable() {
 
 function openDdl() {
   uiStore.openTableDdl({
+    kind: isViewBrowse.value && dialect.value === EngineType.EngineOracle ? 'view' : undefined,
     connectionId: props.tab.connectionId,
     database: props.tab.database,
     schema: props.tab.schema,

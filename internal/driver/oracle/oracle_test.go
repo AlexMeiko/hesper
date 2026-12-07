@@ -558,11 +558,11 @@ func TestDecodeOracleCell(t *testing.T) {
 func TestOfflineWriteAndQueryGuards(t *testing.T) {
 	c := &Conn{route: "FREEPDB1", active: make(chan struct{}, 1)}
 
-	// Capabilities remain strictly honest for Oracle Read-Only Query Edition.
+	// Capabilities remain strictly honest for Oracle (views & matviews support read-only browsing + definitions).
 	caps := c.Capabilities("23.26.4.0.0")
 	if !caps.HasDatabases || !caps.FixedDatabase || !caps.HasSchemas || !caps.SupportsViews ||
 		!caps.SupportsMatViews || !caps.SupportsSequences ||
-		!caps.ViewsDefinitionOnly || !caps.RestrictedReadOnlyQuery || caps.ViewDefinitionsOnly ||
+		caps.ViewsDefinitionOnly || !caps.RestrictedReadOnlyQuery || caps.ViewDefinitionsOnly ||
 		caps.SwitchDBReconnects || caps.SupportsCancel || caps.SupportsRoutines ||
 		caps.SupportsTriggers || caps.SupportsSavepoint || caps.SupportsExplain ||
 		caps.DDLTransactional || caps.SupportsSingleStmtAlterAll {

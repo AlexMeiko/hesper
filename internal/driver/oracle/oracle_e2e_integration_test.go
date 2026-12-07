@@ -241,8 +241,8 @@ func TestOracleRealQueryExtensionsAndCatalogE2E(t *testing.T) {
 		t.Fatalf("Connect: %v", err)
 	}
 	if !connRes.Capabilities.SupportsViews || !connRes.Capabilities.SupportsMatViews || !connRes.Capabilities.SupportsSequences ||
-		!connRes.Capabilities.ViewsDefinitionOnly || !connRes.Capabilities.RestrictedReadOnlyQuery {
-		t.Fatalf("unexpected Oracle PR #13 capabilities: %+v", connRes.Capabilities)
+		connRes.Capabilities.ViewsDefinitionOnly || !connRes.Capabilities.RestrictedReadOnlyQuery {
+		t.Fatalf("unexpected Oracle capabilities: %+v", connRes.Capabilities)
 	}
 
 	svc := saved.Params.DefaultDatabase
@@ -551,10 +551,34 @@ ORDER BY sum_amt DESC
 		t.Fatalf("SELECT DISTINCT chronological TSTZ ordering failed: resp=%+v err=%v", distinctTZResp, err)
 	}
 
-	// 8. Fail-closed verification on real DB: views, matviews, LOB/virtual columns in JOIN & CTE must be rejected.
-	for _, badSQL := range []string{
+	// 8. Live read-only browsing & restricted SELECT on views and materialized views must succeed
+	// while keeping Editability strictly non-writable (CanWrite=false, non_base_table).
+	for _, viewTarget := range []string{"V_ORDERS_SHORT", "MV_ORDER_SUMMARY"} {
+		viewBrowse, err := querySvc.BrowseTable(ctx, dto.BrowseTableRequest{
+			ConnectionID: saved.ID, Database: svc, Schema: owner, Table: viewTarget, Page: 1, PageSize: 20,
+		})
+		if err != nil {
+			t.Fatalf("BrowseTable(%s) failed: %v", viewTarget, err)
+		}
+		if len(viewBrowse.Columns) == 0 || viewBrowse.Editability.CanWrite || !slices.Contains(viewBrowse.Editability.Reasons, "non_base_table") {
+			t.Fatalf("BrowseTable(%s) unexpected metadata/editability: cols=%d edit=%+v", viewTarget, len(viewBrowse.Columns), viewBrowse.Editability)
+		}
+	}
+	for _, viewSQL := range []string{
 		`SELECT o."ORDER_ID" FROM "` + owner + `"."ORDERS" o INNER JOIN "` + owner + `"."V_ORDERS_SHORT" v ON o."ORDER_ID" = v."ORDER_ID"`,
 		`SELECT o."ORDER_ID" FROM "` + owner + `"."ORDERS" o INNER JOIN "` + owner + `"."MV_ORDER_SUMMARY" mv ON o."STATE" = mv."STATE"`,
+	} {
+		vResp, err := querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+			TabID: "oracle-ext-tab", ConnectionID: saved.ID, Database: svc, Schema: owner,
+			SQL: viewSQL, RunMode: "all",
+		})
+		if err != nil || vResp.Error != nil || len(vResp.Statements) != 1 || vResp.Statements[0].Error != nil {
+			t.Fatalf("ExecuteSQL on view/matview failed for %s: resp=%+v err=%v", viewSQL, vResp, err)
+		}
+	}
+
+	// 9. Fail-closed verification on real DB: LOB/virtual columns in JOIN & CTE, WITH FUNCTION, and SEQ.NEXTVAL must be rejected.
+	for _, badSQL := range []string{
 		`WITH bad_cte AS (SELECT "ID", "DOC" FROM "` + owner + `"."WITH_LOB_AND_VIRT") SELECT "ID" FROM bad_cte`,
 		`WITH bad_virt AS (SELECT "ID", "VIRT_COL" FROM "` + owner + `"."WITH_LOB_AND_VIRT") SELECT "ID" FROM bad_virt`,
 		`SELECT o."ORDER_ID" FROM "` + owner + `"."ORDERS" o INNER JOIN "` + owner + `"."WITH_LOB_AND_VIRT" w ON o."ORDER_ID" = w."VIRT_COL"`,

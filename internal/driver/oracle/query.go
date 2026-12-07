@@ -158,7 +158,12 @@ func (c *Conn) Query(ctx context.Context, stmt driver.BoundStatement) (driver.Ro
 		if _, loaded := tableMetas[key]; loaded {
 			continue
 		}
-		meta, loadErr := c.loadTableMeta(physicalCtx, tx, key.Owner, key.Name, true, false)
+		// Ordinary tables, views, and materialized views are admissible in restricted read-only
+		// queries. Client AST checks and SET TRANSACTION READ ONLY guard caller-submitted SQL,
+		// while DB-side view bodies (for example, PRAGMA AUTONOMOUS_TRANSACTION routines or
+		// DB links embedded in a view definition) execute server-side outside the client's
+		// static read-only guarantee (documented in README.md and docs/02-database-engine-design.md).
+		meta, loadErr := c.loadTableMeta(physicalCtx, tx, key.Owner, key.Name, true, true)
 		if loadErr != nil {
 			return failCleanup(tx, nil, loadErr)
 		}
@@ -1260,8 +1265,8 @@ func (sc *oracleSelectCompiler) resolveRelation(ref sqlsplit.OracleTableRef) (*o
 		owner = sc.defaultOwner
 	}
 	meta, ok := sc.tableMetas[oracleTableKey{Owner: owner, Name: ref.Table.Name}]
-	if !ok || meta == nil || !meta.IsOrdinaryTable {
-		return nil, dto.NewAppError(dto.ErrUnsupported, "目标对象不是可查询的本地普通表", "")
+	if !ok || meta == nil || (!meta.IsOrdinaryTable && !meta.IsView) {
+		return nil, dto.NewAppError(dto.ErrUnsupported, "目标对象不是可查询的本地普通表、视图或物化视图", "")
 	}
 	qOwner, err := quoteOracleIdent(meta.Owner)
 	if err != nil {

@@ -133,7 +133,7 @@ func (c *Conn) browseTableInTx(
 	}()
 
 	effectiveRO := clientReadOnly || c.readOnly
-	meta, err := c.loadTableMeta(ctx, tx, owner, req.Table, effectiveRO, false)
+	meta, err := c.loadTableMeta(ctx, tx, owner, req.Table, effectiveRO, true)
 	if err != nil {
 		return nil, err
 	}

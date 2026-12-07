@@ -412,35 +412,86 @@ func (c *Conn) loadTableMeta(ctx context.Context, q sqlQuerier, owner, table str
 		meta.Engine = oracleTableEngineLabel(temporary.String, iotType.String, partitioned.String)
 		meta.Comment = comment.String
 	} else if errors.Is(err, sql.ErrNoRows) {
-		// Distinguish visible views, synonyms, external tables, and MV containers from absent objects.
-		var objType string
-		var altObjID sql.NullInt64
-		objErr := q.QueryRowContext(ctx,
-			`SELECT object_type, object_id FROM SYS.ALL_OBJECTS
-			 WHERE owner = :1 AND object_name = :2 AND subobject_name IS NULL
-			   AND object_type IN ('VIEW', 'MATERIALIZED VIEW', 'SYNONYM', 'TABLE')
-			 FETCH FIRST 1 ROW ONLY`, owner, table).Scan(&objType, &altObjID)
-		if errors.Is(objErr, sql.ErrNoRows) {
-			return nil, dto.NewAppError(dto.ErrNotFound, "对象不存在或当前账号无权查看", "")
-		}
-		if objErr != nil {
-			return nil, objErr
-		}
-		if objType == "VIEW" && allowView {
-			meta.IsView = true
-			meta.Engine = "View"
-			if altObjID.Valid && altObjID.Int64 > 0 && altObjID.Int64 <= math.MaxUint32 {
-				meta.ObjectID = uint32(altObjID.Int64)
+		// When views/matviews are allowed, check SYS.ALL_MVIEWS first: a non-owner grantee with
+		// SELECT on a materialized view sees it in ALL_MVIEWS while ALL_OBJECTS may only expose
+		// its underlying container TABLE row.
+		handledMV := false
+		if allowView {
+			var mvFound int
+			mvErr := q.QueryRowContext(ctx,
+				`SELECT 1 FROM SYS.ALL_MVIEWS WHERE owner = :1 AND mview_name = :2 FETCH FIRST 1 ROW ONLY`,
+				owner, table).Scan(&mvFound)
+			if mvErr == nil {
+				handledMV = true
+				meta.IsView = true
+				meta.Engine = "MatView"
+				var mvObjID sql.NullInt64
+				_ = q.QueryRowContext(ctx,
+					`SELECT object_id FROM SYS.ALL_OBJECTS
+					 WHERE owner = :1 AND object_name = :2 AND subobject_name IS NULL
+					   AND object_type IN ('MATERIALIZED VIEW', 'TABLE')
+					 ORDER BY CASE object_type WHEN 'MATERIALIZED VIEW' THEN 0 ELSE 1 END
+					 FETCH FIRST 1 ROW ONLY`, owner, table).Scan(&mvObjID)
+				if mvObjID.Valid && mvObjID.Int64 > 0 && mvObjID.Int64 <= math.MaxUint32 {
+					meta.ObjectID = uint32(mvObjID.Int64)
+				}
+				var mvComment sql.NullString
+				_ = q.QueryRowContext(ctx,
+					`SELECT comments FROM SYS.ALL_MVIEW_COMMENTS WHERE owner = :1 AND mview_name = :2`,
+					owner, table).Scan(&mvComment)
+				meta.Comment = mvComment.String
+			} else if !errors.Is(mvErr, sql.ErrNoRows) {
+				return nil, mvErr
 			}
-			var vComment sql.NullString
-			_ = q.QueryRowContext(ctx,
-				`SELECT comments FROM SYS.ALL_TAB_COMMENTS WHERE owner = :1 AND table_name = :2 AND table_type = 'VIEW'`,
-				owner, table).Scan(&vComment)
-			meta.Comment = vComment.String
-		} else {
-			return nil, dto.NewAppError(dto.ErrUnsupported,
-				"Oracle 首版仅支持对本地普通表执行数据浏览或受限查询，暂不支持视图、同义词、外表、物化视图或内部表",
-				objType)
+		}
+
+		if !handledMV {
+			// Distinguish visible views, matviews, synonyms, external tables, and MV containers from absent objects.
+			var objType string
+			var altObjID sql.NullInt64
+			objErr := q.QueryRowContext(ctx,
+				`SELECT object_type, object_id FROM SYS.ALL_OBJECTS
+				 WHERE owner = :1 AND object_name = :2 AND subobject_name IS NULL
+				   AND object_type IN ('VIEW', 'MATERIALIZED VIEW', 'SYNONYM', 'TABLE')
+				 ORDER BY CASE object_type
+				   WHEN 'MATERIALIZED VIEW' THEN 0
+				   WHEN 'VIEW' THEN 1
+				   WHEN 'TABLE' THEN 2
+				   ELSE 3
+				 END
+				 FETCH FIRST 1 ROW ONLY`, owner, table).Scan(&objType, &altObjID)
+			if errors.Is(objErr, sql.ErrNoRows) {
+				return nil, dto.NewAppError(dto.ErrNotFound, "对象不存在或当前账号无权查看", "")
+			}
+			if objErr != nil {
+				return nil, objErr
+			}
+			if (objType == "VIEW" || objType == "MATERIALIZED VIEW") && allowView {
+				meta.IsView = true
+				if objType == "MATERIALIZED VIEW" {
+					meta.Engine = "MatView"
+				} else {
+					meta.Engine = "View"
+				}
+				if altObjID.Valid && altObjID.Int64 > 0 && altObjID.Int64 <= math.MaxUint32 {
+					meta.ObjectID = uint32(altObjID.Int64)
+				}
+				var vComment sql.NullString
+				if objType == "MATERIALIZED VIEW" {
+					_ = q.QueryRowContext(ctx,
+						`SELECT comments FROM SYS.ALL_MVIEW_COMMENTS WHERE owner = :1 AND mview_name = :2`,
+						owner, table).Scan(&vComment)
+				} else {
+					_ = q.QueryRowContext(ctx,
+						`SELECT comments FROM SYS.ALL_TAB_COMMENTS WHERE owner = :1 AND table_name = :2 AND table_type = 'VIEW'`,
+						owner, table).Scan(&vComment)
+				}
+				meta.Comment = vComment.String
+			} else {
+				return nil, dto.NewAppError(dto.ErrUnsupported,
+					"Oracle 仅支持对本地普通表、视图或物化视图执行数据浏览或受限查询，暂不支持同义词、外表或内部表",
+					objType)
+			}
 		}
 	} else {
 		return nil, err
@@ -986,38 +1037,147 @@ func (c *Conn) readMViewDDL(ctx context.Context, owner, mview string, limit int)
 	return c.readObjectDDL(ctx, "MATERIALIZED_VIEW", owner, mview, limit)
 }
 
+// oracleSourceLengthMatches verifies that a decoded UTF-8 view/mview query text matches
+// Oracle's dictionary TEXT_LENGTH / QUERY_LEN under the database charset (UTF-8, single-byte,
+// UTF-16, or East Asian double-byte charsets such as ZHS16GBK).
+func oracleSourceLengthMatches(text string, expected int64, language string) bool {
+	if expected < 1 || !utf8.ValidString(text) {
+		return false
+	}
+	if int64(len(text)) == expected || int64(utf8.RuneCountInString(text)) == expected {
+		return true
+	}
+	charset := ""
+	if idx := strings.LastIndexByte(language, '.'); idx >= 0 {
+		charset = strings.ToUpper(strings.TrimSpace(language[idx+1:]))
+	}
+	switch charset {
+	case "AL16UTF16", "AL16UTF16LE":
+		var bytes int64
+		for _, r := range text {
+			if r > 0xffff {
+				bytes += 4
+			} else {
+				bytes += 2
+			}
+		}
+		return bytes == expected
+	case "JA16SJIS", "JA16SJISTILDE":
+		var bytes int64
+		for _, r := range text {
+			switch {
+			case r < 0x80:
+				bytes++
+			case r >= 0xff61 && r <= 0xff9f:
+				bytes++
+			case r <= 0xffff:
+				bytes += 2
+			default:
+				return false
+			}
+		}
+		return bytes == expected
+	case "ZHS16GBK", "ZHS16CGB231280", "ZHS16GB231280",
+		"ZHT16MSWIN950", "ZHT16BIG5", "ZHT16HKSCS", "ZHT16HKSCS31",
+		"JA16EUC", "JA16EUCTILDE",
+		"KO16MSWIN949", "KO16KSC5601":
+		var bytes int64
+		for _, r := range text {
+			if r < 0x80 {
+				bytes++
+			} else if r <= 0xffff {
+				bytes += 2
+			} else {
+				return false
+			}
+		}
+		return bytes == expected
+	default:
+		return false
+	}
+}
+
 func (c *Conn) readViewBody(ctx context.Context, owner, view string) (string, error) {
-	const query = `SELECT text_length, text_vc, LENGTH(text_vc), LENGTHB(text_vc),
+	const metaQuery = `SELECT text_length, text_vc, LENGTH(text_vc), LENGTHB(text_vc),
 		SYS_CONTEXT('USERENV', 'LANGUAGE')
 		FROM SYS.ALL_VIEWS WHERE owner = :1 AND view_name = :2`
-	var n int
-	var value sql.NullString
-	var chars, bytes sql.NullInt64
-	var language string
-	err := c.session.QueryRowContext(ctx, query, owner, view).Scan(&n, &value, &chars, &bytes, &language)
+	var (
+		textLen  sql.NullInt64
+		value    sql.NullString
+		chars    sql.NullInt64
+		bytes    sql.NullInt64
+		language sql.NullString
+	)
+	err := c.session.QueryRowContext(ctx, metaQuery, owner, view).Scan(&textLen, &value, &chars, &bytes, &language)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", dto.NewAppError(dto.ErrNotFound, "视图不存在或当前账号无权查看", "")
 	}
 	if err != nil {
 		return "", err
 	}
-	// TEXT_VC has a 4000-byte ceiling. Equal character count proves that
-	// no suffix is missing for single-byte text. On AL32UTF8, a source of
-	// at most 1000 units fits even if TEXT_LENGTH were expressed in chars.
-	complete := n > 0 && value.Valid && chars.Valid && bytes.Valid &&
-		utf8.ValidString(value.String) && int64(utf8.RuneCountInString(value.String)) == chars.Int64 &&
-		((int64(n) == chars.Int64 && chars.Int64 == bytes.Int64) ||
-			(strings.HasSuffix(language, ".AL32UTF8") && n <= 1000 &&
-				int64(len(value.String)) == bytes.Int64 && (int64(n) == bytes.Int64 || int64(n) == chars.Int64)))
-	if !complete {
+	if !textLen.Valid || textLen.Int64 < 1 {
 		return "", dto.NewAppError(dto.ErrUnsupported, "当前账号无法读取完整视图声明，也无法核实查询正文完整性", "")
 	}
-	return value.String, nil
+	if textLen.Int64 > maxViewDDL {
+		return "", dto.NewAppError(dto.ErrUnsupported, "对象声明超过显示上限", "ORA-20001")
+	}
+	// Fast verified path when TEXT_VC holds the complete view body (up to 4000 bytes).
+	// Matching LENGTH(text_vc) == decoded rune count AND LENGTHB(text_vc) == TEXT_LENGTH
+	// (or LENGTH(text_vc) == TEXT_LENGTH) proves no suffix truncation across all DB charsets
+	// including ZHS16GBK, AL32UTF8, and single-byte charsets.
+	if value.Valid && chars.Valid && bytes.Valid &&
+		utf8.ValidString(value.String) &&
+		int64(utf8.RuneCountInString(value.String)) == chars.Int64 &&
+		(textLen.Int64 == bytes.Int64 || textLen.Int64 == chars.Int64) {
+		return value.String, nil
+	}
+
+	// Bounded LONG fallback for views exceeding TEXT_VC's 4000-byte ceiling (or NULL TEXT_VC).
+	var (
+		longLen  sql.NullInt64
+		longText sql.NullString
+		longLang sql.NullString
+	)
+	err = c.session.QueryRowContext(ctx,
+		`SELECT text_length, text, SYS_CONTEXT('USERENV', 'LANGUAGE')
+		 FROM SYS.ALL_VIEWS WHERE owner = :1 AND view_name = :2 AND text_length >= 1 AND text_length <= :3`,
+		owner, view, maxViewDDL).Scan(&longLen, &longText, &longLang)
+	if errors.Is(err, sql.ErrNoRows) {
+		var reLen sql.NullInt64
+		reErr := c.session.QueryRowContext(ctx,
+			`SELECT text_length FROM SYS.ALL_VIEWS WHERE owner = :1 AND view_name = :2`,
+			owner, view).Scan(&reLen)
+		if errors.Is(reErr, sql.ErrNoRows) {
+			return "", dto.NewAppError(dto.ErrNotFound, "视图不存在或当前账号无权查看", "")
+		}
+		if reErr != nil {
+			return "", reErr
+		}
+		if reLen.Valid && reLen.Int64 > maxViewDDL {
+			return "", dto.NewAppError(dto.ErrUnsupported, "对象声明超过显示上限", "ORA-20001")
+		}
+		return "", dto.NewAppError(dto.ErrUnsupported, "当前账号无法读取完整视图声明，也无法核实查询正文完整性", "")
+	}
+	if err != nil {
+		return "", err
+	}
+	lang := longLang.String
+	if lang == "" {
+		lang = language.String
+	}
+	if !longLen.Valid || longLen.Int64 < 1 || longLen.Int64 > maxViewDDL ||
+		!longText.Valid || !oracleSourceLengthMatches(longText.String, longLen.Int64, lang) {
+		return "", dto.NewAppError(dto.ErrUnsupported, "当前账号无法读取完整视图声明，也无法核实查询正文完整性", "")
+	}
+	if value.Valid && value.String != "" && longLen.Int64 == textLen.Int64 && !strings.HasPrefix(longText.String, value.String) {
+		return "", dto.NewAppError(dto.ErrUnsupported, "当前账号无法读取完整视图声明，也无法核实查询正文完整性", "")
+	}
+	return longText.String, nil
 }
 
 // readMViewBody reads SYS.ALL_MVIEWS.QUERY safely for readers hitting ORA-31603/ORA-01031 on GET_DDL.
 // It checks QUERY_LEN against limit before transferring the LONG column, enforces the same bound inside
-// the transfer query against concurrent oversized replacements, and verifies byte/rune completeness.
+// the transfer query against concurrent oversized replacements, and verifies charset-aware completeness.
 func (c *Conn) readMViewBody(ctx context.Context, owner, mview string, limit int) (string, error) {
 	checkQueryLen := func() error {
 		var curLen sql.NullInt64
@@ -1045,9 +1205,10 @@ func (c *Conn) readMViewBody(ctx context.Context, owner, mview string, limit int
 
 	var qLen sql.NullInt64
 	var qText sql.NullString
+	var qLang sql.NullString
 	err := c.session.QueryRowContext(ctx,
-		`SELECT query_len, query FROM SYS.ALL_MVIEWS WHERE owner = :1 AND mview_name = :2 AND query_len >= 1 AND query_len <= :3`,
-		owner, mview, limit).Scan(&qLen, &qText)
+		`SELECT query_len, query, SYS_CONTEXT('USERENV', 'LANGUAGE') FROM SYS.ALL_MVIEWS WHERE owner = :1 AND mview_name = :2 AND query_len >= 1 AND query_len <= :3`,
+		owner, mview, limit).Scan(&qLen, &qText, &qLang)
 	if errors.Is(err, sql.ErrNoRows) {
 		if reErr := checkQueryLen(); reErr != nil {
 			return "", reErr
@@ -1061,9 +1222,7 @@ func (c *Conn) readMViewBody(ctx context.Context, owner, mview string, limit int
 		return "", dto.NewAppError(dto.ErrUnsupported, "当前账号无法读取完整物化视图声明，也无法核实查询正文完整性", "")
 	}
 	text := qText.String
-	byteLen := int64(len(text))
-	runeLen := int64(utf8.RuneCountInString(text))
-	if byteLen != qLen.Int64 && runeLen != qLen.Int64 {
+	if !oracleSourceLengthMatches(text, qLen.Int64, qLang.String) {
 		return "", dto.NewAppError(dto.ErrUnsupported, "物化视图查询正文长度核对失败，无法确认完整性", "")
 	}
 	return text, nil

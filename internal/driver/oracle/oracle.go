@@ -524,7 +524,7 @@ func (*Conn) Capabilities(string) dto.Capabilities {
 	return dto.Capabilities{
 		ViewDefinitionsOnly:        false,
 		FixedDatabase:              true,
-		ViewsDefinitionOnly:        true,
+		ViewsDefinitionOnly:        false,
 		RestrictedReadOnlyQuery:    true,
 		HasDatabases:               true,
 		HasSchemas:                 true,

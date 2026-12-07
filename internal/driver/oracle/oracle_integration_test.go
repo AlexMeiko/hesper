@@ -3,6 +3,7 @@ package oracle
 import (
 	"context"
 	"crypto/tls"
+	"database/sql"
 	"errors"
 	"net"
 	"os"
@@ -203,10 +204,35 @@ func TestOracleRealViewDefinition(t *testing.T) {
 		t.Fatalf("application text differs from original dictionary source: %v", sourceErr)
 	}
 	if kind == "ddl" && os.Getenv("HESPER_ORACLE_EXPECT_TRUNCATED_BODY") == "1" {
+		var (
+			textLen      int64
+			textVC       sql.NullString
+			lang         sql.NullString
+			bodyOriginal string
+		)
+		if err := c.session.QueryRowContext(ctx,
+			"SELECT text_length, text_vc, SYS_CONTEXT('USERENV', 'LANGUAGE'), text FROM SYS.ALL_VIEWS WHERE owner = :1 AND view_name = :2",
+			owner, view).Scan(&textLen, &textVC, &lang, &bodyOriginal); err != nil {
+			t.Fatalf("read original dictionary view body: %v", err)
+		}
+		if textVC.Valid && textVC.String != bodyOriginal && oracleSourceLengthMatches(textVC.String, textLen, lang.String) {
+			t.Fatal("truncated dictionary TEXT_VC prefix unexpectedly passed completeness verification")
+		}
 		text, err := c.readViewBody(ctx, owner, view)
-		requireCode(t, err, dto.ErrUnsupported)
-		if text != "" {
-			t.Fatal("dictionary TEXT_VC prefix was returned as a complete body")
+		if textLen > maxViewDDL {
+			if e := requireCode(t, err, dto.ErrUnsupported); e.Detail != "ORA-20001" {
+				t.Fatalf("oversize view body was not rejected with ORA-20001: %v", err)
+			}
+			if text != "" {
+				t.Fatal("oversize view body returned non-empty text")
+			}
+		} else {
+			if err != nil {
+				t.Fatalf("readViewBody LONG fallback failed for view below maxViewDDL: %v", err)
+			}
+			if text != bodyOriginal {
+				t.Fatalf("readViewBody LONG fallback mismatch: got %d bytes, want %d bytes", len(text), len(bodyOriginal))
+			}
 		}
 	}
 	_, err = c.GetViewDefinition(ctx, "HESPER_OTHER_SERVICE", owner, view)
@@ -219,11 +245,13 @@ func TestOracleRealViewDefinition(t *testing.T) {
 	if _, ok := any(c).(driver.TableBrowser); !ok {
 		t.Fatal("Oracle connection must implement driver.TableBrowser")
 	}
-	// Views are not browsed as ordinary tables in Read-Only Query Edition.
-	if _, err := c.BrowseTableAtomic(ctx, dto.BrowseTableRequest{Database: cfg.Database, Schema: owner, Table: view}, true); err == nil {
-		t.Fatal("BrowseTableAtomic must reject viewing a view directly as an ordinary table")
-	} else {
-		requireCode(t, err, dto.ErrUnsupported)
+	// Views support live read-only browsing while remaining non-writable (CanWrite=false, non_base_table).
+	viewBrowse, err := c.BrowseTableAtomic(ctx, dto.BrowseTableRequest{Database: cfg.Database, Schema: owner, Table: view, Page: 1, PageSize: 20}, true)
+	if err != nil {
+		t.Fatalf("BrowseTableAtomic(view %s) failed: %v", view, err)
+	}
+	if len(viewBrowse.Columns) == 0 || viewBrowse.Editability.CanWrite || !slices.Contains(viewBrowse.Editability.Reasons, "non_base_table") {
+		t.Fatalf("BrowseTableAtomic(view %s) unexpected editability: cols=%d edit=%+v", view, len(viewBrowse.Columns), viewBrowse.Editability)
 	}
 	t.Logf("%s.%s: %s (%d UTF-8 bytes)", owner, view, def.Kind, len(def.Text))
 }
@@ -517,14 +545,23 @@ func TestOracleRealCatalogAndStructure(t *testing.T) {
 			}
 		}
 
-		for _, excluded := range []string{"MV_ORDERS", iotOverflowName} {
-			if _, err := oc.BrowseTableAtomic(ctx, dto.BrowseTableRequest{
-				Database: ownerCfg.Database, Schema: owner, Table: excluded, Page: 1, PageSize: 10,
-			}, true); err == nil {
-				t.Fatalf("owner BrowseTableAtomic must reject %q", excluded)
-			} else {
-				requireCode(t, err, dto.ErrUnsupported)
-			}
+		// Materialized view supports read-only browsing (CanWrite=false, non_base_table),
+		// while internal IOT overflow tables must remain rejected.
+		mvBrowse, err := oc.BrowseTableAtomic(ctx, dto.BrowseTableRequest{
+			Database: ownerCfg.Database, Schema: owner, Table: "MV_ORDERS", Page: 1, PageSize: 10,
+		}, true)
+		if err != nil {
+			t.Fatalf("owner BrowseTableAtomic(MV_ORDERS) failed: %v", err)
+		}
+		if len(mvBrowse.Columns) == 0 || mvBrowse.Editability.CanWrite || !slices.Contains(mvBrowse.Editability.Reasons, "non_base_table") {
+			t.Fatalf("owner BrowseTableAtomic(MV_ORDERS) unexpected editability: cols=%d edit=%+v", len(mvBrowse.Columns), mvBrowse.Editability)
+		}
+		if _, err := oc.BrowseTableAtomic(ctx, dto.BrowseTableRequest{
+			Database: ownerCfg.Database, Schema: owner, Table: iotOverflowName, Page: 1, PageSize: 10,
+		}, true); err == nil {
+			t.Fatalf("owner BrowseTableAtomic must reject %q", iotOverflowName)
+		} else {
+			requireCode(t, err, dto.ErrUnsupported)
 		}
 
 		tableDDL, err := oc.GetTableDDL(ctx, ownerCfg.Database, owner, "ORDERS")

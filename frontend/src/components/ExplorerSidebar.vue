@@ -137,15 +137,26 @@ function formatActiveEndpointTooltip(conn: ConnectionDTO, active?: ConnectResult
   return parts.join(' · ')
 }
 
+function usesViewDefApi(connId: string): boolean {
+  if (viewsDefinitionOnly(connId)) return true
+  const active = connStore.getActive(connId)
+  const driver = active?.detectedType ?? connStore.getConnection(connId)?.driver
+  return driver === 'oracle'
+}
+
+function openViewDefinition(node: Extract<TreeNode, { kind: 'view' }>) {
+  uiStore.openTableDdl({
+    kind: usesViewDefApi(node.connId) ? 'view' : undefined,
+    connectionId: node.connId,
+    database: node.db,
+    schema: node.schema,
+    table: node.view.name,
+  })
+}
+
 function openView(node: Extract<TreeNode, { kind: 'view' }>) {
   if (viewsDefinitionOnly(node.connId)) {
-    uiStore.openTableDdl({
-      kind: 'view',
-      connectionId: node.connId,
-      database: node.db,
-      schema: node.schema,
-      table: node.view.name,
-    })
+    openViewDefinition(node)
     return
   }
   const objectKind = node.view.kind === 'matview' ? 'mview' : 'view'
@@ -1379,7 +1390,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
             v-else-if="node.kind === 'view'"
             :data-selected="isActiveBrowseNode(node) ? 'true' : undefined"
             :data-object-kind="node.view.kind === 'matview' ? 'matview' : 'view'"
-            class="w-full h-full flex items-center gap-1.5 pr-2 rounded-md cursor-pointer transition-colors"
+            class="group w-full h-full flex items-center gap-1.5 pr-2 rounded-md cursor-pointer transition-colors"
             :class="isActiveBrowseNode(node) ? 'bg-accent-soft text-accent-text font-medium' : 'hover:bg-subtle'"
             :style="{ paddingLeft: `${indentPx(node.depth)}px` }"
             :title="
@@ -1405,11 +1416,16 @@ onBeforeUnmount(() => window.removeEventListener('click', closeContextMenu))
               {{ t('wb.explorer.matViewBadge') }}
             </span>
             <button
-              v-if="viewsDefinitionOnly(node.connId)"
               type="button"
-              class="btn btn-ghost btn-icon-xs shrink-0"
+              :data-testid="`explorer-view-def-${node.view.name}`"
+              class="btn btn-ghost btn-icon-xs shrink-0 transition-opacity"
+              :class="
+                viewsDefinitionOnly(node.connId)
+                  ? 'inline-flex'
+                  : 'inline-flex opacity-0 group-hover:opacity-100 focus:opacity-100 focus-visible:opacity-100'
+              "
               :title="node.view.kind === 'matview' ? t('wb.explorer.viewMatViewDefBtnTitle') : t('wb.explorer.viewViewDefBtnTitle')"
-              @click.stop="openView(node)"
+              @click.stop="openViewDefinition(node)"
             >
               <FileCode2 class="w-3 h-3" />
             </button>
