@@ -945,6 +945,26 @@ func TestReadIdentityAndNonCDBSupport(t *testing.T) {
 		}
 	})
 
+	t.Run("preserves verbatim CURRENT_SCHEMA with surrounding spaces for quoted identifiers", func(t *testing.T) {
+		drv := &mockOracleSQLDriver{
+			wire: newFakeWireNetConn(),
+			queryFn: func(string, []sqldriver.NamedValue) (sqldriver.Rows, error) {
+				return &mockOracleSQLRows{
+					cols: idCols,
+					vals: makeRow("Oracle Database 19c Enterprise Edition ", "19.3.0.0.0", "JHEMR", "JHEMR", "0", "JHEMR", " APP ", " APP ", "1", "3634", "FALSE"),
+				}, nil
+			},
+		}
+		c := newMockOracleConn(t, drv)
+		if err := c.readIdentity(t.Context()); err != nil {
+			t.Fatalf("readIdentity rejected quoted schema: %v", err)
+		}
+		id := c.Identity()
+		if id.Product != "Oracle Database 19c Enterprise Edition" || id.Schema != " APP " || id.SessionUser != " APP " {
+			t.Fatalf("expected display Product trimmed and verbatim Schema/SessionUser, got %+v", id)
+		}
+	})
+
 	t.Run("accepts Oracle 12c Non-CDB (CON_NAME=NON$CDB, CON_ID=0) and user PDB (CON_ID>=3)", func(t *testing.T) {
 		for _, tc := range []struct {
 			name    string

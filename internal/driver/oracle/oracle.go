@@ -329,13 +329,13 @@ func (c *Conn) readIdentity(ctx context.Context) (err error) {
 	id.PDB = strings.TrimSpace(pdb.String)
 	id.ContainerID = strings.TrimSpace(containerID.String)
 	id.DatabaseUniqueName = strings.TrimSpace(dbUnique.String)
-	id.SessionUser = strings.TrimSpace(sessUser.String)
-	id.Schema = strings.TrimSpace(schema.String)
+	id.SessionUser = sessUser.String
+	id.Schema = schema.String
 	id.Instance = strings.TrimSpace(instance.String)
 	id.SID = strings.TrimSpace(sid.String)
 	isDBAVal := strings.TrimSpace(isDBA.String)
 
-	if strings.EqualFold(id.SessionUser, "SYS") || !strings.EqualFold(isDBAVal, "FALSE") {
+	if strings.EqualFold(strings.TrimSpace(id.SessionUser), "SYS") || !strings.EqualFold(isDBAVal, "FALSE") {
 		return dto.NewAppError(dto.ErrUnsupported, "Oracle 连接不支持 SYS 账号或 SYSDBA 等特权身份，请改用普通业务账号", "")
 	}
 	if err := validateOracleContainer(id.ContainerID, id.PDB); err != nil {
