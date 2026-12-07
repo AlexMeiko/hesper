@@ -181,6 +181,51 @@ describe('Global Esc modal priority & focus trap (useShortcuts / BaseModal)', ()
       outsideBtn.remove()
     }
   })
+
+  it('does not dismiss ConnectionModal when clicking the blank backdrop, while header close button still closes it', async () => {
+    const uiStore = useUiStore()
+    uiStore.openNewConnectionModal()
+
+    const wrapper = mount(ConnectionModal)
+    const backdrop = wrapper.get('[data-testid="connection-modal"]')
+
+    await backdrop.trigger('mousedown', { button: 0 })
+    await backdrop.trigger('mouseup', { button: 0 })
+    await backdrop.trigger('click')
+    expect(uiStore.connectionModalOpen).toBe(true)
+
+    // Header close button still closes the dialog cleanly
+    const closeBtn = wrapper.get('button[title="关闭 (Esc)"]')
+    await closeBtn.trigger('click')
+    expect(uiStore.connectionModalOpen).toBe(false)
+  })
+
+  it('allows CommandPalette backdrop click to dismiss only when pointer press and release both occur on backdrop', async () => {
+    const uiStore = useUiStore()
+    uiStore.openCommandPalette()
+
+    const wrapper = mount(CommandPalette)
+    const backdrop = wrapper.get('[data-testid="command-palette-modal"]')
+    const input = wrapper.get('input')
+
+    // Dragging selection from inside search input onto backdrop must NOT dismiss
+    await input.trigger('mousedown', { button: 0 })
+    await backdrop.trigger('mouseup', { button: 0 })
+    await backdrop.trigger('click')
+    expect(uiStore.commandPaletteOpen).toBe(true)
+
+    // Starting press on backdrop and releasing inside dialog must NOT dismiss
+    await backdrop.trigger('mousedown', { button: 0 })
+    await input.trigger('mouseup', { button: 0 })
+    await backdrop.trigger('click')
+    expect(uiStore.commandPaletteOpen).toBe(true)
+
+    // Genuine click on backdrop closes CommandPalette
+    await backdrop.trigger('mousedown', { button: 0 })
+    await backdrop.trigger('mouseup', { button: 0 })
+    await backdrop.trigger('click')
+    expect(uiStore.commandPaletteOpen).toBe(false)
+  })
 })
 
 describe('4-engine workbench & settings modals (MySQL, PostgreSQL, MariaDB, SQLite)', () => {

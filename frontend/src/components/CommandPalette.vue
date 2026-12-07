@@ -206,6 +206,7 @@ function onKeydown(ev: KeyboardEvent) {
     :open="uiStore.commandPaletteOpen"
     :align-top="true"
     :hide-header="true"
+    :close-on-backdrop="true"
     max-width-class="max-w-xl"
     test-id="command-palette-modal"
     @close="uiStore.closeCommandPalette()"

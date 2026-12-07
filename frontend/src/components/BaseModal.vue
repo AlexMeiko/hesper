@@ -15,6 +15,7 @@ const props = withDefaults(
     zIndexClass?: string
     alignTop?: boolean
     hideHeader?: boolean
+    closeOnBackdrop?: boolean
     testId?: string
   }>(),
   {
@@ -25,6 +26,7 @@ const props = withDefaults(
     zIndexClass: 'z-50',
     alignTop: false,
     hideHeader: false,
+    closeOnBackdrop: false,
     testId: undefined,
   },
 )
@@ -35,6 +37,25 @@ const emit = defineEmits<{
 
 const dialogRef = ref<HTMLElement | null>(null)
 let previouslyFocused: HTMLElement | null = null
+let backdropPointerDown = false
+
+function onBackdropMousedown(ev: MouseEvent) {
+  backdropPointerDown = props.closeOnBackdrop && ev.button === 0 && ev.target === ev.currentTarget
+}
+
+function onBackdropMouseup(ev: MouseEvent) {
+  if (ev.target !== ev.currentTarget) {
+    backdropPointerDown = false
+  }
+}
+
+function onBackdropClick(ev: MouseEvent) {
+  const shouldClose = backdropPointerDown && props.closeOnBackdrop && ev.target === ev.currentTarget
+  backdropPointerDown = false
+  if (shouldClose) {
+    emit('close')
+  }
+}
 
 const FOCUSABLE_SELECTOR = [
   'button:not([disabled])',
@@ -67,6 +88,7 @@ function restoreFocus() {
 watch(
   () => props.open,
   async (isOpen, wasOpen) => {
+    backdropPointerDown = false
     if (isOpen && !wasOpen) {
       previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null
       await nextTick()
@@ -130,7 +152,9 @@ function onDialogKeydown(ev: KeyboardEvent) {
     :data-testid="testId"
     class="fixed inset-0 flex justify-center bg-slate-900/45 backdrop-blur-[2px]"
     :class="[zIndexClass, alignTop ? 'items-start pt-20 px-4' : 'items-center p-4']"
-    @click.self="emit('close')"
+    @mousedown="onBackdropMousedown"
+    @mouseup="onBackdropMouseup"
+    @click="onBackdropClick"
   >
     <div
       ref="dialogRef"
