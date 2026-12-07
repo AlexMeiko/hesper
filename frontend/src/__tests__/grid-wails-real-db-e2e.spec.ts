@@ -317,7 +317,7 @@ describe.runIf(nodeEnv.HESPER_E2E_ORACLE === '1')('Real Frontend -> Wails -> Ora
 
       // 1. View definition modal opens verbatim DDL or query_text via sidebar icon & copies to clipboard,
       //    and double-clicking the view opens live read-only TableBrowseView.
-      const row = tree.findAll('[title]').find((el) => el.attributes('title') === `${view} - 双击只读浏览视图数据`)
+      const row = tree.findAll('[title]').find((el) => el.attributes('title') === `${view} - 双击实时浏览视图`)
       expect(row).toBeDefined()
       await tree.get(`[data-testid="explorer-view-def-${view}"]`).trigger('click')
       const modal = wrapper.getComponent(TableDdlModal)
@@ -366,7 +366,7 @@ describe.runIf(nodeEnv.HESPER_E2E_ORACLE === '1')('Real Frontend -> Wails -> Ora
 
         const mvTreeRow = tree
           .findAll('[title]')
-          .find((el) => el.attributes('title') === 'MV_ORDER_SUMMARY - 双击只读浏览物化视图数据')
+          .find((el) => el.attributes('title') === 'MV_ORDER_SUMMARY - 双击实时浏览物化视图')
         expect(mvTreeRow).toBeDefined()
         await tree.get('[data-testid="explorer-view-def-MV_ORDER_SUMMARY"]').trigger('click')
         await waitUntil(() => modal.find('pre').exists(), 'Oracle matview definition', 400)
