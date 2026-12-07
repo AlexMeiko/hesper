@@ -412,52 +412,86 @@ func (c *Conn) loadTableMeta(ctx context.Context, q sqlQuerier, owner, table str
 		meta.Engine = oracleTableEngineLabel(temporary.String, iotType.String, partitioned.String)
 		meta.Comment = comment.String
 	} else if errors.Is(err, sql.ErrNoRows) {
-		// Distinguish visible views, matviews, synonyms, external tables, and MV containers from absent objects.
-		// Order deterministically so a MATERIALIZED VIEW wins over its same-named container TABLE row.
-		var objType string
-		var altObjID sql.NullInt64
-		objErr := q.QueryRowContext(ctx,
-			`SELECT object_type, object_id FROM SYS.ALL_OBJECTS
-			 WHERE owner = :1 AND object_name = :2 AND subobject_name IS NULL
-			   AND object_type IN ('VIEW', 'MATERIALIZED VIEW', 'SYNONYM', 'TABLE')
-			 ORDER BY CASE object_type
-			   WHEN 'MATERIALIZED VIEW' THEN 0
-			   WHEN 'VIEW' THEN 1
-			   WHEN 'TABLE' THEN 2
-			   ELSE 3
-			 END
-			 FETCH FIRST 1 ROW ONLY`, owner, table).Scan(&objType, &altObjID)
-		if errors.Is(objErr, sql.ErrNoRows) {
-			return nil, dto.NewAppError(dto.ErrNotFound, "对象不存在或当前账号无权查看", "")
-		}
-		if objErr != nil {
-			return nil, objErr
-		}
-		if (objType == "VIEW" || objType == "MATERIALIZED VIEW") && allowView {
-			meta.IsView = true
-			if objType == "MATERIALIZED VIEW" {
+		// When views/matviews are allowed, check SYS.ALL_MVIEWS first: a non-owner grantee with
+		// SELECT on a materialized view sees it in ALL_MVIEWS while ALL_OBJECTS may only expose
+		// its underlying container TABLE row.
+		handledMV := false
+		if allowView {
+			var mvFound int
+			mvErr := q.QueryRowContext(ctx,
+				`SELECT 1 FROM SYS.ALL_MVIEWS WHERE owner = :1 AND mview_name = :2 FETCH FIRST 1 ROW ONLY`,
+				owner, table).Scan(&mvFound)
+			if mvErr == nil {
+				handledMV = true
+				meta.IsView = true
 				meta.Engine = "MatView"
-			} else {
-				meta.Engine = "View"
-			}
-			if altObjID.Valid && altObjID.Int64 > 0 && altObjID.Int64 <= math.MaxUint32 {
-				meta.ObjectID = uint32(altObjID.Int64)
-			}
-			var vComment sql.NullString
-			if objType == "MATERIALIZED VIEW" {
+				var mvObjID sql.NullInt64
+				_ = q.QueryRowContext(ctx,
+					`SELECT object_id FROM SYS.ALL_OBJECTS
+					 WHERE owner = :1 AND object_name = :2 AND subobject_name IS NULL
+					   AND object_type IN ('MATERIALIZED VIEW', 'TABLE')
+					 ORDER BY CASE object_type WHEN 'MATERIALIZED VIEW' THEN 0 ELSE 1 END
+					 FETCH FIRST 1 ROW ONLY`, owner, table).Scan(&mvObjID)
+				if mvObjID.Valid && mvObjID.Int64 > 0 && mvObjID.Int64 <= math.MaxUint32 {
+					meta.ObjectID = uint32(mvObjID.Int64)
+				}
+				var mvComment sql.NullString
 				_ = q.QueryRowContext(ctx,
 					`SELECT comments FROM SYS.ALL_MVIEW_COMMENTS WHERE owner = :1 AND mview_name = :2`,
-					owner, table).Scan(&vComment)
-			} else {
-				_ = q.QueryRowContext(ctx,
-					`SELECT comments FROM SYS.ALL_TAB_COMMENTS WHERE owner = :1 AND table_name = :2 AND table_type = 'VIEW'`,
-					owner, table).Scan(&vComment)
+					owner, table).Scan(&mvComment)
+				meta.Comment = mvComment.String
+			} else if !errors.Is(mvErr, sql.ErrNoRows) {
+				return nil, mvErr
 			}
-			meta.Comment = vComment.String
-		} else {
-			return nil, dto.NewAppError(dto.ErrUnsupported,
-				"Oracle 仅支持对本地普通表、视图或物化视图执行数据浏览或受限查询，暂不支持同义词、外表或内部表",
-				objType)
+		}
+
+		if !handledMV {
+			// Distinguish visible views, matviews, synonyms, external tables, and MV containers from absent objects.
+			var objType string
+			var altObjID sql.NullInt64
+			objErr := q.QueryRowContext(ctx,
+				`SELECT object_type, object_id FROM SYS.ALL_OBJECTS
+				 WHERE owner = :1 AND object_name = :2 AND subobject_name IS NULL
+				   AND object_type IN ('VIEW', 'MATERIALIZED VIEW', 'SYNONYM', 'TABLE')
+				 ORDER BY CASE object_type
+				   WHEN 'MATERIALIZED VIEW' THEN 0
+				   WHEN 'VIEW' THEN 1
+				   WHEN 'TABLE' THEN 2
+				   ELSE 3
+				 END
+				 FETCH FIRST 1 ROW ONLY`, owner, table).Scan(&objType, &altObjID)
+			if errors.Is(objErr, sql.ErrNoRows) {
+				return nil, dto.NewAppError(dto.ErrNotFound, "对象不存在或当前账号无权查看", "")
+			}
+			if objErr != nil {
+				return nil, objErr
+			}
+			if (objType == "VIEW" || objType == "MATERIALIZED VIEW") && allowView {
+				meta.IsView = true
+				if objType == "MATERIALIZED VIEW" {
+					meta.Engine = "MatView"
+				} else {
+					meta.Engine = "View"
+				}
+				if altObjID.Valid && altObjID.Int64 > 0 && altObjID.Int64 <= math.MaxUint32 {
+					meta.ObjectID = uint32(altObjID.Int64)
+				}
+				var vComment sql.NullString
+				if objType == "MATERIALIZED VIEW" {
+					_ = q.QueryRowContext(ctx,
+						`SELECT comments FROM SYS.ALL_MVIEW_COMMENTS WHERE owner = :1 AND mview_name = :2`,
+						owner, table).Scan(&vComment)
+				} else {
+					_ = q.QueryRowContext(ctx,
+						`SELECT comments FROM SYS.ALL_TAB_COMMENTS WHERE owner = :1 AND table_name = :2 AND table_type = 'VIEW'`,
+						owner, table).Scan(&vComment)
+				}
+				meta.Comment = vComment.String
+			} else {
+				return nil, dto.NewAppError(dto.ErrUnsupported,
+					"Oracle 仅支持对本地普通表、视图或物化视图执行数据浏览或受限查询，暂不支持同义词、外表或内部表",
+					objType)
+			}
 		}
 	} else {
 		return nil, err

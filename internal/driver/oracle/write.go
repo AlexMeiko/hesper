@@ -156,6 +156,15 @@ func (c *Conn) readOraclePhysicalTarget(
 		pt.OwnerUserID = nonZeroFNV32a("oracle-owner|" + owner)
 	}
 
+	// For verified non-base-table targets (views and materialized views), trust the
+	// object_id already read in the same transaction instead of querying ALL_TABLES
+	// (a materialized view's container TABLE row carries a different OBJECT_ID).
+	if !requireOrdinaryTable && knownObjectID > 0 {
+		pt.ObjectID = knownObjectID
+		pt.TableReadOnly = true
+		return pt, nil
+	}
+
 	var (
 		objID     sql.NullInt64
 		dataObjID sql.NullInt64
