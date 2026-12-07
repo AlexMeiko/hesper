@@ -127,9 +127,11 @@ func (c *Conn) readOraclePhysicalTarget(
 	pt.ServiceName = strings.TrimSpace(svcName.String)
 	pt.SessionUser = strings.TrimSpace(sessUser.String)
 	if pt.DBUniqueName == "" || pt.ConName == "" || pt.ServiceName == "" || pt.SessionUser == "" ||
-		strings.EqualFold(pt.ConName, "CDB$ROOT") || strings.EqualFold(pt.ConName, "PDB$SEED") ||
 		strings.EqualFold(pt.SessionUser, "SYS") {
-		return oraclePhysicalTarget{}, dto.NewAppError(dto.ErrUnsupported, "无法核实 Oracle 业务 PDB 物理身份，已拒绝操作", "")
+		return oraclePhysicalTarget{}, dto.NewAppError(dto.ErrUnsupported, "无法核实 Oracle 业务库物理身份，已拒绝操作", "")
+	}
+	if err := validateOracleContainer(pt.ConID, pt.ConName); err != nil {
+		return oraclePhysicalTarget{}, err
 	}
 
 	var globalName sql.NullString
