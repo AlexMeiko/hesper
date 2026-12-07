@@ -278,6 +278,25 @@ func (o *Opener) Open(ctx context.Context, cfg driver.ResolvedConfig) (driver.Co
 	return c, nil
 }
 
+// validateOracleContainer ensures the target Oracle session is a business database:
+// either a Non-CDB instance (CON_ID=0) or a user PDB (CON_ID>=3), while strictly
+// rejecting CDB$ROOT (CON_ID=1), PDB$SEED (CON_ID=2), and invalid/negative IDs.
+func validateOracleContainer(conID, conName string) error {
+	conID = strings.TrimSpace(conID)
+	conName = strings.TrimSpace(conName)
+	container, err := strconv.Atoi(conID)
+	if err != nil || container < 0 {
+		return dto.NewAppError(dto.ErrUnsupported, "无法核实 Oracle 容器身份，已拒绝操作", "")
+	}
+	if container == 1 || strings.EqualFold(conName, "CDB$ROOT") {
+		return dto.NewAppError(dto.ErrUnsupported, "不支持连接 Oracle 根容器 CDB$ROOT，请改填业务 PDB 的 Service Name", "")
+	}
+	if container == 2 || strings.EqualFold(conName, "PDB$SEED") {
+		return dto.NewAppError(dto.ErrUnsupported, "不支持连接 Oracle 种子容器 PDB$SEED，请改填业务 PDB 的 Service Name", "")
+	}
+	return nil
+}
+
 func (c *Conn) readIdentity(ctx context.Context) (err error) {
 	rows, err := c.session.QueryContext(ctx, identitySQL)
 	if err != nil {
@@ -291,9 +310,11 @@ func (c *Conn) readIdentity(ctx context.Context) (err error) {
 		return dto.NewAppError(dto.ErrUnsupported, "无法确定 Oracle 数据库版本", "")
 	}
 	id := &c.identity
-	var isDBA string
-	if err := rows.Scan(&id.Product, &id.Version, &id.Service, &id.PDB, &id.ContainerID,
-		&id.DatabaseUniqueName, &id.SessionUser, &id.Schema, &id.Instance, &id.SID, &isDBA); err != nil {
+	var (
+		product, version, service, pdb, containerID, dbUnique, sessUser, schema, instance, sid, isDBA sql.NullString
+	)
+	if err := rows.Scan(&product, &version, &service, &pdb, &containerID,
+		&dbUnique, &sessUser, &schema, &instance, &sid, &isDBA); err != nil {
 		return err
 	}
 	if rows.Next() {
@@ -302,10 +323,23 @@ func (c *Conn) readIdentity(ctx context.Context) (err error) {
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	container, err := strconv.Atoi(id.ContainerID)
-	if err != nil || container < 3 || strings.EqualFold(id.PDB, "CDB$ROOT") || strings.EqualFold(id.PDB, "PDB$SEED") ||
-		!strings.EqualFold(isDBA, "FALSE") || strings.EqualFold(id.SessionUser, "SYS") {
-		return dto.NewAppError(dto.ErrUnsupported, "Oracle 连接诊断只支持使用普通身份连接业务 PDB", "")
+	id.Product = strings.TrimSpace(product.String)
+	id.Version = strings.TrimSpace(version.String)
+	id.Service = strings.TrimSpace(service.String)
+	id.PDB = strings.TrimSpace(pdb.String)
+	id.ContainerID = strings.TrimSpace(containerID.String)
+	id.DatabaseUniqueName = strings.TrimSpace(dbUnique.String)
+	id.SessionUser = strings.TrimSpace(sessUser.String)
+	id.Schema = strings.TrimSpace(schema.String)
+	id.Instance = strings.TrimSpace(instance.String)
+	id.SID = strings.TrimSpace(sid.String)
+	isDBAVal := strings.TrimSpace(isDBA.String)
+
+	if strings.EqualFold(id.SessionUser, "SYS") || !strings.EqualFold(isDBAVal, "FALSE") {
+		return dto.NewAppError(dto.ErrUnsupported, "Oracle 连接不支持 SYS 账号或 SYSDBA 等特权身份，请改用普通业务账号", "")
+	}
+	if err := validateOracleContainer(id.ContainerID, id.PDB); err != nil {
+		return err
 	}
 	if id.Version == "" || id.Service == "" || id.PDB == "" || id.DatabaseUniqueName == "" || id.SessionUser == "" || id.Schema == "" || id.Instance == "" || id.SID == "" {
 		return dto.NewAppError(dto.ErrUnsupported, "Oracle 返回的会话身份不完整", "")

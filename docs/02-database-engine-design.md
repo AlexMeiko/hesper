@@ -350,7 +350,7 @@ type MigrationReport struct {
 
 ## Oracle 引擎支持与边界
 
-Oracle 适配器使用纯 Go 驱动 `go-ora/v3 v3.0.1` (`CGO_ENABLED=0` 兼容)。每条物理连接独立协商登录 (`FAST LOGIN=FALSE`) 并通过普通账号可查的 `SYS_CONTEXT('USERENV', ...)` 与 `SYS.PRODUCT_COMPONENT_VERSION` 核验业务 PDB 身份，拒绝 `CDB$ROOT`、`PDB$SEED`、`SYS` 与特权连接。一个配置固定一个 `service` (`FixedDatabase: true`)，每连接 dialer 保持单次拨号与精确 `(host, port)` 目标校验，拒绝监听重定向与未授权二次拨号。
+Oracle 适配器使用纯 Go 驱动 `go-ora/v3 v3.0.1` (`CGO_ENABLED=0` 兼容)。每条物理连接独立协商登录 (`FAST LOGIN=FALSE`) 并通过普通账号可查的 `SYS_CONTEXT('USERENV', ...)` 与 `SYS.PRODUCT_COMPONENT_VERSION` 核验业务 PDB (`CON_ID >= 3`) 或 Non-CDB (`CON_ID = 0`) 身份，拒绝 `CDB$ROOT`、`PDB$SEED`、`SYS` 与特权连接。一个配置固定一个 `service` (`FixedDatabase: true`)，每连接 dialer 保持单次拨号与精确 `(host, port)` 目标校验，拒绝监听重定向与未授权二次拨号。
 
 - **传输安全 (SSH 隧道与 TCPS `verify-full` / mTLS)**:
   - TLS 模式仅开放 `disable` (TCP，默认端口 `1521`) 与 `verify-full` (TCPS，默认端口 `2484`，支持自定义 CA 根证书与可选成对客户端证书/私钥 mTLS)。`prefer`、`require` 与 `verify-ca` 在 Save / Test / Resolve / Open 全路径 (含历史配置记录) 统一返回 `ERR_UNSUPPORTED`；`disable` 下传入证书路径或仅填写半对 mTLS 证书/私钥返回 `ERR_INVALID_ARGUMENT`。每条连接克隆独立 `tls.Config`，`ServerName` 严格绑定配置的 Oracle 目标主机 (`params.Host`，经 SSH 隧道转发时绝不使用跳板机或 `127.0.0.1`)，TLS 握手或校验失败绝不降级为 TCP；`TCPS (mTLS)` 仅在 TLS 握手实际向服务端发送客户端证书时上报。

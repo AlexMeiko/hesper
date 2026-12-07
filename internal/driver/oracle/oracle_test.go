@@ -637,6 +637,7 @@ func (f *fakeWireNetConn) Close() error {
 
 type mockOracleSQLDriver struct {
 	wire                *fakeWireNetConn
+	queryFn             func(query string, args []sqldriver.NamedValue) (sqldriver.Rows, error)
 	queryErr            error
 	rollbackErr         error
 	blockRollback       bool
@@ -677,7 +678,10 @@ func (c *mockOracleSQLConn) CheckNamedValue(*sqldriver.NamedValue) error {
 func (c *mockOracleSQLConn) ExecContext(_ context.Context, _ string, _ []sqldriver.NamedValue) (sqldriver.Result, error) {
 	return sqldriver.RowsAffected(0), nil
 }
-func (c *mockOracleSQLConn) QueryContext(_ context.Context, _ string, _ []sqldriver.NamedValue) (sqldriver.Rows, error) {
+func (c *mockOracleSQLConn) QueryContext(_ context.Context, query string, args []sqldriver.NamedValue) (sqldriver.Rows, error) {
+	if c.drv.queryFn != nil {
+		return c.drv.queryFn(query, args)
+	}
 	if c.drv.queryErr != nil {
 		return nil, c.drv.queryErr
 	}
@@ -702,11 +706,17 @@ func (tx *mockOracleSQLTx) Rollback() error {
 }
 
 type mockOracleSQLRows struct {
+	cols []string
 	vals []sqldriver.Value
 	done bool
 }
 
-func (r *mockOracleSQLRows) Columns() []string { return []string{"C1"} }
+func (r *mockOracleSQLRows) Columns() []string {
+	if len(r.cols) > 0 {
+		return r.cols
+	}
+	return []string{"C1"}
+}
 func (r *mockOracleSQLRows) Close() error      { return nil }
 func (r *mockOracleSQLRows) Next(dest []sqldriver.Value) error {
 	if r.done {
@@ -900,6 +910,151 @@ func TestQueryCleanupInterruptAndRollbackErrors(t *testing.T) {
 		}
 		if !<-waiterResult {
 			t.Fatal("failCleanup released active slot before AbortInFlight marked connection and wire closed")
+		}
+	})
+}
+
+func TestReadIdentityAndNonCDBSupport(t *testing.T) {
+	idCols := []string{
+		"PRODUCT", "VERSION_FULL", "SERVICE_NAME", "CON_NAME", "CON_ID",
+		"DB_UNIQUE_NAME", "SESSION_USER", "CURRENT_SCHEMA", "INSTANCE", "SID", "ISDBA",
+	}
+
+	makeRow := func(product, ver, svc, conName, conID, dbUnique, user, schema, inst, sid, isDBA any) []sqldriver.Value {
+		return []sqldriver.Value{product, ver, svc, conName, conID, dbUnique, user, schema, inst, sid, isDBA}
+	}
+
+	t.Run("accepts Oracle 19c Non-CDB (CON_ID=0) and trims fields", func(t *testing.T) {
+		drv := &mockOracleSQLDriver{
+			wire: newFakeWireNetConn(),
+			queryFn: func(string, []sqldriver.NamedValue) (sqldriver.Rows, error) {
+				return &mockOracleSQLRows{
+					cols: idCols,
+					vals: makeRow("Oracle Database 19c Enterprise Edition ", "19.3.0.0.0", "JHEMR", "JHEMR", "0", "JHEMR", "VIEW_YYXT", "VIEW_YYXT", "1", "3634", "FALSE"),
+				}, nil
+			},
+		}
+		c := newMockOracleConn(t, drv)
+		if err := c.readIdentity(t.Context()); err != nil {
+			t.Fatalf("readIdentity rejected valid Non-CDB: %v", err)
+		}
+		id := c.Identity()
+		if id.Product != "Oracle Database 19c Enterprise Edition" || id.Version != "19.3.0.0.0" ||
+			id.PDB != "JHEMR" || id.ContainerID != "0" || id.SessionUser != "VIEW_YYXT" {
+			t.Fatalf("unexpected identity: %+v", id)
+		}
+	})
+
+	t.Run("accepts Oracle 12c Non-CDB (CON_NAME=NON$CDB, CON_ID=0) and user PDB (CON_ID>=3)", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			conName string
+			conID   string
+		}{
+			{"12c Non-CDB", "NON$CDB", "0"},
+			{"user PDB", "FREEPDB1", "3"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				drv := &mockOracleSQLDriver{
+					wire: newFakeWireNetConn(),
+					queryFn: func(string, []sqldriver.NamedValue) (sqldriver.Rows, error) {
+						return &mockOracleSQLRows{
+							cols: idCols,
+							vals: makeRow("Oracle Database 19c", "19.3.0.0.0", "SVC", tc.conName, tc.conID, "DBU", "APPUSER", "APPUSER", "1", "42", "FALSE"),
+						}, nil
+					},
+				}
+				c := newMockOracleConn(t, drv)
+				if err := c.readIdentity(t.Context()); err != nil {
+					t.Fatalf("readIdentity rejected %s: %v", tc.name, err)
+				}
+			})
+		}
+	})
+
+	t.Run("rejects CDB$ROOT, PDB$SEED, SYS, ISDBA=TRUE, and invalid/NULL CON_ID with specific messages", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			row         []sqldriver.Value
+			wantMsgPart string
+		}{
+			{"CDB$ROOT by CON_ID=1", makeRow("Oracle Database 19c", "19.3.0.0.0", "ORCL", "CDB$ROOT", "1", "ORCL", "C##APP", "C##APP", "1", "10", "FALSE"), "CDB$ROOT"},
+			{"CDB$ROOT by CON_NAME even if CON_ID=0", makeRow("Oracle Database 19c", "19.3.0.0.0", "ORCL", "CDB$ROOT", "0", "ORCL", "APP", "APP", "1", "10", "FALSE"), "CDB$ROOT"},
+			{"PDB$SEED by CON_ID=2", makeRow("Oracle Database 19c", "19.3.0.0.0", "SEED", "PDB$SEED", "2", "ORCL", "APP", "APP", "1", "10", "FALSE"), "PDB$SEED"},
+			{"PDB$SEED by CON_NAME even if CON_ID=0", makeRow("Oracle Database 19c", "19.3.0.0.0", "SEED", "PDB$SEED", "0", "ORCL", "APP", "APP", "1", "10", "FALSE"), "PDB$SEED"},
+			{"SYS session user", makeRow("Oracle Database 19c", "19.3.0.0.0", "JHEMR", "JHEMR", "0", "JHEMR", "SYS", "SYS", "1", "10", "FALSE"), "SYS"},
+			{"ISDBA TRUE", makeRow("Oracle Database 19c", "19.3.0.0.0", "JHEMR", "JHEMR", "0", "JHEMR", "APP", "APP", "1", "10", "TRUE"), "特权身份"},
+			{"ISDBA empty/NULL", makeRow("Oracle Database 19c", "19.3.0.0.0", "JHEMR", "JHEMR", "0", "JHEMR", "APP", "APP", "1", "10", nil), "特权身份"},
+			{"negative CON_ID", makeRow("Oracle Database 19c", "19.3.0.0.0", "JHEMR", "JHEMR", "-1", "JHEMR", "APP", "APP", "1", "10", "FALSE"), "容器身份"},
+			{"NULL CON_ID", makeRow("Oracle Database 19c", "19.3.0.0.0", "JHEMR", "JHEMR", nil, "JHEMR", "APP", "APP", "1", "10", "FALSE"), "容器身份"},
+			{"non-numeric CON_ID", makeRow("Oracle Database 19c", "19.3.0.0.0", "JHEMR", "JHEMR", "abc", "JHEMR", "APP", "APP", "1", "10", "FALSE"), "容器身份"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				drv := &mockOracleSQLDriver{
+					wire: newFakeWireNetConn(),
+					queryFn: func(string, []sqldriver.NamedValue) (sqldriver.Rows, error) {
+						return &mockOracleSQLRows{cols: idCols, vals: tc.row}, nil
+					},
+				}
+				c := newMockOracleConn(t, drv)
+				appErr := requireCode(t, c.readIdentity(t.Context()), dto.ErrUnsupported)
+				if !strings.Contains(appErr.Message, tc.wantMsgPart) {
+					t.Fatalf("message = %q, want substring %q", appErr.Message, tc.wantMsgPart)
+				}
+			})
+		}
+	})
+
+	t.Run("readOraclePhysicalTarget mirrors Non-CDB acceptance and CDB$ROOT/PDB$SEED rejection", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			conID   string
+			conName string
+			wantErr bool
+		}{
+			{"Non-CDB CON_ID=0", "0", "JHEMR", false},
+			{"User PDB CON_ID=3", "3", "FREEPDB1", false},
+			{"CDB$ROOT CON_ID=1", "1", "ROOT_ALIAS", true},
+			{"PDB$SEED CON_ID=2", "2", "SEED_ALIAS", true},
+			{"invalid CON_ID", "bad", "JHEMR", true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				drv := &mockOracleSQLDriver{
+					wire: newFakeWireNetConn(),
+					queryFn: func(query string, _ []sqldriver.NamedValue) (sqldriver.Rows, error) {
+						switch {
+						case strings.Contains(query, "SYS_CONTEXT('USERENV', 'DB_UNIQUE_NAME')"):
+							return &mockOracleSQLRows{
+								cols: []string{"DB_UNIQUE_NAME", "CON_NAME", "CON_ID", "SERVICE_NAME", "SESSION_USER"},
+								vals: []sqldriver.Value{"JHEMR", tc.conName, tc.conID, "JHEMR", "VIEW_YYXT"},
+							}, nil
+						case strings.Contains(query, "SYS.GLOBAL_NAME"):
+							return &mockOracleSQLRows{cols: []string{"GLOBAL_NAME"}, vals: []sqldriver.Value{"JHEMR"}}, nil
+						case strings.Contains(query, "SYS.ALL_USERS"):
+							return &mockOracleSQLRows{cols: []string{"USER_ID"}, vals: []sqldriver.Value{int64(108)}}, nil
+						case strings.Contains(query, "SYS.ALL_TABLES"):
+							return &mockOracleSQLRows{
+								cols: []string{"OBJECT_ID", "DATA_OBJECT_ID", "READ_ONLY", "TEMPORARY"},
+								vals: []sqldriver.Value{int64(5001), int64(5001), "NO", "N"},
+							}, nil
+						default:
+							return nil, errors.New("unexpected query: " + query)
+						}
+					},
+				}
+				c := newMockOracleConn(t, drv)
+				pt, err := c.readOraclePhysicalTarget(t.Context(), c.session, "VIEW_YYXT", "ORDERS", 0, true)
+				if tc.wantErr {
+					requireCode(t, err, dto.ErrUnsupported)
+					return
+				}
+				if err != nil {
+					t.Fatalf("unexpected error for %s: %v", tc.name, err)
+				}
+				if pt.ConID != tc.conID || pt.ConName != tc.conName || pt.OwnerUserID != 108 || pt.ObjectID != 5001 {
+					t.Fatalf("unexpected physical target: %+v", pt)
+				}
+			})
 		}
 	})
 }
