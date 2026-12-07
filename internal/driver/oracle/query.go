@@ -158,6 +158,11 @@ func (c *Conn) Query(ctx context.Context, stmt driver.BoundStatement) (driver.Ro
 		if _, loaded := tableMetas[key]; loaded {
 			continue
 		}
+		// Ordinary tables, views, and materialized views are admissible in restricted read-only
+		// queries. Client AST checks and SET TRANSACTION READ ONLY guard caller-submitted SQL,
+		// while DB-side view bodies (for example, PRAGMA AUTONOMOUS_TRANSACTION routines or
+		// DB links embedded in a view definition) execute server-side outside the client's
+		// static read-only guarantee (documented in README.md and docs/02-database-engine-design.md).
 		meta, loadErr := c.loadTableMeta(physicalCtx, tx, key.Owner, key.Name, true, true)
 		if loadErr != nil {
 			return failCleanup(tx, nil, loadErr)

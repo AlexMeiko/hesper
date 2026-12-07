@@ -1062,9 +1062,24 @@ func oracleSourceLengthMatches(text string, expected int64, language string) boo
 			}
 		}
 		return bytes == expected
+	case "JA16SJIS", "JA16SJISTILDE":
+		var bytes int64
+		for _, r := range text {
+			switch {
+			case r < 0x80:
+				bytes++
+			case r >= 0xff61 && r <= 0xff9f:
+				bytes++
+			case r <= 0xffff:
+				bytes += 2
+			default:
+				return false
+			}
+		}
+		return bytes == expected
 	case "ZHS16GBK", "ZHS16CGB231280", "ZHS16GB231280",
 		"ZHT16MSWIN950", "ZHT16BIG5", "ZHT16HKSCS", "ZHT16HKSCS31",
-		"JA16SJIS", "JA16SJISTILDE", "JA16EUC", "JA16EUCTILDE",
+		"JA16EUC", "JA16EUCTILDE",
 		"KO16MSWIN949", "KO16KSC5601":
 		var bytes int64
 		for _, r := range text {

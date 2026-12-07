@@ -1037,4 +1037,31 @@ func TestReadViewBodyCharsetsAndLongFallback(t *testing.T) {
 		_, err = compileRestrictedSelect(ast, synMeta)
 		requireCode(t, err, dto.ErrUnsupported)
 	})
+
+	t.Run("JA16SJIS counts half-width katakana as 1 byte while JA16EUC counts it as 2 bytes", func(t *testing.T) {
+		// ASCII "SELECT '" (8) + half-width katakana "ｱｲｳ" (3) + kanji "漢字" (2) + "' FROM dual" (11)
+		// Total ASCII = 19, half-width katakana = 3, kanji = 2.
+		// JA16SJIS bytes = 19*1 + 3*1 + 2*2 = 26.
+		// JA16EUC bytes  = 19*1 + 3*2 + 2*2 = 29.
+		text := "SELECT 'ｱｲｳ漢字' FROM dual"
+		for _, lang := range []string{"JAPANESE_JAPAN.JA16SJIS", "JAPANESE_JAPAN.JA16SJISTILDE"} {
+			if !oracleSourceLengthMatches(text, 26, lang) {
+				t.Fatalf("%s should match 26 bytes for half-width katakana + kanji", lang)
+			}
+			if oracleSourceLengthMatches(text, 29, lang) {
+				t.Fatalf("%s must not count half-width katakana as 2 bytes", lang)
+			}
+			if oracleSourceLengthMatches("SELECT '😀' FROM dual", 21, lang) {
+				t.Fatalf("%s must reject supplementary-plane runes", lang)
+			}
+		}
+		for _, lang := range []string{"JAPANESE_JAPAN.JA16EUC", "JAPANESE_JAPAN.JA16EUCTILDE"} {
+			if !oracleSourceLengthMatches(text, 29, lang) {
+				t.Fatalf("%s should match 29 bytes for half-width katakana (SS2+byte) + kanji", lang)
+			}
+			if oracleSourceLengthMatches(text, 26, lang) {
+				t.Fatalf("%s must not count half-width katakana as 1 byte", lang)
+			}
+		}
+	})
 }

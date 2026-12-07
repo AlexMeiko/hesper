@@ -3,6 +3,7 @@ package oracle
 import (
 	"context"
 	"crypto/tls"
+	"database/sql"
 	"errors"
 	"net"
 	"os"
@@ -203,10 +204,35 @@ func TestOracleRealViewDefinition(t *testing.T) {
 		t.Fatalf("application text differs from original dictionary source: %v", sourceErr)
 	}
 	if kind == "ddl" && os.Getenv("HESPER_ORACLE_EXPECT_TRUNCATED_BODY") == "1" {
+		var (
+			textLen      int64
+			textVC       sql.NullString
+			lang         sql.NullString
+			bodyOriginal string
+		)
+		if err := c.session.QueryRowContext(ctx,
+			"SELECT text_length, text_vc, SYS_CONTEXT('USERENV', 'LANGUAGE'), text FROM SYS.ALL_VIEWS WHERE owner = :1 AND view_name = :2",
+			owner, view).Scan(&textLen, &textVC, &lang, &bodyOriginal); err != nil {
+			t.Fatalf("read original dictionary view body: %v", err)
+		}
+		if textVC.Valid && textVC.String != bodyOriginal && oracleSourceLengthMatches(textVC.String, textLen, lang.String) {
+			t.Fatal("truncated dictionary TEXT_VC prefix unexpectedly passed completeness verification")
+		}
 		text, err := c.readViewBody(ctx, owner, view)
-		requireCode(t, err, dto.ErrUnsupported)
-		if text != "" {
-			t.Fatal("dictionary TEXT_VC prefix was returned as a complete body")
+		if textLen > maxViewDDL {
+			if e := requireCode(t, err, dto.ErrUnsupported); e.Detail != "ORA-20001" {
+				t.Fatalf("oversize view body was not rejected with ORA-20001: %v", err)
+			}
+			if text != "" {
+				t.Fatal("oversize view body returned non-empty text")
+			}
+		} else {
+			if err != nil {
+				t.Fatalf("readViewBody LONG fallback failed for view below maxViewDDL: %v", err)
+			}
+			if text != bodyOriginal {
+				t.Fatalf("readViewBody LONG fallback mismatch: got %d bytes, want %d bytes", len(text), len(bodyOriginal))
+			}
 		}
 	}
 	_, err = c.GetViewDefinition(ctx, "HESPER_OTHER_SERVICE", owner, view)
