@@ -158,7 +158,7 @@ func (c *Conn) Query(ctx context.Context, stmt driver.BoundStatement) (driver.Ro
 		if _, loaded := tableMetas[key]; loaded {
 			continue
 		}
-		meta, loadErr := c.loadTableMeta(physicalCtx, tx, key.Owner, key.Name, true, false)
+		meta, loadErr := c.loadTableMeta(physicalCtx, tx, key.Owner, key.Name, true, true)
 		if loadErr != nil {
 			return failCleanup(tx, nil, loadErr)
 		}

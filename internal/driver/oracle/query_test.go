@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	oraTypes "github.com/sijms/go-ora/v3/types"
 
@@ -802,7 +803,7 @@ func TestReadMViewBodyConcurrentOversizeAndDelete(t *testing.T) {
 		sc := &scriptedOracleConnector{
 			steps: []scriptedOracleQueryStep{
 				{wantSubstr: "SELECT query_len FROM SYS.ALL_MVIEWS", wantArgs: 2, cols: []string{"QUERY_LEN"}, rows: [][]sqlDriver.Value{{int64(50)}}},
-				{wantSubstr: "AND query_len >= 1 AND query_len <= :3", wantArgs: 3, cols: []string{"QUERY_LEN", "QUERY"}, rows: nil},
+				{wantSubstr: "AND query_len >= 1 AND query_len <= :3", wantArgs: 3, cols: []string{"QUERY_LEN", "QUERY", "LANG"}, rows: nil},
 				{wantSubstr: "SELECT query_len FROM SYS.ALL_MVIEWS", wantArgs: 2, cols: []string{"QUERY_LEN"}, rows: [][]sqlDriver.Value{{int64(500000)}}},
 			},
 		}
@@ -828,7 +829,7 @@ func TestReadMViewBodyConcurrentOversizeAndDelete(t *testing.T) {
 		sc := &scriptedOracleConnector{
 			steps: []scriptedOracleQueryStep{
 				{wantSubstr: "SELECT query_len FROM SYS.ALL_MVIEWS", wantArgs: 2, cols: []string{"QUERY_LEN"}, rows: [][]sqlDriver.Value{{int64(50)}}},
-				{wantSubstr: "AND query_len >= 1 AND query_len <= :3", wantArgs: 3, cols: []string{"QUERY_LEN", "QUERY"}, rows: nil},
+				{wantSubstr: "AND query_len >= 1 AND query_len <= :3", wantArgs: 3, cols: []string{"QUERY_LEN", "QUERY", "LANG"}, rows: nil},
 				{wantSubstr: "SELECT query_len FROM SYS.ALL_MVIEWS", wantArgs: 2, cols: []string{"QUERY_LEN"}, rows: nil},
 			},
 		}
@@ -844,6 +845,162 @@ func TestReadMViewBodyConcurrentOversizeAndDelete(t *testing.T) {
 		requireCode(t, err, dto.ErrNotFound)
 		if sc.idx != len(sc.steps) {
 			t.Fatalf("executed %d scripted steps, want %d", sc.idx, len(sc.steps))
+		}
+	})
+
+	t.Run("ZHS16GBK Chinese mview body passes exact double-byte length check", func(t *testing.T) {
+		body := "SELECT 1 AS c FROM dual -- 病历主诉统计"
+		// ASCII chars = 27 (1 byte each) + 6 Chinese chars (2 bytes each in ZHS16GBK) = 39 bytes.
+		gbkLen := int64(39)
+		sc := &scriptedOracleConnector{
+			steps: []scriptedOracleQueryStep{
+				{wantSubstr: "SELECT query_len FROM SYS.ALL_MVIEWS", wantArgs: 2, cols: []string{"QUERY_LEN"}, rows: [][]sqlDriver.Value{{gbkLen}}},
+				{wantSubstr: "AND query_len >= 1 AND query_len <= :3", wantArgs: 3, cols: []string{"QUERY_LEN", "QUERY", "LANG"}, rows: [][]sqlDriver.Value{{gbkLen, body, "AMERICAN_AMERICA.ZHS16GBK"}}},
+			},
+		}
+		db := sql.OpenDB(sc)
+		defer db.Close()
+		sqlConn, err := db.Conn(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sqlConn.Close()
+		c := &Conn{session: sqlConn}
+		got, err := c.readMViewBody(t.Context(), "JHEMR", "MV_GBK", 1024)
+		if err != nil || got != body {
+			t.Fatalf("readMViewBody(ZHS16GBK): got=%q err=%v", got, err)
+		}
+	})
+}
+
+func TestReadViewBodyCharsetsAndLongFallback(t *testing.T) {
+	t.Run("ZHS16GBK view over 1000 bytes succeeds via verified TEXT_VC fast path", func(t *testing.T) {
+		body := "SELECT '" + strings.Repeat("病历主诉", 200) + "' AS note FROM dual"
+		// ASCII len = 27, CJK runes = 800 -> runes = 827, GBK bytes = 27 + 1600 = 1627.
+		runes := int64(utf8.RuneCountInString(body))
+		gbkBytes := int64(27 + 800*2)
+		sc := &scriptedOracleConnector{
+			steps: []scriptedOracleQueryStep{
+				{
+					wantSubstr: "FROM SYS.ALL_VIEWS WHERE owner = :1 AND view_name = :2",
+					wantArgs:   2,
+					cols:       []string{"TEXT_LENGTH", "TEXT_VC", "CHARS", "BYTES", "LANG"},
+					rows:       [][]sqlDriver.Value{{gbkBytes, body, runes, gbkBytes, "AMERICAN_AMERICA.ZHS16GBK"}},
+				},
+			},
+		}
+		db := sql.OpenDB(sc)
+		defer db.Close()
+		sqlConn, err := db.Conn(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sqlConn.Close()
+		c := &Conn{session: sqlConn}
+		got, err := c.readViewBody(t.Context(), "JHEMR", "VIEW_YSTXL_CONSULTATION")
+		if err != nil || got != body {
+			t.Fatalf("readViewBody(ZHS16GBK TEXT_VC): got len=%d err=%v", len(got), err)
+		}
+		if sc.idx != 1 {
+			t.Fatalf("expected 1 fast-path query without LONG fallback, ran %d", sc.idx)
+		}
+	})
+
+	t.Run("view exceeding 4000 bytes falls back to bounded LONG text and verifies GBK length", func(t *testing.T) {
+		fullBody := "SELECT '" + strings.Repeat("主诉现病史", 500) + "' AS note FROM dual"
+		// ASCII = 27, CJK runes = 2500 -> GBK bytes = 27 + 5000 = 5027 (> 4000 ceiling).
+		gbkBytes := int64(27 + 2500*2)
+		vcPrefix := string([]rune(fullBody)[:1900])
+		vcRunes := int64(utf8.RuneCountInString(vcPrefix))
+		vcGBKBytes := int64(3790)
+		sc := &scriptedOracleConnector{
+			steps: []scriptedOracleQueryStep{
+				{
+					wantSubstr: "FROM SYS.ALL_VIEWS WHERE owner = :1 AND view_name = :2",
+					wantArgs:   2,
+					cols:       []string{"TEXT_LENGTH", "TEXT_VC", "CHARS", "BYTES", "LANG"},
+					rows:       [][]sqlDriver.Value{{gbkBytes, vcPrefix, vcRunes, vcGBKBytes, "AMERICAN_AMERICA.ZHS16GBK"}},
+				},
+				{
+					wantSubstr: "AND text_length >= 1 AND text_length <= :3",
+					wantArgs:   3,
+					cols:       []string{"TEXT_LENGTH", "TEXT", "LANG"},
+					rows:       [][]sqlDriver.Value{{gbkBytes, fullBody, "AMERICAN_AMERICA.ZHS16GBK"}},
+				},
+			},
+		}
+		db := sql.OpenDB(sc)
+		defer db.Close()
+		sqlConn, err := db.Conn(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sqlConn.Close()
+		c := &Conn{session: sqlConn}
+		got, err := c.readViewBody(t.Context(), "JHEMR", "VIEW_LONG_GBK")
+		if err != nil || got != fullBody {
+			t.Fatalf("readViewBody(>4000 LONG): got len=%d err=%v", len(got), err)
+		}
+		if sc.idx != 2 {
+			t.Fatalf("expected 2 queries (meta + LONG), ran %d", sc.idx)
+		}
+	})
+
+	t.Run("oversized view (> maxViewDDL) rejects with ORA-20001 without reading LONG", func(t *testing.T) {
+		sc := &scriptedOracleConnector{
+			steps: []scriptedOracleQueryStep{
+				{
+					wantSubstr: "FROM SYS.ALL_VIEWS WHERE owner = :1 AND view_name = :2",
+					wantArgs:   2,
+					cols:       []string{"TEXT_LENGTH", "TEXT_VC", "CHARS", "BYTES", "LANG"},
+					rows:       [][]sqlDriver.Value{{int64(maxViewDDL + 1), nil, nil, nil, "AMERICAN_AMERICA.AL32UTF8"}},
+				},
+			},
+		}
+		db := sql.OpenDB(sc)
+		defer db.Close()
+		sqlConn, err := db.Conn(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sqlConn.Close()
+		c := &Conn{session: sqlConn}
+		_, err = c.readViewBody(t.Context(), "JHEMR", "VIEW_HUGE")
+		ae := requireCode(t, err, dto.ErrUnsupported)
+		if ae.Detail != "ORA-20001" {
+			t.Fatalf("want ORA-20001, got %+v", ae)
+		}
+	})
+
+	t.Run("truncated or mismatched LONG view body is rejected fail-closed", func(t *testing.T) {
+		sc := &scriptedOracleConnector{
+			steps: []scriptedOracleQueryStep{
+				{
+					wantSubstr: "FROM SYS.ALL_VIEWS WHERE owner = :1 AND view_name = :2",
+					wantArgs:   2,
+					cols:       []string{"TEXT_LENGTH", "TEXT_VC", "CHARS", "BYTES", "LANG"},
+					rows:       [][]sqlDriver.Value{{int64(5000), "SELECT 1", int64(8), int64(8), "AMERICAN_AMERICA.AL32UTF8"}},
+				},
+				{
+					wantSubstr: "AND text_length >= 1 AND text_length <= :3",
+					wantArgs:   3,
+					cols:       []string{"TEXT_LENGTH", "TEXT", "LANG"},
+					rows:       [][]sqlDriver.Value{{int64(5000), "SELECT 1 /* truncated */", "AMERICAN_AMERICA.AL32UTF8"}},
+				},
+			},
+		}
+		db := sql.OpenDB(sc)
+		defer db.Close()
+		sqlConn, err := db.Conn(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sqlConn.Close()
+		c := &Conn{session: sqlConn}
+		_, err = c.readViewBody(t.Context(), "JHEMR", "VIEW_BROKEN")
+		ae := requireCode(t, err, dto.ErrUnsupported)
+		if !strings.Contains(ae.Message, "无法核实查询正文完整性") {
+			t.Fatalf("unexpected error message: %+v", ae)
 		}
 	})
 }
