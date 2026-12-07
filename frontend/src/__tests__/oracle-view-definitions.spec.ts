@@ -2134,4 +2134,161 @@ describe('Oracle Read-Only Query Edition UI', () => {
     expect((ctxDrop.element as HTMLButtonElement).disabled).toBe(true)
     sidebar.unmount()
   })
+
+  it('allows double-clicking Oracle views to browse read-only data while opening both definition and columns in TableDdlModal', async () => {
+    const conns = useConnectionsStore()
+    const schemaStore = useSchemaStore()
+    const ws = useWorkspaceStore()
+    const ui = useUiStore()
+
+    conns.connections = [makeConn({ id: 'ora-views-live', driver: EngineType.EngineOracle, readOnly: true })]
+    conns.activeMap['ora-views-live'] = makeConnectResult({
+      connectionId: 'ora-views-live',
+      detectedType: EngineType.EngineOracle,
+      currentDb: 'JHEMR',
+      currentSchema: 'VIEW_YYXT',
+      capabilities: {
+        ...makeConnectResult().capabilities,
+        fixedDatabase: true,
+        viewsDefinitionOnly: false,
+        viewDefinitionsOnly: false,
+        restrictedReadOnlyQuery: true,
+        supportsViews: true,
+        supportsMatViews: true,
+        supportsSequences: true,
+      },
+    })
+    schemaStore.databasesMap['ora-views-live'] = [{ name: 'JHEMR', isSystem: false }]
+    schemaStore.schemasMap[schemaStore.dbKey('ora-views-live', 'JHEMR')] = ['VIEW_YYXT', 'JHEMR']
+    schemaStore.objectsMap[schemaStore.objKey('ora-views-live', 'JHEMR', 'JHEMR')] = {
+      tables: [],
+      views: [{ database: 'JHEMR', schema: 'JHEMR', name: 'VIEW_YSTXL_ILLNESS', kind: 'view' }],
+      sequences: [],
+      loaded: true,
+      loading: false,
+    }
+
+    const browseSpy = vi.spyOn(api, 'browseTable').mockResolvedValue({
+      columns: [{ name: 'HOSPITAL_COUNT', databaseType: 'VARCHAR2(10)', kind: ValueKind.KindString, nullable: true }],
+      rows: [[{ kind: ValueKind.KindString, text: '001' }]],
+      page: 1,
+      pageSize: 200,
+      hasMore: false,
+      totalKnown: false,
+      totalRows: 0,
+      durationMs: 5,
+      executedSql: 'SELECT "HOSPITAL_COUNT" FROM "JHEMR"."VIEW_YSTXL_ILLNESS"',
+      stableOrderUsed: false,
+      editability: {
+        canWrite: false,
+        rowIdentity: RowIdentityKind.RowIdentityNone,
+        keyColumns: [],
+        batchTransactional: false,
+        reasons: ['non_base_table'],
+      },
+    })
+    const viewDefSpy = vi.spyOn(api, 'getViewDefinition').mockResolvedValue({
+      kind: 'query_text',
+      text: 'select m.inp_no as hospital_count -- 主诉视图\nfrom jhmr_file_index a',
+    })
+    const detailSpy = vi.spyOn(api, 'getTableDetail').mockResolvedValue({
+      database: 'JHEMR',
+      schema: 'JHEMR',
+      name: 'VIEW_YSTXL_ILLNESS',
+      engine: 'View',
+      columns: [
+        {
+          name: 'HOSPITAL_COUNT',
+          dataType: 'VARCHAR2',
+          columnType: 'VARCHAR2(10)',
+          nullable: true,
+          isPrimaryKey: false,
+          hasDefault: false,
+          autoIncrement: false,
+          insertable: false,
+          updatable: false,
+          ordinalPos: 1,
+        },
+        {
+          name: 'CHIEF_COMPLAINT',
+          dataType: 'VARCHAR2',
+          columnType: 'VARCHAR2(4000)',
+          nullable: true,
+          isPrimaryKey: false,
+          hasDefault: false,
+          autoIncrement: false,
+          insertable: false,
+          updatable: false,
+          ordinalPos: 2,
+        },
+      ],
+      indexes: [],
+      editability: {
+        canWrite: false,
+        rowIdentity: RowIdentityKind.RowIdentityNone,
+        keyColumns: [],
+        batchTransactional: false,
+        reasons: ['non_base_table'],
+      },
+    })
+    const tableDdlSpy = vi.spyOn(api, 'getTableDDL')
+
+    // 1. DatabaseOverviewView: double-click view opens live read-only browse; 查看声明 button uses getViewDefinition + shows Columns tab
+    const overviewTab = (await ws.openDatabaseOverview('ora-views-live', 'JHEMR', 'JHEMR'))!
+    const host = mount({
+      components: { DatabaseOverviewView, TableDdlModal },
+      template: '<div><DatabaseOverviewView :tab="tab" :active="true" /><TableDdlModal /></div>',
+      setup: () => ({ tab: overviewTab }),
+    })
+    await flushPromises()
+    await host.get('[data-testid="overview-section-views"]').trigger('click')
+    await flushPromises()
+
+    const row = host.get('[data-object-name="VIEW_YSTXL_ILLNESS"]')
+    expect(row.text()).toContain('浏览')
+    expect(row.text()).toContain('查看声明')
+    expect(row.text()).toContain('查询')
+
+    await row.trigger('dblclick')
+    await flushPromises()
+    expect(browseSpy).toHaveBeenCalledTimes(1)
+    expect(detailSpy).toHaveBeenCalledTimes(1)
+    const browseTab = ws.tabs.find((t) => t.kind === 'browse' && t.table === 'VIEW_YSTXL_ILLNESS')
+    expect(browseTab && browseTab.kind === 'browse' && browseTab.objectKind).toBe('view')
+
+    detailSpy.mockClear()
+    await host.get('[data-testid="overview-row-view-def-VIEW_YSTXL_ILLNESS"]').trigger('click')
+    await flushPromises()
+    expect(viewDefSpy).toHaveBeenCalledTimes(1)
+    expect(detailSpy).toHaveBeenCalledTimes(1)
+    expect(tableDdlSpy).not.toHaveBeenCalled()
+
+    const modal = host.getComponent(TableDdlModal)
+    expect(modal.get('pre').text()).toContain('主诉视图')
+    expect(modal.text()).toContain('查询正文 (当前账号无法读取完整 DDL)')
+    await modal.findAll('button').find((b) => b.text().includes('列'))!.trigger('click')
+    await nextTick()
+    expect(modal.text()).toContain('CHIEF_COMPLAINT')
+    expect(modal.text()).toContain('VARCHAR2(4000)')
+
+    ui.closeTableDdl()
+    host.unmount()
+
+    // 2. TableBrowseView on an Oracle view routes its DDL button to kind='view' (getViewDefinition)
+    const browseWrapper = mount(TableBrowseView, {
+      props: { tab: browseTab as any, active: true },
+    })
+    await flushPromises()
+    await browseWrapper.findAll('button').find((b) => b.text().includes('DDL'))!.trigger('click')
+    await nextTick()
+    expect(ui.ddlTarget).toMatchObject({
+      kind: 'view',
+      connectionId: 'ora-views-live',
+      database: 'JHEMR',
+      schema: 'JHEMR',
+      table: 'VIEW_YSTXL_ILLNESS',
+    })
+    ui.closeTableDdl()
+    browseWrapper.unmount()
+  })
 })

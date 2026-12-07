@@ -109,6 +109,7 @@ const dataImportDisabledTitle = computed(() =>
       : t('wb.common.importDataIntoTableTitle'),
 )
 const viewsDefinitionOnly = computed(() => Boolean(caps.value?.viewDefinitionsOnly || caps.value?.viewsDefinitionOnly))
+const usesViewDefApi = computed(() => viewsDefinitionOnly.value || dialect.value === 'oracle')
 const isMultiDb = computed(() => caps.value?.hasDatabases !== false)
 const hasSchemas = computed(() => Boolean(caps.value?.hasSchemas))
 const supportsViews = computed(() => caps.value?.supportsViews !== false)
@@ -454,7 +455,7 @@ async function copyDdls(names: string[]) {
   const targetSchema = props.tab.schema
   const startEpoch = connStore.getConnectionEpoch(targetConnId)
   const targetNames = [...names]
-  const useViewDefApi = props.tab.activeSection === 'views' && viewsDefinitionOnly.value
+  const useViewDefApi = props.tab.activeSection === 'views' && usesViewDefApi.value
   const label = useViewDefApi ? t('wb.tableDdl.viewDefinition') : 'DDL'
   try {
     const parts: string[] = []
@@ -973,7 +974,7 @@ onBeforeUnmount(() => {
 
           <div class="w-56 shrink-0 flex items-center justify-end gap-1" @click.stop>
             <button
-              v-if="row.section === 'views' && viewsDefinitionOnly"
+              v-if="row.section === 'views' && usesViewDefApi"
               type="button"
               :data-testid="`overview-row-view-def-${row.name}`"
               class="btn btn-ghost btn-xs"
@@ -1008,7 +1009,7 @@ onBeforeUnmount(() => {
               {{ t('wb.common.designTable') }}
             </button>
             <button
-              v-if="row.section !== 'sequences' && !(row.section === 'views' && viewsDefinitionOnly)"
+              v-if="row.section !== 'sequences' && !(row.section === 'views' && usesViewDefApi)"
               type="button"
               class="btn btn-ghost btn-xs"
               :title="t('wb.explorer.viewStructureDdlTitle')"
@@ -1094,7 +1095,7 @@ onBeforeUnmount(() => {
         >
           <Loader2 v-if="copyingDdl" class="w-3.5 h-3.5 animate-spin" />
           <FileCode2 v-else class="w-3.5 h-3.5" />
-          {{ tab.activeSection === 'views' && viewsDefinitionOnly ? t('wb.overview.copyViewDefs') : t('wb.tableDdl.copyDdl') }}
+          {{ tab.activeSection === 'views' && usesViewDefApi ? t('wb.overview.copyViewDefs') : t('wb.tableDdl.copyDdl') }}
         </button>
 
         <button
@@ -1175,7 +1176,7 @@ onBeforeUnmount(() => {
         class="w-full text-left px-3 py-1.5 text-xs text-ink hover:bg-subtle border-0 bg-transparent cursor-pointer"
         @click="copyDdls([rowMenu.name]); closeRowMenu()"
       >
-        {{ !rowMenu.isTable && viewsDefinitionOnly ? t('wb.overview.copyViewDefs') : t('wb.tableDdl.copyDdl') }}
+        {{ !rowMenu.isTable && usesViewDefApi ? t('wb.overview.copyViewDefs') : t('wb.tableDdl.copyDdl') }}
       </button>
       <button
         v-if="rowMenu.isTable"

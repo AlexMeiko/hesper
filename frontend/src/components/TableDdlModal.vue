@@ -75,11 +75,40 @@ watch(
     loading.value = true
     try {
       if (target.kind === 'view') {
-        const result = await api.getViewDefinition(target.connectionId, target.database, target.schema, target.table)
+        const caps = connStore.getActive(target.connectionId)?.capabilities
+        const viewDefOnly = Boolean(caps?.viewDefinitionsOnly || caps?.viewsDefinitionOnly)
+        if (viewDefOnly) {
+          const result = await api.getViewDefinition(target.connectionId, target.database, target.schema, target.table)
+          if (!current) return
+          if (result.kind !== 'ddl' && result.kind !== 'query_text') throw new Error(t('wb.tableDdl.unknownViewDefKind'))
+          definitionKind.value = result.kind
+          ddl.value = result.text
+          return
+        }
+        const [defRes, detRes] = await Promise.allSettled([
+          api.getViewDefinition(target.connectionId, target.database, target.schema, target.table),
+          api.getTableDetail(target.connectionId, target.database, target.schema, target.table),
+        ])
         if (!current) return
-        if (result.kind !== 'ddl' && result.kind !== 'query_text') throw new Error(t('wb.tableDdl.unknownViewDefKind'))
-        definitionKind.value = result.kind
-        ddl.value = result.text
+        if (detRes.status === 'fulfilled') {
+          detail.value = detRes.value
+        }
+        if (defRes.status === 'fulfilled') {
+          const result = defRes.value
+          if (result.kind !== 'ddl' && result.kind !== 'query_text') {
+            throw new Error(t('wb.tableDdl.unknownViewDefKind'))
+          }
+          definitionKind.value = result.kind
+          ddl.value = result.text
+        } else {
+          const e = parseAppError(defRes.reason)
+          const msg = e.detail ? `${e.message} (${e.detail})` : e.message
+          if (detail.value) {
+            ddlErrorMsg.value = msg
+          } else {
+            errorMsg.value = msg
+          }
+        }
         return
       }
       const [detRes, ddlRes] = await Promise.allSettled([
@@ -138,8 +167,28 @@ async function copyDdl() {
   >
     <template #toolbar>
       <div class="px-5 py-2 border-b border-border bg-surface flex items-center justify-between gap-2 shrink-0">
-        <div v-if="isView" class="text-xs text-ink-secondary">
-          {{ !ddl ? '' : definitionKind === 'ddl' ? t('wb.tableDdl.fullDdl') : t('wb.tableDdl.queryTextOnly') }}
+        <div v-if="isView" class="flex items-center gap-2 min-w-0">
+          <div v-if="detail" class="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              class="btn btn-sm"
+              :class="activeSection === 'ddl' ? 'btn-active' : 'btn-ghost'"
+              @click="activeSection = 'ddl'"
+            >
+              {{ t('wb.tableDdl.ddlTab') }}
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm"
+              :class="activeSection === 'columns' ? 'btn-active' : 'btn-ghost'"
+              @click="activeSection = 'columns'"
+            >
+              {{ t('wb.tableDdl.columnsTab', { count: detail?.columns?.length ?? 0 }) }}
+            </button>
+          </div>
+          <div v-if="activeSection === 'ddl'" class="text-xs text-ink-secondary truncate">
+            {{ !ddl ? '' : definitionKind === 'ddl' ? t('wb.tableDdl.fullDdl') : t('wb.tableDdl.queryTextOnly') }}
+          </div>
         </div>
         <div v-else class="flex items-center gap-1.5">
           <button

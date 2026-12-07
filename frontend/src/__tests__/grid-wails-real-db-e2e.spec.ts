@@ -274,7 +274,7 @@ describe.runIf(nodeEnv.HESPER_E2E_ORACLE === '1')('Real Frontend -> Wails -> Ora
     expect(tested.success).toBe(true)
     expect(tested.capabilities.viewDefinitionsOnly).toBeFalsy()
     expect(tested.capabilities.fixedDatabase).toBe(true)
-    expect(tested.capabilities.viewsDefinitionOnly).toBe(true)
+    expect(tested.capabilities.viewsDefinitionOnly).toBeFalsy()
     expect(tested.capabilities.restrictedReadOnlyQuery).toBe(true)
     expect(tested.capabilities.supportsMatViews).toBe(true)
     expect(tested.capabilities.supportsSequences).toBe(true)
@@ -315,10 +315,11 @@ describe.runIf(nodeEnv.HESPER_E2E_ORACLE === '1')('Real Frontend -> Wails -> Ora
       }
       await waitUntil(() => Boolean(schema.objectsMap[key]?.loaded), 'visible Oracle tables and views', 400)
 
-      // 1. View definition modal opens verbatim DDL or query_text and copies to clipboard.
-      const row = tree.findAll('[title]').find((el) => el.attributes('title') === `${view} - 双击查看视图声明`)
+      // 1. View definition modal opens verbatim DDL or query_text via sidebar icon & copies to clipboard,
+      //    and double-clicking the view opens live read-only TableBrowseView.
+      const row = tree.findAll('[title]').find((el) => el.attributes('title') === `${view} - 双击只读浏览视图数据`)
       expect(row).toBeDefined()
-      await row!.trigger('dblclick')
+      await tree.get(`[data-testid="explorer-view-def-${view}"]`).trigger('click')
       const modal = wrapper.getComponent(TableDdlModal)
       if (kind === 'unsupported') {
         await waitUntil(() => modal.text().includes('无法核实查询正文完整性'), 'unverified source rejected', 400)
@@ -336,6 +337,15 @@ describe.runIf(nodeEnv.HESPER_E2E_ORACLE === '1')('Real Frontend -> Wails -> Ora
         expect(await navigator.clipboard.readText()).toBe(def.text)
       }
       ui.closeTableDdl()
+
+      await row!.trigger('dblclick')
+      await waitUntil(() => {
+        const vt = ws.tabs.find((t) => t.kind === 'browse' && t.table === view)
+        return Boolean(vt && vt.kind === 'browse' && vt.response && !vt.loading)
+      }, 'Oracle view live read-only browse', 400)
+      const viewBrowseTab = ws.tabs.find((t) => t.kind === 'browse' && t.table === view)
+      expect(viewBrowseTab && viewBrowseTab.kind === 'browse' && viewBrowseTab.objectKind).toBe('view')
+      expect(viewBrowseTab && viewBrowseTab.kind === 'browse' && viewBrowseTab.response?.editability?.canWrite).toBe(false)
 
       if (fixtureOwner) {
         const ownerScope = schema.objectsMap[schema.objKey(saved.id, db, fixtureOwner)]
@@ -356,9 +366,9 @@ describe.runIf(nodeEnv.HESPER_E2E_ORACLE === '1')('Real Frontend -> Wails -> Ora
 
         const mvTreeRow = tree
           .findAll('[title]')
-          .find((el) => el.attributes('title') === 'MV_ORDER_SUMMARY - 双击查看物化视图声明')
+          .find((el) => el.attributes('title') === 'MV_ORDER_SUMMARY - 双击只读浏览物化视图数据')
         expect(mvTreeRow).toBeDefined()
-        await mvTreeRow!.trigger('dblclick')
+        await tree.get('[data-testid="explorer-view-def-MV_ORDER_SUMMARY"]').trigger('click')
         await waitUntil(() => modal.find('pre').exists(), 'Oracle matview definition', 400)
         const mvDef = await api.getViewDefinition(saved.id, db, fixtureOwner, 'MV_ORDER_SUMMARY')
         expect(['ddl', 'query_text']).toContain(mvDef.kind)
@@ -371,6 +381,15 @@ describe.runIf(nodeEnv.HESPER_E2E_ORACLE === '1')('Real Frontend -> Wails -> Ora
         await flushPromises()
         expect(await navigator.clipboard.readText()).toBe(mvDef.text)
         ui.closeTableDdl()
+
+        await mvTreeRow!.trigger('dblclick')
+        await waitUntil(() => {
+          const mt = ws.tabs.find((t) => t.kind === 'browse' && t.table === 'MV_ORDER_SUMMARY')
+          return Boolean(mt && mt.kind === 'browse' && mt.response && !mt.loading)
+        }, 'Oracle matview live read-only browse', 400)
+        const mvBrowseTab = ws.tabs.find((t) => t.kind === 'browse' && t.table === 'MV_ORDER_SUMMARY')
+        expect(mvBrowseTab && mvBrowseTab.kind === 'browse' && mvBrowseTab.objectKind).toBe('mview')
+        expect(mvBrowseTab && mvBrowseTab.kind === 'browse' && mvBrowseTab.response?.editability?.canWrite).toBe(false)
 
         // 1c. Read-only Sequence catalog in Explorer & Overview (SEQ_ORDER_NO visible, SEQ_TEST excluded, DROP disabled).
         const ownerSequences = ownerScope?.sequences ?? []
@@ -392,7 +411,8 @@ describe.runIf(nodeEnv.HESPER_E2E_ORACLE === '1')('Real Frontend -> Wails -> Ora
         const mvOverviewRow = overviewWrapper.get('[data-object-name="MV_ORDER_SUMMARY"]')
         expect(mvOverviewRow.attributes('data-object-kind')).toBe('matview')
         expect(mvOverviewRow.text()).toContain('物化视图')
-        expect(mvOverviewRow.text()).not.toContain('浏览')
+        expect(mvOverviewRow.text()).toContain('浏览')
+        expect(mvOverviewRow.text()).toContain('查看声明')
 
         await overviewWrapper.get('[data-testid="overview-section-sequences"]').trigger('click')
         await flushPromises()
