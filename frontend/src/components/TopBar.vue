@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { ArrowUpCircle, Database, FilePlus2, Plus, Search, Settings, Shield } from 'lucide-vue-next'
+import { ArrowUpCircle, FilePlus2, Plus, Search, Settings, Shield } from 'lucide-vue-next'
 import { api } from '@/api/client'
 import { useI18n } from '@/i18n'
 import { useConnectionsStore } from '@/stores/connections'
@@ -86,9 +86,12 @@ const activeContext = computed(() => {
     <!-- Left: Brand + Quick Actions -->
     <div class="flex items-center gap-2">
       <div class="flex items-center gap-2 pr-2">
-        <div class="w-6 h-6 rounded-md bg-accent text-white flex items-center justify-center">
-          <Database class="w-3.5 h-3.5" />
-        </div>
+        <img
+          src="/hesper-logo.png"
+          alt="Hesper"
+          class="w-6 h-6 rounded-md shrink-0 select-none"
+          draggable="false"
+        />
         <span class="font-semibold text-sm tracking-tight text-ink">Hesper</span>
       </div>
 

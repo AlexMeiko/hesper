@@ -1,3 +1,5 @@
+<img src="./build/linux/hesper.png" alt="Hesper Logo" width="96" height="96" />
+
 # Hesper
 
 ### 长夜有星，数据有序。

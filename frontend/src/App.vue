@@ -247,9 +247,12 @@ onUnmounted(() => {
             <div v-else class="flex-1 flex items-center justify-center p-8 overflow-y-auto">
               <div class="max-w-lg w-full space-y-6">
                 <div class="space-y-2 text-center">
-                  <div class="w-11 h-11 rounded-xl mx-auto flex items-center justify-center bg-accent-soft text-accent-text">
-                    <Database class="w-6 h-6" />
-                  </div>
+                  <img
+                    src="/hesper-logo.png"
+                    alt="Hesper"
+                    class="w-12 h-12 rounded-xl mx-auto shadow-sm select-none"
+                    draggable="false"
+                  />
                   <h1 class="text-lg font-semibold m-0 text-ink">
                     {{ t('core.app.welcomeTitle') }}
                   </h1>
