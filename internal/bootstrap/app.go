@@ -168,6 +168,10 @@ func Run(paths config.Paths, assets fs.FS) error {
 		return app.Browser.OpenURL(rawURL)
 	})
 
+	var windowIcon []byte
+	if assets != nil {
+		windowIcon, _ = fs.ReadFile(assets, "hesper-logo.png")
+	}
 	mainWin := app.Window.NewWithOptions(application.WebviewWindowOptions{
 		Name:             "main",
 		Title:            "Hesper",
@@ -178,6 +182,9 @@ func Run(paths config.Paths, assets fs.FS) error {
 		Frameless:        true,
 		BackgroundColour: application.NewRGB(248, 250, 252),
 		URL:              "/",
+		Linux: application.LinuxWindow{
+			Icon: windowIcon,
+		},
 	})
 
 	binding.AttachSQLiteFilePicker(connBinding, func() (string, error) {

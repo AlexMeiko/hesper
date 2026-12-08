@@ -30,6 +30,17 @@ tasks:
     cmds:
       - go build -trimpath -ldflags="-s -w" -o bin/hesper .
 
+  windows:syso:
+    desc: Generate Windows .syso resource with desktop icon and manifest
+    cmds:
+      - wails3 generate syso -arch amd64 -icon build/windows/icon.ico -manifest build/windows/wails.exe.manifest -info build/windows/info.json -out rsrc_windows_amd64.syso
+
+  build:windows:
+    desc: Cross-compile Windows x86_64 desktop binary with embedded desktop icon
+    deps: [bindings, frontend:build, windows:syso]
+    cmds:
+      - CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -tags production -trimpath -ldflags="-s -w -H=windowsgui" -o bin/hesper.exe .
+
   build:server:
     desc: Build headless HTTP server binary (Wails v3 server mode)
     deps: [bindings, frontend:build]
