@@ -131,7 +131,9 @@ cd frontend && pnpm install && pnpm build && cd ..
 # 2. 构建 Linux 桌面端 (可选再执行 bash scripts/package-appimage.sh 打包 AppImage)
 go build -tags production -trimpath -ldflags="-s -w" -o bin/hesper .
 
-# 3. 交叉编译 Windows x86_64 桌面端 (纯 Go，无需 CGO)
+# 3. 交叉编译 Windows x86_64 桌面端 (纯 Go，无需 CGO；先嵌入桌面图标资源 .syso)
+CGO_ENABLED=0 go run github.com/tc-hib/go-winres@v0.3.3 make \
+  --in build/windows/winres.json --arch amd64 --out rsrc
 CGO_ENABLED=0 GOOS=windows GOARCH=amd64 \
   go build -tags production -trimpath -ldflags="-s -w -H=windowsgui" -o bin/hesper.exe .
 

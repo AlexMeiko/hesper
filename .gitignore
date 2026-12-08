@@ -2,6 +2,8 @@
 bin/
 dist/
 build/linux/AppDir/
+rsrc_windows_*.syso
+wails_windows_*.syso
 frontend/dist/
 frontend/node_modules/
 

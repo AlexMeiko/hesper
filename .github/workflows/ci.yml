@@ -50,9 +50,10 @@ jobs:
 
       - name: Verify Go cross-platform compilation
         run: |
+          trap 'rm -f rsrc_windows_amd64.syso /tmp/hesper-server-check /tmp/hesper-win-check.exe' EXIT
           CGO_ENABLED=0 go build -tags server -o /tmp/hesper-server-check .
+          CGO_ENABLED=0 go run github.com/tc-hib/go-winres@v0.3.3 make --in build/windows/winres.json --arch amd64 --out rsrc
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -tags production -o /tmp/hesper-win-check.exe .
-          rm -f /tmp/hesper-server-check /tmp/hesper-win-check.exe
 
   go-and-real-db:
     name: Go & Real DB Integration
