@@ -658,6 +658,7 @@ func TestOracleRealWriteAndCleanupE2E(t *testing.T) {
 	tblChild := "W_CH_" + sfx
 	tblTrunc := "W_TR_" + sfx
 	viewDep := "W_VW_" + sfx
+	viewZeroLen := "W_ZL_" + sfx
 	mvScratch := "W_MV_" + sfx
 	seqScratch := "W_SQ_" + sfx
 
@@ -671,6 +672,7 @@ func TestOracleRealWriteAndCleanupE2E(t *testing.T) {
 		_, _ = adminDB.ExecContext(context.Background(), stmt)
 	}
 	t.Cleanup(func() {
+		dropIgnore(fmt.Sprintf(`DROP VIEW "%s"."%s"`, owner, viewZeroLen))
 		dropIgnore(fmt.Sprintf(`DROP VIEW "%s"."%s"`, owner, viewDep))
 		dropIgnore(fmt.Sprintf(`DROP MATERIALIZED VIEW "%s"."%s"`, owner, mvScratch))
 		dropIgnore(fmt.Sprintf(`DROP SEQUENCE "%s"."%s"`, owner, seqScratch))
@@ -756,6 +758,7 @@ func TestOracleRealWriteAndCleanupE2E(t *testing.T) {
 	execAdmin(fmt.Sprintf(`INSERT INTO "%s"."%s" ("MSG") VALUES ('row-b')`, owner, tblTrunc))
 
 	execAdmin(fmt.Sprintf(`CREATE VIEW "%s"."%s" AS SELECT "ID", "TITLE" FROM "%s"."%s"`, owner, viewDep, owner, tblParent))
+	execAdmin(fmt.Sprintf(`CREATE VIEW "%s"."%s" AS SELECT "ID", '' AS "EMPTY_STR", '' AS "EMPTY_KEY", "TITLE" FROM "%s"."%s"`, owner, viewZeroLen, owner, tblParent))
 	execAdmin(fmt.Sprintf(`CREATE MATERIALIZED VIEW "%s"."%s" AS SELECT "ID", "TITLE" FROM "%s"."%s"`, owner, mvScratch, owner, tblParent))
 	execAdmin(fmt.Sprintf(`CREATE SEQUENCE "%s"."%s" START WITH 1 INCREMENT BY 1`, owner, seqScratch))
 
@@ -827,6 +830,36 @@ func TestOracleRealWriteAndCleanupE2E(t *testing.T) {
 	// 2. Free-form SQL Workbench stays strictly restricted read-only even on ReadOnly=false connection.
 	if _, err := querySvc.OpenTabSession(ctx, "rw-sql-tab", rwConn.ID, svc, owner); err != nil {
 		t.Fatalf("OpenTabSession(rw): %v", err)
+	}
+	// Regression: Oracle views with CHAR(0) columns (from '' placeholders) must browse and query
+	// cleanly without triggering go-ora TTC wire desynchronization.
+	zlBrowse, err := querySvc.BrowseTable(ctx, dto.BrowseTableRequest{
+		ConnectionID: roConn.ID, Database: svc, Schema: owner, Table: viewZeroLen,
+	})
+	if err != nil {
+		t.Fatalf("BrowseTable(viewZeroLen CHAR(0)) failed: %v", err)
+	}
+	if len(zlBrowse.Columns) != 4 || len(zlBrowse.Rows) != 1 ||
+		zlBrowse.Rows[0][0].Text != "10" || zlBrowse.Rows[0][1].Kind != dto.KindNull || zlBrowse.Rows[0][2].Kind != dto.KindNull || zlBrowse.Rows[0][3].Text != "parent-10" {
+		t.Fatalf("BrowseTable(viewZeroLen) unexpected result: cols=%d rows=%+v", len(zlBrowse.Columns), zlBrowse.Rows)
+	}
+	for _, zlSQL := range []string{
+		fmt.Sprintf(`SELECT * FROM "%s"."%s"`, owner, viewZeroLen),
+		fmt.Sprintf(`SELECT DISTINCT * FROM "%s"."%s"`, owner, viewZeroLen),
+		fmt.Sprintf(`SELECT CASE WHEN "ID" < 0 THEN "EMPTY_STR" ELSE "TITLE" END AS "MIXED", CASE WHEN "ID" > 0 THEN "EMPTY_STR" END AS "ZERO_ONLY" FROM "%s"."%s"`, owner, viewZeroLen),
+	} {
+		qResp, qErr := querySvc.ExecuteSQL(ctx, dto.ExecuteSQLRequest{
+			TabID: "rw-sql-tab", ConnectionID: rwConn.ID, Database: svc, Schema: owner, SQL: zlSQL, RunMode: "all",
+		})
+		if qErr != nil || qResp.Error != nil || len(qResp.Statements) != 1 || len(qResp.Statements[0].Rows) != 1 {
+			t.Fatalf("ExecuteSQL(%s) failed: resp=%+v err=%v", zlSQL, qResp, qErr)
+		}
+		if strings.Contains(zlSQL, `"MIXED"`) {
+			row := qResp.Statements[0].Rows[0]
+			if row[0].Text != "parent-10" || row[1].Kind != dto.KindNull {
+				t.Fatalf("ExecuteSQL(CASE mixed CHAR(0)/VARCHAR2) unexpected row: %+v", row)
+			}
+		}
 	}
 	for _, dml := range []string{
 		fmt.Sprintf(`DELETE FROM "%s"."%s"`, owner, tblPK),

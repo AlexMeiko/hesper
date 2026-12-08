@@ -42,6 +42,7 @@ type oracleColumnSpec struct {
 	BaseType          string
 	DataTypeOwner     string
 	DataLength        int64
+	ZeroLength        bool
 	Precision         sql.NullInt64
 	Scale             sql.NullInt64
 	Virtual           bool
@@ -62,7 +63,14 @@ const (
 	projTimestampTZ
 	projTimestampLTZ
 	projInterval
+	projZeroLenChar
+	projZeroLenNChar
+	projZeroLenRaw
 )
+
+func isZeroLenProj(k oracleProjectionKind) bool {
+	return k == projZeroLenChar || k == projZeroLenNChar || k == projZeroLenRaw
+}
 
 func (s oracleColumnSpec) projectionExpr(quotedCol string) string {
 	switch s.ProjectionKind {
@@ -80,6 +88,14 @@ func (s oracleColumnSpec) projectionExpr(quotedCol string) string {
 		return fmt.Sprintf("CASE WHEN %s IS NULL THEN NULL ELSE LTRIM(TO_CHAR(%s, '%s', 'NLS_CALENDAR=GREGORIAN')) || ' ' || SESSIONTIMEZONE END", quotedCol, quotedCol, fmtStr)
 	case projInterval:
 		return fmt.Sprintf("CASE WHEN %s IS NULL THEN NULL ELSE TO_CHAR(%s) END", quotedCol, quotedCol)
+	case projZeroLenChar:
+		// Work around go-ora/v3 BasicRead skipping GetClr() when MaxLen == 0 (e.g. Oracle view CHAR(0) from ''),
+		// which leaves the 0x00 NULL byte unread and desynchronizes the TTC wire stream.
+		return fmt.Sprintf("CAST(%s AS VARCHAR2(1))", quotedCol)
+	case projZeroLenNChar:
+		return fmt.Sprintf("CAST(%s AS NVARCHAR2(1))", quotedCol)
+	case projZeroLenRaw:
+		return fmt.Sprintf("CAST(%s AS RAW(1))", quotedCol)
 	default:
 		return quotedCol
 	}
@@ -202,10 +218,23 @@ func classifyOracleColumn(spec *oracleColumnSpec) {
 		spec.Sortable = true
 		spec.ProjectionKind = projDirect
 		spec.ValueKind = dto.KindFloat
-	case upper == "CHAR" || upper == "VARCHAR2" || upper == "NCHAR" || upper == "NVARCHAR2":
+	case upper == "CHAR" || upper == "VARCHAR2":
 		spec.Supported = true
 		spec.Sortable = true
-		spec.ProjectionKind = projDirect
+		if spec.ZeroLength {
+			spec.ProjectionKind = projZeroLenChar
+		} else {
+			spec.ProjectionKind = projDirect
+		}
+		spec.ValueKind = dto.KindString
+	case upper == "NCHAR" || upper == "NVARCHAR2":
+		spec.Supported = true
+		spec.Sortable = true
+		if spec.ZeroLength {
+			spec.ProjectionKind = projZeroLenNChar
+		} else {
+			spec.ProjectionKind = projDirect
+		}
 		spec.ValueKind = dto.KindString
 	case upper == "BOOLEAN":
 		spec.Supported = true
@@ -245,7 +274,11 @@ func classifyOracleColumn(spec *oracleColumnSpec) {
 		}
 		spec.Supported = true
 		spec.Sortable = true
-		spec.ProjectionKind = projDirect
+		if spec.ZeroLength {
+			spec.ProjectionKind = projZeroLenRaw
+		} else {
+			spec.ProjectionKind = projDirect
+		}
 		spec.ValueKind = dto.KindBinary
 	case upper == "ROWID" || upper == "UROWID":
 		spec.Supported = true

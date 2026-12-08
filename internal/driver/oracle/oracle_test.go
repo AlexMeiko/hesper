@@ -338,6 +338,9 @@ func TestClassifyOracleColumnAndProjection(t *testing.T) {
 		{"timestamptz", oracleColumnSpec{Detail: dto.ColumnDetail{Name: "TSTZ"}, BaseType: "TIMESTAMP(6) WITH TIME ZONE"}, dto.KindDateTime, `TZH:TZM TZR`},
 		{"timestampltz", oracleColumnSpec{Detail: dto.ColumnDetail{Name: "TSLTZ"}, BaseType: "TIMESTAMP(3) WITH LOCAL TIME ZONE"}, dto.KindDateTime, `SESSIONTIMEZONE`},
 		{"raw", oracleColumnSpec{Detail: dto.ColumnDetail{Name: "BIN"}, BaseType: "RAW", DataLength: 16}, dto.KindBinary, `t_hesper."BIN"`},
+		{"char0_view_placeholder", oracleColumnSpec{Detail: dto.ColumnDetail{Name: "SCREEN_RESULT"}, BaseType: "CHAR", ZeroLength: true}, dto.KindString, `CAST(t_hesper."SCREEN_RESULT" AS VARCHAR2(1))`},
+		{"nchar0_view_placeholder", oracleColumnSpec{Detail: dto.ColumnDetail{Name: "NSCREEN"}, BaseType: "NVARCHAR2", ZeroLength: true}, dto.KindString, `CAST(t_hesper."NSCREEN" AS NVARCHAR2(1))`},
+		{"raw0_view_placeholder", oracleColumnSpec{Detail: dto.ColumnDetail{Name: "R0"}, BaseType: "RAW", ZeroLength: true}, dto.KindBinary, `CAST(t_hesper."R0" AS RAW(1))`},
 	}
 	for _, tc := range supported {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1077,4 +1080,20 @@ func TestReadIdentityAndNonCDBSupport(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestClassifyTTCDecoderDesyncAsSessionLost(t *testing.T) {
+	ae := classify(errors.New("TTC error: received code 17 during response reading"), false)
+	if ae.Code != dto.ErrSessionLost || ae.Detail != "ttc: protocol desync" {
+		t.Fatalf("expected ErrSessionLost with sanitized detail for TTC desync, got %+v", ae)
+	}
+	if strings.Contains(ae.Message, "17") || strings.Contains(ae.Detail, "17") {
+		t.Fatalf("TTC error classification leaked raw error text: %+v", ae)
+	}
+	// Server-side ORA error must still take precedence over TTC text matching.
+	oraErr := network.NewOracleError(942)
+	oraAE := classify(oraErr, false)
+	if oraAE.Code != dto.ErrNotFound || oraAE.Detail != "ORA-00942" {
+		t.Fatalf("expected ORA-00942 ErrNotFound, got %+v", oraAE)
+	}
 }

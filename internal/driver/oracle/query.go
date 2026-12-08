@@ -945,6 +945,8 @@ func compileProjectedOracleValueExpr(expr sqlsplit.OracleValueExpr, scope *oracl
 		return cv, fmt.Sprintf("LTRIM(TO_CHAR(%s, '%s', 'NLS_CALENDAR=GREGORIAN'))", cv.RawSQL, fmtStr), nil
 	case projInterval:
 		return cv, fmt.Sprintf("TO_CHAR(%s)", cv.RawSQL), nil
+	case projZeroLenChar, projZeroLenNChar, projZeroLenRaw:
+		return cv, cv.Spec.projectionExpr(cv.RawSQL), nil
 	case projTimestampLTZ:
 		fmtStr := timestampFormatModel(cv.Spec.TimestampScale)
 		cv2, err := compileOracleValueExpr(expr, scope, maxEntries, bb, bareNull, false)
@@ -991,6 +993,9 @@ func inferAggColumnSpec(fn string, arg oracleColumnSpec) oracleColumnSpec {
 		out := arg
 		out.Detail.Nullable = true
 		out.Detail.IsPrimaryKey = false
+		if out.ValueKind == dto.KindNull && out.ProjectionKind == projDirect {
+			out.ProjectionKind = projZeroLenChar
+		}
 		return out
 	default:
 		return numericExprColumnSpec(false)
@@ -1019,6 +1024,11 @@ func inferCaseColumnSpec(branches []oracleColumnSpec) oracleColumnSpec {
 		if chosen == nil {
 			cp := b
 			chosen = &cp
+		} else if isZeroLenProj(chosen.ProjectionKind) && !isZeroLenProj(b.ProjectionKind) {
+			// Promote a zero-length placeholder branch (e.g. CHAR(0)) to any concrete branch
+			// so the CASE result is never truncated to VARCHAR2(1) / NVARCHAR2(1) / RAW(1).
+			cp := b
+			chosen = &cp
 		} else if chosen.ProjectionKind == projDate && isTimestampProj(b.ProjectionKind) {
 			// Promote DATE to TIMESTAMP when another branch carries fractional seconds.
 			cp := b
@@ -1036,7 +1046,7 @@ func inferCaseColumnSpec(branches []oracleColumnSpec) oracleColumnSpec {
 			Supported:      true,
 			Sortable:       true,
 			ValueKind:      dto.KindNull,
-			ProjectionKind: projDirect,
+			ProjectionKind: projZeroLenChar,
 		}
 	}
 	chosen.Detail.Nullable = true

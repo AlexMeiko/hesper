@@ -83,6 +83,24 @@ func TestClassifyOracleExportColumn(t *testing.T) {
 			wantProj: projDirect,
 		},
 		{
+			name:     "CHAR(0) view placeholder",
+			col:      oracleExportColMeta{Name: "EMPTY_STR", BaseType: "CHAR", ZeroLength: true},
+			wantKind: dto.KindString,
+			wantProj: projZeroLenChar,
+		},
+		{
+			name:     "NVARCHAR2(0) view placeholder",
+			col:      oracleExportColMeta{Name: "EMPTY_NSTR", BaseType: "NVARCHAR2", ZeroLength: true},
+			wantKind: dto.KindString,
+			wantProj: projZeroLenNChar,
+		},
+		{
+			name:     "RAW(0) view placeholder",
+			col:      oracleExportColMeta{Name: "EMPTY_RAW", BaseType: "RAW", ZeroLength: true},
+			wantKind: dto.KindBinary,
+			wantProj: projZeroLenRaw,
+		},
+		{
 			name:     "CLOB",
 			col:      oracleExportColMeta{Name: "BODY", BaseType: "CLOB"},
 			wantKind: dto.KindString,

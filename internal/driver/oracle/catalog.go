@@ -583,6 +583,7 @@ func (c *Conn) loadTableMeta(ctx context.Context, q sqlQuerier, owner, table str
 			BaseType:      dataType,
 			DataTypeOwner: dataTypeOwner.String,
 			DataLength:    dataLength.Int64,
+			ZeroLength:    dataLength.Valid && dataLength.Int64 == 0,
 			Precision:     precision,
 			Scale:         scale,
 			Virtual:       isVirtual,
