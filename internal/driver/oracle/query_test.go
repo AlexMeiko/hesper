@@ -1065,3 +1065,105 @@ func TestReadViewBodyCharsetsAndLongFallback(t *testing.T) {
 		}
 	})
 }
+
+func TestCompileRestrictedSelectZeroLengthViewColumns(t *testing.T) {
+	viewMeta := makeTestOracleMeta("JHEMR", "VIEW_YSTXL_SCREEN",
+		oracleColumnSpec{Detail: dto.ColumnDetail{Name: "RECORD_HOSPITAL_ID"}, BaseType: "NUMBER", Precision: sql.NullInt64{Int64: 10, Valid: true}, Scale: sql.NullInt64{Int64: 0, Valid: true}},
+		oracleColumnSpec{Detail: dto.ColumnDetail{Name: "EVALUATOR"}, BaseType: "VARCHAR2", DataLength: 11},
+		oracleColumnSpec{Detail: dto.ColumnDetail{Name: "SCREEN_RESULT"}, BaseType: "CHAR", ZeroLength: true},
+		oracleColumnSpec{Detail: dto.ColumnDetail{Name: "SURVEY_KEY"}, BaseType: "CHAR", ZeroLength: true},
+	)
+	viewMeta.IsOrdinaryTable = false
+	viewMeta.IsView = true
+
+	t.Run("SELECT * casts CHAR(0) columns to VARCHAR2(1) while leaving normal VARCHAR2 untouched", func(t *testing.T) {
+		ast, err := sqlsplit.ParseOracleRestrictedSelect(`SELECT * FROM "JHEMR"."VIEW_YSTXL_SCREEN"`)
+		if err != nil {
+			t.Fatalf("parse failed: %v", err)
+		}
+		compiled, err := compileRestrictedSelect(ast, viewMeta)
+		if err != nil {
+			t.Fatalf("compile failed: %v", err)
+		}
+		for _, want := range []string{
+			`CAST(t_hesper."SCREEN_RESULT" AS VARCHAR2(1)) AS "SCREEN_RESULT"`,
+			`CAST(t_hesper."SURVEY_KEY" AS VARCHAR2(1)) AS "SURVEY_KEY"`,
+			`t_hesper."EVALUATOR" AS "EVALUATOR"`,
+		} {
+			if !strings.Contains(compiled.SQL, want) {
+				t.Fatalf("SQL missing %q:\n%s", want, compiled.SQL)
+			}
+		}
+		if strings.Contains(compiled.SQL, `CAST(t_hesper."EVALUATOR"`) {
+			t.Fatalf("non-zero VARCHAR2 column must not be truncated via CAST:\n%s", compiled.SQL)
+		}
+	})
+
+	t.Run("SELECT DISTINCT wraps CHAR(0) CAST in outer formatter", func(t *testing.T) {
+		ast, err := sqlsplit.ParseOracleRestrictedSelect(`SELECT DISTINCT "RECORD_HOSPITAL_ID", "SCREEN_RESULT" FROM "JHEMR"."VIEW_YSTXL_SCREEN"`)
+		if err != nil {
+			t.Fatalf("parse failed: %v", err)
+		}
+		compiled, err := compileRestrictedSelect(ast, viewMeta)
+		if err != nil {
+			t.Fatalf("compile failed: %v", err)
+		}
+		if !strings.Contains(compiled.SQL, `CAST(t_fmt."d1" AS VARCHAR2(1)) AS "SCREEN_RESULT"`) {
+			t.Fatalf("DISTINCT SQL missing outer CHAR(0) CAST:\n%s", compiled.SQL)
+		}
+	})
+
+	t.Run("CASE promotes mixed CHAR(0)/VARCHAR2 without truncation while casting pure CHAR(0) and pure NULL", func(t *testing.T) {
+		sqlText := `SELECT
+			CASE WHEN "RECORD_HOSPITAL_ID" < 0 THEN "SCREEN_RESULT" ELSE "EVALUATOR" END AS "MIXED",
+			CASE WHEN "RECORD_HOSPITAL_ID" > 0 THEN "SCREEN_RESULT" END AS "ZERO_ONLY",
+			CASE WHEN "RECORD_HOSPITAL_ID" > 0 THEN NULL END AS "NULL_ONLY"
+		FROM "JHEMR"."VIEW_YSTXL_SCREEN"`
+		ast, err := sqlsplit.ParseOracleRestrictedSelect(sqlText)
+		if err != nil {
+			t.Fatalf("parse failed: %v", err)
+		}
+		compiled, err := compileRestrictedSelect(ast, viewMeta)
+		if err != nil {
+			t.Fatalf("compile failed: %v", err)
+		}
+		assertSequentialPositionalBinds(t, compiled.SQL, compiled.Args)
+		if strings.Contains(compiled.SQL, `END AS VARCHAR2(1)) AS "MIXED"`) {
+			t.Fatalf("mixed CHAR(0)/VARCHAR2 CASE must not cast to VARCHAR2(1):\n%s", compiled.SQL)
+		}
+		for _, want := range []string{
+			`END AS VARCHAR2(1)) AS "ZERO_ONLY"`,
+			`END AS VARCHAR2(1)) AS "NULL_ONLY"`,
+		} {
+			if !strings.Contains(compiled.SQL, want) {
+				t.Fatalf("SQL missing %q:\n%s", want, compiled.SQL)
+			}
+		}
+
+		aggAST, err := sqlsplit.ParseOracleRestrictedSelect(`SELECT MAX("SCREEN_RESULT") AS "MAX_ZERO" FROM "JHEMR"."VIEW_YSTXL_SCREEN"`)
+		if err != nil {
+			t.Fatalf("agg parse failed: %v", err)
+		}
+		aggCompiled, err := compileRestrictedSelect(aggAST, viewMeta)
+		if err != nil {
+			t.Fatalf("agg compile failed: %v", err)
+		}
+		if !strings.Contains(aggCompiled.SQL, `CAST(MAX(t_hesper."SCREEN_RESULT") AS VARCHAR2(1)) AS "MAX_ZERO"`) {
+			t.Fatalf("MAX(CHAR(0)) missing CAST:\n%s", aggCompiled.SQL)
+		}
+	})
+
+	t.Run("CTE preserves zero-length projection kind to outer SELECT", func(t *testing.T) {
+		ast, err := sqlsplit.ParseOracleRestrictedSelect(`WITH c AS (SELECT "SCREEN_RESULT" FROM "JHEMR"."VIEW_YSTXL_SCREEN") SELECT "SCREEN_RESULT" FROM c`)
+		if err != nil {
+			t.Fatalf("parse failed: %v", err)
+		}
+		compiled, err := compileRestrictedSelect(ast, viewMeta)
+		if err != nil {
+			t.Fatalf("compile failed: %v", err)
+		}
+		if !strings.Contains(compiled.SQL, `CAST(t_h1."SCREEN_RESULT" AS VARCHAR2(1)) AS "SCREEN_RESULT"`) {
+			t.Fatalf("CTE outer SELECT missing CHAR(0) CAST:\n%s", compiled.SQL)
+		}
+	})
+}

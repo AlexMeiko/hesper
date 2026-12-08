@@ -667,6 +667,11 @@ func classify(err error, opening bool) *dto.AppError {
 		// never escape through the message, detail or unwrapped error.
 		return dto.NewAppError(code, msg, fmt.Sprintf("ORA-%05d", dbErr.ErrCode)).WithCause(network.NewOracleError(dbErr.ErrCode))
 	}
+	// go-ora TTC wire desynchronization leaves unread bytes in the TCP stream; treat as
+	// ErrSessionLost so callers discard the physical connection instead of reusing a dirty session.
+	if !opening && strings.Contains(err.Error(), "TTC error:") {
+		return dto.NewAppError(dto.ErrSessionLost, "Oracle 协议响应解包异常，物理会话已断开", "ttc: protocol desync")
+	}
 	for _, cause := range []error{context.DeadlineExceeded, context.Canceled, net.ErrClosed} {
 		if errors.Is(err, cause) {
 			return dto.NewAppError(code, msg, cause.Error()).WithCause(cause)

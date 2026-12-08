@@ -204,6 +204,7 @@ type oracleExportColMeta struct {
 	FormattedType string
 	DataTypeOwner string
 	DataLength    int64
+	ZeroLength    bool
 	Precision     sql.NullInt64
 	Scale         sql.NullInt64
 	Nullable      bool
@@ -531,6 +532,7 @@ func loadOracleExportColumns(ctx context.Context, q sqlQuerier, owner, table str
 			FormattedType: formatOracleExportColumnType(dataType, dataLength, precision, scale, charLength, charUsed),
 			DataTypeOwner: strings.TrimSpace(dataTypeOwner.String),
 			DataLength:    dataLength.Int64,
+			ZeroLength:    dataLength.Valid && dataLength.Int64 == 0,
 			Precision:     precision,
 			Scale:         scale,
 			Nullable:      !strings.EqualFold(nullable.String, "N"),
@@ -644,8 +646,19 @@ func classifyOracleExportColumn(col *oracleExportColMeta) {
 	case upper == "BINARY_FLOAT" || upper == "BINARY_DOUBLE":
 		col.ProjKind = projDirect
 		col.ValueKind = dto.KindFloat
-	case upper == "CHAR" || upper == "VARCHAR2" || upper == "NCHAR" || upper == "NVARCHAR2":
-		col.ProjKind = projDirect
+	case upper == "CHAR" || upper == "VARCHAR2":
+		if col.ZeroLength {
+			col.ProjKind = projZeroLenChar
+		} else {
+			col.ProjKind = projDirect
+		}
+		col.ValueKind = dto.KindString
+	case upper == "NCHAR" || upper == "NVARCHAR2":
+		if col.ZeroLength {
+			col.ProjKind = projZeroLenNChar
+		} else {
+			col.ProjKind = projDirect
+		}
 		col.ValueKind = dto.KindString
 	case upper == "BOOLEAN":
 		col.ProjKind = projDirect
@@ -668,7 +681,11 @@ func classifyOracleExportColumn(col *oracleExportColMeta) {
 		col.ProjKind = projInterval
 		col.ValueKind = dto.KindString
 	case upper == "RAW":
-		col.ProjKind = projDirect
+		if col.ZeroLength {
+			col.ProjKind = projZeroLenRaw
+		} else {
+			col.ProjKind = projDirect
+		}
 		col.ValueKind = dto.KindBinary
 		if col.DataLength > maxOracleRawBytes {
 			col.Unsupported = fmt.Sprintf("列 %q 的 RAW 长度 (%d) 超过导出上限 (%d)", col.Name, col.DataLength, maxOracleRawBytes)
@@ -1516,6 +1533,12 @@ func exportOracleProjectionExpr(col oracleExportColMeta, quotedCol string) ([]st
 		return []string{fmt.Sprintf("CASE WHEN %s IS NULL THEN NULL ELSE TRIM(TO_CHAR(%s, '%s', 'NLS_CALENDAR=GREGORIAN')) || ' ' || SESSIONTIMEZONE END", quotedCol, quotedCol, fmtStr)}, false, 0
 	case projInterval:
 		return []string{fmt.Sprintf("CASE WHEN %s IS NULL THEN NULL ELSE TO_CHAR(%s) END", quotedCol, quotedCol)}, false, 0
+	case projZeroLenChar:
+		return []string{fmt.Sprintf("CAST(%s AS VARCHAR2(1))", quotedCol)}, false, 0
+	case projZeroLenNChar:
+		return []string{fmt.Sprintf("CAST(%s AS NVARCHAR2(1))", quotedCol)}, false, 0
+	case projZeroLenRaw:
+		return []string{fmt.Sprintf("CAST(%s AS RAW(1))", quotedCol)}, false, 0
 	default:
 		return []string{quotedCol}, false, 0
 	}
