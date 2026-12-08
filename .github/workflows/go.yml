@@ -296,7 +296,7 @@ jobs:
           BUILD_DATE: ${{ steps.meta.outputs.build_date }}
         run: |
           New-Item -ItemType Directory -Force -Path "dist\stage" | Out-Null
-          go run github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0 generate syso -arch amd64 -icon build/windows/icon.ico -manifest build/windows/wails.exe.manifest -info build/windows/info.json -out rsrc_windows_amd64.syso
+          go run github.com/tc-hib/go-winres@v0.3.3 make --in build/windows/winres.json --arch amd64 --out rsrc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $ldflags = "-s -w -H=windowsgui -X hesper/internal/version.Version=$env:VERSION -X hesper/internal/version.Commit=$env:COMMIT -X hesper/internal/version.BuildDate=$env:BUILD_DATE"
           go build -tags production -trimpath "-ldflags=$ldflags" -o "dist\stage\hesper.exe" .

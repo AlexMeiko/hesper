@@ -52,7 +52,7 @@ jobs:
         run: |
           trap 'rm -f rsrc_windows_amd64.syso /tmp/hesper-server-check /tmp/hesper-win-check.exe' EXIT
           CGO_ENABLED=0 go build -tags server -o /tmp/hesper-server-check .
-          go run github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0 generate syso -arch amd64 -icon build/windows/icon.ico -manifest build/windows/wails.exe.manifest -info build/windows/info.json -out rsrc_windows_amd64.syso
+          CGO_ENABLED=0 go run github.com/tc-hib/go-winres@v0.3.3 make --in build/windows/winres.json --arch amd64 --out rsrc
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -tags production -o /tmp/hesper-win-check.exe .
 
   go-and-real-db:

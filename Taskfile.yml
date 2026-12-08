@@ -33,7 +33,7 @@ tasks:
   windows:syso:
     desc: Generate Windows .syso resource with desktop icon and manifest
     cmds:
-      - wails3 generate syso -arch amd64 -icon build/windows/icon.ico -manifest build/windows/wails.exe.manifest -info build/windows/info.json -out rsrc_windows_amd64.syso
+      - CGO_ENABLED=0 go run github.com/tc-hib/go-winres@v0.3.3 make --in build/windows/winres.json --arch amd64 --out rsrc
 
   build:windows:
     desc: Cross-compile Windows x86_64 desktop binary with embedded desktop icon
