@@ -296,8 +296,12 @@ jobs:
           BUILD_DATE: ${{ steps.meta.outputs.build_date }}
         run: |
           New-Item -ItemType Directory -Force -Path "dist\stage" | Out-Null
+          go run github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0 generate syso -arch amd64 -icon build/windows/icon.ico -manifest build/windows/wails.exe.manifest -info build/windows/info.json -out rsrc_windows_amd64.syso
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $ldflags = "-s -w -H=windowsgui -X hesper/internal/version.Version=$env:VERSION -X hesper/internal/version.Commit=$env:COMMIT -X hesper/internal/version.BuildDate=$env:BUILD_DATE"
           go build -tags production -trimpath "-ldflags=$ldflags" -o "dist\stage\hesper.exe" .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item -Force -ErrorAction SilentlyContinue "rsrc_windows_amd64.syso"
           # 如需默认绿色便携模式 (数据写入同目录 data/ 而非 %APPDATA%)，取消下一行注释：
           # New-Item -ItemType File -Force -Path "dist\stage\portable.flag" | Out-Null
           $zipName = "Hesper-$env:VERSION-windows-x86_64.zip"
