@@ -745,6 +745,7 @@ const draftPositionOptions = computed<
           <ProgressBar
             :percent="downloadPercentRounded"
             size="md"
+            :label="downloadStatusLabel"
           />
 
           <div class="flex justify-end">

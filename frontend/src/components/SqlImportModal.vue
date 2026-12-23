@@ -683,7 +683,7 @@ function handleClose() {
           </button>
         </div>
 
-        <ProgressBar v-if="progressPercent !== null" :percent="progressPercent" />
+        <ProgressBar v-if="progressPercent !== null" :percent="progressPercent" :label="t('tools.sqlImport.title')" />
 
         <div class="flex flex-wrap items-center gap-4 text-[11px] font-mono-tabular text-ink-secondary">
           <span>

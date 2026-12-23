@@ -110,5 +110,35 @@ describe('Shared UI primitives (src/components/ui)', () => {
     expect(modal.get('[data-testid="modal-target"]').text()).toBe('prod/app/users')
     await modal.get('[data-testid="modal-input"]').trigger('keydown', { key: 'Enter' })
     expect(modal.emitted('submit')).toBeUndefined()
+
+    // IME composition must neither publish intermediate candidates nor submit on Enter
+    const ime = mount(ProdConfirmGuard, {
+      props: {
+        variant: 'modal',
+        modelValue: '',
+        target: '订单',
+        targetTestId: 'ime-target',
+        inputTestId: 'ime-input',
+      },
+    })
+    const imeInput = ime.get('[data-testid="ime-input"]')
+    await imeInput.trigger('compositionstart')
+    ;(imeInput.element as HTMLInputElement).value = '订单'
+    await imeInput.trigger('input')
+    expect(ime.emitted('update:modelValue')).toBeUndefined()
+
+    const composingEnter = new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, cancelable: true })
+    imeInput.element.dispatchEvent(composingEnter)
+    expect(composingEnter.defaultPrevented).toBe(false)
+    expect(ime.emitted('submit')).toBeUndefined()
+
+    await imeInput.trigger('compositionend')
+    expect(ime.emitted('update:modelValue')?.at(-1)).toEqual(['订单'])
+    await ime.setProps({ modelValue: '订单' })
+
+    const finalEnter = new KeyboardEvent('keydown', { key: 'Enter', isComposing: false, cancelable: true })
+    imeInput.element.dispatchEvent(finalEnter)
+    expect(finalEnter.defaultPrevented).toBe(true)
+    expect(ime.emitted('submit')).toHaveLength(1)
   })
 })

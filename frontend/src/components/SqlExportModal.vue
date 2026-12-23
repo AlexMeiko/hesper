@@ -726,6 +726,7 @@ function handleClose() {
               ? ((activeTask.progress.completedTables ?? 0) / (activeTask.progress.totalTables ?? selectedTables.length)) * 100
               : null
           "
+          :label="t('tools.sqlExport.title')"
         />
         <div class="flex flex-wrap items-center gap-4 text-[11px] font-mono-tabular text-ink-secondary">
           <span>{{ t('tools.sqlExport.progressTables', { done: activeTask.progress.completedTables ?? 0, total: activeTask.progress.totalTables ?? selectedTables.length }) }}</span>

@@ -771,7 +771,7 @@ function handleClose() {
             {{ activeTask.cancelRequested ? t('tools.common.canceling') : t('tools.common.cancel') }}
           </button>
         </div>
-        <ProgressBar indeterminate />
+        <ProgressBar indeterminate :label="t('tools.dataExport.title')" />
         <div class="flex flex-wrap items-center gap-4 text-[11px] font-mono-tabular text-ink-secondary">
           <span data-testid="data-export-progress-rows">
             {{ t('tools.common.progressRows', { rows: (activeTask.progress.rowsProcessed ?? 0).toLocaleString() }) }}

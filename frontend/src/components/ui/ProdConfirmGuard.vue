@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { ShieldAlert } from 'lucide-vue-next'
 
 const props = withDefaults(
@@ -38,13 +38,35 @@ const emit = defineEmits<{
   (e: 'submit'): void
 }>()
 
+const composing = ref(false)
+
+const inputValue = computed({
+  get: () => props.modelValue,
+  set: (value: string) => {
+    if (composing.value) return
+    emit('update:modelValue', value)
+  },
+})
+
 const isMatch = computed(() => Boolean(props.target) && props.modelValue === props.target)
 
-function onInput(ev: Event) {
-  emit('update:modelValue', (ev.target as HTMLInputElement).value)
+function onCompositionStart() {
+  composing.value = true
 }
 
-function onEnter() {
+function onCompositionEnd(ev: CompositionEvent) {
+  composing.value = false
+  const target = ev.target as HTMLInputElement | null
+  if (target) {
+    emit('update:modelValue', target.value)
+  }
+}
+
+function onEnter(ev: KeyboardEvent) {
+  if (ev.isComposing || ev.keyCode === 229 || composing.value) {
+    return
+  }
+  ev.preventDefault()
   if (!props.disabled && isMatch.value) {
     emit('submit')
   }
@@ -74,7 +96,7 @@ function onEnter() {
         class="block px-2.5 py-1.5 rounded border border-border bg-subtle font-mono-tabular text-ink select-all break-all"
       >{{ target || targetFallback }}</code>
       <input
-        :value="modelValue"
+        v-model="inputValue"
         :data-testid="inputTestId"
         type="text"
         autocomplete="off"
@@ -82,8 +104,9 @@ function onEnter() {
         :class="['input-field w-full font-mono-tabular', compactInput ? 'input-field-sm' : '']"
         :placeholder="placeholder || target"
         :disabled="disabled"
-        @input="onInput"
-        @keydown.enter.prevent="onEnter"
+        @compositionstart="onCompositionStart"
+        @compositionend="onCompositionEnd"
+        @keydown.enter="onEnter"
       />
     </div>
   </div>
@@ -103,7 +126,7 @@ function onEnter() {
       >{{ target || targetFallback }}</code>{{ promptSuffix }}
     </p>
     <input
-      :value="modelValue"
+      v-model="inputValue"
       :data-testid="inputTestId"
       type="text"
       autocomplete="off"
@@ -111,8 +134,9 @@ function onEnter() {
       :class="['input-field w-full font-mono-tabular', compactInput ? 'input-field-sm' : '']"
       :placeholder="placeholder || target"
       :disabled="disabled"
-      @input="onInput"
-      @keydown.enter.prevent="onEnter"
+      @compositionstart="onCompositionStart"
+      @compositionend="onCompositionEnd"
+      @keydown.enter="onEnter"
     />
   </div>
 </template>
