@@ -52,6 +52,7 @@ import { copyToClipboard } from '@/utils/clipboard'
 import { engineLabel, envColorHex } from '@/utils/format'
 import { runWithSSHChallenges, type SaveFeedbackPayload } from '@/utils/sshChallenge'
 import { formatTablePath } from '@/utils/tableMeta'
+import { ProdConfirmGuard } from '@/components/ui'
 import BaseModal from './BaseModal.vue'
 import ComboInput from './ComboInput.vue'
 import PendingChangesBar from './PendingChangesBar.vue'
@@ -3121,32 +3122,21 @@ onBeforeUnmount(() => {
         </div>
       </template>
 
-      <div class="p-5 space-y-3.5 text-xs">
-        <div class="rounded-lg border border-danger bg-danger-soft text-danger p-3 space-y-1">
-          <div class="font-semibold">{{ t('tools.designer.prodConfirmBannerTitle') }}</div>
-          <p class="m-0 leading-relaxed">
-            {{ t('tools.designer.prodConfirmBannerDesc') }}
-          </p>
-        </div>
-
-        <div class="space-y-1.5">
-          <div class="text-ink-secondary">
-            {{ t('tools.designer.prodConfirmPrompt') }}
-          </div>
-          <code
-            data-testid="designer-prod-confirm-target"
-            class="block px-2.5 py-1.5 rounded border border-border bg-subtle font-mono-tabular text-ink select-all break-all"
-          >{{ plan?.confirmTarget || t('tools.designer.prodConfirmMissingTarget') }}</code>
-          <input
-            v-model="typedConfirm"
-            data-testid="designer-prod-confirm-input"
-            type="text"
-            class="input-field input-field-sm w-full font-mono-tabular"
-            :placeholder="t('tools.designer.prodConfirmInputPlaceholder')"
-            autocomplete="off"
-            @keydown.enter.prevent="isProdConfirmValid && submitProdConfirm()"
-          />
-        </div>
+      <div class="p-5">
+        <ProdConfirmGuard
+          v-model="typedConfirm"
+          variant="modal"
+          :target="plan?.confirmTarget || ''"
+          :target-fallback="t('tools.designer.prodConfirmMissingTarget')"
+          :title="t('tools.designer.prodConfirmBannerTitle')"
+          :description="t('tools.designer.prodConfirmBannerDesc')"
+          :prompt-prefix="t('tools.designer.prodConfirmPrompt')"
+          :placeholder="t('tools.designer.prodConfirmInputPlaceholder')"
+          :disabled="applying"
+          target-test-id="designer-prod-confirm-target"
+          input-test-id="designer-prod-confirm-input"
+          @submit="isProdConfirmValid && submitProdConfirm()"
+        />
       </div>
 
       <template #footer>

@@ -150,7 +150,7 @@ function onDialogKeydown(ev: KeyboardEvent) {
   <div
     v-if="open"
     :data-testid="testId"
-    class="fixed inset-0 flex justify-center bg-slate-900/45 backdrop-blur-[2px]"
+    class="fixed inset-0 flex justify-center bg-modal-backdrop backdrop-blur-[2px]"
     :class="[zIndexClass, alignTop ? 'items-start pt-20 px-4' : 'items-center p-4']"
     @mousedown="onBackdropMousedown"
     @mouseup="onBackdropMouseup"

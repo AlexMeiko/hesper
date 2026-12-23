@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
-import { AlertTriangle, Braces, Check, Copy, Download, Pilcrow } from 'lucide-vue-next'
+import { Braces, Check, Copy, Download, Pilcrow } from 'lucide-vue-next'
 import { CellInputMode, streamUrl, ValueKind } from '@/api/types'
 import { useI18n } from '@/i18n'
 import { useGridEditStore } from '@/stores/gridEdit'
@@ -9,6 +9,7 @@ import { useUiStore } from '@/stores/ui'
 import { copyToClipboard } from '@/utils/clipboard'
 import { formatBytes, formatHexDump, isEmptyStringCell } from '@/utils/format'
 import { formatJsonLossless, minifyJsonLossless, tryFormatJsonLossless } from '@/utils/jsonFormat'
+import { AlertBanner } from '@/components/ui'
 import BaseModal from './BaseModal.vue'
 import CellText from './CellText.vue'
 
@@ -403,14 +404,14 @@ function onEditorKeydown(ev: KeyboardEvent) {
 
     <!-- Scrollable Read-Only Full-Value Body -->
     <div v-else-if="readOnlyItem" class="flex-1 min-h-0 overflow-y-auto p-4 bg-canvas space-y-3">
-      <div
+      <AlertBanner
         v-if="readOnlyItem.readOnlyReason"
         data-testid="value-inspector-readonly-reason"
-        class="flex items-start gap-2 rounded-lg border border-warning bg-warning-soft text-warning px-3 py-2 text-xs"
+        tone="warning"
+        compact
       >
-        <AlertTriangle class="w-4 h-4 shrink-0 mt-0.5" />
         <span>{{ t('wb.valueInspector.readOnlyReason', { reason: readOnlyItem.readOnlyReason }) }}</span>
-      </div>
+      </AlertBanner>
 
       <div v-if="streamLoading" class="text-xs py-10 text-center text-ink-muted">
         {{ t('wb.valueInspector.loadingStream') }}

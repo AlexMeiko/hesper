@@ -9,6 +9,7 @@ import { useSchemaStore } from '@/stores/schema'
 import { useUiStore } from '@/stores/ui'
 import { copyToClipboard } from '@/utils/clipboard'
 import { formatEditabilitySummary, formatTablePath } from '@/utils/tableMeta'
+import { AlertBanner, Badge } from '@/components/ui'
 import BaseModal from './BaseModal.vue'
 
 const connStore = useConnectionsStore()
@@ -231,9 +232,9 @@ async function copyDdl() {
         {{ isView ? t('wb.tableDdl.loadingViewDef', { label: viewLabel }) : t('wb.tableDdl.loadingTableMeta') }}
       </div>
 
-      <div v-else-if="errorMsg" class="rounded-lg border border-danger bg-danger-soft text-danger p-3 text-xs">
+      <AlertBanner v-else-if="errorMsg" tone="danger" hide-icon class="p-3">
         {{ errorMsg }}
-      </div>
+      </AlertBanner>
 
       <!-- Columns Table -->
       <table v-else-if="activeSection === 'columns' && detail" class="w-full text-xs border-collapse">
@@ -289,8 +290,8 @@ async function copyDdl() {
             <td class="py-1.5 px-2 font-mono-tabular font-medium text-ink">{{ idx.name }}</td>
             <td class="py-1.5 px-2 font-mono-tabular">{{ (idx.columns ?? []).join(', ') }}</td>
             <td class="py-1.5 px-2">
-              <span v-if="idx.primary" class="px-1.5 py-0.5 rounded text-[10px] bg-warning-soft text-warning">PRIMARY</span>
-              <span v-else-if="idx.unique" class="px-1.5 py-0.5 rounded text-[10px] bg-accent-soft text-accent-text">UNIQUE</span>
+              <Badge v-if="idx.primary" tone="warning" size="xs" shape="rounded">PRIMARY</Badge>
+              <Badge v-else-if="idx.unique" tone="accent" size="xs" shape="rounded">UNIQUE</Badge>
               <span v-else class="text-ink-muted">INDEX</span>
             </td>
             <td class="py-1.5 px-2 font-mono-tabular text-ink-muted">{{ idx.indexType || '-' }}</td>
@@ -299,13 +300,15 @@ async function copyDdl() {
       </table>
 
       <!-- DDL Code -->
-      <div
+      <AlertBanner
         v-else-if="activeSection === 'ddl' && ddlErrorMsg"
         data-testid="table-ddl-error"
-        class="rounded-lg border border-warning bg-warning-soft text-warning p-3 text-xs"
+        tone="warning"
+        hide-icon
+        class="p-3"
       >
         {{ ddlErrorMsg }}
-      </div>
+      </AlertBanner>
       <pre
         v-else-if="activeSection === 'ddl'"
         class="m-0 p-3 rounded-lg border border-border bg-canvas text-ink font-mono-tabular whitespace-pre-wrap break-all select-text leading-relaxed"

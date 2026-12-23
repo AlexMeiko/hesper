@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { AlertOctagon, AlertTriangle, Info } from 'lucide-vue-next'
 import { useI18n } from '@/i18n'
 import { useUiStore } from '@/stores/ui'
+import { AlertBanner } from '@/components/ui'
 import BaseModal from './BaseModal.vue'
 
 const uiStore = useUiStore()
@@ -98,15 +99,18 @@ function formatStatementSql(sql: string, index: number): string {
     <div v-if="dlg" class="p-5 space-y-3.5 overflow-y-auto text-xs">
       <p class="m-0 leading-relaxed text-ink">{{ dlg.message }}</p>
 
-      <div
+      <AlertBanner
         v-if="dlg.contextInfo?.contextChanged"
         data-testid="confirm-context-changed-notice"
-        class="rounded-lg border border-warning bg-warning-soft text-warning px-3 py-2 leading-relaxed font-medium"
+        tone="warning"
+        compact
+        hide-icon
+        class="font-medium"
       >
         {{
           dlg.contextInfo.contextChangedNotice || t('core.confirm.contextChangedDefault')
         }}
-      </div>
+      </AlertBanner>
 
       <div
         v-if="dlg.contextInfo"

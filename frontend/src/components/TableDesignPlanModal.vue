@@ -1,8 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import {
-  AlertOctagon,
-  AlertTriangle,
   CheckCircle2,
   Copy,
   Loader2,
@@ -12,6 +10,7 @@ import {
   ShieldAlert,
 } from 'lucide-vue-next'
 import type { AppError, TableDesignMode, TableDesignPlan } from '@/api/types'
+import { AlertBanner, Badge } from '@/components/ui'
 import { useI18n } from '@/i18n'
 import BaseModal from './BaseModal.vue'
 
@@ -101,88 +100,87 @@ function handleClose() {
           >
             {{ atomicityBadge.label }}
           </span>
-          <span
+          <Badge
             v-if="plan"
             data-testid="designer-plan-steps-count"
-            class="px-2 py-0.5 rounded-full text-[11px] bg-subtle text-ink-secondary font-mono-tabular"
+            tone="default"
+            mono
           >
             {{ t('tools.designer.stepsCountBadge', { count: (plan.steps ?? []).length }) }}
-          </span>
-          <span
+          </Badge>
+          <Badge
             v-if="previewOutdated"
             data-testid="designer-preview-outdated-badge"
-            class="px-2 py-0.5 rounded-full text-[11px] bg-warning-soft text-warning font-medium"
+            tone="warning"
           >
             {{ t('tools.designer.previewOutdatedBadge') }}
-          </span>
+          </Badge>
         </div>
       </div>
     </template>
 
     <div class="flex-1 min-h-0 overflow-y-auto p-5 space-y-4 bg-canvas text-xs">
       <!-- Read-Only Inspection Notice -->
-      <div
+      <AlertBanner
         v-if="isReadOnly"
         data-testid="designer-preview-readonly-banner"
-        class="rounded-lg border border-warning bg-warning-soft text-warning px-3.5 py-2.5 flex items-center gap-2"
+        tone="warning"
+        align="center"
       >
-        <Shield class="w-4 h-4 shrink-0" />
+        <template #icon>
+          <Shield class="w-4 h-4 shrink-0" />
+        </template>
         <span>{{ t('tools.designer.previewReadOnlyBanner') }}</span>
-      </div>
+      </AlertBanner>
 
       <!-- Production Environment Warning -->
-      <div
+      <AlertBanner
         v-if="isProduction && !isReadOnly"
         data-testid="designer-preview-prod-warning"
-        class="rounded-lg border border-danger bg-danger-soft text-danger px-3.5 py-2.5 flex items-start gap-2.5"
+        tone="danger"
+        :title="t('tools.designer.previewProdWarningTitle')"
       >
-        <ShieldAlert class="w-4 h-4 shrink-0 mt-0.5" />
-        <div class="space-y-0.5">
-          <div class="font-semibold">{{ t('tools.designer.previewProdWarningTitle') }}</div>
-          <p class="m-0 leading-relaxed opacity-95">
-            {{ t('tools.designer.previewProdWarningBody') }}
-          </p>
-        </div>
-      </div>
+        <template #icon>
+          <ShieldAlert class="w-4 h-4 shrink-0 mt-0.5" />
+        </template>
+        <p class="m-0 leading-relaxed opacity-95">
+          {{ t('tools.designer.previewProdWarningBody') }}
+        </p>
+      </AlertBanner>
 
       <!-- Plan Invalidated / Schema Changed / Outdated Banner -->
-      <div
+      <AlertBanner
         v-if="staleBannerMessage"
         data-testid="designer-preview-stale-banner"
-        class="rounded-lg border border-warning bg-warning-soft text-warning px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2"
+        tone="warning"
       >
-        <div class="flex items-start gap-2 min-w-0 flex-1">
-          <AlertTriangle class="w-4 h-4 shrink-0 mt-0.5" />
-          <span class="leading-relaxed font-medium">{{ staleBannerMessage }}</span>
-        </div>
-        <button
-          v-if="needsLiveReload"
-          type="button"
-          data-testid="designer-preview-reload-live-btn"
-          class="btn btn-sm shrink-0"
-          :disabled="editLocked"
-          @click="emit('reload')"
-        >
-          <RefreshCw class="w-3.5 h-3.5" />
-          {{ t('tools.designer.reloadLiveBtn') }}
-        </button>
-      </div>
+        <span class="leading-relaxed font-medium">{{ staleBannerMessage }}</span>
+        <template v-if="needsLiveReload" #action>
+          <button
+            type="button"
+            data-testid="designer-preview-reload-live-btn"
+            class="btn btn-sm shrink-0"
+            :disabled="editLocked"
+            @click="emit('reload')"
+          >
+            <RefreshCw class="w-3.5 h-3.5" />
+            {{ t('tools.designer.reloadLiveBtn') }}
+          </button>
+        </template>
+      </AlertBanner>
 
       <!-- Preview or Apply RPC Error -->
-      <div
+      <AlertBanner
         v-if="previewError || applyError"
         data-testid="designer-preview-error"
-        class="rounded-lg border border-danger bg-danger-soft text-danger p-3.5 space-y-1"
+        tone="danger"
+        :title="applyError ? t('tools.designer.applyFailed') : t('tools.designer.previewFailed')"
       >
-        <div class="font-semibold flex items-center gap-1.5">
-          <AlertOctagon class="w-4 h-4 shrink-0" />
-          <span>{{ applyError ? t('tools.designer.applyFailed') : t('tools.designer.previewFailed') }}</span>
-        </div>
         <p class="m-0 leading-relaxed">{{ errorMessage }}</p>
         <p v-if="(applyError || previewError)?.detail" class="m-0 font-mono-tabular text-[11px] opacity-90 break-all">
           {{ (applyError || previewError)?.detail }}
         </p>
-      </div>
+      </AlertBanner>
 
       <!-- Preview Loading -->
       <div
@@ -196,95 +194,92 @@ function handleClose() {
 
       <template v-else-if="plan">
         <!-- SQLite RequiresTableRebuild Banner -->
-        <div
+        <AlertBanner
           v-if="plan.requiresTableRebuild"
           data-testid="designer-rebuild-banner"
-          class="rounded-lg border border-warning bg-warning-soft text-warning p-4 space-y-2.5"
+          tone="warning"
+          class="p-4"
         >
-          <div class="flex items-start gap-2">
-            <AlertTriangle class="w-4 h-4 shrink-0 mt-0.5" />
-            <div class="space-y-1 min-w-0">
-              <div class="font-semibold text-[13px]">
-                {{ t('tools.designer.sqliteRebuildTitle') }}
+          <div class="font-semibold text-[13px]">
+            {{ t('tools.designer.sqliteRebuildTitle') }}
+          </div>
+          <p class="m-0 leading-relaxed">
+            {{ t('tools.designer.sqliteRebuildDesc') }}
+          </p>
+
+          <template #extra>
+            <div
+              v-if="(plan.affectedViews ?? []).length > 0"
+              data-testid="designer-rebuild-affected-views"
+              class="rounded border border-warning/40 bg-canvas/80 text-ink px-3 py-2 space-y-1"
+            >
+              <div class="text-[11px] font-semibold text-ink-secondary">{{ t('tools.designer.affectedViewsLabel') }}</div>
+              <div class="flex flex-wrap gap-1.5">
+                <Badge
+                  v-for="vName in plan.affectedViews"
+                  :key="vName"
+                  tone="accent"
+                  shape="rounded"
+                  mono
+                >
+                  {{ vName }}
+                </Badge>
               </div>
-              <p class="m-0 leading-relaxed">
-                {{ t('tools.designer.sqliteRebuildDesc') }}
-              </p>
             </div>
-          </div>
 
-          <div
-            v-if="(plan.affectedViews ?? []).length > 0"
-            data-testid="designer-rebuild-affected-views"
-            class="rounded border border-warning/40 bg-canvas/80 text-ink px-3 py-2 space-y-1"
-          >
-            <div class="text-[11px] font-semibold text-ink-secondary">{{ t('tools.designer.affectedViewsLabel') }}</div>
-            <div class="flex flex-wrap gap-1.5">
-              <span
-                v-for="vName in plan.affectedViews"
-                :key="vName"
-                class="px-2 py-0.5 rounded bg-accent-soft text-accent-text font-mono-tabular text-[11px]"
-              >
-                {{ vName }}
-              </span>
+            <div
+              v-if="(plan.affectedTriggers ?? []).length > 0"
+              data-testid="designer-rebuild-affected-triggers"
+              class="rounded border border-warning/40 bg-canvas/80 text-ink px-3 py-2 space-y-1"
+            >
+              <div class="text-[11px] font-semibold text-ink-secondary">
+                {{ t('tools.designer.affectedTriggersLabel') }}
+              </div>
+              <div class="flex flex-wrap gap-1.5">
+                <Badge
+                  v-for="tName in plan.affectedTriggers"
+                  :key="tName"
+                  tone="warning"
+                  shape="rounded"
+                  mono
+                >
+                  {{ tName }}
+                </Badge>
+              </div>
             </div>
-          </div>
-
-          <div
-            v-if="(plan.affectedTriggers ?? []).length > 0"
-            data-testid="designer-rebuild-affected-triggers"
-            class="rounded border border-warning/40 bg-canvas/80 text-ink px-3 py-2 space-y-1"
-          >
-            <div class="text-[11px] font-semibold text-ink-secondary">
-              {{ t('tools.designer.affectedTriggersLabel') }}
-            </div>
-            <div class="flex flex-wrap gap-1.5">
-              <span
-                v-for="tName in plan.affectedTriggers"
-                :key="tName"
-                class="px-2 py-0.5 rounded bg-warning-soft text-warning font-mono-tabular text-[11px] font-medium"
-              >
-                {{ tName }}
-              </span>
-            </div>
-          </div>
-        </div>
+          </template>
+        </AlertBanner>
 
         <!-- Unsupported Reasons Blockers -->
-        <div
+        <AlertBanner
           v-if="(plan.unsupportedReasons ?? []).length > 0"
           data-testid="designer-plan-blockers"
-          class="rounded-lg border border-danger bg-danger-soft text-danger p-3.5 space-y-1.5"
+          tone="danger"
+          :title="t('tools.designer.planBlockersTitle')"
         >
-          <div class="font-semibold flex items-center gap-1.5">
-            <AlertOctagon class="w-4 h-4 shrink-0" />
-            <span>{{ t('tools.designer.planBlockersTitle') }}</span>
-          </div>
           <ul class="m-0 pl-5 space-y-1">
             <li v-for="(reason, rIdx) in plan.unsupportedReasons" :key="rIdx">{{ reason }}</li>
           </ul>
-        </div>
+        </AlertBanner>
 
         <!-- Plan Warnings -->
-        <div
+        <AlertBanner
           v-if="(plan.warnings ?? []).length > 0"
           data-testid="designer-plan-warnings"
-          class="rounded-lg border border-warning/70 bg-warning-soft/50 text-warning p-3.5 space-y-1.5"
+          tone="warning"
+          :title="t('tools.designer.planWarningsTitle')"
+          class="border-warning/70 bg-warning-soft/50"
         >
-          <div class="font-semibold flex items-center gap-1.5">
-            <AlertTriangle class="w-4 h-4 shrink-0" />
-            <span>{{ t('tools.designer.planWarningsTitle') }}</span>
-          </div>
           <ul class="m-0 pl-5 space-y-1">
             <li v-for="(warn, wIdx) in plan.warnings" :key="wIdx">{{ warn }}</li>
           </ul>
-        </div>
+        </AlertBanner>
 
         <!-- No-Op State -->
         <div
           v-if="(plan.steps ?? []).length === 0 && (plan.unsupportedReasons ?? []).length === 0"
           data-testid="designer-plan-empty"
-          class="rounded-lg border border-border bg-surface p-8 text-center text-ink-muted space-y-1.5"
+          class="panel p-8 text-center text-ink-muted space-y-1.5"
         >
           <CheckCircle2 class="w-5 h-5 mx-auto text-success" />
           <div>{{ t('tools.designer.planEmptyText') }}</div>
@@ -296,7 +291,7 @@ function handleClose() {
             v-for="step in plan.steps"
             :key="step.index"
             data-testid="designer-plan-step"
-            class="rounded-lg border border-border bg-surface p-3 space-y-2"
+            class="panel p-3 space-y-2"
           >
             <div class="flex flex-wrap items-center justify-between gap-2">
               <span class="font-semibold text-ink">
@@ -304,7 +299,7 @@ function handleClose() {
               </span>
             </div>
             <pre
-              class="m-0 p-2.5 rounded border border-border bg-canvas text-ink font-mono-tabular text-[12px] whitespace-pre-wrap break-all overflow-x-auto select-text"
+              class="code-block whitespace-pre-wrap break-all select-text"
             >{{ step.sql }}</pre>
             <ul
               v-if="(step.notes ?? []).length > 0"

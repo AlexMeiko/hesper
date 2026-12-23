@@ -1,0 +1,100 @@
+/* Hesper single-source design tokens (light/dark themes, typography scales, modal backdrop) */
+:root {
+  --bg-canvas: #ffffff;
+  --bg-surface: #f8fafc;
+  --bg-elevated: #ffffff;
+  --bg-subtle: #f1f5f9;
+  --bg-hover: #e2e8f0;
+  --bg-selected: #eff6ff;
+  --border-subtle: #e2e8f0;
+  --border-strong: #cbd5e1;
+
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+  --text-faint: #94a3b8;
+
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --accent-soft: #dbeafe;
+  --accent-text: #1d4ed8;
+
+  --success: #15803d;
+  --success-soft: #dcfce7;
+  --warning: #b45309;
+  --warning-soft: #fef3c7;
+  --danger: #b91c1c;
+  --danger-soft: #fee2e2;
+
+  --env-red: #dc2626;
+  --env-amber: #d97706;
+  --env-green: #16a34a;
+  --env-default: #2563eb;
+
+  --modal-backdrop: rgba(15, 23, 42, 0.45);
+
+  --font-sans: 'Inter', 'Segoe UI Variable', 'Segoe UI', 'PingFang SC', 'Noto Sans SC', 'Microsoft YaHei UI', 'Microsoft YaHei', system-ui, -apple-system, sans-serif;
+  --font-mono: 'JetBrains Mono', 'Cascadia Mono', 'Cascadia Code', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  --ui-root-size: 16px;
+  --ui-body-size: 13.5px;
+  --tree-font-size: 13px;
+  --grid-font-size: 13px;
+  --grid-header-font-size: 12.5px;
+  --grid-type-font-size: 11px;
+  --editor-font-size: 13.5px;
+
+  color-scheme: light;
+}
+
+[data-font-scale="compact"] {
+  --ui-root-size: 15px;
+  --ui-body-size: 12.5px;
+  --tree-font-size: 12px;
+  --grid-font-size: 12px;
+  --grid-header-font-size: 12px;
+  --grid-type-font-size: 10.5px;
+  --editor-font-size: 12.5px;
+}
+
+[data-font-scale="comfortable"] {
+  --ui-root-size: 17px;
+  --ui-body-size: 14.5px;
+  --tree-font-size: 14px;
+  --grid-font-size: 14px;
+  --grid-header-font-size: 13.5px;
+  --grid-type-font-size: 11.5px;
+  --editor-font-size: 14.5px;
+}
+
+[data-theme="dark"] {
+  --bg-canvas: #0f141b;
+  --bg-surface: #151b23;
+  --bg-elevated: #1b232e;
+  --bg-subtle: #1f2937;
+  --bg-hover: #283445;
+  --bg-selected: #172554;
+  --border-subtle: #253041;
+  --border-strong: #37465c;
+
+  --text-primary: #e6edf3;
+  --text-secondary: #a5b4c6;
+  --text-muted: #7d8da1;
+  --text-faint: #58677a;
+
+  --accent: #3b82f6;
+  --accent-hover: #2563eb;
+  --accent-soft: rgba(59, 130, 246, 0.18);
+  --accent-text: #93c5fd;
+
+  --success: #4ade80;
+  --success-soft: rgba(34, 197, 94, 0.16);
+  --warning: #fbbf24;
+  --warning-soft: rgba(245, 158, 11, 0.16);
+  --danger: #f87171;
+  --danger-soft: rgba(239, 68, 68, 0.18);
+
+  --modal-backdrop: rgba(2, 6, 23, 0.62);
+
+  color-scheme: dark;
+}

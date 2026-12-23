@@ -30,6 +30,7 @@ import { useTransferStore } from '@/stores/transfer'
 import { useUiStore } from '@/stores/ui'
 import { envColorHex, formatBytes, formatDuration } from '@/utils/format'
 import { runWithSSHChallenges } from '@/utils/sshChallenge'
+import { AlertBanner, ProgressBar } from '@/components/ui'
 import BaseModal from './BaseModal.vue'
 
 const { t } = useI18n()
@@ -770,9 +771,7 @@ function handleClose() {
             {{ activeTask.cancelRequested ? t('tools.common.canceling') : t('tools.common.cancel') }}
           </button>
         </div>
-        <div class="w-full h-1.5 rounded-full bg-subtle overflow-hidden">
-          <div class="h-full w-2/3 bg-accent animate-pulse rounded-full" />
-        </div>
+        <ProgressBar indeterminate :label="t('tools.dataExport.title')" />
         <div class="flex flex-wrap items-center gap-4 text-[11px] font-mono-tabular text-ink-secondary">
           <span data-testid="data-export-progress-rows">
             {{ t('tools.common.progressRows', { rows: (activeTask.progress.rowsProcessed ?? 0).toLocaleString() }) }}
@@ -784,20 +783,20 @@ function handleClose() {
       </div>
 
       <!-- Run Error Banner -->
-      <div
+      <AlertBanner
         v-if="runError"
         data-testid="data-export-run-error"
-        class="rounded-lg border border-danger bg-danger-soft text-danger px-3 py-2.5 space-y-1"
+        tone="danger"
+        :title="t('tools.sqlExport.runErrorTitle', { code: runError.code })"
       >
-        <div class="font-semibold flex items-center gap-1.5">
-          <XCircle class="w-4 h-4 shrink-0" />
-          {{ t('tools.sqlExport.runErrorTitle', { code: runError.code }) }}
-        </div>
+        <template #icon>
+          <XCircle class="w-4 h-4 shrink-0 mt-0.5" />
+        </template>
         <p class="m-0 break-all">{{ runErrorMessage }}</p>
         <p v-if="runError.detail" class="m-0 text-[11px] font-mono-tabular opacity-85 break-all">
           {{ runError.detail }}
         </p>
-      </div>
+      </AlertBanner>
 
       <!-- Terminal Result Summary -->
       <div
