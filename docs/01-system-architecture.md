@@ -51,7 +51,7 @@
 | :--- | :--- | :--- | :--- |
 | **框架与构建** | **Vue 3.5+ / TypeScript 5.x / Vite 6+** | MIT | `<script setup>` + Pinia，复杂表单与桌面工作台开发高效 |
 | **状态管理** | **Pinia** | MIT | 仅管理客户端 UI 状态、弹窗/通知、元数据缓存与后端确认状态的镜像 |
-| **样式与基础组件** | **Tailwind CSS 4 (`@theme` 语义 Token)** + 自建轻量基础组件 | MIT | `BaseModal` / `ConfirmDialog` / `PaginationBar` / `CellText` / `ToastHost`，紧凑高密度桌面风且零冗余依赖 |
+| **样式与基础组件** | **Tailwind CSS 4 (`styles/tokens.css` + `styles/main.css`)** + 自建轻量公共组件库 (`components/ui/`) | MIT | 单源设计令牌 (`tokens.css`) 与公共原子类 (`main.css`)，配 `ui/AlertBanner` / `ui/Badge` / `ui/ProgressBar` / `ui/ProdConfirmGuard` 以及 `BaseModal` / `ConfirmDialog` / `ComboInput` / `PaginationBar` / `PendingChangesBar` / `CellText` / `ToastHost`，紧凑高密度桌面风且零冗余依赖 |
 | **图标与工作台布局** | `lucide-vue-next` + 自建轻量标签栏与分屏 | ISC / MIT | 多 Tab 切页保留编辑器与网格状态 (`v-show`)，配合 `useDragResize` 调节侧栏与上下分屏 |
 | **SQL 编辑器** | **CodeMirror 6** (`@codemirror/lang-sql`) | MIT | 轻量、多 Tab 内存低、原生四库方言与中文 IME 友好 |
 | **数据网格与虚拟树** | `@tanstack/vue-virtual` (行/列双虚拟化网格 + 展平虚拟对象树) | MIT | 手写轻量网格与展平对象树，大宽表与数千张表均按视口渲染 |

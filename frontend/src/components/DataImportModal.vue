@@ -38,6 +38,7 @@ import { useWorkspaceStore } from '@/stores/workspace'
 import { copyToClipboard } from '@/utils/clipboard'
 import { envColorHex, formatBytes, formatDuration } from '@/utils/format'
 import { runWithSSHChallenges } from '@/utils/sshChallenge'
+import { AlertBanner, Badge, ProdConfirmGuard, ProgressBar } from '@/components/ui'
 import BaseModal from './BaseModal.vue'
 
 interface TargetColumnGuard {
@@ -779,28 +780,30 @@ function handleClose() {
         <AlertOctagon v-if="isProduction" class="w-4 h-4 shrink-0 text-danger" />
         <FileUp v-else class="w-4 h-4 shrink-0 text-accent" />
         <span class="font-semibold text-sm text-ink truncate">{{ t('tools.dataImport.title') }}</span>
-        <span
+        <Badge
           v-if="isProduction"
-          class="px-1.5 py-0.5 rounded text-[11px] font-semibold bg-danger-soft text-danger shrink-0"
+          tone="danger"
+          shape="rounded"
+          class="font-semibold shrink-0"
         >
           {{ t('tools.common.productionEnv') }}
-        </span>
+        </Badge>
       </div>
     </template>
 
     <div v-if="req" class="p-5 space-y-4 overflow-y-auto text-xs">
       <!-- Read-Only Block Banner -->
-      <div
+      <AlertBanner
         v-if="isReadOnly"
         data-testid="data-import-readonly-banner"
-        class="rounded-lg border border-danger bg-danger-soft text-danger px-3 py-2.5 flex items-start gap-2"
+        tone="danger"
+        :title="t('tools.dataImport.readOnlyTitle')"
       >
-        <ShieldAlert class="w-4 h-4 shrink-0 mt-0.5" />
-        <div>
-          <div class="font-semibold">{{ t('tools.dataImport.readOnlyTitle') }}</div>
-          <p class="m-0 mt-0.5">{{ t('tools.dataImport.readOnlyDesc') }}</p>
-        </div>
-      </div>
+        <template #icon>
+          <ShieldAlert class="w-4 h-4 shrink-0 mt-0.5" />
+        </template>
+        <p class="m-0">{{ t('tools.dataImport.readOnlyDesc') }}</p>
+      </AlertBanner>
 
       <!-- Target Table Strip -->
       <div class="rounded-lg border border-border bg-subtle px-3 py-2 flex flex-wrap items-center justify-between gap-2">
@@ -811,27 +814,31 @@ function handleClose() {
             · {{ targetSummary }}
           </span>
         </div>
-        <span
+        <Badge
           v-if="isPostgres && !continueOnError"
           data-testid="data-import-pg-copy-hint"
-          class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-accent-soft text-accent-text shrink-0"
+          tone="accent"
+          class="shrink-0"
         >
           <Zap class="w-3 h-3" />
           {{ t('tools.dataImport.pgCopyHint') }}
-        </span>
+        </Badge>
       </div>
 
       <!-- Oracle Notice -->
-      <div
+      <AlertBanner
         v-if="isOracle"
         data-testid="data-import-oracle-notice"
-        class="rounded-lg border border-border bg-subtle text-ink-secondary px-3 py-2 flex items-start gap-2 leading-relaxed"
+        tone="neutral"
+        compact
       >
-        <AlertTriangle class="w-4 h-4 shrink-0 mt-0.5 text-accent" />
+        <template #icon>
+          <AlertTriangle class="w-4 h-4 shrink-0 mt-0.5 text-accent" />
+        </template>
         <span>
           {{ t('tools.dataImport.oracleNoticePrefix') }}<code class="font-mono-tabular">LOCK TABLE ... IN ROW SHARE MODE NOWAIT</code>{{ t('tools.dataImport.oracleNoticeMid1') }}<code class="font-mono-tabular">:1</code>/<code class="font-mono-tabular">:2</code>{{ t('tools.dataImport.oracleNoticeMid2') }}<code class="font-mono-tabular">NUMBER</code>{{ t('tools.dataImport.oracleNoticeMid3') }}<code class="font-mono-tabular">NULL</code>{{ t('tools.dataImport.oracleNoticeSuffix') }}
         </span>
-      </div>
+      </AlertBanner>
 
       <!-- Plan Invalidated Banner -->
       <div
@@ -1221,37 +1228,30 @@ function handleClose() {
         </div>
 
         <!-- Production Environment Missing ConfirmTarget Fail-Closed Banner -->
-        <div
+        <AlertBanner
           v-if="isProduction && !preview.confirmTarget && !isReadOnly"
           data-testid="data-import-prod-missing-confirm-banner"
-          class="rounded-lg border border-danger bg-danger-soft text-danger px-3 py-2.5 flex items-start gap-2"
+          tone="danger"
         >
-          <ShieldAlert class="w-4 h-4 shrink-0 mt-0.5" />
+          <template #icon>
+            <ShieldAlert class="w-4 h-4 shrink-0 mt-0.5" />
+          </template>
           <span>{{ t('tools.common.prodMissingConfirmTarget') }}</span>
-        </div>
+        </AlertBanner>
 
         <!-- Production Environment Confirm Target Gate -->
-        <div
+        <ProdConfirmGuard
           v-if="isProduction && preview.confirmTarget && !isReadOnly"
+          v-model="typedConfirm"
           data-testid="data-import-prod-confirm-box"
-          class="rounded-lg border border-danger bg-danger-soft/50 p-3 space-y-2"
-        >
-          <div class="font-semibold text-danger flex items-center gap-1.5">
-            <ShieldAlert class="w-4 h-4 shrink-0" />
-            {{ t('tools.common.prodConfirmTitle') }}
-          </div>
-          <p class="m-0 text-ink leading-relaxed">
-            {{ t('tools.dataImport.prodConfirmPrefix') }}<code class="px-1.5 py-0.5 rounded bg-surface border border-border font-mono-tabular text-danger font-semibold">{{ preview.confirmTarget }}</code>{{ t('tools.dataImport.prodConfirmSuffix') }}
-          </p>
-          <input
-            v-model="typedConfirm"
-            data-testid="data-import-prod-confirm-input"
-            type="text"
-            class="input-field input-field-sm w-full font-mono-tabular"
-            :placeholder="t('tools.common.prodConfirmPlaceholder', { target: preview.confirmTarget })"
-            :disabled="isRunning"
-          />
-        </div>
+          :target="preview.confirmTarget"
+          :title="t('tools.common.prodConfirmTitle')"
+          :prompt-prefix="t('tools.dataImport.prodConfirmPrefix')"
+          :prompt-suffix="t('tools.dataImport.prodConfirmSuffix')"
+          :placeholder="t('tools.common.prodConfirmPlaceholder', { target: preview.confirmTarget })"
+          :disabled="isRunning"
+          input-test-id="data-import-prod-confirm-input"
+        />
       </template>
 
       <!-- Live Progress Panel -->
@@ -1279,9 +1279,7 @@ function handleClose() {
           </button>
         </div>
 
-        <div v-if="progressPercent !== null" class="w-full h-1.5 rounded-full bg-subtle overflow-hidden">
-          <div class="h-full bg-accent transition-all duration-150" :style="{ width: `${progressPercent}%` }" />
-        </div>
+        <ProgressBar v-if="progressPercent !== null" :percent="progressPercent" />
 
         <div class="flex flex-wrap items-center gap-4 text-[11px] font-mono-tabular text-ink-secondary">
           <span>

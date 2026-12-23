@@ -40,6 +40,7 @@ import { useUiStore } from '@/stores/ui'
 import { formatVersionTag, useUpdaterStore } from '@/stores/updater'
 import { copyToClipboard } from '@/utils/clipboard'
 import { formatBytes } from '@/utils/format'
+import { AlertBanner, ProgressBar } from '@/components/ui'
 import BaseModal from './BaseModal.vue'
 
 const settings = useSettingsStore()
@@ -741,18 +742,10 @@ const draftPositionOptions = computed<
             </div>
           </div>
 
-          <div
-            role="progressbar"
-            :aria-valuenow="downloadPercentRounded"
-            aria-valuemin="0"
-            aria-valuemax="100"
-            class="h-2 w-full rounded-full bg-subtle overflow-hidden"
-          >
-            <div
-              class="h-full bg-accent transition-all duration-150"
-              :style="{ width: `${downloadPercentRounded}%` }"
-            />
-          </div>
+          <ProgressBar
+            :percent="downloadPercentRounded"
+            size="md"
+          />
 
           <div class="flex justify-end">
             <button
@@ -804,37 +797,37 @@ const draftPositionOptions = computed<
         </div>
 
         <!-- Download error -->
-        <div
+        <AlertBanner
           v-if="updaterStore.downloadError && !updaterStore.downloading"
           data-testid="update-download-error"
-          class="rounded-lg border border-danger/35 bg-danger-soft p-3 flex items-start justify-between gap-3"
+          tone="danger"
+          class="border-danger/35 p-3"
         >
-          <div class="flex items-start gap-2 min-w-0">
+          <template #icon>
             <AlertCircle class="w-4 h-4 text-danger shrink-0 mt-0.5" />
-            <div class="min-w-0 space-y-0.5">
-              <div class="text-xs font-medium text-danger">{{ updaterStore.downloadError.message }}</div>
-              <div
-                v-if="
-                  updaterStore.downloadError.detail &&
-                  updaterStore.downloadError.detail !== updaterStore.downloadError.message
-                "
-                class="text-[11px] text-ink-secondary break-words"
-              >
-                {{ updaterStore.downloadError.detail }}
-              </div>
-            </div>
-          </div>
-          <button
-            v-if="updaterStore.checkResult?.supportedAutoDownload"
-            type="button"
-            data-testid="retry-download-btn"
-            class="btn btn-xs shrink-0"
-            :disabled="updaterStore.checking || updaterStore.downloading"
-            @click="updaterStore.downloadLatestUpdate()"
+          </template>
+          <div class="text-xs font-medium text-danger">{{ updaterStore.downloadError.message }}</div>
+          <div
+            v-if="
+              updaterStore.downloadError.detail &&
+              updaterStore.downloadError.detail !== updaterStore.downloadError.message
+            "
+            class="text-[11px] text-ink-secondary break-words"
           >
-            {{ t('core.common.retry') }}
-          </button>
-        </div>
+            {{ updaterStore.downloadError.detail }}
+          </div>
+          <template v-if="updaterStore.checkResult?.supportedAutoDownload" #action>
+            <button
+              type="button"
+              data-testid="retry-download-btn"
+              class="btn btn-xs shrink-0"
+              :disabled="updaterStore.checking || updaterStore.downloading"
+              @click="updaterStore.downloadLatestUpdate()"
+            >
+              {{ t('core.common.retry') }}
+            </button>
+          </template>
+        </AlertBanner>
       </section>
     </div>
 

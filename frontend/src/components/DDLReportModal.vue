@@ -31,6 +31,7 @@ import { useI18n } from '@/i18n'
 import { useUiStore, type DDLReportModalState } from '@/stores/ui'
 import { describeRemoval, describeStepCompletion } from '@/utils/cleanupReport'
 import { runWithSSHChallenges } from '@/utils/sshChallenge'
+import { AlertBanner, Badge } from '@/components/ui'
 import BaseModal from './BaseModal.vue'
 
 const uiStore = useUiStore()
@@ -392,12 +393,13 @@ async function handleVerifyTableData() {
         >
           {{ overallBadge.label }}
         </span>
-        <span
+        <Badge
           v-if="atomicityLabel"
-          class="px-2 py-0.5 rounded-full text-[11px] bg-subtle text-ink-secondary shrink-0"
+          tone="default"
+          class="shrink-0"
         >
           {{ atomicityLabel }}
-        </span>
+        </Badge>
       </div>
     </template>
 
@@ -581,19 +583,17 @@ async function handleVerifyTableData() {
       </div>
 
       <!-- Prominent Post-Execution / Diagnostic Warning (shown for ALL overallStatus values) -->
-      <div
+      <AlertBanner
         v-if="report.saveWarning"
         data-testid="ddl-report-save-warning"
-        class="rounded-lg border border-warning bg-warning-soft text-warning p-3 flex items-start gap-2"
+        tone="warning"
+        :title="t('wb.ddlReport.saveWarningTitle')"
+        class="p-3"
       >
-        <AlertTriangle class="w-4 h-4 shrink-0 mt-0.5" />
-        <div class="space-y-0.5 min-w-0">
-          <div class="font-semibold">{{ t('wb.ddlReport.saveWarningTitle') }}</div>
-          <p class="m-0 leading-relaxed whitespace-pre-wrap break-all select-text">
-            {{ report.saveWarning }}
-          </p>
-        </div>
-      </div>
+        <p class="m-0 leading-relaxed whitespace-pre-wrap break-all select-text">
+          {{ report.saveWarning }}
+        </p>
+      </AlertBanner>
 
       <!-- Summary Counters -->
       <div class="rounded-lg border border-border bg-subtle px-3 py-2 flex flex-wrap items-center gap-4 text-ink-secondary">

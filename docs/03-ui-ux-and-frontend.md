@@ -50,7 +50,7 @@
 
 - **高密度桌面风与可调字号**：数据网格严格单行（行高由 `useSettingsStore.densityMetrics` 统一管理，支持紧凑 `28px` / 标准 `31px` / 舒适 `34px` 三档缩放，`#` 行号列左吸顶固定、支持行/列双虚拟化滚动与采样自动列宽）；对象树展平后由 `@tanstack/vue-virtual` 虚拟滚动渲染；外观主题支持跟随系统 / 亮色 / 暗色。
 - **切页不丢状态**：已打开的查询与表浏览标签使用 `v-show` 保活（目前不设后台标签淘汰上限，关闭标签时立即销毁释放内存），切换标签保留 CodeMirror 6 撤销历史、光标、选区、分屏比例与网格手动列宽，并在激活/失活时显式保存与恢复编辑器及网格的滚动位置；仅在查询标签正在运行或 SQL 相对初始/上次执行内容有未执行修改时，关闭标签或断开连接前弹出二次确认。
-- **可滚动完整值浮窗 (Value Inspector Modal)**：选中单元格按 `Space` (或双击只读查询结果与不可编辑单元格) 弹出独立纵向滚动的浮窗查看大文本、格式化 JSON 或按需流式查看/下载 BLOB；双击实时表浏览中的可编辑单元格则弹出贴附编辑气泡 (`CellPopoverEditor`)，并可一键展开至 `ValueInspector` 共享编辑缓冲；所有浮窗统一经 `BaseModal` 管理焦点进入、Tab 焦点陷阱与关闭后焦点恢复。
+- **可滚动完整值浮窗 (Value Inspector Modal)**：选中单元格按 `Space` (或双击只读查询结果与不可编辑单元格) 弹出独立纵向滚动的浮窗查看大文本、格式化 JSON 或按需流式查看/下载 BLOB；双击实时表浏览中的可编辑单元格则弹出贴附编辑气泡 (`CellPopoverEditor`)，并可一键展开至 `ValueInspector` 共享编辑缓冲；所有浮窗统一经 `BaseModal` 管理焦点进入、Tab 焦点陷阱与关闭后焦点恢复，提示条、状态徽标、进度条与生产环境逐字确认框分别复用 `components/ui/` 下的 `AlertBanner` / `Badge` / `ProgressBar` / `ProdConfirmGuard` 与 `styles/tokens.css` 语义令牌。
 
 ---
 

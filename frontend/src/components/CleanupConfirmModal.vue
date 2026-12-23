@@ -26,6 +26,7 @@ import { useWorkspaceStore } from '@/stores/workspace'
 import { describeRemoval, hasCascadedRemoval } from '@/utils/cleanupReport'
 import { envColorHex } from '@/utils/format'
 import { runWithSSHChallenges } from '@/utils/sshChallenge'
+import { ProdConfirmGuard } from '@/components/ui'
 import BaseModal from './BaseModal.vue'
 
 const uiStore = useUiStore()
@@ -1184,24 +1185,17 @@ async function notifyCatalogRefresh(refresh: Promise<SchemaRefreshResult> | null
         </div>
 
         <!-- Production Environment Double Confirmation Input -->
-        <div
+        <ProdConfirmGuard
           v-if="isProduction && preview.confirmTarget"
-          class="rounded-lg border border-danger bg-danger-soft/50 p-3 space-y-1.5"
-        >
-          <label class="block font-semibold text-danger">
-            {{ t('wb.cleanup.prodConfirmPrefix') }}<span class="font-mono-tabular select-text">{{ preview.confirmTarget }}</span>{{ t('wb.cleanup.prodConfirmSuffix') }}
-          </label>
-          <input
-            v-model="typedConfirm"
-            data-testid="cleanup-confirm-input"
-            type="text"
-            autocomplete="off"
-            spellcheck="false"
-            class="input-field w-full font-mono-tabular"
-            :placeholder="preview.confirmTarget"
-            :disabled="uiStore.cleanupExecuting"
-          />
-        </div>
+          v-model="typedConfirm"
+          :target="preview.confirmTarget"
+          :prompt-prefix="t('wb.cleanup.prodConfirmPrefix')"
+          :prompt-suffix="t('wb.cleanup.prodConfirmSuffix')"
+          :placeholder="preview.confirmTarget"
+          :compact-input="false"
+          :disabled="uiStore.cleanupExecuting"
+          input-test-id="cleanup-confirm-input"
+        />
       </template>
 
       <!-- Uncertain Execution Outcome Banner (persists across modal close/reopen until acknowledged) -->

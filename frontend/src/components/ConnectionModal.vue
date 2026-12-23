@@ -10,6 +10,7 @@ import { useWorkspaceStore } from '@/stores/workspace'
 import { engineLabel, envColorHex, fileBaseName } from '@/utils/format'
 import { buildHostKeyConfirmOptions } from '@/utils/sshChallenge'
 import { defaultPortForEngine } from '@/utils/tableMeta'
+import { AlertBanner } from '@/components/ui'
 import BaseModal from './BaseModal.vue'
 
 const connStore = useConnectionsStore()
@@ -1068,9 +1069,9 @@ const envColors = ['default', 'green', 'amber', 'red'] as const
         </div>
       </div>
 
-      <div v-if="formError" class="rounded-lg border border-danger bg-danger-soft text-danger px-3 py-2 text-xs">
+      <AlertBanner v-if="formError" tone="danger" compact hide-icon>
         {{ formError }}
-      </div>
+      </AlertBanner>
 
       <!-- Footer Buttons -->
       <div class="pt-2 flex items-center justify-between gap-2">
